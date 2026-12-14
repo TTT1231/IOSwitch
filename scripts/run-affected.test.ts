@@ -183,20 +183,25 @@ test("纯说明文档不触发检查；根脚本只选择自身的测试和类�
     assert.deepEqual(repo.selected("typecheck"), ["//#typecheck:scripts"]);
 });
 
-test("显式声明的跨包文件输入会选择对应测试", t => {
+test("包级测试追加接口定义后仍响应共用单测配置的改动", t => {
     const repo = fixture(t);
-    repo.write("api/openapi.yaml", "openapi: 3.1.0\n");
+    const schema = "openapi: 3.1.0\n";
+    repo.write("api/openapi.yaml", schema);
     repo.write(
         "apps/frontend/turbo.json",
         JSON.stringify({
             extends: ["//"],
-            tasks: { test: { inputs: ["$TURBO_DEFAULT$", "$TURBO_ROOT$/api/openapi.yaml"] } },
+            tasks: { test: { inputs: ["$TURBO_EXTENDS$", "$TURBO_ROOT$/api/openapi.yaml"] } },
         }),
     );
     repo.commit();
     repo.git("branch", "-f", "main", "HEAD");
     repo.write("api/openapi.yaml", "openapi: 3.1.1\n");
     assert.deepEqual(repo.selected(), ["@fixture/frontend#test"]);
+
+    repo.write("api/openapi.yaml", schema);
+    repo.write("vitest.unit.config.ts", "export default { test: { globals: true } };\n");
+    assert.ok(repo.selected().includes("@fixture/frontend#test"));
 });
 
 test("全局配置改动扩大检查；无共同祖先或另类 head 不会静默跳过", t => {
@@ -212,12 +217,25 @@ test("全局配置改动扩大检查；无共同祖先或另类 head 不会静�
     assert.throws(() => resolveAffectedRun(repo.root, ["test", "--base", "main"], repo.env), /共同祖先/);
 });
 
+function runVitest(repo: ReturnType<typeof fixture>, command: "run" | "list", ...args: string[]) {
+    const cli = join(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
+    const configPath = fileURLToPath(new URL("../vitest.unit.config.ts", import.meta.url));
+    const result = spawnSync(process.execPath, [cli, command, "--config", configPath, ...args], {
+        cwd: repo.root,
+        env: repo.env,
+        encoding: "utf8",
+    });
+    if (result.error) throw result.error;
+    return result;
+}
+
 test("共用单测配置不会发现契约、数据库集成和 e2e 文件", t => {
     const repo = fixture(t);
     for (const path of [
         "src/value.test.ts",
         "test/view.spec.tsx",
         "tests/deep/value.test.mts",
+        "tests/node.spec.cts",
         "test/contracts/api.test.ts",
         "tests/integration/db.test.ts",
         "tests/e2e/page.spec.ts",
@@ -226,21 +244,31 @@ test("共用单测配置不会发现契约、数据库集成和 e2e 文件", t =
         "src/page.e2e.test.ts",
     ])
         repo.write(path, "export {};\n");
-    const vitestCli = join(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
-    const result = spawnSync(
-        process.execPath,
-        [
-            vitestCli,
-            "list",
-            "--filesOnly",
-            "--config",
-            fileURLToPath(new URL("../vitest.unit.config.ts", import.meta.url)),
-        ],
-        { cwd: repo.root, env: repo.env, encoding: "utf8" },
-    );
+    const result = runVitest(repo, "list", "--filesOnly");
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /value\.test\.ts/);
     assert.match(result.stdout, /view\.spec\.tsx/);
     assert.match(result.stdout, /value\.test\.mts/);
+    assert.match(result.stdout, /node\.spec\.cts/);
     assert.doesNotMatch(result.stdout, /api\.test|db\.test|page\.spec|api\.contract|db\.integration|page\.e2e/);
+});
+
+test("按名称筛选用例时，未匹配或全部跳过都应失败", t => {
+    const repo = fixture(t, false);
+    repo.write("src/value.test.ts", 'describe("value", () => it("works", () => {}));');
+    repo.write("src/other.test.ts", 'it.skip("disabled", () => {});');
+
+    const missing = runVitest(repo, "run", "--globals", "-t", "missing");
+    assert.equal(missing.status, 1, missing.stdout + missing.stderr);
+    assert.match(missing.stderr, /没有执行任何用例/);
+
+    const skipped = runVitest(repo, "run", "--globals", "--testNamePattern=disabled", "--reporter=verbose");
+    assert.equal(skipped.status, 1, skipped.stdout + skipped.stderr);
+    assert.match(skipped.stderr, /没有执行任何用例/);
+
+    const matched = runVitest(repo, "run", "--globals", "-t", "works");
+    assert.equal(matched.status, 0, matched.stderr);
+
+    const unfiltered = runVitest(repo, "run", "--globals", "src/other.test.ts");
+    assert.equal(unfiltered.status, 0, unfiltered.stderr);
 });

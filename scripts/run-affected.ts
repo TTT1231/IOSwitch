@@ -40,7 +40,7 @@ export function resolveAffectedRun(cwd: string, argv: string[], env: NodeJS.Proc
     const task = positionals[0];
     if (positionals.length !== 1 || (task !== "test" && task !== "typecheck")) {
         throw new Error(
-            "用法：pnpm test|typecheck [--base <ref>] [--dry]；指定文件请用 pnpm --filter <包名> test <文件>。",
+            "用法：pnpm test|typecheck [--base <ref>] [--dry]。指定文件请用 pnpm -C <包目录> test <文件>。",
         );
     }
     if (values.base === "") throw new Error("--base 不能为空。");
