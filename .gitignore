@@ -1,0 +1,51 @@
+# 依赖与构建产物
+node_modules/
+.pnpm-store/
+dist/
+dist.zip
+.output/
+
+# 缓存与测试报告
+.turbo/
+.vite/
+.vite-temp/
+.cache/
+*.tsbuildinfo
+coverage/
+*.log
+
+# 本地环境配置，保留可共享的示例
+.env
+.env.*
+!.env.example
+!.env.*.example
+!.env.sample
+!.env.template
+lefthook-local.yml
+
+# AI 工具的本地文件
+.agent/
+.agents/
+.claude/
+.codex/
+.zcode/
+.cursor/
+.gemini/
+.kiro/
+.opencode/
+.roo/
+.pi/
+.trae/
+.windsurf/
+CLAUDE.local.md
+
+# 编辑器与系统文件
+.idea/
+.history/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+!.vscode/launch.json
+!.vscode/tasks.json
+.DS_Store
+Thumbs.db

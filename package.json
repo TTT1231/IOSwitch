@@ -15,6 +15,7 @@
         "lint": "tsx scripts/run-oxlint.ts --type-aware",
         "test": "tsx scripts/run-affected.ts test",
         "test:scripts": "node --import tsx --test scripts/*.test.ts",
+        "check:msg": "node scripts/check-msg.ts",
         "check:ci:static": "pnpm lint && turbo run typecheck typecheck:scripts",
         "check:ci:unit": "turbo run test test:scripts"
     },
@@ -33,5 +34,6 @@
     },
     "engines": {
         "node": ">=24"
-    }
+    },
+    "packageManager": "pnpm@12.29.0"
 }

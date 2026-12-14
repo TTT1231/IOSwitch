@@ -1,7 +1,20 @@
 {
     "oxc.typeAware": true,
     "files.exclude": {
-        "*.tsbuildinfo": true
+        "**/node_modules": true,
+        "**/{.pnpm-store,.turbo,.vite,.vite-temp,.cache}": true,
+        "**/{dist,dist.zip,.output,coverage}": true,
+        "**/*.tsbuildinfo": true,
+        "**/*.log": true,
+        "**/{.idea,.history,.DS_Store,Thumbs.db}": true,
+
+        // AI 工具的本地目录，保留 AGENTS.md 等项目说明
+        "**/{.pi,.claude,.codex,.zcode}": true,
+        "**/{.cursor,.gemini,.kiro,.opencode,.roo,.trae,.windsurf}": true,
+        "**/CLAUDE.local.md": true
+    },
+    "files.watcherExclude": {
+        "**/node_modules/**": true
     },
     "explorer.fileNesting.enabled": true, // 启用文件嵌套功能
     "explorer.fileNesting.expand": false, // 默认折叠嵌套文件（不展开）
