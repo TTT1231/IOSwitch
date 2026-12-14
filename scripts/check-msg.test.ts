@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -35,7 +35,7 @@ test("拒绝未知类型、空范围、空摘要和多行 PR 标题", () => {
     }
 });
 
-test("commit-msg 只读首行，允许 Git 生成的消息", t => {
+test("commit-msg 跳过注释，允许 Git 生成的消息", t => {
     const path = messageFile(t, "# 注释\r\n\r\nfix(utils): 修复合并\r\n\r\n详细原因");
     check(0, `--file=${path}`);
     check(1, "--", `--file=${path}`);
@@ -44,15 +44,29 @@ test("commit-msg 只读首行，允许 Git 生成的消息", t => {
     check(1, "--file", messageFile(t, "随便写\n\nfix: 正文不能替代标题"));
 });
 
-test("Squash 消息需要 PR 编号、空行和变更列表", t => {
+test("合并时只清理 Git 的冲突清单，保留手写正文和引用", t => {
+    const body = "Merge branch 'main'\r\n\r\n保留 #42 的配置";
+    const path = messageFile(t, `${body}\r\n\r\n# Conflicts:\r\n#\t.gitignore\r\n#\tpackage.json\r\n`);
+    check(0, "--file", path);
+    assert.equal(readFileSync(path, "utf8"), `${body}\r\n`);
+});
+
+test("Squash 保留一个 PR 编号，正文连续列出改动", t => {
     const title = "chore(deps): 更新依赖 (#42)";
     check(0, "--squash", messageFile(t, `${title}\r\n\r\n- 更新 axios\r\n- 更新 qs\r\n`));
+    check(0, "--squash", messageFile(t, `${title}\n\n- 修复 #123\n- 更新依赖`));
     for (const message of [
         "chore: 更新依赖\n\n- 更新 axios",
         `${title} (#42)\n\n- 更新 axios`,
         `${title}\n- 更新 axios`,
         `${title}\n\n`,
         `${title}\n\n更新 axios`,
+        `${title}\n\n\n- 更新 axios`,
+        `${title}\n\n- 更新 axios\n\n- 更新 qs`,
+        `${title}\n\n- 更新 axios\r\n \r\n- 更新 qs`,
+        `${title}\n\n- fix(ci): 更新依赖`,
+        `${title}\n\n- # 变更`,
+        `${title}\n\n# Conflicts:\n#\tpackage.json`,
     ]) {
         check(1, "--squash", messageFile(t, message));
     }

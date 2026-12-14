@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 
 const types = ["feat", "fix", "refactor", "perf", "test", "docs", "ci", "chore"];
@@ -15,17 +15,29 @@ function check(): string | undefined {
     if (positionals.length === 1 && path === undefined) {
         title = positionals[0];
     } else if (!positionals.length && path && !(values.file && values.squash)) {
-        const lines = readFileSync(path, "utf8").split(/\r?\n/);
+        const message = readFileSync(path, "utf8");
+        const lines = message.replace(/\r?\n$/, "").split(/\r?\n/);
         if (values.file) {
             title = lines.find(line => line.trim() && !line.startsWith("#")) ?? "";
-            // 保留 Git 自动生成的合并、回退和 autosquash 消息。
-            if (/^(?:Merge |Revert "|(?:fixup|squash|amend)! )/.test(title)) return;
+            if (title.startsWith("Merge ")) {
+                // --no-edit 会把 Git 生成的冲突清单一并提交。
+                const cleaned = message.replace(/(?:\r?\n)+# Conflicts:(?:\r?\n#\t[^\r\n]+)+(?=\r?\n|$)/g, "");
+                if (cleaned !== message) writeFileSync(path, cleaned);
+                return;
+            }
+            if (/^(?:Revert "|(?:fixup|squash|amend)! )/.test(title)) return;
         } else {
             title = lines[0].replace(prNumber, "");
             if (title === lines[0] || prNumber.test(title)) return "Squash 标题末尾应有一个 PR 编号，例如 (#42)。";
-            const body = lines.slice(2).filter(line => line.trim());
+            const body = lines.slice(2);
             if (lines[1] !== "" || !body.length || body.some(line => !/^- \S/.test(line))) {
-                return "Squash 标题后空一行，正文用「- 改动说明」逐项列出。";
+                return "Squash 标题后空一行，正文用「- 改动说明」连续列出，条目之间不留空行。";
+            }
+            for (const line of body) {
+                const change = line.slice(2);
+                if (/^#+(?:\s|$)/.test(change)) return "Squash 正文不要使用 Markdown 标题。";
+                const type = header.exec(change)?.[1];
+                if (type && types.includes(type)) return "Squash 正文直接写改动，省略 fix(ci): 等提交前缀。";
             }
         }
     } else {
