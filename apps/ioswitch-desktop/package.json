@@ -1,0 +1,20 @@
+{
+    "name": "@ioswitch/desktop",
+    "version": "0.1.0",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "dev": "vite",
+        "build": "vite build",
+        "tauri": "tauri",
+        "typecheck": "tsc"
+    },
+    "dependencies": {
+        "@tauri-apps/api": "catalog:"
+    },
+    "devDependencies": {
+        "@ioswitch/tsconfig": "workspace:*",
+        "@tauri-apps/cli": "catalog:",
+        "vite": "catalog:"
+    }
+}

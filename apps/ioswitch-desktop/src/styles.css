@@ -1,0 +1,12 @@
+:root {
+    font-family: system-ui, "Microsoft YaHei UI", sans-serif;
+    color-scheme: light dark;
+}
+
+body {
+    margin: 0;
+}
+
+main {
+    padding: 32px;
+}
