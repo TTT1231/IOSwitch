@@ -11,7 +11,29 @@ name = "ioswitch_desktop_lib"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+getrandom = "0.3"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
 tauri = { version = "2", features = [] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+rcgen = "0.14"
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 
 # 开发构建只保留行号级调试信息，target 体积明显变小，报错堆栈仍能定位到行
 [profile.dev]

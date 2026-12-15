@@ -7,10 +7,14 @@
         <link rel="stylesheet" href="/src/styles.css" />
     </head>
     <body>
-        <main>
-            <h1>ioswitch</h1>
-            <p id="status">正在连接 Rust 后端…</p>
-        </main>
+        <nav class="rail" aria-label="主菜单">
+            <button id="nav-profiles" data-action="nav" data-page="profiles" aria-label="档案" aria-current="page"></button>
+            <button id="nav-tests" data-action="nav" data-page="tests" aria-label="测试"></button>
+            <div id="kernel" role="img" aria-label="内核未启动"></div>
+        </nav>
+        <main id="main" class="page"></main>
+        <dialog id="dialog"></dialog>
+        <div id="toast" popover="manual" role="status"></div>
         <script type="module" src="/src/main.ts"></script>
     </body>
 </html>
