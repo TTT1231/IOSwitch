@@ -373,9 +373,6 @@ impl Core {
     /// 只更新可选节点，不影响正在运行的内核
     pub(crate) fn sync_proxies(&self) {
         let mut inner = lock(&self.inner);
-        if inner.running_tests {
-            return;
-        }
         let dir = self.clash_dir.as_deref();
         if let Some(dir) = dir {
             let now = stamp(&[&dir.join("profiles.yaml")]);
@@ -765,12 +762,8 @@ impl Core {
 
     /// 立即下载。正在运行的档案用到它时原地换上新节点，失败继续用旧的
     pub fn update_proxy(&self, id: &str) -> Result<(), String> {
-        const BUSY: &str = "测试正在运行，不能更新代理";
         let url = {
             let mut inner = lock(&self.inner);
-            if inner.running_tests {
-                return Err(BUSY.into());
-            }
             let Source::Url { url, .. } = &inner.saved.proxy(id)?.source else {
                 return Err("配置文件不需要更新".into());
             };
@@ -783,14 +776,9 @@ impl Core {
         let result = download::fetch(&url, self.download_timeout);
         let outcome = self.finish_update(id, result);
         lock(&self.inner).updating.remove(id);
-        match outcome {
-            Ok(()) => Ok(()),
-            Err(Error::Busy(_)) => Err(BUSY.into()),
-            Err(error) => Err(format!("更新失败：{error}")),
-        }
+        outcome.map_err(|error| format!("更新失败：{error}"))
     }
 
-    /// `Busy` 表示测试刚好开始，不算失败，下次到期检查时再更新
     fn finish_update(
         &self,
         id: &str,
@@ -800,16 +788,14 @@ impl Core {
         let _line = lock(&self.line);
         let applied = result.and_then(|got| {
             let usage = got.usage.map(Usage::from);
-            self.store_update(id, &got.text)
-                .map(|applied| (applied, usage))
+            self.store_update(id, &got.text).map(|()| usage)
         });
         let mut inner = lock(&self.inner);
         let Ok(proxy) = inner.saved.proxy_mut(id) else {
             return Err(Error::Command("代理已被删除".into()));
         };
         let outcome = match applied {
-            Ok((false, _)) => return Err(Error::Busy(String::new())),
-            Ok((true, usage)) => {
+            Ok(usage) => {
                 proxy.updated = Some(now_ms());
                 proxy.failure = None;
                 proxy.usage = usage.or(proxy.usage.take());
@@ -830,13 +816,10 @@ impl Core {
         outcome
     }
 
-    /// 保存新内容并让正在运行的线路用上。返回 false 表示测试正在运行，没有生效
-    fn store_update(&self, id: &str, text: &str) -> Result<bool, &'static str> {
+    /// 保存新内容并让正在运行的线路用上。
+    fn store_update(&self, id: &str, text: &str) -> Result<(), &'static str> {
         let (proxy, active) = {
             let inner = lock(&self.inner);
-            if inner.running_tests {
-                return Ok(false);
-            }
             let proxy = inner.saved.proxy(id).map_err(|_| "unknown")?.clone();
             let active = inner
                 .active
@@ -855,14 +838,13 @@ impl Core {
             inner.loaded.insert(id.into(), loaded);
         }
         let Some(profile) = active else {
-            return Ok(true);
+            return Ok(());
         };
         let config = self.proxy_config(&proxy).map_err(|_| "parse")?;
-        match self.manager.apply(&profile, &config) {
-            Ok(_) => Ok(true),
-            Err(Error::Busy(_)) => Ok(false),
-            Err(_) => Err("rejected"),
-        }
+        self.manager
+            .apply(&profile, &config)
+            .map(|_| ())
+            .map_err(|_| "rejected")
     }
 
     /// 只写编号和结果，不含地址
@@ -877,9 +859,6 @@ impl Core {
     pub fn update_due(&self, opening: bool) {
         let due: Vec<String> = {
             let inner = lock(&self.inner);
-            if inner.running_tests {
-                return;
-            }
             let now = now_ms();
             let due = inner.saved.proxies.iter().filter(|it| it.due(now, opening));
             due.map(|proxy| proxy.id.clone()).collect()
@@ -1017,13 +996,10 @@ mod tests {
         assert!(!item.due(at(1439), false));
         assert!(item.due(at(1440), false));
 
-        let fail = |at: u64| {
-            Some(Failure {
-                at,
-                reason: String::new(),
-            })
-        };
-        item.failure = fail(at(1440));
+        item.failure = Some(Failure {
+            at: at(1440),
+            reason: String::new(),
+        });
         assert!(!item.due(at(1469), false) && item.due(at(1470), false));
         assert!(item.due(at(1441), true), "重新打开时立即更新");
         item.interval_minutes = 5;
@@ -1053,9 +1029,9 @@ mod tests {
         (url, requests, replies)
     }
 
-    /// 测试页运行时不更新，下载到一半才开始测试也不生效；同一代理不重复下载；下载时代理可以删除
+    /// 同一代理不重复下载，下载时删除代理也不会写回已删除的内容。
     #[test]
-    fn updates_yield_to_tests_and_never_overlap() {
+    fn updates_never_overlap_or_restore_deleted_proxies() {
         let dir = std::env::temp_dir().join(format!("ioswitch-proxies-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1069,29 +1045,19 @@ mod tests {
         let id = core.import_proxies(&[], &url).unwrap().remove(0);
         requests.recv().unwrap();
         let info = || core.snapshot().proxies.remove(0);
-        let first = info();
-        let testing = |on: bool| lock(&core.inner).running_tests = on;
         let update = || core.update_proxy(&id);
-
-        testing(true);
-        assert!(update().unwrap_err().contains("测试正在运行"));
-        core.update_due(true);
-        assert!(requests.try_recv().is_err(), "测试运行时发起了下载");
-        testing(false);
 
         thread::scope(|scope| {
             let work = scope.spawn(update);
             requests.recv().unwrap();
             assert!(info().updating);
             assert!(update().unwrap_err().contains("正在更新"));
-            testing(true);
             replies.send(body("乙")).unwrap();
-            assert!(work.join().unwrap().unwrap_err().contains("测试正在运行"));
+            work.join().unwrap().unwrap();
         });
-        testing(false);
-        let same = info();
-        assert!(same.failure.is_none() && !same.updating, "不应算作更新失败");
-        assert_eq!((same.updated, &same.nodes), (first.updated, &first.nodes));
+        let updated = info();
+        assert!(updated.failure.is_none() && !updated.updating);
+        assert_eq!(updated.nodes[0].name, "乙");
         assert!(requests.try_recv().is_err(), "同一代理重复下载");
 
         thread::scope(|scope| {

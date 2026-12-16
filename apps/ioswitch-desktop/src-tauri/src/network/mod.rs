@@ -202,8 +202,6 @@ pub enum Error {
     /// 旧档案的进程没有清理干净
     Leftover(Vec<u32>),
     App(String),
-    /// 测试正在运行，相关操作暂时不能执行
-    Busy(String),
     Command(String),
 }
 
@@ -215,7 +213,6 @@ impl fmt::Display for Error {
             Self::Exit(m) => write!(f, "出口核对失败：{m}"),
             Self::Leftover(pids) => write!(f, "旧档案的进程没有退出：{pids:?}"),
             Self::App(m) => write!(f, "应用启动失败：{m}"),
-            Self::Busy(m) => write!(f, "{m}"),
             Self::Command(m) => write!(f, "{m}"),
         }
     }
@@ -250,8 +247,6 @@ struct Shared {
     known_proxies: Mutex<Vec<u16>>,
     /// 激活、停止和故障清理互斥，同一时间只运行一个流程
     flow: Mutex<()>,
-    /// 测试运行期间禁止切换档案和启动应用
-    testing: Mutex<bool>,
     inner: Mutex<Inner>,
 }
 
@@ -370,7 +365,6 @@ impl Manager {
             controller_probe,
             known_proxies: Mutex::new(known),
             flow: Mutex::new(()),
-            testing: Mutex::new(false),
             inner: Mutex::new(inner),
         }))
     }
@@ -423,30 +417,10 @@ impl Manager {
         }
     }
 
-    /// 标记测试开始。守卫存活期间不允许切档、停止或启动应用
-    pub fn begin_tests(&self) -> Result<TestGuard, Error> {
-        let _flow = lock(&self.0.flow);
-        let mut testing = lock(&self.0.testing);
-        if *testing {
-            return Err(Error::Busy("已有测试正在运行".into()));
-        }
-        *testing = true;
-        Ok(TestGuard {
-            shared: self.0.clone(),
-        })
-    }
-
-    pub fn is_testing(&self) -> bool {
-        *lock(&self.0.testing)
-    }
-
     /// 停掉当前档案，再启动并核对新档案，全部通过后才启动应用
     pub fn activate(&self, profile: &Profile, apps: &[App]) -> Result<Endpoint, Error> {
         let shared = &self.0;
         let _flow = lock(&shared.flow);
-        if *lock(&shared.testing) {
-            return Err(Error::Busy("测试正在运行，不能切换档案".into()));
-        }
         let result = shared.clean().and_then(|()| {
             let mut state = State::empty(Status::Starting);
             state.profile = Some(profile.name.clone());
@@ -483,9 +457,6 @@ impl Manager {
     /// 在当前档案中启动一个应用
     pub fn launch(&self, app: &App) -> Result<u32, Error> {
         let _flow = lock(&self.0.flow);
-        if *lock(&self.0.testing) {
-            return Err(Error::Busy("测试正在运行，不能启动应用".into()));
-        }
         self.0.launch(app)
     }
 
@@ -545,9 +516,6 @@ impl Manager {
     /// `config` 是更新后的完整配置
     pub fn apply(&self, id: &str, config: &clash::ClashConfig) -> Result<Applied, Error> {
         let _flow = lock(&self.0.flow);
-        if *lock(&self.0.testing) {
-            return Err(Error::Busy("测试正在运行，不能更新订阅".into()));
-        }
         let (at, secret, dir, old) = {
             let inner = lock(&self.0.inner);
             let Some(session) = inner
@@ -631,9 +599,6 @@ impl Manager {
     /// 让内核立即更新当前线路里由它下载的订阅。不重启内核，也不影响正在运行的应用
     pub fn refresh_subscriptions(&self) -> Result<(), Error> {
         const DOWNLOAD_WAIT: Duration = Duration::from_secs(30);
-        if *lock(&self.0.testing) {
-            return Err(Error::Busy("测试正在运行，不能更新订阅".into()));
-        }
         let (at, secret, recorder, indexes) = {
             let inner = lock(&self.0.inner);
             let session = inner
@@ -727,7 +692,7 @@ impl Manager {
     }
 
     /// 通过当前内核的 Controller 查询 DNS。只接受 A/AAAA 和合法域名，
-    /// 不暴露任意 Controller 路径或密钥；供 DoH 诊断和测试页使用。
+    /// 仅供 DoH 诊断，不暴露任意 Controller 路径或密钥。
     pub fn dns_query(&self, name: &str, qtype: &str) -> Result<DnsQueryResult, Error> {
         if name.is_empty()
             || name.len() > 253
@@ -873,17 +838,6 @@ fn read_pipe<R: Read + Send + 'static>(mut pipe: R) -> thread::JoinHandle<Vec<u8
         let _ = pipe.read_to_end(&mut bytes);
         bytes
     })
-}
-
-/// 测试运行守卫，丢弃时解除限制
-pub struct TestGuard {
-    shared: Arc<Shared>,
-}
-
-impl Drop for TestGuard {
-    fn drop(&mut self) {
-        *lock(&self.shared.testing) = false;
-    }
 }
 
 pub struct CommandOutput {
@@ -1424,14 +1378,10 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint) {
                     Some((session.exit_print.clone(), session.live_print()?))
                 };
                 // 暂时连不上不算出口变化：请求只会失败，不会改走其他线路
-                // 测试期间暂停后台出口探测，避免与业务请求的源端口/日志归因混淆。
-                let testing = *lock(&shared.testing);
-                if !testing
-                    && let (Some(known), Ok(exit)) = (
-                        known,
-                        probe_exit(&shared.settings, endpoint.proxy_port, "运行期"),
-                    )
-                {
+                if let (Some(known), Ok(exit)) = (
+                    known,
+                    probe_exit(&shared.settings, endpoint.proxy_port, "运行期"),
+                ) {
                     match prints() {
                         // 出口节点的参数更新过，新 IP 是正常结果
                         Some((old, live)) if old != live => {

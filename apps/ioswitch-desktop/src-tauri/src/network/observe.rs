@@ -1,4 +1,4 @@
-//! 临时观测辅助：读取 Windows DNS 客户端缓存，供测试证据使用。
+//! Windows DNS 缓存和 Mihomo 线路日志观测。
 //!
 //! 这里只读取本机缓存，不安装常驻监控、不改变系统设置，也不发起 DNS 查询。
 //! DNS 缓存不是完整查询日志：它只能证明某个名字在本机解析过并仍在缓存中，
@@ -9,6 +9,8 @@ use std::{os::windows::process::CommandExt, path::Path, process::Command};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+use super::Connection;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsCacheEntry {
@@ -80,6 +82,76 @@ fn parse_dns_cache(text: &str) -> Result<Vec<DnsCacheEntry>, String> {
     });
     entries.dedup();
     Ok(entries)
+}
+
+/// 直接绑定订阅节点时，Mihomo 在线路名后附加方括号包围的当前成员。
+pub fn is_profile_proxy(route: &str) -> bool {
+    if route == "profile-proxy" {
+        return true;
+    }
+    let Some(member) = route
+        .strip_prefix("profile-proxy[")
+        .and_then(|s| s.strip_suffix(']'))
+    else {
+        return false;
+    };
+    !member.trim().is_empty()
+        && !matches!(member, "REJECT" | "DIRECT" | "COMPATIBLE" | "PASS")
+        && !member.contains("] using ")
+}
+
+/// 后台出口探测和其他应用也会访问相同域名，必须按本次命令进程树的源端口归属。
+pub fn profile_request<'a>(
+    log: &'a str,
+    target: &str,
+    rows: &[Connection],
+) -> Option<(Connection, &'a str)> {
+    rows.iter().find_map(|row| {
+        let key = format!(
+            "[TCP] 127.0.0.1:{} --> {target}:443 match Match using ",
+            row.local_port
+        );
+        let line = log.lines().rev().find(|line| {
+            line.trim_end_matches('"')
+                .split_once(&key)
+                .is_some_and(|(_, route)| is_profile_proxy(route))
+        })?;
+        Some((*row, line))
+    })
+}
+
+#[cfg(test)]
+mod attribution {
+    use super::*;
+
+    fn connection(peer: &str) -> Connection {
+        Connection {
+            pid: 42,
+            local_port: 51111,
+            peer: peer.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn background_exit_probe_is_not_a_client_request() {
+        let rows = [connection("127.0.0.1:52001")];
+        let matched = |line: &str| profile_request(line, "api.ipify.org", &rows).is_some();
+        let record = "[TCP] 127.0.0.1:51111 --> api.ipify.org:443 match Match using profile-proxy";
+        assert!(matched(record));
+        assert!(matched(&format!("{record}[中转 04]")));
+        for member in ["DIRECT", "REJECT", "COMPATIBLE", "PASS", ""] {
+            assert!(!matched(&format!("{record}[{member}]")));
+        }
+        assert!(!matched(&format!("{record}[中转 04] using DIRECT")));
+        assert!(!matched(&record.replace("51111", "51112")));
+        assert!(!matched(
+            &record.replace("api.ipify.org", "other.api.ipify.org")
+        ));
+        assert!(!matched(&record.replace("profile-proxy", "DIRECT")));
+        assert!(!matched(
+            &record.replace("profile-proxy", "profile-proxy-alt")
+        ));
+    }
 }
 
 #[cfg(test)]

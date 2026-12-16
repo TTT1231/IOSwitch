@@ -1,5 +1,4 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 
 import { bindTips, morph, placeMenu } from "./dom";
 import {
@@ -12,10 +11,10 @@ import {
     testButton,
     testOnce,
 } from "./proxies";
-import type { Profile, Snapshot, Status, Subscription, TestResult, Verdict } from "./types";
+import type { Profile, Snapshot, Status, Subscription } from "./types";
 import { closeDialog, dialog, esc, icon, iconButton, openDialog, toast } from "./ui";
 
-const PAGES = ["profiles", "proxies", "tests"] as const;
+const PAGES = ["profiles", "proxies"] as const;
 
 type Page = (typeof PAGES)[number];
 
@@ -69,17 +68,7 @@ function statusMeta(status: Status): { label: string; dot: string } {
 }
 
 function isBusy(snapshot = S.snapshot): boolean {
-    return S.action !== null || Boolean(snapshot?.running_tests || snapshot?.resuming);
-}
-
-function formatMs(ms: number): string {
-    return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`;
-}
-
-function verdictLabel(verdict: Verdict): string {
-    if (verdict === "passed") return "通过";
-    if (verdict === "failed") return "失败";
-    return "未执行";
+    return S.action !== null || Boolean(snapshot?.resuming);
 }
 
 function drawRail(snapshot: Snapshot) {
@@ -447,91 +436,11 @@ function openChecks(snapshot: Snapshot) {
     );
 }
 
-function testsPage(snapshot: Snapshot): string {
-    const manager = snapshot.manager;
-    const status = manager.status;
-    const active = status === "running";
-    const current = findProfile(snapshot, snapshot.current);
-    const busy = isBusy(snapshot);
-    const results = new Map(snapshot.results.map(result => [result.id, result]));
-    let passed = 0;
-    let failed = 0;
-    let unexecuted = 0;
-    for (const testCase of snapshot.cases) {
-        const verdict = results.get(testCase.id)?.verdict ?? "unexecuted";
-        if (verdict === "passed") passed += 1;
-        else if (verdict === "failed") failed += 1;
-        else unexecuted += 1;
-    }
-    const cards = snapshot.cases
-        .map(testCase => {
-            const result = results.get(testCase.id);
-            const verdict: Verdict = result?.verdict ?? "unexecuted";
-            const mark = verdict === "passed" ? "check" : verdict === "failed" ? "x" : "dash";
-            const isRunning = S.action === `test:${testCase.id}`;
-            const runDisabled = !active || busy;
-            const body = result
-                ? `<div class="test-body">
-                    ${result.detail ? `<p class="test-detail">${esc(result.detail)}</p>` : ""}
-                    ${result.output ? `<pre class="output">${esc(result.output)}</pre>` : ""}
-                    ${result.route ? `<div class="route"><span class="route-label">线路</span><pre>${esc(result.route)}</pre></div>` : ""}
-                    ${result.dns ? `<div class="route"><span class="route-label">DNS 缓存</span><pre>${esc(result.dns)}</pre></div>` : ""}
-                    ${result.udp ? `<div class="route"><span class="route-label">UDP 本地端点</span><pre>${esc(result.udp)}</pre></div>` : ""}
-                    <div class="test-meta">退出码 ${result.exit_code === null ? "—" : result.exit_code} · 耗时 ${formatMs(result.duration_ms)}</div>
-                </div>`
-                : `<div class="test-body"><p class="test-detail">${esc(
-                      !active ? "没有激活的档案" : snapshot.running_tests ? "等待运行" : "尚未运行",
-                  )}</p></div>`;
-            return `<article class="test-card ${verdict}">
-                <div class="test-head">
-                    <span class="mark">${icon(mark)}</span>
-                    <div class="grow">
-                        <div class="test-title-row"><span class="test-id">${esc(testCase.id)}</span><span class="test-title">${esc(testCase.title)}</span></div>
-                        <code class="test-command">${esc(testCase.command)}</code>
-                    </div>
-                    <div class="test-actions">
-                        <span class="verdict ${verdict}">${verdictLabel(verdict)}</span>
-                        <button class="btn small" data-action="run-test" data-id="${testCase.id}" ${runDisabled ? "disabled" : ""}>${isRunning ? `${icon("run", "spin")}运行中` : `${icon("play")}运行`}</button>
-                    </div>
-                </div>
-                ${body}
-            </article>`;
-        })
-        .join("");
-    const contextChips: string[] = [
-        `<span class="chip">${icon("layers")}档案 ${esc(active ? (current?.name ?? "—") : "未激活")}</span>`,
-        `<span class="chip">${icon("route")}节点 ${esc(active ? (current?.node ?? "—") : "—")}</span>`,
-        `<span class="chip">${icon("globe")}出口 IP ${esc(manager.exit_ip ?? "—")}</span>`,
-    ];
-    if (manager.endpoint) {
-        contextChips.push(`<span class="chip">${icon("route")}代理 127.0.0.1:${manager.endpoint.proxy_port}</span>`);
-    }
-    return `<div class="wrap tests" data-key="tests">
-        <div class="top">
-            <div class="grow">
-                <h1>测试</h1>
-            </div>
-            <button class="btn primary" data-action="run-tests" ${!active || busy ? "disabled" : ""}>${S.action === "test:all" ? `${icon("run", "spin")}正在运行` : `${icon("play")}运行全部`}</button>
-        </div>
-        ${!active ? `<div class="warnbox">${icon("shield")}<span>请先激活档案</span></div>` : ""}
-        ${manager.status === "failed" && manager.error ? `<div class="error">${icon("fail")}<span>${esc(manager.error)}</span></div>` : ""}
-        <div>
-            <div class="meta-grid">${contextChips.join("")}</div>
-        </div>
-        <div class="summary">
-            <span class="chip">${icon("pass")}通过 <b>${passed}</b></span>
-            <span class="chip">${icon("fail")}失败 <b>${failed}</b></span>
-            <span class="chip">${icon("dash")}未执行 <b>${unexecuted}</b></span>
-        </div>
-        <div class="test-list">${cards}</div>
-    </div>`;
-}
-
 function draw(top = false) {
     const { snapshot } = S;
     if (!snapshot) return morph(main, `<div class="loading" data-key="loading">${icon("run", "spin")}</div>`);
     drawRail(snapshot);
-    const pages = { profiles: profilesPage, proxies: proxiesPage, tests: testsPage };
+    const pages = { profiles: profilesPage, proxies: proxiesPage };
     morph(main, pages[S.page](snapshot));
     if (top) main.scrollTop = 0;
 }
@@ -681,35 +590,11 @@ async function launchApp(id: string) {
     }
 }
 
-async function runTests(ids: string[] | null) {
-    if (isBusy()) return;
-    S.action = ids === null ? "test:all" : `test:${ids[0]}`;
-    draw();
-    try {
-        await invoke("run_tests", { ids });
-    } catch (error) {
-        toast(String(error), true);
-    }
-    S.action = null;
-    await refresh(true);
-}
-
-function applyTestResult(result: TestResult) {
-    const snapshot = S.snapshot;
-    if (!snapshot) return;
-    snapshot.results = snapshot.results
-        .filter(item => item.id !== result.id)
-        .concat(result)
-        .sort((a, b) => a.id.localeCompare(b.id));
-    S.lastSnapshot = JSON.stringify(snapshot);
-    if (S.page === "tests") draw();
-}
-
 let menuClosedAt = -Infinity;
 
 function bindEvents() {
     bindTips(tipEl);
-    const icons: Record<Page, string> = { profiles: "layers", proxies: "route", tests: "shield" };
+    const icons: Record<Page, string> = { profiles: "layers", proxies: "route" };
     PAGES.forEach((page, index) => (navs[index]!.innerHTML = icon(icons[page])));
     bindProxies({ snapshot: () => S.snapshot, refresh: () => refresh(true) });
 
@@ -761,8 +646,6 @@ function bindEvents() {
             if (performance.now() - menuClosedAt > 250)
                 openMenu("node", target, findProfile(snapshot, snapshot.current)?.proxy);
         } else if (action === "launch") void launchApp(id);
-        else if (action === "run-tests") void runTests(null);
-        else if (action === "run-test" && id) void runTests([id]);
     });
 
     document.addEventListener("input", event => {
@@ -852,10 +735,6 @@ function bindEvents() {
     // 网页自带的右键菜单只在输入框和选中文字上保留
     document.addEventListener("contextmenu", event => {
         if (!(event.target instanceof HTMLInputElement) && getSelection()?.isCollapsed) event.preventDefault();
-    });
-
-    void listen<TestResult>("test-result", event => {
-        applyTestResult(event.payload);
     });
 }
 

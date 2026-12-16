@@ -1,6 +1,25 @@
 # 桌面端网络验收
 
-改动内核、配置生成、进程管理或档案逻辑后，先跑自动化测试。发布前或改了线路相关代码，再做一遍真实验收。行为说明见[桌面端内核行为](behavior-core.md)。
+行为说明见[桌面端内核行为](behavior-core.md)。
+
+## 改了什么，跑什么
+
+`pnpm test:rust` 不需要真实线路，改了桌面端的 Rust 代码都要跑。其余命令按改动追加，涉及多行就都跑。
+
+| 改了什么                                         | 在 `pnpm test:rust` 之外再跑                        |
+| ------------------------------------------------ | --------------------------------------------------- |
+| 内核启停、进程管理、档案、节点切换、代理环境     | `pnpm test:e2e`                                     |
+| 配置生成、线路规则                               | `pnpm test:e2e`、`pnpm test:e2e:doh`                |
+| DNS                                              | `pnpm test:e2e:smoke`、`pnpm test:e2e:doh`          |
+| 订阅下载和更新                                   | `pnpm test:e2e:smoke`、`pnpm test:e2e:subscription` |
+| 中转、断线和恢复                                 | `pnpm test:e2e:smoke`、`pnpm test:e2e:failure`      |
+| 窗口、托盘、退出、单实例，界面上的激活和启动应用 | `pnpm test:e2e:desktop`                             |
+| 验收脚本本身                                     | 用到它的命令                                        |
+| 发布前                                           | 完整、桌面界面、DoH、订阅、故障各一遍               |
+
+只改前端样式或文字时不用跑这些，按[测试与 CI](../testing.md)检查。界面验收按按钮文字查找控件，改了「激活」「启动 PowerShell 7」「检查通过」要同步改脚本。
+
+写进 PR 的结果要在提交后运行。报告会记下提交编号，有未提交的改动时无法说明测的是哪一版。
 
 ## 自动化测试
 
@@ -14,82 +33,116 @@ pnpm test:rust
 
 编译后约 1 分钟。平时可以只跑名字里带某个词的测试，例如 `pnpm test:rust subscription`，提交前再跑全部。CI 目前不跑这些测试。
 
-| 验收内容                                             | 测试                                                                                     |
-| ---------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| 内核版本正确，管理接口必须有密钥                     | `controller_requires_secret`、`missing_secret_aborts_start`                              |
-| 配置完整，只有一个入口，没有备用线路                 | `generated_config_is_complete`、`running_config_matches_profile`                         |
-| 只监听本机的两个端口，不开 UDP                       | `listeners_belong_to_core`                                                               |
-| 端口被占用时换端口和密钥，不给占用者发数据           | `port_conflict_uses_new_ports`                                                           |
-| 出口核对不通过就不启动应用                           | `exit_mismatch_blocks_launch`、`exit_probe_*`                                            |
-| 节点类型不对或是直连节点，不能激活                   | `unsupported_node_types_block_activation`、`http_node_type_matches_running_profile`      |
-| 应用、终端和子进程都带上代理环境                     | `app_env_points_to_listener`、`node_env_off_*`、`ordinary_node_requests_obey_lan_policy` |
-| 密钥不出现在命令行、环境、日志和界面                 | `secret_is_not_exposed`、`reopening_keeps_ports_and_secret`                              |
-| 外部域名完整交给上游，本机不解析                     | `external_domain_uses_profile`、`node_hostname_uses_system_dns_*`                        |
-| 本机服务可访问，代理端口、遥测、IPv6、局域网被拒绝   | `loopback_service_*`、`known_prox*`、`telemetry_*`、`ipv6_*`、`lan_*`                    |
-| DoH 走档案出口，都失败时不用系统 DNS                 | `doh_*`                                                                                  |
-| **线路断开时只报错，不直连**                         | `upstream_down_never_direct`、`ordinary_children_fail_*`、`subscription_dead_relay_*`    |
-| 出口变化、内核退出、端口变化、管理接口失联时停掉应用 | `runtime_*`、`core_exit_stops_apps`、`controller_loss_*`                                 |
-| 管理接口偶尔失败不误停                               | `controller_brief_failures_*`、`healthy_controller_*`                                    |
-| 停止或切换后没有残留，清理失败就不启动新档案         | `stopping_profile_*`、`switch_*`、`node_change_rebuilds_core`                            |
-| ioswitch 被强制结束，内核和应用也结束                | `killing_ioswitch_stops_core_and_apps`                                                   |
-| 同一档案可以开多个终端，停止时一起关闭               | `second_terminal_opens_in_same_profile`                                                  |
-| 订阅更新、失败、过期和直连范围                       | `subscription_*`                                                                         |
-| 首次导入 Clash Verge 的配置，档案靠自己的底稿启动    | `default_source_follows_clash_verge`                                                     |
-| 代理的导入、改名、删除限制，快照不含订阅地址         | `proxies_can_be_imported_*`                                                              |
-| 多个档案共用代理，同名节点的出口记录不串             | `proxies_are_shared_*`                                                                   |
-| 订阅直连下载，失败保留旧节点，按时更新和重试         | `proxies_download_*`、`proxies_update_only_when_due`                                     |
-| 更新后原地换节点，节点消失时拒绝请求                 | `proxies_update_running_line_in_place`、`proxies_file_replacement_*`                     |
-| 出口参数变了才接受新 IP                              | `proxies_exit_*`、`subscription_exit_*`                                                  |
-| 测延迟不影响运行中的档案，不留进程和目录             | `proxies_latency_*`                                                                      |
-| 激活一次后自动启动，端口和密钥不变                   | `only_activated_profile_resumes_on_open`、`reopening_keeps_ports_and_secret`             |
-| 换节点不换档案                                       | `profile_keeps_identity_when_node_changes`                                               |
-| 正在启动时退出，不用等超时                           | `quitting_while_starting_does_not_wait`                                                  |
-| 测试运行时不能切换或启动应用                         | `running_tests_block_other_operations`                                                   |
-| 能采集到子进程的连接，测试页的线路证据才可信         | `shell_child_connection_is_observed`                                                     |
+| 验收内容                                                   | 测试                                                                                     |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| 内核版本正确，管理接口必须有密钥                           | `controller_requires_secret`、`missing_secret_aborts_start`                              |
+| 配置完整，只有一个入口，没有备用线路                       | `generated_config_is_complete`、`running_config_matches_profile`                         |
+| 只监听本机的两个端口，不开 UDP                             | `listeners_belong_to_core`                                                               |
+| 端口被占用时换端口和密钥，不给占用者发数据                 | `port_conflict_uses_new_ports`                                                           |
+| 出口核对不通过就不启动应用                                 | `exit_mismatch_blocks_launch`、`exit_probe_*`                                            |
+| 节点类型不对或是直连节点，不能激活                         | `unsupported_node_types_block_activation`、`http_node_type_matches_running_profile`      |
+| 应用、终端和子进程都带上代理环境                           | `app_env_points_to_listener`、`node_env_off_*`、`ordinary_node_requests_obey_lan_policy` |
+| 密钥不出现在命令行、环境、日志和界面                       | `secret_is_not_exposed`、`reopening_keeps_ports_and_secret`                              |
+| 外部域名完整交给上游，本机不解析                           | `external_domain_uses_profile`、`node_hostname_uses_system_dns_*`                        |
+| 本机服务可访问，代理端口、遥测、IPv6、局域网被拒绝         | `loopback_service_*`、`known_prox*`、`telemetry_*`、`ipv6_*`、`lan_*`                    |
+| DoH 走档案出口，都失败时不用系统 DNS                       | `doh_*`                                                                                  |
+| **线路断开时只报错，不直连**                               | `upstream_down_never_direct`、`ordinary_children_fail_*`、`subscription_dead_relay_*`    |
+| 出口变化、内核退出、端口变化、管理接口失联时停掉应用       | `runtime_*`、`core_exit_stops_apps`、`controller_loss_*`                                 |
+| 管理接口偶尔失败不误停                                     | `controller_brief_failures_*`、`healthy_controller_*`                                    |
+| 停止或切换后没有残留，清理失败就不启动新档案               | `stopping_profile_*`、`switch_*`、`node_change_rebuilds_core`                            |
+| ioswitch 被强制结束，内核和应用也结束                      | `killing_ioswitch_stops_core_and_apps`                                                   |
+| 同一档案可以开多个终端，停止时一起关闭                     | `second_terminal_opens_in_same_profile`                                                  |
+| 订阅更新、失败、过期和直连范围                             | `subscription_*`                                                                         |
+| 首次导入 Clash Verge 的配置，档案靠自己的底稿启动          | `default_source_follows_clash_verge`                                                     |
+| 代理的导入、改名、删除限制，快照不含订阅地址               | `proxies_can_be_imported_*`                                                              |
+| 多个档案共用代理，同名节点的出口记录不串                   | `proxies_are_shared_*`                                                                   |
+| 订阅直连下载，失败保留旧节点，按时更新和重试               | `proxies_download_*`、`proxies_update_only_when_due`                                     |
+| 更新后原地换节点，节点消失时拒绝请求                       | `proxies_update_running_line_in_place`、`proxies_file_replacement_*`                     |
+| 出口参数变了才接受新 IP                                    | `proxies_exit_*`、`subscription_exit_*`                                                  |
+| 测延迟不影响运行中的档案，不留进程和目录                   | `proxies_latency_*`                                                                      |
+| 激活一次后自动启动，端口和密钥不变                         | `only_activated_profile_resumes_on_open`、`reopening_keeps_ports_and_secret`             |
+| 换节点不换档案                                             | `profile_keeps_identity_when_node_changes`                                               |
+| 正在启动时退出，不用等超时                                 | `quitting_while_starting_does_not_wait`                                                  |
+| 激活前、运行中、停止后的系统代理、用户代理变量和网卡名一致 | `activation_preserves_host_network_settings`                                             |
+| 按子进程 TCP 源端口核对线路，拒绝误用后台探测记录          | `shell_child_connection_is_observed`、`background_exit_probe_is_not_a_client_request`    |
 
 ## 真实验收
 
-自动化全部通过后，由用户在 ioswitch 里操作。**业务请求必须从 ioswitch 打开的终端发出**，其他终端可能带着别的代理设置，结果不可靠。
+用例在 [tests/e2e](../../apps/ioswitch-desktop/src-tauri/tests/e2e)，由 [terminal](../../apps/ioswitch-desktop/src-tauri/examples/terminal.rs) 和 [doh-check](../../apps/ioswitch-desktop/src-tauri/examples/doh-check.rs) 两个程序启动。放在 `examples` 是为了编译成独立程序，又不进入正式版。
 
-先构建：
+在仓库根目录显式运行。命令使用 [桌面后端](../../apps/ioswitch-desktop/src-tauri/tests/e2e/workflow.rs) 打开独立的临时档案，启动真实 Mihomo 和受管 PowerShell。驱动命令可以从普通终端执行，业务请求由 ioswitch 启动的 PowerShell 发出。全程无需手动点击，也不会切换桌面上正在用的档案。
+
+| 命令                         | 运行场景                                                                                                                                                                       | 需要的线路                             |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------- |
+| `pnpm test:e2e:smoke`        | 激活、代理环境、指定入口和继承环境的 curl、子进程、Git 浅克隆、npm 安装、下载后复查和清理                                                                                      | 一个可用节点                           |
+| `pnpm test:e2e`              | 包含冒烟，再验证 Git 和 npm 查询、Python、Node fetch 和 https.get、PowerShell、cmd、Start-Job、pnpm、pip、多终端、主节点测速、切档、换节点并切回、重新打开后端，全程不打开窗口 | 同一 YAML 的两个不同节点               |
+| `pnpm test:e2e:desktop`      | 只做[桌面界面验收](#桌面界面)：关闭窗口、托盘、退出弹窗、退出后重新启动                                                                                                        | 一个可用节点                           |
+| `pnpm test:e2e:doh`          | 核对 Mihomo 的诊断查询和实际解析器线路                                                                                                                                         | 指定 YAML 和节点                       |
+| `pnpm test:e2e:subscription` | 缩短临时内核的订阅周期，检查自动刷新前后的业务连续性                                                                                                                           | 在用线路依赖有更新周期的 HTTP provider |
+| `pnpm test:e2e:failure`      | 断开本次测试到中转的 TCP 连接，核对请求失败、恢复及进程状态                                                                                                                    | 已解析、有 SNI 的 AnyTLS 中转          |
+
+桌面目录也提供同名命令，如 `pnpm -C apps/ioswitch-desktop test:e2e:smoke`。本机验收入口为 `pnpm -C apps/ioswitch-desktop test:acceptance`，与 `pnpm test:rust` 相同。选择完整验收时无需再单跑冒烟。普通 `pnpm test`、`pnpm test:rust` 和 CI 都不会触发真实线路验收。
+
+### 本机配置
+
+不指定配置时，冒烟和完整验收优先读取当前已激活档案的底稿和出口记录。底稿通常只有一条线路，换节点需指定包含两个节点的 YAML。个人配置保存在仓库之外。在 PowerShell 7 中设置当前会话的环境变量，后续可以反复运行命令。
 
 ```powershell
-cargo build --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --bin ioswitch-desktop --example terminal
+$env:IOSWITCH_E2E_CONFIG = (Resolve-Path -LiteralPath (Read-Host 'Clash YAML 路径')).Path
+$env:IOSWITCH_E2E_NODE = Read-Host '主节点名'
+pnpm test:e2e:smoke
+
+$env:IOSWITCH_E2E_NODE_2 = Read-Host '仅用于切换验证的第二个节点名'
+pnpm test:e2e
 ```
 
-开发版的界面由本机的 vite 服务提供。另开一个终端启动它，验收期间不要关闭，否则窗口会显示“localhost 拒绝连接”：
+- 仅指定配置或节点其中一项会报未执行。提供 YAML 时，激活核对到的出口作为本次后续请求的基准。第二个节点只用于换节点检查，完成后切回主节点。
+- 订阅缓存相对路径默认从 YAML 所在目录算起。订阅和故障专项可以用 `IOSWITCH_E2E_PROVIDER_DIR` 指定缓存相对路径的起点。来源文件和缓存保持只读。
+- 需要 Git、curl、npm，完整验收还需要 Node、Python、pip 和 pnpm。实际执行的[业务命令](../../apps/ioswitch-desktop/src-tauri/tests/e2e/client.ps1)在新建的临时目录里克隆或下载，验证提交和检出文件、包名和版本、wheel 内容，禁用依赖安装脚本。每条命令单独检查进程树和线路。
+- 只想检查已打开的真实桌面终端时，可用 `cargo build --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --example terminal` 构建，再在 ioswitch 打开的 PowerShell 里直接运行 `apps\ioswitch-desktop\src-tauri\target\debug\examples\terminal.exe`。它会核对父进程链和代理监听者，与完整验收共用客户端检查。
+
+### 桌面界面
+
+`test:e2e:desktop` 用单独的构建配置编译真实的 `ioswitch-desktop.exe`，不覆盖开发版。它使用独立的数据目录和单实例标识，[脚本](../../apps/ioswitch-desktop/src-tauri/tests/e2e/desktop.rs)只按本次启动的 PID 查找窗口，日常使用的 ioswitch 可以同时开着。
+
+| 步骤     | 检查                                                                         |
+| -------- | ---------------------------------------------------------------------------- |
+| 启动     | 点界面上的「激活」和「启动 PowerShell 7」，从打开的终端发出请求              |
+| 关闭窗口 | 窗口隐藏，内核、端口和终端不变，请求仍走档案线路                             |
+| 托盘     | 左键和右键菜单「打开」都恢复原窗口                                           |
+| 重复启动 | 第二个进程自行退出，原窗口恢复                                               |
+| 取消退出 | 弹窗列出正在运行的应用，默认按钮是取消。取消后内核和终端不变，请求正常       |
+| 确认退出 | 桌面程序正常退出，内核、终端、子进程和监听端口都已清理                       |
+| 重新启动 | 不点激活，自动恢复原档案、出口、端口和密钥。没有运行应用时，退出弹窗不提应用 |
+
+跑的时候可以继续工作。主窗口放在屏幕外，不进任务栏，退出弹窗不置顶。托盘菜单和退出弹窗仍会各闪约 0.1 秒，一次验收约 30 秒，其间有 5 次、每次约 0.2 秒的焦点切换，正在打字可能漏掉个别按键。
+
+不要为了省事临时去掉退出弹窗再加回来。那样验收的不是要发布的行为，漏加回来还会让误点“退出”直接关掉所有终端。减少干扰的改动只放在 `desktop-e2e` 特性里，正式版不受影响。
+
+脚本不移动鼠标，也不模拟键盘。窗口、托盘、菜单和退出弹窗用 Windows 消息操作，网页按钮用 UI Automation 点击。需要已登录且未锁屏的 Windows 10 桌面，托盘图标被折叠时会临时展开通知区，结束后恢复。Windows 11 的任务栏结构不同，找不到展开按钮时报未执行。
+
+### 订阅和线路故障
+
+`test:e2e:subscription` 只在内存里把内核 HTTP provider 的更新周期缩短至 20 秒。完成首次业务请求后以缓存时间为基线，持续发起请求，等待下一次定时刷新，再次核对出口、内核 PID、端口和终端。每次请求都记录证据。采样结果只能说明被观察的请求是否成功。ioswitch 自行下载订阅地址的定时机制及长连接继续使用旧节点的行为由本机自动化覆盖。
+
+`test:e2e:failure` 在本机回环地址为本次测试单独建立 TCP 转发，目标仅为所选中转。断开转发后应观察到连接尝试、请求报错和对应源端口的内核失败记录。恢复后新请求必须重新经档案出口成功。不会禁用系统网卡或停止其他应用。
+
+### 真实 E2E 专项（DoH）
+
+用 [doh-check](../../apps/ioswitch-desktop/src-tauri/examples/doh-check.rs) 验证 Mihomo 的 `/dns/query`。它单独启动临时内核，只读取指定的 Clash YAML 和节点，订阅缓存的相对路径以 YAML 所在目录为准。无需打开桌面应用或安装 Clash Verge。日常业务通常把域名交给上游解析，仍需做上面的终端验收。
+
+设置上述主节点和配置后运行 `pnpm test:e2e:doh`。默认查询 `registry.npmjs.org` 的 A 记录，须有对应答案，且 DNS 和 TCP 日志能确认同一解析器走了 `profile-proxy`。检查期间不能采样到内核直连解析器，Windows DNS 缓存也不能新增或刷新目标域名。缺少证据算未执行。
+
+默认启用两台解析器，至少一台有完整证据即可。要分别验证 Cloudflare 和 Google，可用下面的命令各跑一次，将 `--doh` 设为 `cf` 或 `google`。`--out` 可选，报告写到新的文件中。
 
 ```powershell
-pnpm -C apps/ioswitch-desktop dev
+$report = Join-Path $env:TEMP "doh-$(New-Guid).json"
+cargo run --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --example doh-check -- $env:IOSWITCH_E2E_CONFIG $env:IOSWITCH_E2E_NODE --doh cf --out $report
 ```
-
-再打开 ioswitch：
-
-```powershell
-& apps/ioswitch-desktop/src-tauri/target/debug/ioswitch-desktop.exe
-```
-
-| 步骤 | 操作                                                                                         | 预期                                                         |
-| ---- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
-| 1    | 激活档案，在测试页运行全部                                                                   | 除 B10、B12 外全部通过。这两项要先切换过才能执行             |
-| 2    | 换到另一个节点，再运行全部                                                                   | B01–B12、D01–D04 全部通过                                    |
-| 3    | 打开 PowerShell 7，运行 `apps\ioswitch-desktop\src-tauri\target\debug\examples\terminal.exe` | 8/8 通过                                                     |
-| 4    | 再点一次 PowerShell 7                                                                        | 能打开第二个终端                                             |
-| 5    | 开着 PowerShell 7 切换档案                                                                   | 先提示会关闭哪些应用，确认后旧终端关闭                       |
-| 6    | 换到一个连不上的节点                                                                         | 激活失败并说明原因，应用不启动                               |
-| 7    | 在任务管理器结束 ioswitch 目录下的 `mihomo.exe`                                              | 应用关闭，界面显示“内核意外退出”                             |
-| 8    | 关闭窗口，再点托盘图标                                                                       | 关闭后 PowerShell 7 仍能联网，窗口能重新打开                 |
-| 9    | 从托盘退出                                                                                   | 弹窗写明会关闭的应用。取消后一切照旧，确定后内核和应用都停止 |
-| 10   | 重新打开 ioswitch                                                                            | 自动启动上次的档案，端口不变                                 |
-| 11   | 在“代理”页导入 Clash Verge 里的其他配置、一个订阅地址和一个 YAML 文件                        | 名称、流量和到期时间正确，文件能用“选择文件”选到             |
-| 12   | 打开机场代理，看节点延迟                                                                     | 逐个出结果，和 Clash Verge 里大致相当，正在用的终端不受影响  |
-| 13   | 用机场节点激活档案，开着 PowerShell 7 点代理卡片上的更新                                     | 更新成功，终端不关闭，仍能联网                               |
-| 14   | 在档案页换代理，弹出节点列表后按 Esc，再换一次并选好节点                                     | 第一次保持原线路，第二次确认后换到新线路                     |
-| 15   | 保持运行，等自动更新到期（可先把间隔改短）                                                   | 卡片时间变化，内核 PID 不变，应用不停                        |
-
-测试页每一项执行的命令都显示在页面上。结果保存在 `%LOCALAPPDATA%\com.ioswitch.desktop\logs`，测试页写入 `evidence.jsonl`，终端检查写入 `terminal-check.log`。
 
 ## 怎么判定
+
+终端和专项命令返回 0 表示通过、1 表示失败、2 表示未执行。有失败时优先报告失败。报告保存在 `%LOCALAPPDATA%\com.ioswitch.desktop\logs`，每次新建 `ioswitch-e2e-*.jsonl` 或 `ioswitch-doh-*.json`。报告记录运行时的 Git 提交和工作区是否有改动。报告及个人配置、订阅地址、出口记录和节点凭据均不提交。
 
 - 只有通过、失败、未执行三种。跳过、缺环境、没有证据都算未执行。
 - 失败后重跑成功，两次都要写明。
@@ -112,11 +165,9 @@ pnpm -C apps/ioswitch-desktop dev
 
 ChatGPT、Codex、Claude 桌面应用放到下期。agent 不操作已登录的客户端，也不读取其账号和配置。
 
-## 还没覆盖
+## 仍需区分的覆盖范围
 
-- 真实机场的订阅更新和延迟，由上面第 11 到 15 步人工验收。
-- 在真实线路上连续运行 24 小时、运行中断开中转，或电脑睡眠后恢复。
-- 用抓包或系统 DNS 日志证明没有泄露。
-- 真实的 `git clone`、`pip`、`pnpm` 下载，以及 `cmd`、`Start-Job` 启动的子进程。
-- DoH 返回错误证书或错误结果。
-- 托盘、退出弹窗没有自动化测试，靠真实验收第 8、9 步。
+- 桌面界面验收使用 debug 构建，窗口位置、焦点和弹窗置顶与正式版不同，档案由脚本预先建立。没有覆盖安装包、文件选择器，以及在界面上导入代理和新建档案。
+- 托盘点击由脚本发给图标所属的窗口，没有经过真实鼠标。
+- 订阅刷新不保证服务商恰好更换节点参数。节点消失、出口变化、更新失败等可控场景见本机测试。
+- 目前没有用抓包或系统 DNS 日志证明没有泄露，DoH 返回错误证书或错误结果也尚未覆盖。

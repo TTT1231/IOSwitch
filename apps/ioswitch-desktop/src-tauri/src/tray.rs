@@ -27,6 +27,12 @@ use crate::app::Core;
 const LOCK: &str = "Local\\ioswitch-desktop";
 const SHOW: &str = "Local\\ioswitch-desktop-show";
 
+fn object_name(name: &str) -> Vec<u16> {
+    #[cfg(feature = "desktop-e2e")]
+    let name = &format!("{name}-{}", crate::fixture::run_id());
+    wide(name)
+}
+
 pub fn setup(app: &App) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "打开", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
@@ -71,6 +77,7 @@ fn show(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
+        #[cfg(not(feature = "desktop-e2e"))]
         let _ = window.set_focus();
     }
 }
@@ -102,6 +109,13 @@ fn quit_text(apps: &[String]) -> String {
     }
 }
 
+/// 桌面验收会自动点击弹窗，不需要挡在别的窗口前面
+const IN_FRONT: u32 = if cfg!(feature = "desktop-e2e") {
+    0
+} else {
+    MB_TOPMOST | MB_SETFOREGROUND
+};
+
 fn confirm(text: &str) -> bool {
     let text = wide(text);
     let caption = wide("ioswitch");
@@ -111,14 +125,14 @@ fn confirm(text: &str) -> bool {
             std::ptr::null_mut(),
             text.as_ptr(),
             caption.as_ptr(),
-            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | IN_FRONT,
         ) == IDOK
     }
 }
 
 /// 已经在运行时，让原来的窗口显示出来，并返回 false
 pub fn single_instance() -> bool {
-    let name = wide(LOCK);
+    let name = object_name(LOCK);
     // SAFETY: 名称以 0 结尾，句柄在进程存活期间保持打开
     unsafe {
         let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
@@ -126,7 +140,7 @@ pub fn single_instance() -> bool {
             return true;
         }
         CloseHandle(handle);
-        let event = OpenEventW(EVENT_MODIFY_STATE, 0, wide(SHOW).as_ptr());
+        let event = OpenEventW(EVENT_MODIFY_STATE, 0, object_name(SHOW).as_ptr());
         if !event.is_null() {
             // 原来的窗口在后台，需要先允许它抢到前面
             AllowSetForegroundWindow(ASFW_ANY);
@@ -143,7 +157,7 @@ fn wait_for_reopen(app: AppHandle) {
     // SAFETY: 事件句柄可以在任意线程等待
     unsafe impl Send for Event {}
     // SAFETY: 名称以 0 结尾，自动重置的事件在进程存活期间保持打开
-    let event = Event(unsafe { CreateEventW(std::ptr::null(), 0, 0, wide(SHOW).as_ptr()) });
+    let event = Event(unsafe { CreateEventW(std::ptr::null(), 0, 0, object_name(SHOW).as_ptr()) });
     if event.0.is_null() {
         return;
     }

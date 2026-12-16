@@ -83,36 +83,6 @@ export interface AppEntry {
     reason: string | null;
 }
 
-export interface CaseInfo {
-    id: string;
-    title: string;
-    command: string;
-}
-
-export type Verdict = "passed" | "failed" | "unexecuted";
-
-export interface TestResult {
-    id: string;
-    title: string;
-    command: string;
-    verdict: Verdict;
-    output: string;
-    route: string | null;
-    exit_code: number | null;
-    duration_ms: number;
-    detail: string | null;
-    dns: string | null;
-    udp: string | null;
-}
-
-export interface SwitchRecord {
-    from: string;
-    to: string;
-    old_core_pid: number;
-    old_proxy_port: number;
-    old_controller_port: number;
-}
-
 export interface Snapshot {
     manager: ManagerState;
     profiles: Profile[];
@@ -122,15 +92,7 @@ export interface Snapshot {
     log_file: string;
     core_file: string;
     core_available: boolean;
-    cases: CaseInfo[];
-    results: TestResult[];
-    last_switch: SwitchRecord | null;
-    host_ready: boolean;
-    host_error: string | null;
-    host_file: string;
-    evidence_file: string;
     probe_log_file: string;
     apps: AppEntry[];
-    running_tests: boolean;
     resuming: boolean;
 }
