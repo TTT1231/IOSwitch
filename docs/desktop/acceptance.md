@@ -12,7 +12,7 @@
 pnpm test:rust
 ```
 
-编译后约 50 秒。平时可以只跑名字里带某个词的测试，例如 `pnpm test:rust subscription`，提交前再跑全部。CI 目前不跑这些测试。
+编译后约 1 分钟。平时可以只跑名字里带某个词的测试，例如 `pnpm test:rust subscription`，提交前再跑全部。CI 目前不跑这些测试。
 
 | 验收内容                                             | 测试                                                                                     |
 | ---------------------------------------------------- | ---------------------------------------------------------------------------------------- |
@@ -34,7 +34,13 @@ pnpm test:rust
 | ioswitch 被强制结束，内核和应用也结束                | `killing_ioswitch_stops_core_and_apps`                                                   |
 | 同一档案可以开多个终端，停止时一起关闭               | `second_terminal_opens_in_same_profile`                                                  |
 | 订阅更新、失败、过期和直连范围                       | `subscription_*`                                                                         |
-| 默认跟随 Clash Verge，档案靠自己的底稿启动           | `default_source_follows_clash_verge`                                                     |
+| 首次导入 Clash Verge 的配置，档案靠自己的底稿启动    | `default_source_follows_clash_verge`                                                     |
+| 代理的导入、改名、删除限制，快照不含订阅地址         | `proxies_can_be_imported_*`                                                              |
+| 多个档案共用代理，同名节点的出口记录不串             | `proxies_are_shared_*`                                                                   |
+| 订阅直连下载，失败保留旧节点，按时更新和重试         | `proxies_download_*`、`proxies_update_only_when_due`                                     |
+| 更新后原地换节点，节点消失时拒绝请求                 | `proxies_update_running_line_in_place`、`proxies_file_replacement_*`                     |
+| 出口参数变了才接受新 IP                              | `proxies_exit_*`、`subscription_exit_*`                                                  |
+| 测延迟不影响运行中的档案，不留进程和目录             | `proxies_latency_*`                                                                      |
 | 激活一次后自动启动，端口和密钥不变                   | `only_activated_profile_resumes_on_open`、`reopening_keeps_ports_and_secret`             |
 | 换节点不换档案                                       | `profile_keeps_identity_when_node_changes`                                               |
 | 正在启动时退出，不用等超时                           | `quitting_while_starting_does_not_wait`                                                  |
@@ -45,10 +51,22 @@ pnpm test:rust
 
 自动化全部通过后，由用户在 ioswitch 里操作。**业务请求必须从 ioswitch 打开的终端发出**，其他终端可能带着别的代理设置，结果不可靠。
 
-先构建，再打开 ioswitch：
+先构建：
 
 ```powershell
 cargo build --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --bin ioswitch-desktop --example terminal
+```
+
+开发版的界面由本机的 vite 服务提供。另开一个终端启动它，验收期间不要关闭，否则窗口会显示“localhost 拒绝连接”：
+
+```powershell
+pnpm -C apps/ioswitch-desktop dev
+```
+
+再打开 ioswitch：
+
+```powershell
+& apps/ioswitch-desktop/src-tauri/target/debug/ioswitch-desktop.exe
 ```
 
 | 步骤 | 操作                                                                                         | 预期                                                         |
@@ -63,6 +81,11 @@ cargo build --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --bin ios
 | 8    | 关闭窗口，再点托盘图标                                                                       | 关闭后 PowerShell 7 仍能联网，窗口能重新打开                 |
 | 9    | 从托盘退出                                                                                   | 弹窗写明会关闭的应用。取消后一切照旧，确定后内核和应用都停止 |
 | 10   | 重新打开 ioswitch                                                                            | 自动启动上次的档案，端口不变                                 |
+| 11   | 在“代理”页导入 Clash Verge 里的其他配置、一个订阅地址和一个 YAML 文件                        | 名称、流量和到期时间正确，文件能用“选择文件”选到             |
+| 12   | 打开机场代理，看节点延迟                                                                     | 逐个出结果，和 Clash Verge 里大致相当，正在用的终端不受影响  |
+| 13   | 用机场节点激活档案，开着 PowerShell 7 点代理卡片上的更新                                     | 更新成功，终端不关闭，仍能联网                               |
+| 14   | 在档案页换代理，弹出节点列表后按 Esc，再换一次并选好节点                                     | 第一次保持原线路，第二次确认后换到新线路                     |
+| 15   | 保持运行，等自动更新到期（可先把间隔改短）                                                   | 卡片时间变化，内核 PID 不变，应用不停                        |
 
 测试页每一项执行的命令都显示在页面上。结果保存在 `%LOCALAPPDATA%\com.ioswitch.desktop\logs`，测试页写入 `evidence.jsonl`，终端检查写入 `terminal-check.log`。
 
@@ -91,6 +114,7 @@ ChatGPT、Codex、Claude 桌面应用放到下期。agent 不操作已登录的�
 
 ## 还没覆盖
 
+- 真实机场的订阅更新和延迟，由上面第 11 到 15 步人工验收。
 - 在真实线路上连续运行 24 小时、运行中断开中转，或电脑睡眠后恢复。
 - 用抓包或系统 DNS 日志证明没有泄露。
 - 真实的 `git clone`、`pip`、`pnpm` 下载，以及 `cmd`、`Start-Job` 启动的子进程。

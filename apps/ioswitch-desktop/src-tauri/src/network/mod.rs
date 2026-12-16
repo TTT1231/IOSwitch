@@ -3,10 +3,12 @@
 pub mod clash;
 mod config;
 mod controller;
+pub mod download;
+pub mod latency;
 pub mod observe;
 mod process;
-mod store;
-mod subscription;
+pub(crate) mod store;
+pub mod subscription;
 pub mod system;
 
 use std::{
@@ -22,7 +24,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use clash::Subscription;
+use clash::Download;
 pub use config::render;
 use process::{Apps, Job};
 pub use process::{Connection, UdpEndpoint, connections, listeners, udp_endpoints};
@@ -86,6 +88,11 @@ pub struct Settings {
     pub probe_log_file: PathBuf,
     /// 内核日志级别；生产默认 info，需要观察内部解析线路的诊断可设为 debug
     pub log_level: String,
+    /// ioswitch 下载订阅的总超时
+    pub download_timeout: Duration,
+    /// 测延迟访问的地址和单个节点的上限
+    pub latency_url: String,
+    pub latency_timeout: Duration,
 }
 
 impl Settings {
@@ -109,6 +116,9 @@ impl Settings {
             exit_interval: Duration::from_secs(60),
             probe_log_file,
             log_level: "info".into(),
+            download_timeout: Duration::from_secs(60),
+            latency_url: "https://www.gstatic.com/generate_204".into(),
+            latency_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -162,6 +172,28 @@ pub struct State {
     pub error: Option<String>,
 }
 
+/// 正在使用的出口，供调用方保存
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exit {
+    /// 档案编号
+    pub profile: String,
+    pub ip: Ipv4Addr,
+    /// 得到这个 IP 时出口节点的参数指纹
+    pub print: String,
+}
+
+/// 订阅更新后，运行中的线路怎么处理的
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// 当前没有运行这个档案，或线路里没有由 ioswitch 更新的节点
+    Idle,
+    Updated,
+    /// 节点已不在订阅里，内核会拒绝请求
+    Missing,
+    /// 中转的层数或来源变了，保持原线路，下次激活生效
+    Deferred,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Config(String),
@@ -198,6 +230,7 @@ const LOG_LIMIT: u64 = 10 * 1024 * 1024;
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 /// 管理接口连续失败这么多次才算失联，短暂卡顿不结束用户的应用
 const CONTROLLER_FAILURES: u32 = 3;
+const EXIT_CHECK: &str = "出口 IP";
 /// 会绕过或覆盖档案代理的变量，启动应用时清除
 const CONFLICTING_ENV: [&str; 5] = [
     "all_proxy",
@@ -241,6 +274,11 @@ struct Session {
     dir: PathBuf,
     subscriptions: Vec<subscription::Tracked>,
     recorder: subscription::Recorder,
+    profile: String,
+    /// 内核正在使用的线路
+    chain: Vec<clash::Hop>,
+    /// 核对出口 IP 时的节点参数指纹
+    exit_print: String,
 }
 
 struct RunningApp {
@@ -272,6 +310,20 @@ impl Session {
             Ok(false) => Err("内核端口的归属发生变化".into()),
             Err(e) => Err(format!("无法核对内核端口：{e}")),
         }
+    }
+
+    /// 出口节点现在的参数指纹。内核自己下载的节点以它保存的文件为准
+    fn live_print(&self) -> Option<String> {
+        let exit = self.chain.first()?;
+        if exit.download().is_none() {
+            return Some(clash::fingerprint(&exit.node));
+        }
+        let cache = clash::read(&self.dir.join(config::provider_path(0))).ok()?;
+        let nodes = cache.get("proxies")?.as_sequence()?;
+        let node = nodes
+            .iter()
+            .find(|node| node.get("name").and_then(Value::as_str) == Some(exit.name()))?;
+        Some(clash::fingerprint(node))
     }
 }
 
@@ -329,6 +381,10 @@ impl Manager {
         *known = ports;
     }
 
+    pub fn settings(&self) -> &Settings {
+        &self.0.settings
+    }
+
     fn dir(&self, id: &str) -> PathBuf {
         self.0.settings.runtime_dir.join(id)
     }
@@ -353,6 +409,11 @@ impl Manager {
     /// 给还没启动的档案留一份底稿
     pub fn save_base(&self, id: &str, chain: &[clash::Hop]) -> Result<(), Error> {
         store::save_base(&self.dir(id), chain)
+    }
+
+    /// 档案换了线路，丢掉原来的底稿、端口和密钥
+    pub fn reset_line(&self, id: &str) {
+        store::reset(&self.dir(id));
     }
 
     /// 删除档案的全部内核文件
@@ -469,7 +530,105 @@ impl Manager {
         inner.state.clone()
     }
 
-    /// 让内核立即更新当前线路的订阅。不重启内核，也不影响正在运行的应用
+    /// 正在使用的出口。订阅更新后可能和激活时不同
+    pub fn exit(&self) -> Option<Exit> {
+        let inner = lock(&self.0.inner);
+        let session = inner.session.as_ref()?;
+        Some(Exit {
+            profile: session.profile.clone(),
+            ip: inner.state.exit_ip?,
+            print: session.exit_print.clone(),
+        })
+    }
+
+    /// 订阅更新后让正在运行的档案用上新节点。不重启内核，不停应用。
+    /// `config` 是更新后的完整配置
+    pub fn apply(&self, id: &str, config: &clash::ClashConfig) -> Result<Applied, Error> {
+        let _flow = lock(&self.0.flow);
+        if *lock(&self.0.testing) {
+            return Err(Error::Busy("测试正在运行，不能更新订阅".into()));
+        }
+        let (at, secret, dir, old) = {
+            let inner = lock(&self.0.inner);
+            let Some(session) = inner
+                .session
+                .as_ref()
+                .filter(|session| session.profile == id)
+            else {
+                return Ok(Applied::Idle);
+            };
+            (
+                session.endpoint,
+                session.secret.clone(),
+                session.dir.clone(),
+                session.chain.clone(),
+            )
+        };
+        if !old.iter().any(clash::Hop::managed) {
+            return Ok(Applied::Idle);
+        }
+        // 每一跳的名称和更新方式都没变，才算同一条线路
+        let same = config.chain(old[0].name()).ok().filter(|new| {
+            new.len() == old.len()
+                && new.iter().zip(&old).all(|(new, old)| {
+                    new.name() == old.name()
+                        && new.managed() == old.managed()
+                        && new.download().is_some() == old.download().is_some()
+                })
+        });
+        let fresh: Vec<(usize, Option<Value>)> = old
+            .iter()
+            .enumerate()
+            .filter(|(_, hop)| hop.managed())
+            .map(|(index, hop)| {
+                let node = match &same {
+                    Some(new) => Some(&new[index].node),
+                    None => config.managed_node(hop.name()),
+                };
+                let node = node.filter(|node| config::check_server(node).is_ok());
+                (index, node.cloned())
+            })
+            .collect();
+        if same.is_none() && fresh.iter().all(|(_, node)| node.is_some()) {
+            return Ok(Applied::Deferred);
+        }
+        let mut chain = old.clone();
+        let mut missing = false;
+        for (index, node) in fresh {
+            let name = old[index].name();
+            let next = node.clone().unwrap_or_else(|| config::missing_node(name));
+            config::write_provider(&dir, index, &next)?;
+            let path = format!("/providers/proxies/{}", config::provider_id(index));
+            let reply = controller::request(at, Some(&secret), "PUT", &path)?;
+            if reply.code != 204 {
+                // 内核仍在用旧节点，文件也换回来
+                config::write_provider(&dir, index, &chain[index].node)?;
+                return Err(Error::Command("内核不接受更新后的节点".into()));
+            }
+            let path = format!("/proxies/{}", config::hop_name(index));
+            let group = controller::request(at, Some(&secret), "GET", &path)?;
+            let lost = group.body["now"] != name;
+            missing |= lost;
+            if let Some(node) = node {
+                chain[index].node = node;
+            }
+            if let Some(session) = &mut lock(&self.0.inner).session {
+                session.chain = chain.clone();
+                for sub in &mut session.subscriptions {
+                    if sub.index == index {
+                        sub.missing = lost;
+                    }
+                }
+            }
+        }
+        if missing {
+            return Ok(Applied::Missing);
+        }
+        store::write_base(&dir, &chain)?;
+        Ok(Applied::Updated)
+    }
+
+    /// 让内核立即更新当前线路里由它下载的订阅。不重启内核，也不影响正在运行的应用
     pub fn refresh_subscriptions(&self) -> Result<(), Error> {
         const DOWNLOAD_WAIT: Duration = Duration::from_secs(30);
         if *lock(&self.0.testing) {
@@ -481,7 +640,12 @@ impl Manager {
                 .session
                 .as_ref()
                 .ok_or_else(|| Error::Command("当前没有激活的档案".into()))?;
-            let indexes: Vec<_> = session.subscriptions.iter().map(|sub| sub.index).collect();
+            let indexes: Vec<_> = session
+                .subscriptions
+                .iter()
+                .filter(|sub| !sub.managed)
+                .map(|sub| sub.index)
+                .collect();
             (
                 session.endpoint,
                 session.secret.clone(),
@@ -810,12 +974,19 @@ impl Shared {
         let mut session = self.start_core(profile)?;
         let mut checks = verify_core(&session, profile, self.settings.timeout)?;
         let exit = probe_exit(&self.settings, session.endpoint.proxy_port, "激活")?;
-        if let Some(expected) = profile.exit_ip.filter(|expected| *expected != exit) {
+        let planned = session.exit_print.clone();
+        if let Some(print) = session.live_print() {
+            session.exit_print = print;
+        }
+        // 内核刚把出口节点更新成别的参数时，IP 跟着变是正常的
+        if let Some(expected) = profile.exit_ip.filter(|expected| *expected != exit)
+            && session.exit_print == planned
+        {
             return Err(Error::Exit(format!("期望 {expected}，实际 {exit}")));
         }
         session.healthy().map_err(Error::Core)?;
         checks.push(Check {
-            name: "出口 IP",
+            name: EXIT_CHECK,
             value: exit.to_string(),
         });
 
@@ -935,7 +1106,7 @@ impl Shared {
         let file = dir.join(store::ACTIVE);
         store::replace(&file, text)?;
 
-        let mut check = self.core_command();
+        let mut check = core_command(&self.settings.core);
         check
             .arg("-t")
             .arg("-d")
@@ -950,7 +1121,7 @@ impl Shared {
         }
 
         let log = store::Log::open(&self.settings.log_file, LOG_LIMIT).map_err(core_error)?;
-        let mut command = self.core_command();
+        let mut command = core_command(&self.settings.core);
         command.arg("-d").arg(dir).arg("-f").arg(&file);
         command.stdin(Stdio::null());
         let recorder = subscription::Recorder::new(&self.settings.log_file);
@@ -993,18 +1164,14 @@ impl Shared {
             dir: dir.clone(),
             subscriptions: subscription::track(profile),
             recorder,
+            profile: profile.id.clone(),
+            chain: profile.chain.clone(),
+            exit_print: profile
+                .chain
+                .first()
+                .map(|hop| clash::fingerprint(&hop.node))
+                .unwrap_or_default(),
         })
-    }
-
-    fn core_command(&self) -> Command {
-        let mut command = Command::new(&self.settings.core);
-        // 这些变量会覆盖配置文件中的管理接口设置
-        for (key, _) in
-            std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("CLASH_"))
-        {
-            command.env_remove(key);
-        }
-        command
     }
 
     fn launch(&self, app: &App) -> Result<u32, Error> {
@@ -1051,6 +1218,17 @@ impl Shared {
         inner.refresh_apps();
         Ok(pid)
     }
+}
+
+fn core_command(core: &Path) -> Command {
+    let mut command = Command::new(core);
+    // 这些变量会覆盖配置文件中的管理接口设置
+    for (key, _) in
+        std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("CLASH_"))
+    {
+        command.env_remove(key);
+    }
+    command
 }
 
 // 错误原文可能含完整的 URL、认证信息或订阅正文。仅输出固定类别。
@@ -1216,6 +1394,8 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint) {
         };
         let mut next_exit = Instant::now() + interval;
         let mut failures = 0;
+        // 上一轮核对时的指纹。内核先写文件再换节点，连续两轮相同才确定新节点已经生效
+        let mut settled = None;
         loop {
             thread::sleep(WATCH_INTERVAL);
             let Some(shared) = shared.upgrade() else {
@@ -1235,8 +1415,14 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint) {
                 return;
             };
             let mut changed = None;
+            let mut accepted = None;
             if Instant::now() > next_exit {
                 let known = lock(&shared.inner).state.exit_ip;
+                let prints = || {
+                    let inner = lock(&shared.inner);
+                    let session = inner.session.as_ref()?;
+                    Some((session.exit_print.clone(), session.live_print()?))
+                };
                 // 暂时连不上不算出口变化：请求只会失败，不会改走其他线路
                 // 测试期间暂停后台出口探测，避免与业务请求的源端口/日志归因混淆。
                 let testing = *lock(&shared.testing);
@@ -1245,9 +1431,20 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint) {
                         known,
                         probe_exit(&shared.settings, endpoint.proxy_port, "运行期"),
                     )
-                    && known != exit
                 {
-                    changed = Some(format!("出口从 {known} 变成 {exit}"));
+                    match prints() {
+                        // 出口节点的参数更新过，新 IP 是正常结果
+                        Some((old, live)) if old != live => {
+                            if known != exit || settled.as_ref() == Some(&live) {
+                                accepted = Some((exit, live.clone()));
+                            }
+                            settled = Some(live);
+                        }
+                        _ if known != exit => {
+                            changed = Some(format!("出口从 {known} 变成 {exit}"));
+                        }
+                        _ => {}
+                    }
                 }
                 next_exit = Instant::now() + interval;
             }
@@ -1263,7 +1460,8 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint) {
                 }
             };
             let _flow = lock(&shared.flow);
-            let problem = match &mut lock(&shared.inner).session {
+            let mut inner = lock(&shared.inner);
+            let problem = match &mut inner.session {
                 Some(session) if session.endpoint == endpoint && session.secret == secret => {
                     if !session.children.is_empty() {
                         let _ = session.apps.track_children();
@@ -1279,10 +1477,22 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint) {
                             sub.check(at, &secret);
                         }
                     }
+                    if let Some((_, print)) = &accepted {
+                        session.exit_print = print.clone();
+                    }
                     session.healthy().err().or(controller_error).or(changed)
                 }
                 _ => return,
             };
+            if let Some((exit, _)) = accepted {
+                inner.state.exit_ip = Some(exit);
+                for check in &mut inner.state.checks {
+                    if check.name == EXIT_CHECK {
+                        check.value = exit.to_string();
+                    }
+                }
+            }
+            drop(inner);
             if let Some(problem) = problem {
                 shared.fail(match shared.clean() {
                     Ok(()) => format!("{problem}，已停止受管应用"),
@@ -1340,7 +1550,7 @@ fn expected_proxy_type(node: &Value) -> Result<&'static str, Error> {
 }
 
 /// 等内核刷新过期的订阅缓存。超时返回 false，此时内核仍在使用旧节点。
-fn wait_refresh(session: &Session, index: usize, sub: &Subscription, deadline: Instant) -> bool {
+fn wait_refresh(session: &Session, index: usize, sub: &Download, deadline: Instant) -> bool {
     let file = session.dir.join(config::provider_path(index));
     loop {
         let modified = fs::metadata(&file).and_then(|meta| meta.modified()).ok();
@@ -1427,15 +1637,14 @@ fn verify_core(
     for (index, hop) in profile.chain.iter().enumerate() {
         // 刚从订阅下载的节点可能换了协议，只要仍是可用的代理类型就接受
         let mut downloaded = hop.needs_initial_download();
-        let node = if let Some(sub) = &hop.subscription {
-            if sub.expired() {
+        let node = if hop.subscription.is_some() {
+            if let Some(sub) = hop.download().filter(|sub| sub.expired()) {
                 downloaded = wait_refresh(session, index, sub, deadline);
                 if !downloaded {
                     stale.push(index);
                 }
             }
-            let name = hop.node["name"].as_str().unwrap_or_default();
-            subscription_member(session, index, name, deadline)?
+            subscription_member(session, index, hop.name(), deadline)?
         } else {
             get(secret, &format!("/proxies/{}", config::hop_name(index)))?.body
         };
@@ -1472,7 +1681,7 @@ fn verify_core(
         .chain
         .iter()
         .enumerate()
-        .filter_map(|(index, hop)| Some((index, hop.subscription.as_ref()?)))
+        .filter_map(|(index, hop)| Some((index, hop.download()?)))
     {
         let interval = if sub.interval.is_multiple_of(3600) {
             format!("{} 小时", sub.interval / 3600)
@@ -1571,7 +1780,7 @@ fn probe_exit(settings: &Settings, proxy_port: u16, stage: &str) -> Result<Ipv4A
 }
 
 /// 档案目录只允许当前用户访问，里面的配置含有密钥和节点凭据
-fn protect(dir: &Path) -> Result<(), Error> {
+pub(crate) fn protect(dir: &Path) -> Result<(), Error> {
     fs::create_dir_all(dir).map_err(core_error)?;
     let user = format!("{}\\{}", env("USERDOMAIN")?, env("USERNAME")?);
     let output = Command::new("icacls")

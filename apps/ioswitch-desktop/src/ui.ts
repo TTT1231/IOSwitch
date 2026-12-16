@@ -1,0 +1,87 @@
+import { morph } from "./dom";
+
+const ICONS: Record<string, string> = {
+    layers: '<path d="m12 3 9 5-9 5-9-5zM3 12.5l9 5 9-5M3 17l9 5 9-5"/>',
+    shield: '<path d="M12 3 4.5 6v5.5c0 4.6 3.1 7.9 7.5 9.5 4.4-1.6 7.5-4.9 7.5-9.5V6z"/>',
+    route: '<circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="5.5" r="2.5"/><path d="M8 18.5h8a3.2 3.2 0 0 0 0-6.5H8a3.2 3.2 0 0 1 0-6.5h8"/>',
+    url: '<path d="M10 14a4 4 0 0 0 5.7 0l3.1-3.1a4 4 0 0 0-5.7-5.7L12 6.3M14 10a4 4 0 0 0-5.7 0l-3.1 3.1a4 4 0 0 0 5.7 5.7l1.1-1.1"/>',
+    file: '<path d="M6 3h8l4 4v14H6zM14 3v4h4"/>',
+    term: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/>',
+    sync: '<path d="M20 11a8 8 0 0 0-14.5-3.5L4 9M4 4v5h5M4 13a8 8 0 0 0 14.5 3.5L20 15M20 20v-5h-5"/>',
+    play: '<path d="M7 4.5v15l12-7.5z" fill="currentColor"/>',
+    check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+    x: '<path d="m6 6 12 12M18 6 6 18"/>',
+    fail: '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6M15 9l-6 6"/>',
+    pass: '<circle cx="12" cy="12" r="9"/><path d="m8 12.5 2.8 2.8L16 9.5"/>',
+    run: '<path d="M12 3a9 9 0 1 0 9 9"/>',
+    dash: '<path d="M5 12h14"/>',
+    globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18"/>',
+    code: '<path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 4l-4 16"/>',
+    down: '<path d="m7 10 5 5 5-5"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
+    sliders:
+        '<path d="M3 7h10M19 7h2M3 17h2M11 17h10"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/>',
+    back: '<path d="m14.5 6-6 6 6 6"/>',
+    offline:
+        '<path d="M4 4l16 16M8.5 16.4a5 5 0 0 1 7 0M5 12.9a10 10 0 0 1 4.2-2.5M14.6 10.3A10 10 0 0 1 19 12.9M2 9.2a15 15 0 0 1 4.6-3M10.5 5.1A15 15 0 0 1 22 9.2M12 20h.01"/>',
+    edit: '<path d="M4 20h4L19.5 8.5a2.8 2.8 0 0 0-4-4L4 16zM13.5 6.5l4 4"/>',
+    trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
+};
+
+export const dialog = document.querySelector<HTMLDialogElement>("#dialog")!;
+const toastEl = document.querySelector<HTMLElement>("#toast")!;
+
+export const esc = (value: unknown) =>
+    String(value).replace(
+        /[&<>"']/g,
+        char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!,
+    );
+
+export const icon = (name: string, cls = "") =>
+    `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] ?? ""}</svg>`;
+
+export const iconButton = (name: string, label: string, action: string, id = "", off = false) =>
+    `<button type="button" class="icon" data-tip="${esc(label)}" aria-label="${esc(label)}" data-action="${action}" data-id="${esc(id)}" ${off ? "disabled" : ""}>${icon(name)}</button>`;
+
+let toastTimer: number | undefined;
+
+export function toast(text: string, bad = false) {
+    toastEl.textContent = text;
+    toastEl.classList.toggle("bad", bad);
+    if (!toastEl.matches(":popover-open")) toastEl.showPopover();
+    clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => toastEl.hidePopover(), bad ? 6000 : 2400);
+}
+
+export function openDialog(title: string, body: string, footer = "", cls = "") {
+    // 同一个弹窗只更新内容，换成另一个时整体替换，让默认焦点重新生效
+    const same = dialog.open && dialog.getAttribute("aria-label") === title;
+    const html = `<div class="dhead"><h2>${esc(title)}</h2>${iconButton("x", "关闭", "close-dialog")}</div>${body}${footer ? `<div class="dfoot">${footer}</div>` : ""}`;
+    if (same) return morph(dialog, html);
+    dialog.className = cls;
+    dialog.setAttribute("aria-label", title);
+    dialog.innerHTML = html;
+    if (!dialog.open) dialog.showModal();
+    dialog.querySelector<HTMLElement>("[autofocus]")?.focus();
+}
+
+export function closeDialog() {
+    if (dialog.open) dialog.close();
+}
+
+const two = (value: number) => String(value).padStart(2, "0");
+
+export function formatDate(ms: number): string {
+    const at = new Date(ms);
+    return `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())}`;
+}
+
+/** 一天内显示过去多久，更早的显示日期 */
+export function formatAgo(ms: number | null): string {
+    if (ms === null) return "";
+    const minutes = Math.floor((Date.now() - ms) / 60_000);
+    if (minutes < 1) return "刚刚";
+    if (minutes < 60) return `${minutes} 分钟前`;
+    if (minutes < 1440) return `${Math.floor(minutes / 60)} 小时前`;
+    return formatDate(ms);
+}

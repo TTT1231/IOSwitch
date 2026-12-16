@@ -1,5 +1,6 @@
 pub mod app;
 pub mod network;
+pub mod proxies;
 pub mod tests;
 mod tray;
 
@@ -19,12 +20,15 @@ pub fn run() {
         return;
     }
     let application = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let core = app::Core::new(app.handle()).map_err(Box::<dyn std::error::Error>::from)?;
             app.manage(core.clone());
             tray::setup(app)?;
             // 启动内核和核对出口要几秒，不能挡住窗口
+            let scheduler = core.clone();
             std::thread::spawn(move || core.resume());
+            scheduler.schedule();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -34,11 +38,15 @@ pub fn run() {
             app::create_profile,
             app::rename_profile,
             app::delete_profile,
-            app::set_node,
+            app::set_line,
             app::refresh_subscription,
             app::launch_app,
-            app::reload_config,
-            app::set_source,
+            app::import_proxies,
+            app::pick_file,
+            app::save_proxy,
+            app::delete_proxy,
+            app::update_proxy,
+            app::test_proxy,
             app::run_tests,
         ])
         .build(tauri::generate_context!())

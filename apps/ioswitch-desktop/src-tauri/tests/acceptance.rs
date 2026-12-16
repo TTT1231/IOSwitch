@@ -17,9 +17,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ioswitch_desktop_lib::network::{
-    App, ControllerProbe, Endpoint, Error, LanRule, Manager, Profile, Settings, Status,
-    clash::ClashConfig, render,
+use ioswitch_desktop_lib::{
+    app::Core,
+    network::{
+        App, ControllerProbe, Endpoint, Error, LanRule, Manager, Profile, Settings, Status,
+        clash::ClashConfig, render,
+    },
+    proxies::ProxyInfo,
 };
 use serde_json::Value as Json;
 use serde_yaml_ng::Value as Yaml;
@@ -821,11 +825,710 @@ fn subscription_refreshes_in_place_without_stopping_apps() {
     assert!(pids.iter().all(|pid| alive(*pid)), "更新订阅不应停止应用");
 }
 
+fn proxy(core: &Core, id: &str) -> ProxyInfo {
+    let all = core.snapshot().proxies;
+    all.into_iter().find(|it| it.id == id).expect("代理不见了")
+}
+
+fn import_file(core: &Core, file: &Path) -> String {
+    let ids = core.import_proxies(&[], &file.display().to_string());
+    ids.unwrap().remove(0)
+}
+
+fn node(name: &str, kind: &str, port: u16) -> String {
+    format!("{{name: {name}, type: {kind}, server: 127.0.0.1, port: {port}}}")
+}
+
+fn proxies(nodes: &[String]) -> String {
+    format!("proxies: [{}]", nodes.join(", "))
+}
+
+impl World {
+    /// 没有 Clash Verge 时打开
+    fn open(&self) -> Arc<Core> {
+        Core::open(self.dir.clone(), None, None, self.settings.clone()).unwrap()
+    }
+
+    fn airport_url(&self) -> String {
+        format!(
+            "http://127.0.0.1:{}/airport-secret",
+            self.port("subscription")
+        )
+    }
+
+    /// 改变机场返回的内容
+    fn airport(&self, body: &str) {
+        let encoded: String = body.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        self.control(&format!("airport={encoded}"));
+    }
+
+    fn downloads(&self) -> usize {
+        self.control("")["airport"].as_array().unwrap().len()
+    }
+
+    fn saved(&self) -> Json {
+        serde_json::from_slice(&fs::read(self.dir.join("profiles.json")).unwrap()).unwrap()
+    }
+
+    /// 把代理的上次更新时间往前拨
+    fn age(&self, minutes: u64) {
+        let mut saved = self.saved();
+        for proxy in saved["proxies"].as_array_mut().unwrap() {
+            let at = proxy["updated"].as_u64().unwrap() - minutes * 60_000;
+            proxy["updated"] = at.into();
+        }
+        fs::write(self.dir.join("profiles.json"), saved.to_string()).unwrap();
+    }
+
+    /// 凭据和订阅地址不能出现在日志里
+    fn assert_logs_clean(&self) {
+        for entry in fs::read_dir(&self.dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|it| it == "log") {
+                let text = fs::read_to_string(&path).unwrap();
+                assert!(!text.contains("airport-secret"), "{}", path.display());
+            }
+        }
+    }
+}
+
+#[test]
+fn proxies_can_be_imported_renamed_and_deleted() {
+    let world = World::new();
+    let clash = world.dir.join("clash");
+    fs::create_dir_all(clash.join("profiles")).unwrap();
+    let write = |file: &str, text: &str| fs::write(clash.join(file), text).unwrap();
+    let socks = world.port("socks");
+    write(
+        "profiles.yaml",
+        &format!(
+            "current: r
+items:
+  - {{uid: r, type: remote, name: 机场, file: r.yaml, url: '{0}', updated: 1796906178, extra: {{upload: 1, download: 2, total: 10, expire: 1824287356}}, option: {{update_interval: 60, allow_auto_update: false}}}}
+  - {{uid: d, type: remote, name: 默认, file: r.yaml, url: '{0}'}}
+  - {{uid: l, type: local, name: isp1.yml, file: l.yaml}}
+  - {{uid: s, type: script, name: x, file: x.js}}
+",
+            world.airport_url()
+        ),
+    );
+    write(
+        "profiles/r.yaml",
+        &proxies(&[node("香港", "socks5", socks), node("直连", "direct", 1)]),
+    );
+    // 依赖覆写里的策略组，没启用过就解析不了
+    let needs_overlay =
+        proxies(&[node("自建", "socks5", socks).replace('}', ", dialer-proxy: 组}")]);
+    write("profiles/l.yaml", &needs_overlay);
+    write(
+        "clash-verge.yaml",
+        &proxies(&[
+            node("香港", "socks5", socks),
+            node("自己加的", "http", world.port("http")),
+        ]),
+    );
+    let core = Core::open(
+        world.dir.clone(),
+        None,
+        Some(clash.clone()),
+        world.settings.clone(),
+    )
+    .unwrap();
+
+    // 第一次打开自动导入正在使用的，带入周期、流量和用户自己加的节点
+    let first = core.snapshot().proxies.remove(0);
+    assert_eq!((first.name.as_str(), first.kind), ("机场", "url"));
+    assert_eq!(first.host.as_deref(), Some("127.0.0.1"));
+    assert_eq!((first.auto_update, first.interval_minutes), (false, 60));
+    assert_eq!(first.updated, Some(1796906178000));
+    let usage = first.usage.as_ref().unwrap();
+    assert_eq!((usage.used, usage.total), (3, 10));
+    let names = |proxy: &ProxyInfo| -> Vec<String> {
+        proxy.nodes.iter().map(|node| node.name.clone()).collect()
+    };
+    assert_eq!(names(&first), ["香港", "自己加的"]);
+
+    let uids = ["d".to_string(), "l".to_string()];
+    let ids = core.import_proxies(&uids, "").unwrap();
+    let default = proxy(&core, &ids[0]);
+    assert_eq!(
+        (default.auto_update, default.interval_minutes),
+        (true, 1440)
+    );
+    let local = proxy(&core, &ids[1]);
+    assert_eq!((local.name.as_str(), local.kind), ("isp1", "file"));
+    assert!(core.snapshot().importable.is_empty());
+    assert!(core.import_proxies(&uids, "").is_err(), "不能重复导入");
+    // 没启用过的本地配置，原文件改动后跟着更新
+    let more = needs_overlay.replace(']', &format!(", {}]", node("新加的", "socks5", socks)));
+    write("profiles/l.yaml", &more);
+    assert_eq!(names(&proxy(&core, &ids[1])), ["自建", "新加的"]);
+
+    // 地址：名称取自响应头，撞名加序号。内容不对时什么都不留下
+    let body = proxies(&[node("甲", "socks5", socks)]);
+    world.airport(&body);
+    let url = core.import_proxies(&[], &world.airport_url()).unwrap();
+    let url = proxy(&core, &url[0]);
+    assert_eq!(url.name, "机场 2");
+    assert_eq!(url.usage.unwrap().expire, Some(1824287356));
+    assert_eq!(world.control("")["airport"][0], "clash.meta");
+    let folders = || fs::read_dir(world.dir.join("proxies")).unwrap().count();
+    let count = folders();
+    for (body, reason) in [
+        ("dHJvamFuOi8vc2VjcmV0QGEudGVzdDo0NDM=", "不是 Clash 配置"),
+        ("<html>login</html>", "不是 Clash 配置"),
+        ("proxies: []", "没有可用节点"),
+        ("down", "订阅网站故障"),
+    ] {
+        world.airport(body);
+        let error = core.import_proxies(&[], &world.airport_url()).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+        assert!(!error.contains("airport-secret"));
+    }
+    assert_eq!((folders(), core.snapshot().proxies.len()), (count, 4));
+
+    // 文件：带引号的路径也认
+    let file = world.dir.join("ISP1.yaml");
+    fs::write(&file, &body).unwrap();
+    let quoted = format!("\"{}\"", file.display());
+    let own = core.import_proxies(&[], &quoted).unwrap().remove(0);
+    assert_eq!(proxy(&core, &own).name, "ISP1 2", "不分大小写重名");
+    fs::write(&file, "just text").unwrap();
+    assert!(core.import_proxies(&[], &quoted).is_err());
+    assert!(core.import_proxies(&[], "example.com").is_err());
+    assert!(core.import_proxies(&[], "").is_err());
+
+    // 改名和间隔
+    assert!(core.save_proxy(&own, "机场", true, 1440).is_err());
+    assert!(core.save_proxy(&own, "ISP1", true, 1440).is_err());
+    assert!(core.save_proxy(&own, " ", true, 1440).is_err());
+    assert!(core.save_proxy(&own, &"长".repeat(31), true, 1440).is_err());
+    for minutes in [0, 1_000_000] {
+        assert!(core.save_proxy(&url.id, "x", true, minutes).is_err());
+    }
+    core.save_proxy(&url.id, " 备用 ", false, 999_999).unwrap();
+    let saved = proxy(&core, &url.id);
+    assert_eq!(
+        (
+            saved.name.as_str(),
+            saved.auto_update,
+            saved.interval_minutes
+        ),
+        ("备用", false, 999_999)
+    );
+
+    // 有档案引用时后端拒绝删除
+    let work = core.create_profile("工作", &url.id, "甲").unwrap();
+    assert!(core.delete_proxy(&url.id).unwrap_err().contains("1 个档案"));
+    core.set_line(&work, &own, "甲").unwrap();
+    core.delete_proxy(&url.id).unwrap();
+    assert!(!world.dir.join("proxies").join(&url.id).exists());
+
+    let other = core.create_profile("依赖覆写", &ids[1], "自建").unwrap();
+    let error = core.activate(&other).unwrap_err();
+    assert!(error.contains("请先在 Clash Verge 中启用"), "{error}");
+
+    let text = serde_json::to_string(&core.snapshot()).unwrap();
+    assert!(!text.contains("airport-secret"), "快照带出了订阅地址");
+    world.assert_logs_clean();
+}
+
+/// 一个代理给两个档案用不同的节点；两个代理里的同名节点各记各的出口
+#[test]
+fn proxies_are_shared_but_exits_are_not_mixed() {
+    let world = World::new();
+    let core = world.open();
+    let write = |file: &str, body: String| {
+        let path = world.dir.join(file);
+        fs::write(&path, body).unwrap();
+        import_file(&core, &path)
+    };
+    let (socks, http) = (world.port("socks"), world.port("http"));
+    let a = write(
+        "a.yaml",
+        proxies(&[node("甲", "socks5", socks), node("乙", "http", http)]),
+    );
+    let b = write("b.yaml", proxies(&[node("甲", "http", http)]));
+    let first = core.create_profile("一", &a, "甲").unwrap();
+    let second = core.create_profile("二", &a, "乙").unwrap();
+    let third = core.create_profile("三", &b, "甲").unwrap();
+
+    core.activate(&first).unwrap();
+    assert!(world.saw("socks", "exit.test") && !world.saw("http", "exit.test"));
+    let old = core.snapshot().manager.endpoint.unwrap();
+    core.activate(&second).unwrap();
+    assert!(world.saw("http", "exit.test"));
+
+    // 另一个代理的同名节点有自己的出口
+    world.control("exit=198.51.100.7");
+    core.activate(&third).unwrap();
+    let error = core.activate(&first).unwrap_err();
+    assert!(error.contains("198.51.100.7"), "{error}");
+    world.control(&format!("exit={EXIT}"));
+    core.activate(&first).unwrap();
+    let exits = world.saved()["exits"].clone();
+    assert_eq!(exits[format!("{a}/甲")]["ip"], EXIT);
+    assert_eq!(exits[format!("{b}/甲")]["ip"], "198.51.100.7");
+
+    // 换代理但节点同名，也是换线路：端口和密钥都换新
+    world.control("exit=198.51.100.7");
+    core.set_line(&first, &b, "甲").unwrap();
+    let next = core.snapshot();
+    assert_ne!(next.manager.endpoint.unwrap().proxy_port, old.proxy_port);
+    let profile = next.profiles.iter().find(|it| it.id == first).unwrap();
+    assert_eq!((&profile.proxy, profile.node.as_str()), (&b, "甲"));
+    assert!(next.last_switch.is_some());
+    core.stop().unwrap();
+    assert_eq!(cores(), NONE);
+}
+
+/// 下载不走代理环境变量；失败、超时都保留旧节点，报错和日志不含地址
+#[test]
+fn proxies_download_directly_and_keep_old_nodes_on_failure() {
+    // SAFETY: 每个用例独占一个进程，此时还没有其他线程
+    unsafe {
+        for key in ["http_proxy", "https_proxy", "all_proxy"] {
+            std::env::set_var(key, "http://127.0.0.1:1");
+        }
+        std::env::remove_var("no_proxy");
+    }
+    let mut world = World::new();
+    world.settings.download_timeout = Duration::from_secs(1);
+    let core = world.open();
+    world.airport(&proxies(&[node("甲", "socks5", world.port("socks"))]));
+    let id = core
+        .import_proxies(&[], &world.airport_url())
+        .unwrap()
+        .remove(0);
+
+    let first = proxy(&core, &id);
+    for (body, reason) in [
+        ("hang", "下载超时"),
+        ("down", "订阅网站故障"),
+        ("not yaml: [", "不是 Clash 配置"),
+        ("proxies: []", "没有可用节点"),
+    ] {
+        world.airport(body);
+        let error = core.update_proxy(&id).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+        assert!(!error.contains("airport-secret"));
+        let now = proxy(&core, &id);
+        assert_eq!(now.failure.unwrap().reason, reason);
+        assert_eq!((now.nodes.len(), now.updated), (1, first.updated));
+        assert!(!now.updating);
+    }
+    world.airport(&proxies(&[node("乙", "socks5", world.port("socks"))]));
+    core.update_proxy(&id).unwrap();
+    let now = proxy(&core, &id);
+    assert!(now.failure.is_none() && now.updated > first.updated);
+    assert_eq!(now.nodes[0].name, "乙");
+
+    let log = fs::read_to_string(world.dir.join("subscription.log")).unwrap();
+    assert!(log.contains("class=timeout") && log.contains("更新成功"));
+    world.assert_logs_clean();
+}
+
+#[test]
+fn proxies_update_only_when_due() {
+    let world = World::new();
+    world.airport(&proxies(&[node("甲", "socks5", world.port("socks"))]));
+    let core = world.open();
+    let id = core
+        .import_proxies(&[], &world.airport_url())
+        .unwrap()
+        .remove(0);
+    core.update_due(true);
+    assert_eq!(world.downloads(), 1, "没到期不更新");
+    drop(core);
+
+    world.age(1441);
+    let core = world.open();
+    core.save_proxy(&id, "机场", false, 1440).unwrap();
+    core.update_due(true);
+    assert_eq!(world.downloads(), 1, "关闭后不更新");
+    core.save_proxy(&id, "机场", true, 1440).unwrap();
+
+    // 失败后不立即重试，重新打开时才立即更新
+    world.airport("down");
+    core.update_due(false);
+    assert_eq!(world.downloads(), 2);
+    core.update_due(false);
+    assert_eq!(world.downloads(), 2, "失败后没有等待就重试");
+    drop(core);
+    world.airport(&proxies(&[node("乙", "socks5", world.port("socks"))]));
+    let core = world.open();
+    core.update_due(true);
+    assert_eq!(world.downloads(), 3);
+    let now = proxy(&core, &id);
+    assert!(now.failure.is_none() && now.nodes[0].name == "乙");
+    core.update_due(false);
+    assert_eq!(world.downloads(), 3);
+}
+
+/// 更新后正在运行的档案原地用上新节点：不重启内核，不停应用，中转和自己加的节点都在
+#[test]
+fn proxies_update_running_line_in_place() {
+    let world = World::new();
+    let clash = world.dir.join("clash");
+    fs::create_dir_all(clash.join("profiles")).unwrap();
+    let write = |file: &str, text: &str| fs::write(clash.join(file), text).unwrap();
+    write(
+        "profiles.yaml",
+        &format!(
+            "current: r\nitems:\n  - {{uid: r, type: remote, name: 机场, file: r.yaml, url: '{}'}}\n",
+            world.airport_url()
+        ),
+    );
+    let relay = |port: &str| node("中转", "http", world.port(port));
+    write("profiles/r.yaml", &proxies(&[relay("relay_a")]));
+    let own = node("自建", "socks5", world.port("socks")).replace('}', ", dialer-proxy: 组}");
+    write(
+        "clash-verge.yaml",
+        &format!(
+            "{}\nproxy-groups: [{{name: 组, type: select, proxies: [中转]}}]\n",
+            proxies(&[relay("relay_a"), own])
+        ),
+    );
+    let core = Core::open(
+        world.dir.clone(),
+        None,
+        Some(clash.clone()),
+        world.settings.clone(),
+    )
+    .unwrap();
+    let id = core.snapshot().proxies[0].id.clone();
+    let work = core.create_profile("工作", &id, "自建").unwrap();
+    core.activate(&work).unwrap();
+    let at = core.snapshot().manager.endpoint.unwrap();
+    let shell = core.launch("powershell").unwrap();
+    assert_subscription_route(&world, at, "socks", "a", "before.biz.test");
+    let config = world.running_config();
+    let provider = &config["proxy-providers"]["profile-provider-1"];
+    assert_eq!(provider["type"], "file");
+    assert!(
+        !fs::read_to_string(world.run_dir().join("active.yaml"))
+            .unwrap()
+            .contains("airport-secret")
+    );
+
+    // 更新时正在传输的长连接，例如 AI 正在流式回答
+    let open_stream = || {
+        let mut stream = Command::new("curl.exe")
+            .args(["-s", "-N", "--noproxy", "", "-x"])
+            .arg(format!("http://127.0.0.1:{}", at.proxy_port))
+            .arg("http://long.test/slow")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut body = stream.stdout.take().unwrap();
+        body.read_exact(&mut [0; 1]).unwrap();
+        (stream, body)
+    };
+    let (mut stream, mut body) = open_stream();
+
+    world.airport(&proxies(&[relay("relay_b")]));
+    core.update_proxy(&id).unwrap();
+    assert_subscription_route(&world, at, "socks", "b", "after.biz.test");
+    body.read_exact(&mut [0; 30]).unwrap();
+    assert!(stream.try_wait().unwrap().is_none(), "更新断开了长连接");
+    stream.kill().unwrap();
+    stream.wait().unwrap();
+    let same = |core: &Core| {
+        let state = core.snapshot().manager;
+        assert_eq!(state.endpoint, Some(at), "内核重启了");
+        assert!(alive(shell), "更新停掉了应用");
+        state
+    };
+    let sub = same(&core).subscriptions.remove(0);
+    assert!(sub.updated.is_some() && sub.failure.is_none() && !sub.missing);
+
+    // 下载失败继续用旧节点，档案页能看到原因
+    world.airport("down");
+    assert!(core.refresh_subscription().is_err());
+    assert!(same(&core).subscriptions[0].failure.is_some());
+    assert_subscription_route(&world, at, "socks", "b", "kept.biz.test");
+
+    // 节点没有了：请求被拒绝，不直连，也不换成别的节点。恢复后自动可用
+    for body in [
+        proxies(&[node("中转 2", "http", world.port("relay_a"))]),
+        proxies(&[
+            relay("relay_a").replace("http", "direct"),
+            node("别的", "http", 1),
+        ]),
+    ] {
+        let (mut stream, mut rest) = open_stream();
+        world.airport(&body);
+        core.refresh_subscription().unwrap();
+        assert!(same(&core).subscriptions[0].missing);
+        assert_chain_blocked(&world, at, "missing.biz.test");
+        // 只拦新连接，已经建立的继续走原来的节点
+        rest.read_exact(&mut [0; 30]).unwrap();
+        assert!(stream.try_wait().unwrap().is_none(), "节点消失断开了旧连接");
+        stream.kill().unwrap();
+        stream.wait().unwrap();
+        world.airport(&proxies(&[relay("relay_a")]));
+        core.update_proxy(&id).unwrap();
+        assert!(!same(&core).subscriptions[0].missing);
+        assert_subscription_route(&world, at, "socks", "a", "recovered.biz.test");
+    }
+
+    // 中转关系变了不能原地替换，保持原线路
+    write(
+        "clash-verge.yaml",
+        &proxies(&[
+            relay("relay_a"),
+            node("自建", "socks5", world.port("socks")),
+        ]),
+    );
+    assert_eq!(proxy(&core, &id).nodes.len(), 2);
+    world.airport(&proxies(&[relay("relay_b")]));
+    core.update_proxy(&id).unwrap();
+    assert_subscription_route(&world, at, "socks", "a", "deferred.biz.test");
+    core.activate(&work).unwrap();
+    let next = core.snapshot().manager.endpoint.unwrap();
+    let before = world.control("")["relay"].as_array().unwrap().len();
+    assert_eq!(via(next, "http://flat.biz.test/").0, "200");
+    let relays = world.control("")["relay"].as_array().unwrap().len();
+    assert_eq!(relays, before, "下次激活应该用新的线路");
+    core.stop().unwrap();
+    assert!(!alive(shell));
+    assert_eq!(cores(), NONE);
+    world.assert_logs_clean();
+}
+
+/// 先写临时文件再替换时，内核的文件监视照常生效，不依赖管理接口
+#[test]
+fn proxies_file_replacement_is_noticed_by_core() {
+    let world = World::new();
+    world.airport(&proxies(&[node("甲", "socks5", world.port("socks"))]));
+    let core = world.open();
+    let id = core
+        .import_proxies(&[], &world.airport_url())
+        .unwrap()
+        .remove(0);
+    let work = core.create_profile("工作", &id, "甲").unwrap();
+    core.activate(&work).unwrap();
+    let at = core.snapshot().manager.endpoint.unwrap();
+    let file = world.run_dir().join("providers/profile-provider-0.yaml");
+    for round in 0..2 {
+        let (kind, port) = [("http", "http"), ("socks5", "socks")][round];
+        let temp = file.with_extension("tmp");
+        fs::write(&temp, proxies(&[node("甲", kind, world.port(port))])).unwrap();
+        fs::rename(&temp, &file).unwrap();
+        let mut count = 0;
+        assert!(
+            wait(|| {
+                count += 1;
+                let host = format!("watch-{round}-{count}.test");
+                via(at, &format!("http://{host}/"));
+                world.saw(port, &host)
+            }),
+            "第 {round} 次替换后内核没有加载"
+        );
+    }
+    core.stop().unwrap();
+}
+
+/// 出口节点的参数被订阅更新改变时接受新 IP，没变而 IP 变了照旧停应用
+#[test]
+fn proxies_exit_may_change_only_with_its_parameters() {
+    let mut world = World::new();
+    world.settings.exit_interval = Duration::from_secs(1);
+    let exit = |kind: &str, port: &str| proxies(&[node("出口", kind, world.port(port))]);
+    world.airport(&exit("socks5", "socks"));
+    let core = world.open();
+    let id = core
+        .import_proxies(&[], &world.airport_url())
+        .unwrap()
+        .remove(0);
+    let work = core.create_profile("工作", &id, "出口").unwrap();
+    core.activate(&work).unwrap();
+    let at = core.snapshot().manager.endpoint;
+    let shell = core.launch("powershell").unwrap();
+    let saved = || world.saved()["exits"][format!("{id}/出口")].clone();
+    let old = saved();
+    assert_eq!(old["ip"], EXIT);
+
+    world.airport(&exit("http", "http"));
+    core.update_proxy(&id).unwrap();
+    world.control("exit=198.51.100.7");
+    let next = Some("198.51.100.7".parse().unwrap());
+    assert!(
+        wait(|| core.snapshot().manager.exit_ip == next),
+        "没有接受新的出口：{:?}",
+        core.snapshot().manager.error
+    );
+    assert_eq!(core.snapshot().manager.endpoint, at);
+    assert!(alive(shell));
+    core.snapshot();
+    assert_eq!(saved()["ip"], "198.51.100.7");
+    assert_ne!(saved()["print"], old["print"]);
+
+    // 参数不变，出口又变了
+    world.control("exit=198.51.100.8");
+    assert!(
+        wait(|| core.snapshot().manager.status == Status::Failed),
+        "没有发现出口变化"
+    );
+    assert!(wait(|| !alive(shell)));
+    assert!(core.activate(&work).is_err(), "重试也要求与记录一致");
+
+    // 没有运行时更新过参数，下次启动接受新 IP
+    world.airport(&exit("socks5", "socks"));
+    core.update_proxy(&id).unwrap();
+    core.activate(&work).unwrap();
+    assert_eq!(saved()["ip"], "198.51.100.8");
+    core.stop().unwrap();
+    assert_eq!(cores(), NONE);
+}
+
+/// 内核自己更新的订阅当出口时，规则相同
+#[test]
+fn subscription_exit_may_change_with_its_parameters() {
+    let mut world = World::new();
+    world.settings.exit_interval = Duration::from_secs(1);
+    world.control("subscription=edge");
+    let mut profile = subscription_profile(&world, "SOCKS", 86400, true);
+    let cache = proxies(&[node("中转 04", "socks5", world.port("socks"))]);
+    fs::write(world.dir.join("original.yaml"), cache).unwrap();
+    let config = ClashConfig::load(&world.dir.join("source.yaml"), world.dir.clone()).unwrap();
+    profile.chain = config.chain("中转 04").unwrap();
+    let manager = Manager::new(world.settings.clone());
+    let at = activate(&manager, &profile, &[]);
+    let old = manager.exit().unwrap();
+    manager.refresh_subscriptions().unwrap();
+    world.control("exit=198.51.100.7");
+    let next = Some("198.51.100.7".parse().unwrap());
+    assert!(wait(|| manager.state().exit_ip == next), "没有接受新出口");
+    assert_eq!(manager.state().endpoint, Some(at));
+    assert_ne!(manager.exit().unwrap().print, old.print);
+    world.control("exit=198.51.100.8");
+    assert!(wait(|| manager.state().status == Status::Failed));
+}
+
+/// 测延迟用独立的临时内核，逐个给出结果，结束后不留进程和目录
+#[test]
+fn proxies_latency_uses_a_separate_core() {
+    let mut world = World::new();
+    world.settings.latency_url = "http://delay.test/".into();
+    world.settings.latency_timeout = Duration::from_secs(2);
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent = silent.local_addr().unwrap().port();
+    let socks = world.port("socks");
+    let file = world.dir.join("nodes.yaml");
+    let body = proxies(&[
+        node("正常", "socks5", socks),
+        node("坏", "ss", 1).replace('}', ", cipher: nope, password: x}"),
+        node("带中转", "socks5", socks).replace('}', ", dialer-proxy: 中转}"),
+        node("中转", "http", world.port("relay_a")),
+        node("不通", "socks5", 1),
+        node("没反应", "socks5", silent),
+        node("解析不了", "socks5", socks).replace('}', ", dialer-proxy: 没有}"),
+    ]);
+    fs::write(&file, body).unwrap();
+    let left = world.dir.join("latency/left");
+    fs::create_dir_all(&left).unwrap();
+    let core = world.open();
+    assert!(!left.exists(), "没有清理上次残留的目录");
+    let id = import_file(&core, &file);
+    let work = core.create_profile("工作", &id, "正常").unwrap();
+    core.activate(&work).unwrap();
+    let at = core.snapshot().manager.endpoint.unwrap();
+    let mine = cores();
+
+    core.test_proxy(&id).unwrap();
+    let first = proxy(&core, &id);
+    assert!(first.testing && first.delays.len() == 7);
+    core.test_proxy(&id).unwrap();
+    assert!(wait(|| !proxy(&core, &id).testing), "测试没有结束");
+    let delays = proxy(&core, &id).delays;
+    for name in ["正常", "带中转"] {
+        assert!(delays[name].unwrap() > 0, "{name} 应该能通：{delays:?}");
+    }
+    // 中转只放行模拟的 ISP 端口，直接当出口时不通
+    for name in ["坏", "不通", "没反应", "解析不了", "中转"] {
+        assert_eq!(delays[name], Some(0), "{name}：{delays:?}");
+    }
+    assert!(world.saw("relay", &format!("a 127.0.0.1:{socks}")));
+    let clean = || fs::read_dir(world.dir.join("latency")).map_or(0, Iterator::count) == 0;
+    assert!(clean(), "留下了目录");
+    assert_eq!(cores(), mine, "留下了进程或影响了运行中的档案");
+    assert_eq!(via(at, "http://still.biz.test/").0, "200");
+
+    // 删除代理或退出软件时停掉测试
+    let spare = import_file(&core, &file);
+    core.test_proxy(&spare).unwrap();
+    assert!(wait(|| cores().len() > mine.len()));
+    core.delete_proxy(&spare).unwrap();
+    assert!(wait(|| clean() && cores() == mine));
+    core.test_proxy(&id).unwrap();
+    assert!(wait(|| cores().len() > mine.len()));
+    core.shutdown();
+    assert!(clean());
+    assert!(wait(|| cores().is_empty()));
+}
+
+/// 测延迟时 ioswitch 被强制结束，临时内核也不能留在后台
+#[test]
+fn proxies_latency_core_dies_with_ioswitch() {
+    const CHILD: &str = "IOSWITCH_TEST_LATENCY";
+    if std::env::var_os(CHILD).is_some() {
+        // 由下面的父进程启动，扮演 ioswitch，测到一半等着被结束
+        let mut world = World::new();
+        // 内核接口的上限约 32 秒
+        world.settings.latency_timeout = Duration::from_secs(30);
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        silent.set_nonblocking(true).unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let file = world.dir.join("nodes.yaml");
+        fs::write(&file, proxies(&[node("没反应", "socks5", port)])).unwrap();
+        let core = world.open();
+        let id = import_file(&core, &file);
+        core.test_proxy(&id).unwrap();
+        // 等到真正开始测，此时内核已经长期运行
+        let mut socket = None;
+        assert!(wait(|| {
+            socket = silent.accept().ok();
+            socket.is_some()
+        }));
+        let pid = cores()[0];
+        println!("\nREADY {pid} {} {}", world.mock.id(), world.dir.display());
+        thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    let mut host = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "proxies_latency_core_dies_with_ioswitch",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = BufReader::new(host.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| line.strip_prefix("READY ").map(str::to_owned))
+        .expect("子进程没有开始测延迟");
+    let mut parts = ready.splitn(3, ' ');
+    let core: u32 = parts.next().unwrap().parse().unwrap();
+    let mock = parts.next().unwrap();
+    let dir = PathBuf::from(parts.next().unwrap());
+    assert!(alive(core));
+
+    host.kill().unwrap();
+    host.wait().unwrap();
+    let stopped = wait(|| !alive(core));
+    // 模拟服务不归 ioswitch 管，由测试自己收尾
+    let _ = Command::new("taskkill").args(["/F", "/PID", mock]).output();
+    let _ = fs::remove_dir_all(dir);
+    assert!(stopped, "ioswitch 被结束后临时内核仍在运行：{core}");
+}
+
 /// 打开软件时只自动启动激活过的档案，启动不了时给出原因
 #[test]
 fn only_activated_profile_resumes_on_open() {
-    use ioswitch_desktop_lib::app::Core;
-
     let world = World::new();
     let file = |name: &str, node: &str| {
         let path = world.dir.join(name);
@@ -851,27 +1554,34 @@ fn only_activated_profile_resumes_on_open() {
 
     let core = open();
     assert!(!core.snapshot().resuming);
-    core.set_source(chosen.display().to_string()).unwrap();
-    let id = core.create_profile("工作", "乙").unwrap();
+    let first = core.snapshot().proxies[0].id.clone();
+    let second = import_file(&core, &chosen);
+    let id = core.create_profile("工作", &second, "乙").unwrap();
     drop(core);
 
-    // 新建后还没激活过，重新打开不启动，但记得选过的配置来源
+    // 新建后还没激活过，重新打开不启动，但记得导入过的代理
     let core = open();
     assert!(!core.snapshot().resuming);
     core.resume();
     assert_eq!(core.snapshot().manager.status, Status::Stopped);
-    assert_eq!(core.snapshot().source, chosen.display().to_string());
+    let names: Vec<_> = core
+        .snapshot()
+        .proxies
+        .into_iter()
+        .map(|it| it.name)
+        .collect();
+    assert_eq!(names, ["default", "chosen"]);
     core.activate(&id).unwrap();
 
-    // 运行中可以更换配置来源，不影响当前内核
+    // 运行中来源文件变了，节点列表跟着变，不影响当前内核
     let running = core.snapshot().manager.endpoint;
-    core.set_source(default.display().to_string()).unwrap();
+    file("chosen.yaml", "丙");
+    assert_eq!(proxy(&core, &second).nodes[0].name, "丙");
     assert_eq!(core.snapshot().manager.endpoint, running);
-    assert_eq!(core.snapshot().nodes[0].name, "甲");
     core.stop().unwrap();
     drop(core);
 
-    // 来源换成了别的配置，档案仍从自己的底稿启动
+    // 来源里已经没有这个节点，档案仍从自己的底稿启动
     let core = open();
     core.resume();
     assert_eq!(core.snapshot().manager.status, Status::Running);
@@ -887,7 +1597,7 @@ fn only_activated_profile_resumes_on_open() {
     assert_eq!(failed.manager.status, Status::Failed);
     assert!(failed.manager.error.unwrap().contains("乙"));
     assert!(!failed.resuming);
-    core.set_node(&id, "甲").unwrap();
+    core.set_line(&id, &first, "甲").unwrap();
     assert_eq!(core.snapshot().manager.status, Status::Running);
     core.stop().unwrap();
     assert_eq!(cores(), NONE);
@@ -896,8 +1606,6 @@ fn only_activated_profile_resumes_on_open() {
 /// 重新打开软件沿用原来的端口和密钥，被占用才更换。不同档案、不同节点互不共用
 #[test]
 fn reopening_keeps_ports_and_secret() {
-    use ioswitch_desktop_lib::app::Core;
-
     let world = World::new();
     let source = world.dir.join("nodes.yaml");
     let node = |name: &str| {
@@ -928,7 +1636,8 @@ fn reopening_keeps_ports_and_secret() {
     let ports = |at: Endpoint| (at.controller_port, at.proxy_port);
 
     let core = open();
-    let first = core.create_profile("一", "甲").unwrap();
+    let proxy = core.snapshot().proxies[0].id.clone();
+    let first = core.create_profile("一", &proxy, "甲").unwrap();
     core.activate(&first).unwrap();
     let old = at(&core);
     let saved = controller_of(&first);
@@ -951,7 +1660,7 @@ fn reopening_keeps_ports_and_secret() {
     assert_eq!(controller_of(&first), saved);
 
     // 另一个档案用自己的端口和密钥，切回来仍是原来的
-    let second = core.create_profile("二", "甲").unwrap();
+    let second = core.create_profile("二", &proxy, "甲").unwrap();
     core.activate(&second).unwrap();
     assert_ne!(at(&core).proxy_port, old.proxy_port);
     assert_ne!(controller_of(&second)["secret"], saved["secret"]);
@@ -971,7 +1680,7 @@ fn reopening_keeps_ports_and_secret() {
 
     // 换节点等于换线路，也重新生成
     let before = controller_of(&first);
-    core.set_node(&first, "乙").unwrap();
+    core.set_line(&first, &proxy, "乙").unwrap();
     assert_ne!(controller_of(&first)["secret"], before["secret"]);
     assert_ne!(controller_of(&first)["proxy_port"], before["proxy_port"]);
 
@@ -981,11 +1690,9 @@ fn reopening_keeps_ports_and_secret() {
     assert_eq!(cores(), NONE);
 }
 
-/// 默认读取 Clash Verge 当前订阅，并跟随它切换。已建档案有自己的底稿，不受影响
+/// 第一次打开导入 Clash Verge 正在使用的配置，并跟随它的修改。已建档案不受切换影响
 #[test]
 fn default_source_follows_clash_verge() {
-    use ioswitch_desktop_lib::app::Core;
-
     let world = World::new();
     let clash = world.dir.join("clash");
     fs::create_dir_all(clash.join("profiles")).unwrap();
@@ -996,7 +1703,7 @@ fn default_source_follows_clash_verge() {
     };
     let select = |uid: &str| {
         let index = format!(
-            "current: {uid}\nitems:\n  - {{uid: m, type: merge, name: null, file: m.yaml}}\n  - {{uid: a, type: remote, name: 机场甲, file: a.yaml}}\n  - {{uid: b, type: local, name: 机场乙, file: b.yaml}}\n"
+            "current: {uid}\nitems:\n  - {{uid: m, type: merge, name: null, file: m.yaml}}\n  - {{uid: a, type: local, name: 甲.yaml, file: a.yaml}}\n  - {{uid: b, type: local, name: 乙.yml, file: b.yaml}}\n"
         );
         fs::write(clash.join("profiles.yaml"), index).unwrap();
     };
@@ -1005,76 +1712,75 @@ fn default_source_follows_clash_verge() {
     };
 
     // 没装 Clash Verge，或没有启用订阅
-    let problem = open(None).snapshot().config_error.unwrap();
-    assert!(problem.contains("Clash Verge"), "{problem}");
+    let empty = open(None).snapshot();
+    assert!(empty.proxies.is_empty() && empty.importable.is_empty());
     select("null");
-    assert!(open(Some(clash.clone())).snapshot().config_error.is_some());
+    let idle = open(Some(clash.clone())).snapshot();
+    assert!(idle.proxies.is_empty());
+    let names: Vec<_> = idle.importable.iter().map(|it| it.name.as_str()).collect();
+    assert_eq!(names, ["甲", "乙"], "只列出能导入的，不带后缀");
 
-    // 还没有合并后的配置时读订阅原文件，有了就以合并后的为准
-    fs::write(
-        clash.join("profiles/a.yaml"),
-        nodes("原始", world.port("socks")),
-    )
-    .unwrap();
+    // 还没有合并后的配置时读原文件，有了就以合并后的为准
+    let write = |file: &str, text: String| fs::write(clash.join(file), text).unwrap();
+    write("profiles/a.yaml", nodes("原始", world.port("socks")));
+    write("profiles/b.yaml", nodes("甲", 1));
     select("a");
     let core = open(Some(clash.clone()));
-    assert_eq!(core.snapshot().source_name, "机场甲");
-    assert_eq!(core.snapshot().nodes[0].name, "原始");
-    assert!(core.snapshot().chosen.is_none());
-    fs::write(
-        clash.join("clash-verge.yaml"),
-        nodes("甲", world.port("socks")),
-    )
-    .unwrap();
-    assert_eq!(core.snapshot().nodes[0].name, "甲");
-    let id = core.create_profile("工作", "甲").unwrap();
-    core.activate(&id).unwrap();
+    let id = core.snapshot().proxies[0].id.clone();
+    let first = proxy(&core, &id);
+    assert_eq!((first.name.as_str(), first.kind), ("甲", "file"));
+    assert_eq!(first.nodes[0].name, "原始");
+    assert_eq!(core.snapshot().importable.len(), 1);
+    write("clash-verge.yaml", nodes("甲", world.port("socks")));
+    assert_eq!(proxy(&core, &id).nodes[0].name, "甲");
+    let work = core.create_profile("工作", &id, "甲").unwrap();
+    core.activate(&work).unwrap();
     let running = core.snapshot().manager.endpoint;
 
-    // 在 Clash Verge 里切换订阅，节点列表跟着变，正在运行的内核不受影响。
-    // 新订阅里有同名节点，也不能让旧档案换过去
-    fs::write(clash.join("clash-verge.yaml"), nodes("甲", 1)).unwrap();
+    // 在 Clash Verge 里切换配置，正在运行的内核不受影响，已读到的覆写也不会丢。
+    // 新配置里有同名节点，也不能让旧档案换过去
+    write("clash-verge.yaml", nodes("甲", 1));
     select("b");
-    let next = core.snapshot();
-    assert_eq!(next.source_name, "机场乙");
-    assert_ne!(Some(&next.origin), next.profiles[0].origin.as_ref());
-    assert_eq!(next.manager.endpoint, running);
+    assert_eq!(proxy(&core, &id).nodes[0].name, "甲");
+    assert_eq!(core.snapshot().manager.endpoint, running);
     core.stop().unwrap();
-    core.activate(&id).unwrap();
+    core.activate(&work).unwrap();
     core.stop().unwrap();
     drop(core);
 
     // 写到一半的文件不会清空节点，Clash Verge 删掉后档案仍能启动
+    write("clash-verge.yaml", nodes("甲", world.port("socks")));
+    select("a");
     let core = open(Some(clash.clone()));
-    fs::write(clash.join("clash-verge.yaml"), "proxies: [").unwrap();
-    let half = core.snapshot();
-    assert!(half.config_error.is_none() && !half.nodes.is_empty());
-    assert!(core.snapshot().config_error.is_some());
+    write("clash-verge.yaml", "proxies: [".into());
+    let half = proxy(&core, &id);
+    assert!(half.error.is_none() && !half.nodes.is_empty());
+    let broken = proxy(&core, &id);
+    assert!(broken.error.is_some() && !broken.nodes.is_empty());
     fs::remove_dir_all(&clash).unwrap();
     core.resume();
     assert_eq!(core.snapshot().manager.status, Status::Running);
 
-    // 路径填错时保留原来的来源
-    assert!(core.set_source("D:/没有这个文件.yaml".into()).is_err());
-    assert!(core.snapshot().chosen.is_none());
+    // 路径填错时什么都不导入
+    assert!(core.import_proxies(&[], "D:/没有这个文件.yaml").is_err());
+    assert_eq!(core.snapshot().proxies.len(), 1);
 
-    // 用户指定了文件就一直用它，清空后恢复自动
-    let file = world.dir.join("setting.yaml");
-    fs::write(&file, nodes("自选", world.port("socks"))).unwrap();
-    core.set_source(file.display().to_string()).unwrap();
-    let own = core.snapshot();
-    assert_eq!(own.source_name, "setting.yaml");
-    assert_eq!(own.nodes[0].name, "自选");
-    assert!(own.chosen.is_some());
-    core.stop().unwrap();
+    // 删掉自动导入的代理后，重新打开不再加回
+    core.delete_profile(&work).unwrap();
+    core.delete_proxy(&id).unwrap();
+    drop(core);
+    fs::create_dir_all(clash.join("profiles")).unwrap();
+    write("profiles/a.yaml", nodes("原始", world.port("socks")));
+    select("a");
+    let core = open(Some(clash.clone()));
+    assert!(core.snapshot().proxies.is_empty());
+    assert_eq!(core.snapshot().importable.len(), 2);
     assert_eq!(cores(), NONE);
 }
 
 /// 档案和节点相互独立：换节点会停掉应用并重建内核，档案本身不变
 #[test]
 fn profile_keeps_identity_when_node_changes() {
-    use ioswitch_desktop_lib::app::Core;
-
     let world = World::new();
     let source = world.dir.join("nodes.yaml");
     fs::write(
@@ -1096,12 +1802,18 @@ fn profile_keeps_identity_when_node_changes() {
         .unwrap()
     };
     let core = open();
-    assert!(core.snapshot().profiles.is_empty());
-    assert!(core.create_profile("工作", "不存在").is_err());
-    assert!(core.create_profile("  ", "甲").is_err());
-    let work = core.create_profile(" 工作 ", "甲").unwrap();
-    assert!(core.create_profile("工作", "乙").is_err(), "档案名不能重复");
-    let spare = core.create_profile("备用", "甲").unwrap();
+    let first = core.snapshot();
+    assert!(first.profiles.is_empty());
+    let proxy = first.proxies[0].id.clone();
+    assert!(core.create_profile("工作", "没有", "甲").is_err());
+    assert!(core.create_profile("工作", &proxy, "不存在").is_err());
+    assert!(core.create_profile("  ", &proxy, "甲").is_err());
+    let work = core.create_profile(" 工作 ", &proxy, "甲").unwrap();
+    assert!(
+        core.create_profile("工作", &proxy, "乙").is_err(),
+        "档案名不能重复"
+    );
+    let spare = core.create_profile("备用", &proxy, "甲").unwrap();
     let find = |id: &str| {
         let profiles = core.snapshot().profiles;
         profiles.into_iter().find(|p| p.id == id).unwrap()
@@ -1109,8 +1821,8 @@ fn profile_keeps_identity_when_node_changes() {
     assert_eq!(find(&work).name, "工作");
 
     // 没有运行时换节点只保存
-    core.set_node(&spare, "乙").unwrap();
-    core.set_node(&spare, "甲").unwrap();
+    core.set_line(&spare, &proxy, "乙").unwrap();
+    core.set_line(&spare, &proxy, "甲").unwrap();
     assert_eq!(core.snapshot().manager.status, Status::Stopped);
 
     core.activate(&work).unwrap();
@@ -1125,11 +1837,11 @@ fn profile_keeps_identity_when_node_changes() {
     assert!(core.launch("chatgpt").unwrap_err().contains("下期"));
 
     // 新节点解析失败时，正在运行的环境和已选节点都不变
-    assert!(core.set_node(&work, "不存在").is_err());
+    assert!(core.set_line(&work, &proxy, "不存在").is_err());
     assert_eq!(core.snapshot().manager.endpoint, Some(old));
     assert_eq!(find(&work).node, "甲");
 
-    core.set_node(&work, "乙").unwrap();
+    core.set_line(&work, &proxy, "乙").unwrap();
     let next = core.snapshot();
     assert_eq!(next.current.as_deref(), Some(work.as_str()));
     assert_eq!(next.manager.profile.as_deref(), Some("工作"));
@@ -1145,10 +1857,10 @@ fn profile_keeps_identity_when_node_changes() {
     assert!(world.saw("http", "exit.test:443"));
 
     // 换到不可用节点后不退回旧节点，再换回可用节点即可恢复
-    assert!(core.set_node(&work, "坏").is_err());
+    assert!(core.set_line(&work, &proxy, "坏").is_err());
     assert_eq!(core.snapshot().manager.status, Status::Failed);
     assert_eq!(find(&work).node, "坏");
-    core.set_node(&work, "甲").unwrap();
+    core.set_line(&work, &proxy, "甲").unwrap();
     assert_eq!(core.snapshot().manager.status, Status::Running);
 
     core.rename_profile(&work, "主力").unwrap();
@@ -1734,7 +2446,13 @@ fn listeners_belong_to_core() {
         .filter(|(_, pid)| *pid == at.core_pid)
         .collect();
     assert!(udp.is_empty(), "内核绑定了 UDP：{udp:?}");
-    let observed = ioswitch_desktop_lib::network::udp_endpoints(vec![at.core_pid]).unwrap();
+    // 进程树按父 PID 查找。Windows 上的父进程退出后 PID 会被复用，
+    // 它留下的旧子进程仍带着这个父 PID，只看内核自己，避免把无关进程算进来。
+    let observed: Vec<_> = ioswitch_desktop_lib::network::udp_endpoints(vec![at.core_pid])
+        .unwrap()
+        .into_iter()
+        .filter(|endpoint| endpoint.pid == at.core_pid)
+        .collect();
     assert!(observed.is_empty(), "内核有 UDP 端点：{observed:?}");
 }
 

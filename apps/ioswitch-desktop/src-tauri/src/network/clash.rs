@@ -2,6 +2,7 @@
 //! 不使用其中的规则、DNS 和端口设置。
 
 use std::{
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
     time::SystemTime,
@@ -10,15 +11,20 @@ use std::{
 use regex::Regex;
 use serde::Serialize;
 use serde_json::json;
-use serde_yaml_ng::Value;
+use serde_yaml_ng::{Mapping, Value};
+use sha2::{Digest, Sha256};
 
-use super::{Error, config};
+use super::{Error, canonical_proxy_type, config};
 
 const MAX_DEPTH: usize = 5;
+/// 底稿里记录哪些节点由 ioswitch 更新
+const MANAGED: &str = "ioswitch-managed";
 
 pub struct ClashConfig {
     root: Value,
     dir: PathBuf,
+    /// 由 ioswitch 下载更新的节点，运行中可以原地替换
+    managed: HashSet<String>,
 }
 
 /// 线路中的一跳。订阅信息只在解析来源时附加，不从节点字段读取，也不发给前端。
@@ -39,14 +45,36 @@ impl From<Value> for Hop {
 
 impl Hop {
     pub(super) fn needs_initial_download(&self) -> bool {
-        self.subscription
-            .as_ref()
-            .is_some_and(|s| s.modified.is_none())
+        self.download().is_some_and(|s| s.modified.is_none())
+    }
+
+    /// 由内核下载更新的订阅
+    pub(super) fn download(&self) -> Option<&Download> {
+        match &self.subscription {
+            Some(Subscription::Kernel(download)) => Some(download),
+            _ => None,
+        }
+    }
+
+    /// 由 ioswitch 下载更新
+    pub(super) fn managed(&self) -> bool {
+        matches!(self.subscription, Some(Subscription::Managed))
+    }
+
+    pub(super) fn name(&self) -> &str {
+        text(&self.node, "name").unwrap_or_default()
     }
 }
 
+/// 节点由谁更新。两种都写成内核的 provider，运行中能换成新节点
 #[derive(Clone)]
-pub(super) struct Subscription {
+pub(super) enum Subscription {
+    Kernel(Download),
+    Managed,
+}
+
+#[derive(Clone)]
+pub(super) struct Download {
     pub url: String,
     pub interval: u32,
     pub proxy: &'static str,
@@ -54,7 +82,7 @@ pub(super) struct Subscription {
     pub modified: Option<SystemTime>,
 }
 
-impl Subscription {
+impl Download {
     /// 可独立下载的缓存已超过更新周期。激活时先等内核刷新，下载失败才沿用旧节点。
     pub fn expired(&self) -> bool {
         self.proxy == "DIRECT"
@@ -84,10 +112,7 @@ impl Subscription {
             return Ok(None);
         }
         let url = text(provider, "url")
-            .filter(|url| {
-                tauri::Url::parse(url)
-                    .is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.has_host())
-            })
+            .filter(|url| is_web(url))
             .ok_or_else(|| Error::Config("自动更新订阅缺少有效的 HTTP(S) 地址".into()))?;
         // DIRECT 只对明确指定它的下载器生效；没有指定时沿用档案出口，不能擅自改成直连。
         let proxy = match text(provider, "proxy") {
@@ -122,6 +147,18 @@ pub struct Node {
     pub relay: Option<String>,
 }
 
+impl Node {
+    fn read(node: &Value) -> Option<Self> {
+        let kind = text(node, "type")?;
+        canonical_proxy_type(kind)?;
+        Some(Self {
+            name: text(node, "name")?.into(),
+            kind: kind.into(),
+            relay: text(node, "dialer-proxy").map(Into::into),
+        })
+    }
+}
+
 /// Clash Verge 的数据目录，订阅缓存保存在这里
 pub fn data_dir() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("APPDATA")?)
@@ -129,39 +166,232 @@ pub fn data_dir() -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
-/// Clash Verge 里正在使用的订阅
-pub struct Current {
+/// Clash Verge 里的一份配置
+#[derive(Clone)]
+pub struct Item {
     pub uid: String,
     pub name: String,
-    /// 实际生效的配置，已合并用户在 Clash Verge 里的修改
+    /// 没有合并用户修改的原文件
     pub file: PathBuf,
+    /// 订阅地址类才有
+    pub remote: Option<Remote>,
 }
 
-/// 读取 Clash Verge 当前启用的订阅。没有启用任何订阅时返回 None
-pub fn current(dir: &Path) -> Result<Option<Current>, Error> {
-    let index = read(&dir.join("profiles.yaml"))?;
-    let Some(uid) = text(&index, "current") else {
-        return Ok(None);
+#[derive(Clone)]
+pub struct Remote {
+    pub url: String,
+    pub auto_update: bool,
+    pub interval_minutes: u32,
+    /// 上次更新的秒级时间戳
+    pub updated: Option<u64>,
+    /// 已用、总量、到期时间（秒）
+    pub usage: Option<(u64, u64, Option<u64>)>,
+}
+
+/// Clash Verge 的配置清单
+#[derive(Clone, Default)]
+pub struct Index {
+    pub current: Option<String>,
+    pub items: Vec<Item>,
+}
+
+impl Index {
+    pub fn find(&self, uid: &str) -> Option<&Item> {
+        self.items.iter().find(|item| item.uid == uid)
+    }
+
+    pub fn is_current(&self, uid: &str) -> bool {
+        self.current.as_deref() == Some(uid)
+    }
+}
+
+/// 当前启用的配置实际生效的内容，已合并用户在 Clash Verge 里的修改
+pub fn merged_file(dir: &Path) -> Option<PathBuf> {
+    let file = dir.join("clash-verge.yaml");
+    file.is_file().then_some(file)
+}
+
+/// 读取全部订阅地址和配置文件，跳过覆写、脚本等条目
+pub fn index(dir: &Path) -> Result<Index, Error> {
+    let root = read(&dir.join("profiles.yaml"))?;
+    let items = list(&root, "items").iter().filter_map(|item| {
+        let raw = text(item, "file")?;
+        let remote = match text(item, "type")? {
+            "local" => None,
+            "remote" => Some(Remote::read(item)?),
+            _ => return None,
+        };
+        Some(Item {
+            uid: text(item, "uid")?.into(),
+            name: text(item, "name").unwrap_or(raw).into(),
+            file: dir.join("profiles").join(raw),
+            remote,
+        })
+    });
+    Ok(Index {
+        current: text(&root, "current").map(Into::into),
+        items: items.collect(),
+    })
+}
+
+impl Remote {
+    fn read(item: &Value) -> Option<Self> {
+        let number = |group: &str, key: &str| item.get(group)?.get(key)?.as_u64();
+        let minutes = number("option", "update_interval");
+        let allowed = item
+            .get("option")
+            .and_then(|option| option.get("allow_auto_update"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let total = number("extra", "total").unwrap_or(0);
+        let used = ["upload", "download"]
+            .iter()
+            .filter_map(|key| number("extra", key))
+            .fold(0u64, u64::saturating_add);
+        Some(Self {
+            url: text(item, "url").filter(|url| is_web(url))?.into(),
+            // 0 在 Clash Verge 里表示不自动更新
+            auto_update: allowed && minutes != Some(0),
+            interval_minutes: match minutes {
+                None | Some(0) => 1440,
+                Some(minutes) => minutes.min(999_999) as u32,
+            },
+            updated: item.get("updated").and_then(Value::as_u64),
+            usage: (total > 0).then(|| {
+                let expire = number("extra", "expire").filter(|at| *at > 0);
+                (used, total, expire)
+            }),
+        })
+    }
+}
+
+/// 有效的 HTTP(S) 地址
+pub fn is_web(url: &str) -> bool {
+    tauri::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.has_host())
+}
+
+/// 找出用户在 Clash Verge 里给订阅另外加的内容。`raw` 是机场给的原文件，`merged` 是实际生效的配置
+pub fn overlay(raw: &Value, merged: &Value) -> Value {
+    let original = |key: &str, item: &Value| {
+        let name = text(item, "name");
+        list(raw, key)
+            .iter()
+            .find(|old| text(old, "name") == name)
+            .cloned()
     };
-    let Some(item) = list(&index, "items")
+    let mut own = vec![];
+    let mut relays = Mapping::new();
+    for node in list(merged, "proxies") {
+        let Some(old) = original("proxies", node) else {
+            own.push(node.clone());
+            continue;
+        };
+        if text(node, "dialer-proxy") != text(&old, "dialer-proxy")
+            && let Some(name) = node.get("name")
+        {
+            let relay = node.get("dialer-proxy").cloned().unwrap_or(Value::Null);
+            relays.insert(name.clone(), relay);
+        }
+    }
+    let groups: Vec<Value> = list(merged, "proxy-groups")
         .iter()
-        .find(|item| text(item, "uid") == Some(uid))
-    else {
-        return Ok(None);
-    };
-    let Some(raw) = text(item, "file") else {
-        return Ok(None);
-    };
-    let merged = dir.join("clash-verge.yaml");
-    Ok(Some(Current {
-        uid: uid.into(),
-        name: text(item, "name").unwrap_or(raw).into(),
-        file: if merged.is_file() {
-            merged
-        } else {
-            dir.join("profiles").join(raw)
-        },
-    }))
+        .filter(|group| original("proxy-groups", group).as_ref() != Some(group))
+        .cloned()
+        .collect();
+    let known = raw.get("proxy-providers").and_then(Value::as_mapping);
+    let providers: Mapping = merged
+        .get("proxy-providers")
+        .and_then(Value::as_mapping)
+        .into_iter()
+        .flatten()
+        .filter(|(id, provider)| known.and_then(|all| all.get(id)) != Some(provider))
+        .map(|(id, provider)| (id.clone(), provider.clone()))
+        .collect();
+    let mut result = Mapping::new();
+    result.insert("proxies".into(), Value::Sequence(own));
+    result.insert("relays".into(), Value::Mapping(relays));
+    result.insert("proxy-groups".into(), Value::Sequence(groups));
+    result.insert("proxy-providers".into(), Value::Mapping(providers));
+    Value::Mapping(result)
+}
+
+/// 订阅的最新内容加上用户自己加的部分。机场节点用新参数，自己加的节点原样保留
+fn merge(source: &Value, overlay: &Value) -> Value {
+    let mut root = source.as_mapping().cloned().unwrap_or_default();
+    for key in ["proxies", "proxy-groups"] {
+        let own = list(overlay, key);
+        let mut items: Vec<Value> = list(source, key)
+            .iter()
+            .filter(|item| !own.iter().any(|it| text(it, "name") == text(item, "name")))
+            .cloned()
+            .collect();
+        if key == "proxies" {
+            for node in &mut items {
+                let relay = node
+                    .get("name")
+                    .and_then(|name| overlay.get("relays")?.get(name))
+                    .cloned();
+                match (relay, node.as_mapping_mut()) {
+                    (Some(Value::Null), Some(node)) => {
+                        node.remove("dialer-proxy");
+                    }
+                    (Some(relay), Some(node)) => {
+                        node.insert("dialer-proxy".into(), relay);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        items.extend(own.iter().cloned());
+        root.insert(key.into(), Value::Sequence(items));
+    }
+    if let Some(own) = overlay.get("proxy-providers").and_then(Value::as_mapping) {
+        let mut providers = source
+            .get("proxy-providers")
+            .and_then(Value::as_mapping)
+            .cloned()
+            .unwrap_or_default();
+        providers.extend(own.clone());
+        root.insert("proxy-providers".into(), Value::Mapping(providers));
+    }
+    Value::Mapping(root)
+}
+
+/// 节点参数的指纹，用来判断出口变化是否由更新引起。
+/// 不含名称和中转，也不含 ioswitch 固定写入的字段，跨版本保持不变
+pub fn fingerprint(node: &Value) -> String {
+    fn canonical(value: &Value) -> serde_json::Value {
+        match value {
+            Value::Mapping(map) => {
+                let sorted: BTreeMap<String, serde_json::Value> = map
+                    .iter()
+                    .map(|(key, value)| (scalar(key), canonical(value)))
+                    .collect();
+                json!(sorted)
+            }
+            Value::Sequence(items) => items.iter().map(canonical).collect(),
+            Value::Tagged(tagged) => canonical(&tagged.value),
+            other => scalar(other).into(),
+        }
+    }
+    // 端口等字段写成数字或字符串含义相同
+    fn scalar(value: &Value) -> String {
+        match value {
+            Value::String(text) => text.clone(),
+            Value::Number(number) => number.to_string(),
+            Value::Bool(flag) => flag.to_string(),
+            _ => String::new(),
+        }
+    }
+    let mut node = node.as_mapping().cloned().unwrap_or_default();
+    for key in ["name", "dialer-proxy", "ip-version", "udp"] {
+        node.remove(key);
+    }
+    let text = canonical(&Value::Mapping(node)).to_string();
+    Sha256::digest(text)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// 生成档案自己的底稿：只含这条线路用到的节点和订阅，格式与来源相同，可以再次读取。
@@ -170,15 +400,19 @@ pub(super) fn base(chain: &[Hop]) -> Result<String, Error> {
     let mut proxies = vec![];
     let mut providers = serde_json::Map::new();
     let mut groups = vec![];
+    let mut managed = vec![];
     for (index, hop) in chain.iter().enumerate() {
-        let name = text(&hop.node, "name").unwrap_or_default();
+        let name = hop.name();
         // 前一跳用什么名字引用它，底稿里就保留什么名字
         let label = match index {
             0 => name,
             _ => text(&chain[index - 1].node, "dialer-proxy").unwrap_or(name),
         };
-        let Some(sub) = &hop.subscription else {
+        let Some(sub) = hop.download() else {
             proxies.push(hop.node.clone());
+            if hop.managed() {
+                managed.push(name);
+            }
             if label != name {
                 groups.push(json!({ "name": label, "type": "select", "proxies": [name] }));
             }
@@ -207,28 +441,34 @@ pub(super) fn base(chain: &[Hop]) -> Result<String, Error> {
             "name": label, "type": "select", "use": [id], "filter": format!("^{filter}$"),
         }));
     }
-    let base = json!({ "proxies": proxies, "proxy-providers": providers, "proxy-groups": groups });
+    let mut base =
+        json!({ "proxies": proxies, "proxy-providers": providers, "proxy-groups": groups });
+    if !managed.is_empty() {
+        base[MANAGED] = json!(managed);
+    }
     serde_yaml_ng::to_string(&base).map_err(|_| Error::Config("无法生成档案底稿".into()))
 }
 
 /// 同一份订阅，内核上次运行时下载的节点比来源缓存新，就继续用新的
 pub(super) fn keep_newer(chain: &mut [Hop], saved: &[Hop]) {
     for hop in chain {
-        let Some(sub) = &hop.subscription else {
+        let Some(sub) = hop.download() else {
             continue;
         };
         let newer = saved.iter().find(|old| {
-            old.subscription
-                .as_ref()
+            old.download()
                 .is_some_and(|it| it.url == sub.url && it.modified > sub.modified)
-                && text(&old.node, "name") == text(&hop.node, "name")
+                && old.name() == hop.name()
         });
         if let Some(newer) = newer {
-            hop.node = newer.node.clone();
-            let modified = newer.subscription.as_ref().and_then(|it| it.modified);
-            if let Some(sub) = &mut hop.subscription {
-                sub.modified = modified;
-            }
+            let modified = newer.download().and_then(|it| it.modified);
+            *hop = Hop {
+                node: newer.node.clone(),
+                subscription: Some(Subscription::Kernel(Download {
+                    modified,
+                    ..sub.clone()
+                })),
+            };
         }
     }
 }
@@ -236,51 +476,75 @@ pub(super) fn keep_newer(chain: &mut [Hop], saved: &[Hop]) {
 impl ClashConfig {
     /// `dir` 是订阅缓存相对路径的起点
     pub fn load(file: &Path, dir: PathBuf) -> Result<Self, Error> {
-        Ok(Self {
-            root: read(file)?,
-            dir,
-        })
+        Ok(Self::new(read(file)?, dir))
     }
 
-    /// 配置中显式列出的节点
-    pub fn nodes(&self) -> Vec<Node> {
+    pub fn new(root: Value, dir: PathBuf) -> Self {
+        Self {
+            root,
+            dir,
+            managed: HashSet::new(),
+        }
+    }
+
+    pub fn with_dir(self, dir: PathBuf) -> Self {
+        Self { dir, ..self }
+    }
+
+    /// 由 ioswitch 更新的订阅，加上用户自己加的内容
+    pub fn subscribed(source: &Value, own: Option<&Value>, dir: PathBuf) -> Self {
+        let own = own.unwrap_or(&Value::Null);
+        let added: HashSet<_> = names(list(own, "proxies")).collect();
+        Self {
+            managed: names(list(source, "proxies"))
+                .filter(|name| !added.contains(name))
+                .map(Into::into)
+                .collect(),
+            root: merge(source, own),
+            dir,
+        }
+    }
+
+    pub(super) fn load_base(file: &Path, dir: PathBuf) -> Result<Self, Error> {
+        let mut config = Self::load(file, dir)?;
+        config.managed = list(&config.root, MANAGED)
+            .iter()
+            .filter_map(Value::as_str)
+            .map(Into::into)
+            .collect();
+        Ok(config)
+    }
+
+    /// 按名称取由 ioswitch 更新的节点
+    pub(super) fn managed_node(&self, name: &str) -> Option<&Value> {
         list(&self.root, "proxies")
             .iter()
-            .filter_map(|node| {
-                Some(Node {
-                    name: text(node, "name")?.into(),
-                    kind: text(node, "type")?.into(),
-                    relay: text(node, "dialer-proxy").map(Into::into),
-                })
-            })
+            .find(|node| text(node, "name") == Some(name))
+            .filter(|_| self.managed.contains(name))
+    }
+
+    /// 配置中显式列出的节点，只含能当代理用的类型
+    pub fn nodes(&self) -> Vec<Node> {
+        let mut seen = HashSet::new();
+        list(&self.root, "proxies")
+            .iter()
+            .filter_map(Node::read)
+            .filter(|node| seen.insert(node.name.clone()))
             .collect()
     }
 
     /// 可选的候选节点：显式节点在前，其次是订阅缓存里的节点
     pub fn candidates(&self) -> Result<Vec<Node>, Error> {
         let mut result = self.nodes();
-        let mut seen: std::collections::HashSet<String> =
-            result.iter().map(|node| node.name.clone()).collect();
+        // 同名时以显式节点为准，即使它的类型不能用
+        let mut seen: HashSet<String> =
+            names(list(&self.root, "proxies")).map(Into::into).collect();
         for provider in self.providers() {
             let Some((cache, _)) = self.cache(provider)? else {
                 continue;
             };
-            for node in list(&cache, "proxies").iter() {
-                let Some(name) = text(node, "name") else {
-                    continue;
-                };
-                if !seen.insert(name.to_string()) {
-                    continue;
-                }
-                let Some(kind) = text(node, "type") else {
-                    continue;
-                };
-                result.push(Node {
-                    name: name.into(),
-                    kind: kind.into(),
-                    relay: text(node, "dialer-proxy").map(Into::into),
-                });
-            }
+            let nodes = list(&cache, "proxies").iter().filter_map(Node::read);
+            result.extend(nodes.filter(|node| seen.insert(node.name.clone())));
         }
         Ok(result)
     }
@@ -318,7 +582,10 @@ impl ClashConfig {
         }
         let named = |node: &&Value| text(node, "name") == Some(name);
         if let Some(node) = list(&self.root, "proxies").iter().find(named) {
-            return Ok(node.clone().into());
+            return Ok(Hop {
+                node: node.clone(),
+                subscription: self.managed.contains(name).then_some(Subscription::Managed),
+            });
         }
         let Some(group) = list(&self.root, "proxy-groups").iter().find(named) else {
             return self
@@ -359,7 +626,7 @@ impl ClashConfig {
                 .ok_or_else(|| Error::Config(format!("找不到订阅“{id}”")))?;
             let Some((cache, modified)) = self.cache(provider)? else {
                 // 没有缓存时只允许精确指定的节点。首次下载由激活后的独立内核完成。
-                let subscription = Subscription::parse(provider, None)?
+                let download = Download::parse(provider, None)?
                     .ok_or_else(|| Error::Config(format!("找不到订阅“{id}”的缓存")))?;
                 let name = exact_filter(group).ok_or_else(|| {
                     Error::Config(
@@ -370,7 +637,7 @@ impl ClashConfig {
                 node["name"] = name.into();
                 members.push(Hop {
                     node,
-                    subscription: Some(subscription),
+                    subscription: Some(Subscription::Kernel(download)),
                 });
                 continue;
             };
@@ -379,7 +646,8 @@ impl ClashConfig {
                 if filters.is_empty() || filters.iter().any(|filter| filter.is_match(name)) {
                     members.push(Hop {
                         node: node.clone(),
-                        subscription: Subscription::parse(provider, Some(modified))?,
+                        subscription: Download::parse(provider, Some(modified))?
+                            .map(Subscription::Kernel),
                     });
                 }
             }
@@ -398,7 +666,8 @@ impl ClashConfig {
             {
                 return Ok(Some(Hop {
                     node: node.clone(),
-                    subscription: Subscription::parse(provider, Some(modified))?,
+                    subscription: Download::parse(provider, Some(modified))?
+                        .map(Subscription::Kernel),
                 }));
             }
         }
@@ -418,7 +687,7 @@ impl ClashConfig {
             return Ok(None);
         };
         let file = self.dir.join(path);
-        if !file.exists() && Subscription::interval(provider)? > 0 {
+        if !file.exists() && Download::interval(provider)? > 0 {
             return Ok(None);
         }
         let cache = read(&file)?;
@@ -446,7 +715,7 @@ fn is_plain(name: &str) -> bool {
         ])
 }
 
-fn read(file: &Path) -> Result<Value, Error> {
+pub(crate) fn read(file: &Path) -> Result<Value, Error> {
     let name = file.file_name().unwrap_or_default().to_string_lossy();
     let text =
         fs::read_to_string(file).map_err(|e| Error::Config(format!("无法读取 {name}：{e}")))?;
@@ -466,6 +735,10 @@ fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
         .and_then(Value::as_sequence)
         .map(Vec::as_slice)
         .unwrap_or_default()
+}
+
+fn names(items: &[Value]) -> impl Iterator<Item = &str> {
+    items.iter().filter_map(|item| text(item, "name"))
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -563,7 +836,7 @@ proxies:
         let chain = source.chain("出口").unwrap();
         let restored = restore(&dir, &chain);
         assert_eq!(nodes(&restored), nodes(&chain));
-        let [old, new] = [&chain, &restored].map(|it| it[1].subscription.as_ref().unwrap());
+        let [old, new] = [&chain, &restored].map(|it| it[1].download().unwrap());
         assert_eq!(
             (&new.url, new.interval, new.proxy, &new.header, new.modified),
             (&old.url, old.interval, old.proxy, &old.header, old.modified)
@@ -581,7 +854,7 @@ proxies:
         config.root["proxy-providers"]["sub"]["interval"] = 86400.into();
         for name in ["出口", "🇹🇼 台湾 04"] {
             let chain = config.chain(name).unwrap();
-            let subscription = chain.last().unwrap().subscription.as_ref().unwrap();
+            let subscription = chain.last().unwrap().download().unwrap();
             assert_eq!(subscription.proxy, "profile-proxy");
             assert_eq!(subscription.interval, 86400);
         }
@@ -629,5 +902,90 @@ proxies:
                 .contains("sub.yaml")
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn overlay_survives_airport_updates() {
+        let yaml = |text: &str| serde_yaml_ng::from_str::<Value>(text).unwrap();
+        let raw = yaml(
+            "
+proxies:
+  - { name: 香港, type: trojan, server: a.test, port: 1, password: x }
+  - { name: 日本, type: trojan, server: b.test, port: 2, password: x }
+proxy-groups:
+  - { name: 全部, type: select, proxies: [香港, 日本] }
+",
+        );
+        // 用户自己加了一个经机场中转的节点，给日本设了中转，还改过香港的端口
+        let merged = yaml(
+            "
+proxies:
+  - { name: 自建, type: socks5, server: own.test, port: 9, dialer-proxy: 中转 }
+  - { password: x, name: 香港, type: trojan, server: a.test, port: 777 }
+  - { name: 日本, type: trojan, server: b.test, port: 2, password: x, dialer-proxy: 香港 }
+proxy-groups:
+  - { name: 全部, type: select, proxies: [香港, 日本] }
+  - { name: 中转, type: select, proxies: [香港] }
+",
+        );
+        let own = overlay(&raw, &merged);
+        assert_eq!(list(&own, "proxies").len(), 1);
+        assert_eq!(
+            list(&own, "proxy-groups").len(),
+            1,
+            "没改过的策略组不用保存"
+        );
+
+        // 香港换了服务器，台湾是新的
+        let next = yaml(
+            "
+proxies:
+  - { name: 香港, type: trojan, server: new.test, port: 3, password: x }
+  - { name: 日本, type: trojan, server: b.test, port: 4, password: x }
+  - { name: 台湾, type: trojan, server: c.test, port: 5, password: x }
+",
+        );
+        let config = ClashConfig::subscribed(&next, Some(&own), PathBuf::new());
+        let servers = |name: &str| {
+            let chain = config.chain(name).unwrap();
+            chain
+                .iter()
+                .map(|hop| {
+                    let server = text(&hop.node, "server").unwrap().to_owned();
+                    (server, hop.managed())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            servers("自建"),
+            [("own.test".into(), false), ("new.test".into(), true)]
+        );
+        assert_eq!(
+            servers("日本"),
+            [("b.test".into(), true), ("new.test".into(), true)]
+        );
+        assert_eq!(config.nodes().len(), 4);
+
+        // 机场删掉的节点去掉，自己加的还在
+        let gone = yaml("proxies: [{ name: 台湾, type: trojan, server: c.test, port: 5 }]");
+        let config = ClashConfig::subscribed(&gone, Some(&own), PathBuf::new());
+        let left: Vec<_> = config.nodes().into_iter().map(|node| node.name).collect();
+        assert_eq!(left, ["台湾", "自建"]);
+        assert!(config.chain("自建").is_err() && config.chain("日本").is_err());
+    }
+
+    #[test]
+    fn fingerprint_ignores_order_and_names_but_not_parameters() {
+        let print = |text: &str| fingerprint(&serde_yaml_ng::from_str(text).unwrap());
+        let old =
+            print("{ name: 甲, type: ss, server: a.test, port: 443, opts: { a: 1, b: [x] } }");
+        let same = "{ opts: { b: [x], a: 1 }, port: '443', server: a.test, type: ss, name: 乙, udp: true, dialer-proxy: 丙 }";
+        assert_eq!(old, print(same));
+        assert_ne!(old, print(&same.replace("443", "444")));
+        // 记录保存在磁盘上，算法变了会让所有出口记录失效
+        assert_eq!(
+            print("{ type: socks5, server: a.test, port: 1 }"),
+            "96d747fdd879925d21a9ba85628ee3cc677b4c53b6e64de9445fd462f4dbdf4a"
+        );
     }
 }

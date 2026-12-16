@@ -2,126 +2,34 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import { bindTips, morph, placeMenu } from "./dom";
+import {
+    bindProxies,
+    delayTag,
+    drawProxyDialogs,
+    findProxy,
+    openImport,
+    proxiesPage,
+    testButton,
+    testOnce,
+} from "./proxies";
+import type { Profile, Snapshot, Status, Subscription, TestResult, Verdict } from "./types";
+import { closeDialog, dialog, esc, icon, iconButton, openDialog, toast } from "./ui";
 
-type Status = "stopped" | "starting" | "running" | "failed";
+const PAGES = ["profiles", "proxies", "tests"] as const;
 
-interface Check {
-    name: string;
-    value: string;
-}
+type Page = (typeof PAGES)[number];
 
-interface Endpoint {
-    proxy_port: number;
-    controller_port: number;
-    core_pid: number;
-}
-
-interface ManagerState {
-    status: Status;
-    profile: string | null;
-    endpoint: Endpoint | null;
-    exit_ip: string | null;
-    checks: Check[];
-    apps: string[];
-    subscriptions: Subscription[];
-    error: string | null;
-}
-
-interface Subscription {
-    interval: number;
-    updated: number | null;
-    failure: { at: number; reason: string } | null;
-    missing: boolean;
-}
-
-/** 档案和节点相互独立，node 只是档案当前的网络出口 */
-interface Profile {
-    id: string;
-    name: string;
-    node: string;
-    origin: string | null;
-    activated: boolean;
-}
-
-interface Node {
-    name: string;
-    kind: string;
-    relay: string | null;
-}
-
-interface AppEntry {
-    id: string;
-    name: string;
-    available: boolean;
-    reason: string | null;
-}
-
-interface CaseInfo {
-    id: string;
-    title: string;
-    command: string;
-}
-
-type Verdict = "passed" | "failed" | "unexecuted";
-
-interface TestResult {
-    id: string;
-    title: string;
-    command: string;
-    verdict: Verdict;
-    output: string;
-    route: string | null;
-    exit_code: number | null;
-    duration_ms: number;
-    detail: string | null;
-    dns: string | null;
-    udp: string | null;
-}
-
-interface SwitchRecord {
-    from: string;
-    to: string;
-    old_core_pid: number;
-    old_proxy_port: number;
-    old_controller_port: number;
-}
-
-interface Snapshot {
-    manager: ManagerState;
-    profiles: Profile[];
-    current: string | null;
-    source: string;
-    source_name: string;
-    chosen: string | null;
-    origin: string;
-    clash_dir: string;
-    nodes: Node[];
-    config_error: string | null;
-    log_file: string;
-    core_file: string;
-    core_available: boolean;
-    saved_exits: Record<string, string>;
-    cases: CaseInfo[];
-    results: TestResult[];
-    last_switch: SwitchRecord | null;
-    host_ready: boolean;
-    host_error: string | null;
-    host_file: string;
-    evidence_file: string;
-    probe_log_file: string;
-    apps: AppEntry[];
-    running_tests: boolean;
-    resuming: boolean;
-}
+/** 就地展开的列表：档案、代理、某个代理的节点，以及新建档案时选代理 */
+type MenuKind = "profile" | "proxy" | "node" | "setup-proxy";
 
 interface UiState {
     snapshot: Snapshot | null;
-    page: "profiles" | "tests";
+    page: Page;
     action: string | null;
     /** 新建档案页，关闭时为 null */
-    setup: { name: string; node: string | null; query: string } | null;
-    /** 就地展开的档案或节点列表 */
-    menu: { kind: "profile" | "node"; query: string; active: number } | null;
+    setup: { name: string; proxy: string | null; node: string | null } | null;
+    /** `proxy` 是节点列表所属的代理 */
+    menu: { kind: MenuKind; proxy: string; active: number } | null;
     /** 管理档案里正在改名的一项 */
     renaming: string | null;
     copied: boolean;
@@ -141,51 +49,11 @@ const S: UiState = {
     lastSnapshot: "",
 };
 
-const ICONS: Record<string, string> = {
-    layers: '<path d="m12 3 9 5-9 5-9-5zM3 12.5l9 5 9-5M3 17l9 5 9-5"/>',
-    shield: '<path d="M12 3 4.5 6v5.5c0 4.6 3.1 7.9 7.5 9.5 4.4-1.6 7.5-4.9 7.5-9.5V6z"/>',
-    route: '<circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="5.5" r="2.5"/><path d="M8 18.5h8a3.2 3.2 0 0 0 0-6.5H8a3.2 3.2 0 0 1 0-6.5h8"/>',
-    term: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/>',
-    sync: '<path d="M20 11a8 8 0 0 0-14.5-3.5L4 9M4 4v5h5M4 13a8 8 0 0 0 14.5 3.5L20 15M20 20v-5h-5"/>',
-    play: '<path d="M7 4.5v15l12-7.5z" fill="currentColor"/>',
-    check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
-    x: '<path d="m6 6 12 12M18 6 6 18"/>',
-    fail: '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6M15 9l-6 6"/>',
-    pass: '<circle cx="12" cy="12" r="9"/><path d="m8 12.5 2.8 2.8L16 9.5"/>',
-    run: '<path d="M12 3a9 9 0 1 0 9 9"/>',
-    dash: '<path d="M5 12h14"/>',
-    globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18"/>',
-    code: '<path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 4l-4 16"/>',
-    down: '<path d="m7 10 5 5 5-5"/>',
-    plus: '<path d="M12 5v14M5 12h14"/>',
-    sliders:
-        '<path d="M3 7h10M19 7h2M3 17h2M11 17h10"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/>',
-    back: '<path d="m14.5 6-6 6 6 6"/>',
-    search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>',
-    edit: '<path d="M4 20h4L19.5 8.5a2.8 2.8 0 0 0-4-4L4 16zM13.5 6.5l4 4"/>',
-    trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
-};
-
 const main = document.querySelector<HTMLElement>("#main")!;
-const dialog = document.querySelector<HTMLDialogElement>("#dialog")!;
 const menuEl = document.querySelector<HTMLElement>("#menu")!;
 const tipEl = document.querySelector<HTMLElement>("#tip")!;
-const toastEl = document.querySelector<HTMLElement>("#toast")!;
 const kernelEl = document.querySelector<HTMLElement>("#kernel")!;
-const navProfiles = document.querySelector<HTMLButtonElement>("#nav-profiles")!;
-const navTests = document.querySelector<HTMLButtonElement>("#nav-tests")!;
-
-const icon = (name: string, cls = "") =>
-    `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] ?? ""}</svg>`;
-
-const iconButton = (name: string, label: string, action: string, id = "", off = false) =>
-    `<button type="button" class="icon" data-tip="${esc(label)}" aria-label="${esc(label)}" data-action="${action}" data-id="${esc(id)}" ${off ? "disabled" : ""}>${icon(name)}</button>`;
-
-const esc = (value: unknown) =>
-    String(value).replace(
-        /[&<>"']/g,
-        char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!,
-    );
+const navs = PAGES.map(page => document.querySelector<HTMLButtonElement>(`#nav-${page}`)!);
 
 function statusMeta(status: Status): { label: string; dot: string } {
     switch (status) {
@@ -214,43 +82,18 @@ function verdictLabel(verdict: Verdict): string {
     return "未执行";
 }
 
-let toastTimer: number | undefined;
-
-function toast(text: string, bad = false) {
-    toastEl.textContent = text;
-    toastEl.classList.toggle("bad", bad);
-    if (!toastEl.matches(":popover-open")) toastEl.showPopover();
-    clearTimeout(toastTimer);
-    toastTimer = window.setTimeout(() => toastEl.hidePopover(), bad ? 6000 : 2400);
-}
-
-function openDialog(title: string, body: string, footer = "", wide = false) {
-    // 同一个弹窗只更新内容，换成另一个时整体替换，让默认焦点重新生效
-    const same = dialog.open && dialog.getAttribute("aria-label") === title;
-    const html = `<div class="dhead"><h2>${esc(title)}</h2>${iconButton("x", "关闭", "close-dialog")}</div>${body}${footer ? `<div class="dfoot">${footer}</div>` : ""}`;
-    if (same) return morph(dialog, html);
-    dialog.className = wide ? "wide" : "";
-    dialog.setAttribute("aria-label", title);
-    dialog.innerHTML = html;
-    if (!dialog.open) dialog.showModal();
-    dialog.querySelector<HTMLElement>("[autofocus]")?.focus();
-}
-
-function closeDialog() {
-    if (dialog.open) dialog.close();
-}
-
 function drawRail(snapshot: Snapshot) {
-    const meta = statusMeta(snapshot.manager.status);
+    const offline = snapshot.manager.subscriptions.some(sub => sub.missing);
+    const meta = offline ? { label: "网络已断开", dot: "bad" } : statusMeta(snapshot.manager.status);
     const endpoint = snapshot.manager.endpoint;
     const label = endpoint ? `${meta.label}，127.0.0.1:${endpoint.proxy_port}` : meta.label;
     kernelEl.setAttribute("aria-label", label);
     kernelEl.dataset.tip = label;
     morph(kernelEl, snapshot.manager.status === "starting" ? icon("run", "spin") : `<i class="dot ${meta.dot}"></i>`);
-    if (S.page === "profiles") navProfiles.setAttribute("aria-current", "page");
-    else navProfiles.removeAttribute("aria-current");
-    if (S.page === "tests") navTests.setAttribute("aria-current", "page");
-    else navTests.removeAttribute("aria-current");
+    for (const nav of navs) {
+        if (nav.dataset.page === S.page) nav.setAttribute("aria-current", "page");
+        else nav.removeAttribute("aria-current");
+    }
 }
 
 function findProfile(snapshot: Snapshot, id: string | null): Profile | undefined {
@@ -263,13 +106,6 @@ function appIcon(id: string): string {
     return "globe";
 }
 
-function formatTime(ms: number | null): string {
-    if (ms === null) return "还没有成功过";
-    const at = new Date(ms);
-    const two = (value: number) => String(value).padStart(2, "0");
-    return `${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}:${two(at.getMinutes())}`;
-}
-
 /** 当前线路的订阅有问题时返回它，正常时不显示任何提示 */
 function brokenSubscription(snapshot: Snapshot): Subscription | undefined {
     const { subscriptions } = snapshot.manager;
@@ -279,19 +115,24 @@ function brokenSubscription(snapshot: Snapshot): Subscription | undefined {
 function chipsRow(snapshot: Snapshot, profile: Profile): string {
     const { manager } = snapshot;
     const off = isBusy(snapshot) ? "disabled" : "";
-    const node = snapshot.nodes.find(item => item.name === profile.node);
+    const proxy = findProxy(snapshot, profile.proxy);
+    const lost = proxy && !proxy.error && !proxy.nodes.some(node => node.name === profile.node);
+    const open = (...kinds: MenuKind[]) => Boolean(S.menu && kinds.includes(S.menu.kind));
+    const name = esc(proxy?.name ?? "");
     const sub = brokenSubscription(snapshot);
     const chips = [
-        `<div class="node" data-key="node"><span class="chip">${icon("route")}<span class="muted">节点</span><b class="cut" data-tip="${esc(profile.node)}" data-tip-cut>${esc(profile.node)}</b></span><button class="chip" data-action="pick-node" aria-haspopup="listbox" aria-expanded="${S.menu?.kind === "node"}" ${off}>换节点${icon("down")}</button></div>`,
+        `<div class="line" data-key="line"><button class="chip" id="chip-proxy" data-action="pick-proxy" aria-haspopup="listbox" aria-expanded="${open("proxy")}" ${off}>${icon("route")}<span class="muted">代理</span><b class="cut" data-tip="${name}" data-tip-cut>${name}</b>${icon("down")}</button><button class="chip" id="chip-node" data-action="pick-node" aria-haspopup="listbox" aria-expanded="${open("node")}" ${off}><span class="muted">节点</span><b class="cut" data-tip="${esc(profile.node)}" data-tip-cut>${esc(profile.node)}</b>${icon("down")}</button></div>`,
     ];
-    if (sub) {
+    if (sub?.failure && !sub.missing) {
+        const busy = S.action === "subscription";
         chips.push(
-            `<button class="chip enter ${sub.missing ? "bad" : "warn"}" data-key="sub" data-action="subscription">${icon("sync")}${sub.missing ? "中转已失效" : "订阅未更新"}</button>`,
+            `<button class="chip enter warn" data-key="sub" data-action="refresh-subscription" data-tip="${esc(sub.failure.reason)}，点击重试" ${off}>${icon("sync", busy ? "spin" : "")}订阅更新失败</button>`,
         );
-    } else if (!node && !snapshot.config_error && profile.origin === snapshot.origin) {
+    } else if (lost && !sub) {
         chips.push(`<span class="chip enter warn" data-key="lost">${icon("fail")}节点不存在</span>`);
     }
-    if (manager.status === "running") {
+    // 出口和检查结果都是失效前的，断网时不再成立
+    if (manager.status === "running" && !sub?.missing) {
         if (manager.exit_ip) {
             chips.push(
                 `<button class="chip enter" data-key="exit" data-action="copy" data-id="${esc(manager.exit_ip)}" data-tip="复制">${S.copied ? `<span class="s-pass enter" data-key="done">${icon("check")}</span>` : icon("globe")}出口 ${esc(manager.exit_ip)}</button>`,
@@ -302,6 +143,21 @@ function chipsRow(snapshot: Snapshot, profile: Profile): string {
         );
     }
     return `<div class="row chips">${chips.join("")}</div>`;
+}
+
+/** 节点没了就等于断网。直接写在页面上，旁边就能换，不用先点开再看 */
+function offlineCard(snapshot: Snapshot, profile: Profile): string {
+    if (!snapshot.manager.subscriptions.some(sub => sub.missing)) return "";
+    // 没了的也可能是线路里的中转，这时不能说成是所选节点
+    const kept = findProxy(snapshot, profile.proxy)?.nodes.some(node => node.name === profile.node);
+    const off = isBusy(snapshot) ? "disabled" : "";
+    const busy = S.action === "subscription";
+    return `<section class="card offline enter" data-key="offline" role="alert">
+        <div class="logo">${icon("offline")}</div>
+        <div class="grow"><h2>网络已断开</h2><p>${kept ? "当前线路" : `${esc(profile.node)} `}已不可用</p></div>
+        <button type="button" class="icon" data-key="retry" data-action="refresh-subscription" data-tip="重新检查" aria-label="重新检查" ${off}>${icon("sync", busy ? "spin" : "")}</button>
+        <button class="btn primary" data-key="change" data-action="change-node" aria-haspopup="listbox" ${off}>换节点</button>
+    </section>`;
 }
 
 function appsSection(snapshot: Snapshot): string {
@@ -358,96 +214,134 @@ function profilesPage(snapshot: Snapshot): string {
         <h1 class="grow">档案</h1>
         ${snapshot.profiles.length ? tools : ""}
     </div>`;
-    const problems = [
-        snapshot.core_available ? "" : `没有找到内置内核：${snapshot.core_file}`,
-        snapshot.config_error ?? "",
-    ]
-        .filter(Boolean)
-        .map(text => `<div class="error">${icon("fail")}<span>${esc(text)}</span></div>`)
-        .join("");
+    const problems = snapshot.core_available
+        ? ""
+        : `<div class="error">${icon("fail")}<span>没有找到内置内核：${esc(snapshot.core_file)}</span></div>`;
     if (!profile) {
         const any = snapshot.profiles.length > 0;
         return `<div class="wrap enter" data-key="profiles">${head}${problems}<div class="empty blank" data-key="blank"><div class="logo">${icon("layers")}</div><h2>${any ? "没有使用中的档案" : "还没有档案"}</h2><button class="btn primary" data-action="${any ? "pick-profile" : "new-profile"}">${any ? "选择档案" : `${icon("plus")}新建档案`}</button></div></div>`;
     }
-    const body = running && !isMoving(snapshot) ? appsSection(snapshot) : readySection(snapshot, profile);
+    const body =
+        running && !isMoving(snapshot)
+            ? offlineCard(snapshot, profile) + appsSection(snapshot)
+            : readySection(snapshot, profile);
     return `<div class="wrap enter" data-key="profiles">${head}${problems}${chipsRow(snapshot, profile)}${body}</div>`;
 }
 
 function setupPage(snapshot: Snapshot, setup: NonNullable<UiState["setup"]>): string {
     const busy = isBusy(snapshot);
-    const button = (label: string, action: string) =>
-        `<button type="button" class="btn small" data-action="${action}" ${busy ? "disabled" : ""}>${label}</button>`;
-    const query = setup.query.trim().toLowerCase();
-    const nodes = snapshot.nodes.filter(node => `${node.name} ${node.kind}`.toLowerCase().includes(query));
+    const proxy = findProxy(snapshot, setup.proxy);
+    const nodes = proxy?.nodes ?? [];
     // 整个列表只占一个 Tab 停留点，方向键在里面移动
     const stop = nodes.some(node => node.name === setup.node) ? setup.node : nodes[0]?.name;
-    const rows = nodes
-        .map(node => {
-            const exit = snapshot.saved_exits[node.name];
-            return `<button type="button" class="option" data-action="setup-node" data-id="${esc(node.name)}" aria-pressed="${node.name === setup.node}" tabindex="${node.name === stop ? 0 : -1}">${icon("check")}<span class="cut grow" data-tip="${esc(node.name)}" data-tip-cut>${esc(node.name)}</span><small>${esc([node.kind, exit].filter(Boolean).join(" · "))}</small></button>`;
-        })
-        .join("");
+    const rows = nodes.map(
+        node =>
+            `<button type="button" class="option" role="radio" data-key="${esc(node.name)}" data-action="setup-node" data-id="${esc(node.name)}" aria-checked="${node.name === setup.node}" tabindex="${node.name === stop ? 0 : -1}"><span class="cut grow" data-tip="${esc(node.name)}" data-tip-cut>${esc(node.name)}</span><small>${esc(node.kind)}</small>${proxy ? delayTag(proxy, node.name) : ""}${icon("check")}</button>`,
+    );
+    const list = proxy
+        ? `<div class="list-head" data-key="head"><h2>节点</h2>${testButton(proxy)}</div><div id="setup-list" role="radiogroup" aria-label="节点">${rows.join("") || '<div class="empty">没有节点</div>'}</div>`
+        : "";
     return `<form class="wrap enter" id="setup">
         <div class="row title">${iconButton("back", "返回", "close-setup")}<h1>新建档案</h1></div>
-        <div class="group source"><span class="${snapshot.config_error ? "s-bad" : "s-pass"}">${icon(snapshot.config_error ? "fail" : "pass")}</span><span class="cut" data-tip="${esc(snapshot.source)}">${esc(snapshot.source_name)}</span><span class="muted">${snapshot.chosen ? "" : "Clash Verge · "}${snapshot.nodes.length} 个节点</span><span class="actions">${button("重新读取", "reload")}${button("换文件", "source")}</span></div>
-        ${snapshot.config_error ? `<div class="error">${icon("fail")}<span>${esc(snapshot.config_error)}</span></div>` : ""}
-        <div class="row bar"><h2 class="grow">选择节点</h2>${snapshot.nodes.length > 8 ? `<label class="find">${icon("search")}<input id="setup-query" type="search" placeholder="搜索" aria-label="搜索节点" autocomplete="off" value="${esc(setup.query)}" /></label>` : ""}</div>
-        <div class="group" id="setup-list" role="group" aria-label="节点">${rows || `<div class="empty">${query ? "没有找到" : "没有节点"}</div>`}</div>
-        <div class="row setup-foot"><input class="field grow" id="setup-name" maxlength="30" autocomplete="off" placeholder="档案名" aria-label="档案名" value="${esc(setup.name)}" /><button class="btn primary" ${busy || !setup.node || !setup.name.trim() ? "disabled" : ""}>创建</button></div>
+        <div class="entry" data-key="name"><label for="setup-name">名称</label><input class="field" id="setup-name" maxlength="30" autocomplete="off" value="${esc(setup.name)}" /></div>
+        <div class="entry" data-key="proxy"><span id="setup-proxy-label">代理配置</span><button type="button" class="field" id="setup-proxy" data-action="pick-setup-proxy" aria-haspopup="listbox" aria-expanded="${S.menu?.kind === "setup-proxy"}" aria-labelledby="setup-proxy-label setup-proxy-name">${icon(proxy?.kind ?? "route")}<span class="grow cut" id="setup-proxy-name">${esc(proxy?.name ?? "选择代理")}</span>${icon("down")}</button></div>
+        ${list}
+        <div class="row setup-foot"><button class="btn primary" ${busy || !setup.node || !setup.name.trim() ? "disabled" : ""}>创建</button></div>
     </form>`;
 }
 
-// ===== 弹窗 =====
+function openSetup(snapshot: Snapshot) {
+    const proxy = findProfile(snapshot, snapshot.current)?.proxy ?? snapshot.proxies[0]?.id ?? null;
+    S.setup = { name: "", proxy, node: null };
+    draw(true);
+    main.querySelector<HTMLElement>("#setup-name")?.focus();
+    testOnce(findProxy(snapshot, proxy));
+}
+
+function chooseSetupProxy(id: string) {
+    if (!S.setup) return;
+    if (S.setup.proxy !== id) {
+        S.setup.proxy = id;
+        S.setup.node = null;
+    }
+    draw();
+    main.querySelector<HTMLElement>("#setup-proxy")?.focus();
+    testOnce(findProxy(S.snapshot, id));
+}
+
+// ===== 就地展开的列表 =====
 interface MenuItem {
     value: string;
     name: string;
-    note: string;
     used: boolean;
+    icon?: string;
+    note?: string;
+    /** 延迟 */
+    tail?: string;
 }
 
-function menuItems(snapshot: Snapshot, kind: "profile" | "node"): MenuItem[] {
+/** 选代理列表里的“导入代理”，不会和编号重复 */
+const IMPORT = "import";
+
+const lineLabel = (snapshot: Snapshot, profile: Profile) =>
+    [findProxy(snapshot, profile.proxy)?.name, profile.node].filter(Boolean).join(" · ");
+
+function menuItems(snapshot: Snapshot, menu: NonNullable<UiState["menu"]>): MenuItem[] {
     const current = findProfile(snapshot, snapshot.current);
-    if (kind === "profile") {
+    if (menu.kind === "profile") {
         return snapshot.profiles.map(item => ({
             value: item.id,
             name: item.name,
-            note: item.node,
+            note: lineLabel(snapshot, item),
             used: item.id === snapshot.current,
         }));
     }
-    return snapshot.nodes.map(item => ({
-        value: item.name,
+    if (menu.kind === "node") {
+        const proxy = findProxy(snapshot, menu.proxy);
+        if (!proxy) return [];
+        return proxy.nodes.map(item => ({
+            value: item.name,
+            name: item.name,
+            note: item.kind,
+            tail: delayTag(proxy, item.name),
+            used: proxy.id === current?.proxy && item.name === current.node,
+        }));
+    }
+    const chosen = menu.kind === "proxy" ? current?.proxy : S.setup?.proxy;
+    const items: MenuItem[] = snapshot.proxies.map(item => ({
+        value: item.id,
         name: item.name,
-        note: [item.kind, snapshot.saved_exits[item.name]].filter(Boolean).join(" · "),
-        used: item.name === current?.node,
+        icon: item.kind,
+        used: item.id === chosen,
     }));
+    if (menu.kind === "setup-proxy") items.push({ value: IMPORT, name: "导入代理", icon: "plus", used: false });
+    return items;
 }
 
-function menuHits(snapshot: Snapshot): MenuItem[] {
-    if (!S.menu) return [];
-    const query = S.menu.query.trim().toLowerCase();
-    return menuItems(snapshot, S.menu.kind).filter(item => `${item.name} ${item.note}`.toLowerCase().includes(query));
-}
-
-function openMenu(kind: "profile" | "node", anchor: HTMLElement) {
+function openMenu(kind: MenuKind, anchor: HTMLElement, proxy = "") {
     const { snapshot } = S;
     if (!snapshot) return;
-    const items = menuItems(snapshot, kind);
-    S.menu = {
-        kind,
-        query: "",
-        active: Math.max(
-            0,
-            items.findIndex(item => item.used),
-        ),
-    };
+    S.menu = { kind, proxy, active: 0 };
+    S.menu.active = Math.max(
+        0,
+        menuItems(snapshot, S.menu).findIndex(item => item.used),
+    );
     menuEl.innerHTML = "";
+    menuEl.style.width = kind === "setup-proxy" ? `${anchor.offsetWidth}px` : "";
+    menuEl.dataset.kind = kind;
     drawMenu();
     menuEl.showPopover();
     placeMenu(menuEl, anchor);
-    (menuEl.querySelector<HTMLElement>("input") ?? menuEl).focus();
+    menuEl.querySelector<HTMLElement>("#menu-list")?.focus();
     showActive("center");
     draw();
+    if (kind === "node") testOnce(findProxy(snapshot, proxy));
+}
+
+/** 节点列表总是挂在节点胶囊下面。换代理时接着弹出，选好节点才生效 */
+function openNodes(proxy: string) {
+    const anchor = main.querySelector<HTMLElement>("#chip-node");
+    if (anchor) openMenu("node", anchor, proxy);
 }
 
 function closeMenu() {
@@ -461,23 +355,26 @@ function showActive(block: ScrollLogicalPosition = "nearest") {
 function drawMenu() {
     const { menu, snapshot } = S;
     if (!menu || !snapshot) return;
-    const hits = menuHits(snapshot);
-    menu.active = Math.max(0, Math.min(menu.active, hits.length - 1));
-    const long = menuItems(snapshot, menu.kind).length > 6;
-    const rows = hits.map(
+    const items = menuItems(snapshot, menu);
+    menu.active = Math.max(0, Math.min(menu.active, items.length - 1));
+    const rows = items.map(
         (item, index) =>
-            `<button class="choice" role="option" tabindex="-1" id="menu-${index}" data-action="pick" data-id="${esc(item.value)}" aria-selected="${item.used}" ${index === menu.active ? "data-active" : ""}><span class="grow"><span class="name cut">${esc(item.name)}</span><small class="cut">${esc(item.note)}</small></span>${item.used ? icon("check") : ""}</button>`,
+            `${item.value === IMPORT && index ? "<hr />" : ""}<button class="choice" role="option" tabindex="-1" id="menu-${index}" data-action="pick" data-id="${esc(item.value)}" aria-selected="${item.used}" ${index === menu.active ? "data-active" : ""}>${item.icon ? icon(item.icon) : ""}<span class="name cut grow">${esc(item.name)}</span>${item.note ? `<small class="cut">${esc(item.note)}</small>` : ""}${item.tail ?? ""}${icon("check", "tick")}</button>`,
     );
+    const proxy = menu.kind === "node" ? findProxy(snapshot, menu.proxy) : undefined;
+    const head = proxy
+        ? `<div class="menu-head" data-key="head"><b class="grow cut">${esc(proxy.name)}</b>${testButton(proxy)}</div>`
+        : "";
     morph(
         menuEl,
-        `${long ? `<label class="find">${icon("search")}<input id="menu-query" type="search" placeholder="搜索" aria-label="搜索" autocomplete="off" role="combobox" aria-expanded="true" aria-controls="menu-list" aria-activedescendant="menu-${menu.active}" /></label>` : ""}<div id="menu-list" role="listbox">${rows.join("") || '<div class="empty">没有找到</div>'}</div>`,
+        `${head}<div id="menu-list" role="listbox" tabindex="-1" aria-activedescendant="menu-${menu.active}">${rows.join("") || '<div class="empty">没有节点</div>'}</div>`,
     );
 }
 
 function moveActive(step: number) {
     const { menu, snapshot } = S;
     if (!menu || !snapshot) return;
-    const total = menuHits(snapshot).length;
+    const total = menuItems(snapshot, menu).length;
     if (total) menu.active = (menu.active + step + total) % total;
     drawMenu();
     showActive();
@@ -487,25 +384,27 @@ function moveActive(step: number) {
 function pick(snapshot: Snapshot, value: string) {
     const { menu } = S;
     if (!menu) return;
-    const { kind } = menu;
-    const used = menuItems(snapshot, kind).some(item => item.used && item.value === value);
+    const { kind, proxy } = menu;
+    const used = menuItems(snapshot, menu).some(item => item.used && item.value === value);
     closeMenu();
+    if (kind === "setup-proxy") return value === IMPORT ? openImport(chooseSetupProxy) : chooseSetupProxy(value);
     if (used) return;
-    if (snapshot.manager.apps.length) confirmPick(snapshot, kind, value);
-    else void applyPick(kind, value);
+    if (kind === "proxy") openNodes(value);
+    else if (snapshot.manager.apps.length) confirmPick(snapshot, kind, value, proxy);
+    else void applyPick(kind, value, proxy);
 }
 
 function openManage(snapshot: Snapshot) {
     const rows = snapshot.profiles.map(item =>
         item.id === S.renaming
             ? `<form class="choice" id="rename">${icon("layers")}<input class="field" name="value" maxlength="30" value="${esc(item.name)}" aria-label="档案名" autocomplete="off" /></form>`
-            : `<div class="choice" data-key="${esc(item.id)}">${icon("layers")}<span class="grow"><span class="name cut">${esc(item.name)}</span><small class="cut">${esc(item.node)}</small></span>${iconButton("edit", "重命名", "rename", item.id)}${iconButton("trash", "删除", "delete", item.id)}</div>`,
+            : `<div class="choice" data-key="${esc(item.id)}">${icon("layers")}<span class="grow"><span class="name cut">${esc(item.name)}</span><small class="cut">${esc(lineLabel(snapshot, item))}</small></span>${iconButton("edit", "重命名", "rename", item.id)}${iconButton("trash", "删除", "delete", item.id)}</div>`,
     );
     openDialog(
         "管理档案",
         `<div class="choices">${rows.join("") || '<div class="empty">还没有档案</div>'}</div>`,
         `<button class="btn primary" data-action="new-profile">${icon("plus")}新建档案</button>`,
-        true,
+        "wide",
     );
 }
 
@@ -531,15 +430,6 @@ async function finishRename(value: string | null) {
 
 const cancelButton = '<button type="button" class="btn" data-action="close-dialog">取消</button>';
 
-function openSource(snapshot: Snapshot) {
-    openDialog(
-        "换文件",
-        `<form class="dbody" id="source-form"><input class="field" name="value" value="${esc(snapshot.chosen ?? "")}" aria-label="配置文件路径" placeholder="留空使用 Clash Verge 当前订阅" autocomplete="off" autofocus /></form>`,
-        `${cancelButton}<button class="btn primary" form="source-form">确定</button>`,
-    );
-    dialog.querySelector("input")?.select();
-}
-
 function openChecks(snapshot: Snapshot) {
     const { checks, endpoint } = snapshot.manager;
     const rows = [
@@ -554,24 +444,6 @@ function openChecks(snapshot: Snapshot) {
     openDialog(
         "检查结果",
         `<div class="dbody"><ul class="checks">${rows.map(item => `<li><span class="name">${esc(item.name)}</span><span class="value">${esc(item.value)}</span></li>`).join("")}</ul></div>`,
-    );
-}
-
-function openSubscription(snapshot: Snapshot) {
-    const sub = brokenSubscription(snapshot) ?? snapshot.manager.subscriptions[0];
-    if (!sub) return closeDialog();
-    const rows = [`<li><span class="name">上次成功</span><span class="value">${formatTime(sub.updated)}</span></li>`];
-    if (sub.failure) {
-        rows.push(
-            `<li><span class="name">最近失败</span><span class="value">${formatTime(sub.failure.at)}，${esc(sub.failure.reason)}</span></li>`,
-        );
-    }
-    const busy = S.action === "subscription";
-    const effect = sub.missing ? "订阅里没有这个中转了，请换节点。" : "仍在使用旧中转。";
-    openDialog(
-        sub.missing ? "中转已失效" : "订阅未更新",
-        `<div class="dbody"><ul class="checks">${rows.join("")}</ul><p class="note">${effect}</p></div>`,
-        `<button class="btn primary" autofocus data-action="refresh-subscription" ${busy ? "disabled" : ""}>${icon(busy ? "run" : "sync", busy ? "spin" : "")}${busy ? "正在更新" : "立即更新"}</button>`,
     );
 }
 
@@ -634,7 +506,7 @@ function testsPage(snapshot: Snapshot): string {
     if (manager.endpoint) {
         contextChips.push(`<span class="chip">${icon("route")}代理 127.0.0.1:${manager.endpoint.proxy_port}</span>`);
     }
-    return `<div class="wrap">
+    return `<div class="wrap tests" data-key="tests">
         <div class="top">
             <div class="grow">
                 <h1>测试</h1>
@@ -659,7 +531,8 @@ function draw(top = false) {
     const { snapshot } = S;
     if (!snapshot) return morph(main, `<div class="loading" data-key="loading">${icon("run", "spin")}</div>`);
     drawRail(snapshot);
-    morph(main, S.page === "profiles" ? profilesPage(snapshot) : testsPage(snapshot));
+    const pages = { profiles: profilesPage, proxies: proxiesPage, tests: testsPage };
+    morph(main, pages[S.page](snapshot));
     if (top) main.scrollTop = 0;
 }
 
@@ -671,6 +544,7 @@ function applySnapshot(next: Snapshot, force: boolean) {
     if (!changed && !force) return;
     draw();
     drawMenu();
+    drawProxyDialogs();
 }
 
 async function refresh(force = false) {
@@ -716,9 +590,9 @@ async function activateProfile(id: string) {
     await perform("activate", "activate", { id });
 }
 
-async function changeNode(node: string) {
+async function changeLine(proxy: string, node: string) {
     const id = S.snapshot?.current;
-    if (id) await perform("node", "set_node", { id, node });
+    if (id) await perform("node", "set_line", { id, proxy, node });
 }
 
 /** 切换和删除都会清掉整个运行环境，不只是列出的应用 */
@@ -727,19 +601,19 @@ function closingNote(apps: string[]): string {
     return `<p><strong>${names}</strong> 等正在运行的内容会全部关闭</p>`;
 }
 
-async function applyPick(kind: string, value: string) {
+async function applyPick(kind: string, value: string, proxy = "") {
     closeDialog();
     if (kind === "profile") await activateProfile(value);
-    else await changeNode(value);
+    else await changeLine(proxy, value);
 }
 
-function confirmPick(snapshot: Snapshot, kind: "profile" | "node", value: string) {
+function confirmPick(snapshot: Snapshot, kind: "profile" | "node", value: string, proxy = "") {
     const { apps } = snapshot.manager;
     const name = kind === "profile" ? (findProfile(snapshot, value)?.name ?? "") : value;
     openDialog(
         `${kind === "profile" ? "切换到" : "换到"}“${name}”？`,
         apps.length ? `<div class="dbody">${closingNote(apps)}</div>` : "",
-        `${cancelButton}<button class="btn primary" autofocus data-action="apply-pick" data-kind="${kind}" data-id="${esc(value)}">${kind === "profile" ? "切换" : "换节点"}</button>`,
+        `${cancelButton}<button class="btn primary" autofocus data-action="apply-pick" data-kind="${kind}" data-proxy="${esc(proxy)}" data-id="${esc(value)}">${kind === "profile" ? "切换" : "换节点"}</button>`,
     );
 }
 
@@ -757,11 +631,11 @@ function requestDelete(snapshot: Snapshot, id: string) {
 
 async function createProfile() {
     const setup = S.setup;
-    if (!setup?.node || !setup.name.trim() || isBusy()) return;
+    if (!setup?.proxy || !setup.node || !setup.name.trim() || isBusy()) return;
     const running = S.snapshot?.manager.status === "running";
     const before = new Set(S.snapshot?.profiles.map(item => item.id));
-    const { name, node } = setup;
-    if (!(await perform("create", "create_profile", { name, node }))) return;
+    const { name, proxy, node } = setup;
+    if (!(await perform("create", "create_profile", { name, proxy, node }))) return;
     S.setup = null;
     draw(true);
     const created = S.snapshot?.profiles.find(item => !before.has(item.id));
@@ -769,20 +643,10 @@ async function createProfile() {
     else main.querySelector<HTMLElement>('[data-action="activate"]')?.focus();
 }
 
+/** 成功后提示自己消失，只有仍不可用时才说一声 */
 async function refreshSubscription() {
-    const work = perform("subscription", "refresh_subscription", {}, "订阅已更新");
-    if (S.snapshot) openSubscription(S.snapshot);
-    const ok = await work;
-    if (!dialog.open || !S.snapshot) return;
-    if (ok && !brokenSubscription(S.snapshot)) closeDialog();
-    else openSubscription(S.snapshot);
-}
-
-async function changeSource(path: string) {
-    if (!(await perform("source", "set_source", { path }))) return;
-    if (S.setup) S.setup.node = null;
-    closeDialog();
-    draw();
+    const ok = await perform("subscription", "refresh_subscription", {});
+    if (ok && S.snapshot?.manager.subscriptions.some(sub => sub.missing)) toast("仍不可用", true);
 }
 
 async function deleteProfile(id: string) {
@@ -845,8 +709,9 @@ let menuClosedAt = -Infinity;
 
 function bindEvents() {
     bindTips(tipEl);
-    navProfiles.innerHTML = icon("layers");
-    navTests.innerHTML = icon("shield");
+    const icons: Record<Page, string> = { profiles: "layers", proxies: "route", tests: "shield" };
+    PAGES.forEach((page, index) => (navs[index]!.innerHTML = icon(icons[page])));
+    bindProxies({ snapshot: () => S.snapshot, refresh: () => refresh(true) });
 
     document.addEventListener("click", event => {
         const target = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-action]");
@@ -854,8 +719,8 @@ function bindEvents() {
         if (target instanceof HTMLButtonElement && target.disabled) return;
         const action = target.dataset.action;
         if (action === "nav") {
-            const page = target.dataset.page === "tests" ? "tests" : "profiles";
-            if (S.page !== page) {
+            const page = PAGES.find(name => name === target.dataset.page);
+            if (page && S.page !== page) {
                 S.page = page;
                 draw(true);
             }
@@ -866,50 +731,43 @@ function bindEvents() {
         if (!snapshot) return;
         if (action === "close-dialog") closeDialog();
         else if (action === "activate") void activateProfile(id);
-        else if (action === "pick-profile" || action === "pick-node") {
+        else if (action?.startsWith("pick-") && target.hasAttribute("aria-haspopup")) {
             // 菜单打开时点按钮会先触发自动收起，这一次点击不再打开
-            if (performance.now() - menuClosedAt > 250) openMenu(action === "pick-node" ? "node" : "profile", target);
+            if (performance.now() - menuClosedAt <= 250) return;
+            if (action === "pick-profile") openMenu("profile", target);
+            else if (action === "pick-proxy") openMenu("proxy", target);
+            else if (action === "pick-setup-proxy") openMenu("setup-proxy", target);
+            else openNodes(findProfile(snapshot, snapshot.current)?.proxy ?? "");
         } else if (action === "pick") pick(snapshot, id);
-        else if (action === "apply-pick") void applyPick(target.dataset.kind ?? "", id);
+        else if (action === "apply-pick") void applyPick(target.dataset.kind ?? "", id, target.dataset.proxy);
         else if (action === "new-profile") {
             closeDialog();
-            S.setup = { name: "", node: null, query: "" };
-            draw(true);
+            openSetup(snapshot);
         } else if (action === "close-setup") {
             S.setup = null;
             draw(true);
         } else if (action === "setup-node" && S.setup) {
             S.setup.node = id;
             draw();
-            // 鼠标选完直接填名字。键盘触发的点击 detail 为 0，焦点留在列表里
-            if (event.detail && !S.setup.name.trim()) main.querySelector<HTMLElement>("#setup-name")?.focus();
         } else if (action === "manage") openManage(snapshot);
         else if (action === "rename") startRename(snapshot, id);
         else if (action === "delete") requestDelete(snapshot, id);
         else if (action === "confirm-delete") void deleteProfile(id);
-        else if (action === "source") openSource(snapshot);
-        else if (action === "reload") void perform("reload", "reload_config", {}, "已重新读取");
         else if (action === "copy") void copy(id);
         else if (action === "checks") openChecks(snapshot);
-        else if (action === "subscription") openSubscription(snapshot);
         else if (action === "refresh-subscription") void refreshSubscription();
-        else if (action === "launch") void launchApp(id);
+        else if (action === "change-node") {
+            // 再点一次是收起
+            if (performance.now() - menuClosedAt > 250)
+                openMenu("node", target, findProfile(snapshot, snapshot.current)?.proxy);
+        } else if (action === "launch") void launchApp(id);
         else if (action === "run-tests") void runTests(null);
         else if (action === "run-test" && id) void runTests([id]);
     });
 
     document.addEventListener("input", event => {
         const target = event.target;
-        if (!(target instanceof HTMLInputElement)) return;
-        if (target.id === "menu-query" && S.menu) {
-            S.menu.query = target.value;
-            S.menu.active = 0;
-            drawMenu();
-            showActive();
-        } else if (target.id === "setup-query" && S.setup) {
-            S.setup.query = target.value;
-            draw();
-        } else if (target.id === "setup-name" && S.setup) {
+        if (target instanceof HTMLInputElement && target.id === "setup-name" && S.setup) {
             S.setup.name = target.value;
             draw();
         }
@@ -921,7 +779,6 @@ function bindEvents() {
         const value = () => String(new FormData(form).get("value") ?? "");
         if (form.id === "setup") void createProfile();
         else if (form.id === "rename") void finishRename(value());
-        else if (form.id === "source-form") void changeSource(value().trim());
     });
 
     document.addEventListener("keydown", event => {
@@ -931,7 +788,8 @@ function bindEvents() {
         const step = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0;
         if (S.menu) {
             if (step) moveActive(step);
-            else if (key === "Enter") menuEl.querySelector<HTMLElement>("[data-active]")?.click();
+            else if (key === "Enter" && document.activeElement?.id === "menu-list")
+                menuEl.querySelector<HTMLElement>("[data-active]")?.click();
             else if (key === "Tab") closeMenu();
             else return;
             event.preventDefault();
@@ -1007,6 +865,10 @@ draw();
 /** 操作进行中读得更勤，状态变化能及时显示 */
 async function poll(first = false) {
     await refresh(first);
-    window.setTimeout(() => void poll(), S.action ? 250 : 800);
+    // 测延迟时逐个出结果，也读得勤一些
+    const lively = S.action || S.snapshot?.proxies.some(proxy => proxy.testing || proxy.updating);
+    window.setTimeout(() => void poll(), lively ? 250 : 800);
 }
 void poll(true);
+// “几分钟前”随时间变化
+window.setInterval(() => draw(), 60_000);

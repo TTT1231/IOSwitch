@@ -10,14 +10,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Endpoint, Profile, config, controller, lock};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failure {
     pub at: u64,
-    pub reason: &'static str,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -30,6 +30,8 @@ pub struct SubscriptionStatus {
     pub failure: Option<Failure>,
     /// 更新成功，但指定的节点已经不在订阅里，内核会拒绝请求
     pub missing: bool,
+    /// 由 ioswitch 下载。周期、成功和失败时间记在代理上，由调用方填写
+    pub managed: bool,
 }
 
 #[derive(Clone)]
@@ -52,7 +54,7 @@ impl Recorder {
             index,
             Failure {
                 at,
-                reason: reason(class),
+                reason: reason(class).into(),
             },
         );
         self.write(at, index, &format!("更新失败 class={class}"));
@@ -82,7 +84,8 @@ pub(super) struct Tracked {
     seen: Option<SystemTime>,
     /// 文件更新后还需核对几次。内核先写文件，再替换节点
     recheck: u8,
-    missing: bool,
+    pub missing: bool,
+    pub managed: bool,
 }
 
 pub(super) fn track(profile: &Profile) -> Vec<Tracked> {
@@ -91,15 +94,17 @@ pub(super) fn track(profile: &Profile) -> Vec<Tracked> {
         .iter()
         .enumerate()
         .filter_map(|(index, hop)| {
-            let sub = hop.subscription.as_ref()?;
+            hop.subscription.as_ref()?;
+            let modified = hop.download().and_then(|sub| sub.modified);
             Some(Tracked {
                 index,
-                name: hop.node["name"].as_str().unwrap_or_default().into(),
-                interval: sub.interval,
-                source: sub.modified,
-                seen: sub.modified,
+                name: hop.name().into(),
+                interval: hop.download().map_or(0, |sub| sub.interval),
+                source: modified,
+                seen: modified,
                 recheck: 0,
                 missing: false,
+                managed: hop.managed(),
             })
         })
         .collect()
@@ -114,6 +119,9 @@ impl Tracked {
 
     /// 发现新下载的订阅时记录成功，返回是否需要核对固定节点
     pub fn poll(&mut self, dir: &Path, recorder: &Recorder) -> bool {
+        if self.managed {
+            return false;
+        }
         let modified = self.modified(dir);
         if modified > self.seen {
             self.seen = modified;
@@ -142,11 +150,12 @@ impl Tracked {
                 .filter(|failure| Some(failure.at) > updated)
                 .cloned(),
             missing: self.missing,
+            managed: self.managed,
         }
     }
 }
 
-pub(super) fn reason(class: &str) -> &'static str {
+pub fn reason(class: &str) -> &'static str {
     match class {
         "tls_timeout" | "connect_timeout" | "request_timeout" | "body_timeout" | "timeout" => {
             "下载超时"
@@ -159,6 +168,10 @@ pub(super) fn reason(class: &str) -> &'static str {
         "http_429" => "请求过于频繁",
         "http_503" | "http_5xx" => "订阅网站故障",
         "parse" => "订阅内容无效",
+        "format" => "不是 Clash 配置",
+        "empty" => "没有可用节点",
+        "save" => "无法保存新内容",
+        "rejected" => "内核不接受新节点",
         _ => "原因未知",
     }
 }

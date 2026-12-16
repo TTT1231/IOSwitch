@@ -1,6 +1,7 @@
 // 验收测试用的本机模拟服务：上游 SOCKS5/HTTP、出口探测、DoH、系统 DNS 和直连目标。
 // 用法：node mock.mjs <证书目录> [内网 IPv4]。启动后在 stdout 输出一行端口 JSON。
 // 控制接口：GET /?key=value 修改 mode 并返回目前收到的事件：
+//   airport=<订阅正文>|down|hang、
 //   socks=on|off、doh=on|off、doh_off=cf|google|both、exit=<IP>|none、exit_failures=<次数>。
 import dgram from "node:dgram";
 import { readFileSync } from "node:fs";
@@ -19,6 +20,7 @@ const events = {
     direct: [],
     subscription: [],
     relay: [],
+    airport: [],
     exit_failures: 0,
 };
 const mode = {
@@ -243,6 +245,14 @@ const relayA = relay("a");
 const subscription = http.createServer((req, res) => {
     const state = mode.subscription;
     if (req.url === "/business") return res.end("business");
+    if (req.url === "/airport-secret") {
+        events.airport.push(req.headers["user-agent"]);
+        if (mode.airport === "hang") return;
+        if (mode.airport === "down") return res.writeHead(503).end();
+        res.setHeader("subscription-userinfo", "upload=1; download=2; total=10; expire=1824287356");
+        res.setHeader("content-disposition", "attachment; filename*=UTF-8''%E6%9C%BA%E5%9C%BA.yaml");
+        return res.end(mode.airport);
+    }
     if (req.url !== "/private-test-path") {
         events.subscription.push("unexpected");
         return res.writeHead(404).end();
