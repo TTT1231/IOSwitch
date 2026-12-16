@@ -21,11 +21,22 @@ pub fn request(
     method: &str,
     path: &str,
 ) -> Result<Reply, Error> {
+    request_within(at, secret, method, path, Duration::from_secs(3))
+}
+
+/// `wait` 是等待响应的上限。更新订阅要等下载结束，比普通查询久
+pub fn request_within(
+    at: Endpoint,
+    secret: Option<&str>,
+    method: &str,
+    path: &str,
+    wait: Duration,
+) -> Result<Reply, Error> {
     let fail = |e: std::io::Error| Error::Core(format!("管理接口没有响应：{e}"));
     let timeout = Duration::from_secs(3);
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, at.controller_port));
     let mut stream = TcpStream::connect_timeout(&address, timeout).map_err(fail)?;
-    stream.set_read_timeout(Some(timeout)).map_err(fail)?;
+    stream.set_read_timeout(Some(wait)).map_err(fail)?;
     // 连接建立后、发送密钥前再次确认对端是本次启动的内核
     let listeners = process::listeners().map_err(fail)?;
     if !listeners

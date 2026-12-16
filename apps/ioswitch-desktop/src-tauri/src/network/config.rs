@@ -1,11 +1,11 @@
 //! 从模板生成完整的 Mihomo 运行配置。
 
-use std::net::Ipv6Addr;
+use std::{fs, net::Ipv6Addr, path::Path};
 
 use serde_json::json;
 use serde_yaml_ng::{Mapping, Value};
 
-use super::{Error, Profile, Settings};
+use super::{Error, Profile, Settings, clash::Hop};
 
 const TEMPLATE: &str = include_str!("base.yaml");
 /// 局域网授权必须放在默认拒绝规则之前
@@ -36,6 +36,16 @@ pub fn render(
         json!(format!("127.0.0.1:{controller_port}")),
     )?;
     set("secret", json!(secret))?;
+    let log_level = settings.log_level.trim().to_ascii_lowercase();
+    if !matches!(
+        log_level.as_str(),
+        "silent" | "error" | "warning" | "info" | "debug"
+    ) {
+        return Err(invalid(
+            "日志级别只允许 silent、error、warning、info 或 debug",
+        ));
+    }
+    set("log-level", json!(log_level))?;
     set(
         "listeners",
         json!([{
@@ -48,7 +58,7 @@ pub fn render(
             "rule": "ioswitch-profile",
         }]),
     )?;
-    config.insert("proxies".into(), Value::Sequence(nodes(&profile.chain)?));
+    bind_chain(&mut config, &profile.chain)?;
 
     let dns = config
         .get_mut("dns")
@@ -107,21 +117,61 @@ pub fn render(
     serde_yaml_ng::to_string(&config).map_err(yaml)
 }
 
-/// 把线路统一命名为 profile-proxy、profile-relay-1……并重新连接前后依赖
-fn nodes(chain: &[Value]) -> Result<Vec<Value>, Error> {
+pub(super) fn hop_name(index: usize) -> String {
+    if index == 0 {
+        "profile-proxy".into()
+    } else {
+        format!("profile-relay-{index}")
+    }
+}
+
+pub(super) fn provider_id(index: usize) -> String {
+    format!("profile-provider-{index}")
+}
+
+pub(super) fn provider_path(index: usize) -> String {
+    format!("./providers/{}.yaml", provider_id(index))
+}
+
+/// 在受保护的目录只写入选中的节点。保留来源时间，切档不能令更新计时重新开始。
+pub(super) fn seed_providers(dir: &Path, chain: &[Hop]) -> Result<(), Error> {
+    for (index, hop) in chain.iter().enumerate() {
+        let Some(sub) = &hop.subscription else {
+            continue;
+        };
+        let Some(modified) = sub.modified else {
+            // 还没下载过。目录里若有旧文件，可能属于另一份订阅，不能让内核读到
+            let _ = fs::remove_file(dir.join(provider_path(index)));
+            continue;
+        };
+        let mut cache = Mapping::new();
+        cache.insert("proxies".into(), Value::Sequence(vec![hop.node.clone()]));
+        let data = serde_yaml_ng::to_string(&cache).map_err(yaml)?;
+        let fail = |_| Error::Config("无法初始化档案订阅缓存".into());
+        fs::create_dir_all(dir.join("providers")).map_err(fail)?;
+        let path = dir.join(provider_path(index));
+        fs::write(&path, data).map_err(fail)?;
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(modified))
+            .map_err(fail)?;
+    }
+    Ok(())
+}
+
+/// 静态节点和固定到单个订阅成员的策略组共用同一套线路名称。
+fn bind_chain(config: &mut Mapping, chain: &[Hop]) -> Result<(), Error> {
     if chain.is_empty() {
         return Err(Error::Config("档案没有绑定节点".into()));
     }
-    let name = |index: usize| {
-        if index == 0 {
-            "profile-proxy".to_string()
-        } else {
-            format!("profile-relay-{index}")
-        }
-    };
-    let mut result = vec![];
-    for (index, node) in chain.iter().enumerate() {
-        let mut node = node
+    let mut proxies = vec![];
+    let mut providers = Mapping::new();
+    let mut groups = vec![];
+    for (index, hop) in chain.iter().enumerate() {
+        let next = (index + 1 < chain.len()).then(|| hop_name(index + 1));
+        let mut node = hop
+            .node
             .as_mapping()
             .cloned()
             .ok_or_else(|| Error::Config("节点格式不对".into()))?;
@@ -129,22 +179,64 @@ fn nodes(chain: &[Value]) -> Result<Vec<Value>, Error> {
             .get("server")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if server.is_empty() {
+        if server.is_empty() && !hop.needs_initial_download() {
             return Err(Error::Config("节点缺少服务器地址".into()));
         }
         if server.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_ok() {
             return Err(Error::Config("不支持只有 IPv6 地址的节点".into()));
         }
-        node.insert("name".into(), name(index).into());
+        if let Some(sub) = &hop.subscription {
+            let name = node
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+                .ok_or_else(|| Error::Config("订阅节点名称无效".into()))?;
+            // Mihomo 用反引号分隔多个正则。名称内的反引号也必须转义。
+            let literal = regex::escape(name).replace('\x60', r"\x60");
+            let id = provider_id(index);
+            let mut provider = serde_yaml_ng::to_value(json!({
+                "type": "http",
+                "url": sub.url,
+                "path": provider_path(index),
+                "interval": sub.interval,
+                "proxy": sub.proxy,
+                "override": {
+                    "ip-version": "ipv4", "udp": false,
+                    "dialer-proxy": next.unwrap_or_default(),
+                },
+            }))
+            .map_err(yaml)?;
+            if let Some(header) = &sub.header {
+                provider["header"] = header.clone();
+            }
+            // 过滤放在组上。若在 provider 上过滤，零匹配会被视为下载失败并继续用旧节点。
+            groups.push(
+                serde_yaml_ng::to_value(json!({
+                    "name": hop_name(index), "type": "select", "hidden": true,
+                    "use": [id], "filter": format!(r"^{literal}\z"),
+                    "exclude-type": "Direct|Compatible|Pass|Reject|RejectDrop|Dns|ReMatch",
+                    "empty-fallback": "REJECT",
+                }))
+                .map_err(yaml)?,
+            );
+            providers.insert(id.into(), provider);
+            continue;
+        }
+        node.insert("name".into(), hop_name(index).into());
         node.insert("ip-version".into(), "ipv4".into());
         node.insert("udp".into(), false.into());
         node.remove("dialer-proxy");
-        if index + 1 < chain.len() {
-            node.insert("dialer-proxy".into(), name(index + 1).into());
+        if let Some(next) = next {
+            node.insert("dialer-proxy".into(), next.into());
         }
-        result.push(Value::Mapping(node));
+        proxies.push(Value::Mapping(node));
     }
-    Ok(result)
+    config.insert("proxies".into(), Value::Sequence(proxies));
+    if !providers.is_empty() {
+        config.insert("proxy-providers".into(), Value::Mapping(providers));
+        config.insert("proxy-groups".into(), Value::Sequence(groups));
+    }
+    Ok(())
 }
 
 fn strings(items: &[String]) -> Value {
@@ -156,6 +248,6 @@ fn strings(items: &[String]) -> Value {
     )
 }
 
-fn yaml(error: serde_yaml_ng::Error) -> Error {
-    Error::Config(error.to_string())
+fn yaml(_: serde_yaml_ng::Error) -> Error {
+    Error::Config("无法生成档案运行配置".into())
 }

@@ -36,6 +36,7 @@ fn main() {
                 let exit_ip = exits.get(value).copied();
                 manager.activate(
                     &Profile {
+                        id: "profile".into(),
                         name: value.into(),
                         chain,
                         exit_ip,
@@ -49,7 +50,7 @@ fn main() {
                 Ok(())
             }),
             "run" => run(&manager, work, value),
-            "stop" => manager.stop(),
+            "stop" => manager.stop().map(|()| manager.forget("profile")),
             "" => continue,
             _ => panic!("未知命令 {command}"),
         };

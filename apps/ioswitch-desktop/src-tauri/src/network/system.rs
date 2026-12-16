@@ -57,7 +57,7 @@ pub fn system_proxy_ports() -> Vec<u16> {
     }
 }
 
-/// 当前正在监听的常见代理程序（含 FAswitch 和 Clash Verge）使用的端口
+/// 当前正在监听的常见代理程序使用的端口
 pub fn proxy_process_ports() -> Vec<u16> {
     let Ok(listeners) = process::listeners() else {
         return vec![];
@@ -70,7 +70,7 @@ pub fn proxy_process_ports() -> Vec<u16> {
                 .unwrap_or_default()
                 .to_ascii_lowercase()
         });
-        if ["mihomo", "clash", "verge", "faswitch"]
+        if ["mihomo", "clash", "verge"]
             .iter()
             .any(|key| name.contains(key))
         {

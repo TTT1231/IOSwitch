@@ -1,5 +1,7 @@
-// 验收测试用的本机模拟服务：上游 SOCKS5、出口探测、DoH、系统 DNS 和直连目标。
+// 验收测试用的本机模拟服务：上游 SOCKS5/HTTP、出口探测、DoH、系统 DNS 和直连目标。
 // 用法：node mock.mjs <证书目录> [内网 IPv4]。启动后在 stdout 输出一行端口 JSON。
+// 控制接口：GET /?key=value 修改 mode 并返回目前收到的事件：
+//   socks=on|off、doh=on|off、doh_off=cf|google|both、exit=<IP>|none、exit_failures=<次数>。
 import dgram from "node:dgram";
 import { readFileSync } from "node:fs";
 import http from "node:http";
@@ -7,9 +9,31 @@ import https from "node:https";
 import net from "node:net";
 
 const [dir, lanIp] = process.argv.slice(2);
-const events = { socks: [], doh: [], dns: [], direct: [] };
-const mode = { socks: "on", doh: "on", exit: "203.0.113.24" };
+const events = {
+    socks: [],
+    http: [],
+    doh: [],
+    doh_cf: [],
+    doh_google: [],
+    dns: [],
+    direct: [],
+    subscription: [],
+    relay: [],
+    exit_failures: 0,
+};
+const mode = {
+    socks: "on",
+    doh: "on",
+    doh_off: "",
+    exit: "203.0.113.24",
+    exit_failures: "0",
+    subscription: "a",
+};
 const sockets = new Set();
+const tlsOptions = {
+    key: readFileSync(`${dir}/key.pem`),
+    cert: readFileSync(`${dir}/cert.pem`),
+};
 
 const listen = (server, host = "127.0.0.1") =>
     new Promise((ok, no) => {
@@ -43,21 +67,38 @@ const site = http.createServer((req, res) => {
     res.end("via-upstream");
 });
 
-const tls = https.createServer(
-    { key: readFileSync(`${dir}/key.pem`), cert: readFileSync(`${dir}/cert.pem`) },
-    async (req, res) => {
-        const url = new URL(req.url, "https://mock");
-        if (url.pathname === "/ip") return mode.exit === "none" ? req.socket.destroy() : res.end(mode.exit);
-        if (url.pathname !== "/dns-query") return res.end("via-upstream");
-        const chunks = [];
-        for await (const chunk of req) chunks.push(chunk);
-        const query = chunks.length ? Buffer.concat(chunks) : Buffer.from(url.searchParams.get("dns"), "base64url");
-        const { name, reply } = answer(query, "198.51.100.10");
-        events.doh.push(name);
-        res.setHeader("content-type", "application/dns-message");
-        res.end(reply);
-    },
-);
+const dohHandler = resolver => async (req, res) => {
+    const url = new URL(req.url, "https://mock");
+    if (url.pathname !== "/dns-query") return res.end("via-upstream");
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const query = chunks.length ? Buffer.concat(chunks) : Buffer.from(url.searchParams.get("dns"), "base64url");
+    const { name, reply } = answer(query, "198.51.100.10");
+    events.doh.push(name);
+    if (resolver) events[resolver].push(name);
+    res.setHeader("content-type", "application/dns-message");
+    // 每个 DoH 响应后断开连接，避免解析器之间复用隧道掩盖某台机器的故障与重连
+    res.setHeader("connection", "close");
+    res.end(reply);
+};
+
+// 默认 TLS 服务处理出口探测；两台解析器各有独立入口，便于按解析器核对 DoH 走向。
+const tls = https.createServer(tlsOptions, async (req, res) => {
+    const url = new URL(req.url, "https://mock");
+    if (url.pathname === "/ip") {
+        const remaining = Number(mode.exit_failures || 0);
+        if (remaining > 0) {
+            mode.exit_failures = String(remaining - 1);
+            events.exit_failures += 1;
+            return req.socket.destroy();
+        }
+        return mode.exit === "none" ? req.socket.destroy() : res.end(mode.exit);
+    }
+    if (url.pathname === "/dns-query") return dohHandler(null)(req, res);
+    res.end("via-upstream");
+});
+const tlsCf = https.createServer(tlsOptions, dohHandler("doh_cf"));
+const tlsGoogle = https.createServer(tlsOptions, dohHandler("doh_google"));
 
 const direct = http.createServer((req, res) => {
     events.direct.push(req.headers.host);
@@ -99,9 +140,24 @@ const socks = net.createServer(socket => {
         const rest = data.subarray(6 + size);
         socket.off("data", onData);
         events.socks.push(`${host}:${port}`);
-        if (mode.doh === "off" && (host === "1.1.1.1" || host === "8.8.8.8"))
+        const dohOff =
+            mode.doh === "off" ||
+            mode.doh_off === "both" ||
+            (mode.doh_off === "cf" && host === "1.1.1.1") ||
+            (mode.doh_off === "google" && host === "8.8.8.8");
+        if (dohOff && (host === "1.1.1.1" || host === "8.8.8.8"))
             return socket.end(Buffer.from([5, 5, 0, 1, 0, 0, 0, 0, 0, 0]));
-        const target = net.connect(port === 443 ? ports.tls : ports.site, "127.0.0.1", () => {
+        const targetPort =
+            host === "subscription.test" && port === ports.subscription
+                ? ports.subscription
+                : port !== 443
+                  ? ports.site
+                  : host === "1.1.1.1"
+                    ? ports.tls_cf
+                    : host === "8.8.8.8"
+                      ? ports.tls_google
+                      : ports.tls;
+        const target = net.connect(targetPort, "127.0.0.1", () => {
             socket.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
             target.write(rest);
             socket.pipe(target).pipe(socket);
@@ -112,9 +168,104 @@ const socks = net.createServer(socket => {
     socket.on("data", onData);
 });
 
+// 模拟 HTTP 代理上游：普通请求按绝对 URI 转发，HTTPS 走 CONNECT。
+const httpProxy = http.createServer((req, res) => {
+    let url;
+    try {
+        url = new URL(req.url);
+    } catch {
+        res.writeHead(400);
+        return res.end();
+    }
+    events.http.push(`${url.hostname}:${url.port || 80}`);
+    const targetPort = url.hostname === "127.0.0.1" ? Number(url.port) || 80 : ports.site;
+    const upstream = http.request(
+        {
+            host: "127.0.0.1",
+            port: targetPort,
+            path: `${url.pathname}${url.search}`,
+            method: req.method,
+            headers: req.headers,
+        },
+        reply => {
+            res.writeHead(reply.statusCode, reply.headers);
+            reply.pipe(res);
+        },
+    );
+    upstream.on("error", () => res.destroy());
+    req.pipe(upstream);
+});
+httpProxy.on("connect", (req, clientSocket, head) => {
+    const [host, rawPort] = req.url.split(":");
+    const port = Number(rawPort) || 443;
+    events.http.push(`${host}:${port}`);
+    const targetPort =
+        port !== 443
+            ? ports.site
+            : host === "1.1.1.1"
+              ? ports.tls_cf
+              : host === "8.8.8.8"
+                ? ports.tls_google
+                : ports.tls;
+    const target = net.connect(targetPort, "127.0.0.1", () => {
+        clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head && head.length) target.write(head);
+        target.pipe(clientSocket).pipe(target);
+    });
+    target.on("error", () => clientSocket.destroy());
+    clientSocket.on("error", () => {});
+    clientSocket.on("close", () => target.destroy());
+});
+
+// 中转只允许到本次模拟的两个 ISP 端口。缺少这一跳时 ISP 仍可达，测试必须能识别。
+function relay(id) {
+    const server = http.createServer();
+    server.on("connect", (req, client, head) => {
+        client.on("error", () => {});
+        events.relay.push(id + " " + req.url);
+        // 收下请求但一直不回应，模拟中转失去响应
+        if (mode.hang_relay === id) return;
+        const port = [ports.socks, ports.http].find(value => req.url === "127.0.0.1:" + value);
+        if (!port || mode.fail_relay === id) return client.destroy();
+        const target = net.connect(port, "127.0.0.1", () => {
+            client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+            target.write(head);
+            target.pipe(client).pipe(target);
+        });
+        target.on("error", () => client.destroy());
+        client.on("close", () => target.destroy());
+    });
+    return server;
+}
+
+const relayA = relay("a");
+
+const subscription = http.createServer((req, res) => {
+    const state = mode.subscription;
+    if (req.url === "/business") return res.end("business");
+    if (req.url !== "/private-test-path") {
+        events.subscription.push("unexpected");
+        return res.writeHead(404).end();
+    }
+    events.subscription.push(state);
+    if (state === "reset") return req.socket.destroy();
+    if (state === "down") return res.writeHead(503).end();
+    if (state === "broken") return res.end("proxies: [");
+    const node = { name: "中转 04", type: "http", server: "127.0.0.1", port: ports.relay_b };
+    if (state === "a") node.port = ports.relay_a;
+    if (state === "edge") node.port = ports.http;
+    if (state === "direct") node.type = "direct";
+    const proxies = [{ ...node, type: "http", name: "中转 041", port: ports.relay_a }];
+    if (state !== "missing") proxies.push(node);
+    const reply = () => res.end(JSON.stringify({ proxies }));
+    if (state === "slow") setTimeout(reply, 1500);
+    else reply();
+});
+
 const control = http.createServer((req, res) => {
     const url = new URL(req.url, "http://mock");
     for (const [key, value] of url.searchParams) mode[key] = value;
+    if (mode.close_relay === "a") relayA.close();
     if (mode.socks === "off") for (const socket of sockets) socket.destroy();
     res.end(JSON.stringify(events));
 });
@@ -123,7 +274,13 @@ await new Promise(ok => dns.bind(0, "127.0.0.1", ok));
 ports.dns = dns.address().port;
 ports.site = await listen(site);
 ports.tls = await listen(tls);
+ports.tls_cf = await listen(tlsCf);
+ports.tls_google = await listen(tlsGoogle);
 ports.socks = await listen(socks);
+ports.http = await listen(httpProxy);
+ports.relay_a = await listen(relayA);
+ports.relay_b = await listen(relay("b"));
+ports.subscription = await listen(subscription);
 ports.direct = await listen(direct);
 ports.direct6 = await listen(direct6, "::1");
 ports.control = await listen(control);
