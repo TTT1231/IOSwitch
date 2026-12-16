@@ -1457,17 +1457,7 @@ fn proxies_latency_uses_a_separate_core() {
     }
     assert!(world.saw("relay", &format!("a 127.0.0.1:{socks}")));
     let clean = || fs::read_dir(world.dir.join("latency")).map_or(0, Iterator::count) == 0;
-    let left = || {
-        Command::new("cmd")
-            .args(["/c", "dir", "/s", "/q"])
-            .arg(world.dir.join("latency"))
-            .output()
-    };
-    assert!(
-        clean(),
-        "留下了目录：{}",
-        String::from_utf8_lossy(&left().unwrap().stdout)
-    );
+    assert!(clean(), "留下了目录");
     assert_eq!(cores(), mine, "留下了进程或影响了运行中的档案");
     assert_eq!(via(at, "http://still.biz.test/").0, "200");
 
@@ -3332,12 +3322,6 @@ fn secret_is_not_exposed() {
     // 配置停止后保留，但只有当前用户能读
     let file = world.run_dir().join("mihomo-controller.json");
     assert!(fs::read_to_string(&file).unwrap().contains(&secret));
-    let acl = Command::new("icacls")
-        .arg(world.run_dir())
-        .arg("/T")
-        .output()
-        .unwrap();
-    println!("{}", String::from_utf8_lossy(&acl.stdout));
     let acl = Command::new("icacls").arg(&file).output().unwrap();
     let acl = String::from_utf8_lossy(&acl.stdout).to_lowercase();
     let user = std::env::var("USERNAME").unwrap().to_lowercase();
@@ -3551,7 +3535,9 @@ fn ipv6_target_is_rejected() {
     let at = activate(&manager, &world.profile("A"), &[]);
     let local = format!("http://[::1]:{}/", world.port("direct6"));
     assert_eq!(curl(&["--noproxy", "*", &local]).1, "direct6");
-    world.rejected(at, &local, "::1");
+    // curl 8.21 经代理访问 http://[::1] 时自己报错，不发请求。用 https 走 CONNECT 避开
+    let tunnel = local.replace("http:", "https:");
+    world.rejected(at, &tunnel, "::1");
     world.rejected(
         at,
         "https://[2606:4700:4700::1111]/",

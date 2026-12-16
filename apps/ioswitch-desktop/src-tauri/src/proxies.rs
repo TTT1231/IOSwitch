@@ -935,7 +935,8 @@ impl Core {
     pub(crate) fn stop_measuring(&self) {
         let runs: Vec<_> = lock(&self.inner).measuring.values().cloned().collect();
         runs.iter().for_each(|run| run.stop());
-        for _ in 0..40 {
+        // 内核停掉后，正在发出的请求要约 2 秒才报错，等得太短会留下目录
+        for _ in 0..100 {
             if lock(&self.inner).measuring.is_empty() {
                 return;
             }

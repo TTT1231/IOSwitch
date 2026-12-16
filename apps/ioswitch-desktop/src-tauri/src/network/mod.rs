@@ -1770,6 +1770,8 @@ pub(crate) fn protect(dir: &Path) -> Result<(), Error> {
     let output = Command::new("icacls")
         .arg(dir)
         .args(["/inheritance:r", "/grant:r", &format!("{user}:(OI)(CI)F")])
+        // 有的系统会给新目录直接加上 SYSTEM 和管理员的权限，不算继承，要单独去掉
+        .args(["/remove:g", "*S-1-5-18", "*S-1-5-32-544"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(core_error)?;
