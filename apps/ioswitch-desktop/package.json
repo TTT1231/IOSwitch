@@ -12,6 +12,7 @@
         "test:e2e:smoke": "cargo run --quiet --manifest-path src-tauri/Cargo.toml --example terminal -- --smoke",
         "test:e2e": "cargo run --quiet --manifest-path src-tauri/Cargo.toml --example terminal -- --full",
         "test:e2e:desktop": "vite build && cargo build --quiet --manifest-path src-tauri/Cargo.toml --profile e2e --features desktop-e2e --bin ioswitch-desktop && cargo run --quiet --manifest-path src-tauri/Cargo.toml --profile e2e --features desktop-e2e --example terminal -- --desktop",
+        "test:e2e:installer": "tauri build --config src-tauri/tests/e2e/installer.json && cargo run --quiet --manifest-path src-tauri/Cargo.toml --profile e2e --features desktop-e2e --example terminal -- --installer",
         "test:e2e:doh": "cargo run --quiet --manifest-path src-tauri/Cargo.toml --example doh-check -- --env",
         "test:e2e:subscription": "cargo run --quiet --manifest-path src-tauri/Cargo.toml --example terminal -- --subscription",
         "test:e2e:failure": "cargo run --quiet --manifest-path src-tauri/Cargo.toml --example terminal -- --failure"

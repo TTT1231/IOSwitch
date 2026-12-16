@@ -253,8 +253,11 @@ fn stop(core: &Core) -> Check {
 
 pub fn run(data: &Path, mode: &str, report: &mut Report) -> Check {
     #[cfg(not(feature = "desktop-e2e"))]
-    if mode == "--desktop" {
-        return Err((Unexecuted, "请使用 pnpm test:e2e:desktop 构建独立桌面程序"));
+    if matches!(mode, "--desktop" | "--installer") {
+        return Err((
+            Unexecuted,
+            "请使用 pnpm test:e2e:desktop 或 test:e2e:installer",
+        ));
     }
     let input = input(data)?;
     let exe = env::var_os("IOSWITCH_MIHOMO")
@@ -273,6 +276,14 @@ pub fn run(data: &Path, mode: &str, report: &mut Report) -> Check {
     if matches!(mode, "--subscription" | "--failure") {
         return line::run(&input, settings, mode == "--failure", report);
     }
+    #[cfg(feature = "desktop-e2e")]
+    if mode == "--desktop" {
+        return desktop::run(&dir, &input, report);
+    }
+    #[cfg(feature = "desktop-e2e")]
+    if mode == "--installer" {
+        return desktop::installer::run(&input, &settings, report);
+    }
     let full = mode == "--full";
     let core = open(&dir, &settings)?;
     let file = input
@@ -285,13 +296,6 @@ pub fn run(data: &Path, mode: &str, report: &mut Report) -> Check {
         .into_iter()
         .next()
         .ok_or((Unexecuted, "配置里没有可用代理"))?;
-    #[cfg(feature = "desktop-e2e")]
-    if mode == "--desktop" {
-        core.create_profile("工作", &proxy, &input.node)
-            .map_err(|_| (Unexecuted, "未找到指定节点"))?;
-        drop(core);
-        return desktop::run(&dir, "工作", &input, report);
-    }
     let result = workflow(&core, &input, &proxy, full, report);
     let before = core.snapshot();
     stop(&core)?;

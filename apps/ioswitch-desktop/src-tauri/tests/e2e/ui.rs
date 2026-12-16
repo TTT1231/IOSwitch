@@ -13,10 +13,13 @@ use windows::Win32::{
     },
     UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-        TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_InvokePatternId,
-        UIA_MenuItemControlTypeId, UIA_TextControlTypeId,
+        IUIAutomationSelectionItemPattern, IUIAutomationValuePattern, TreeScope_Descendants,
+        UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_EditControlTypeId, UIA_InvokePatternId,
+        UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
+        UIA_SelectionItemPatternId, UIA_TextControlTypeId, UIA_ValuePatternId,
     },
 };
+use windows::core::BSTR;
 use windows_sys::{
     Win32::{
         Foundation::{HWND, RECT, S_OK},
@@ -35,6 +38,9 @@ const TRAY_CALLBACK: u32 = 6002;
 const TRAY_ID: u32 = 2;
 // Windows 10 任务栏“显示隐藏的图标”按钮的控件编号。
 const CHEVRON_ID: i32 = 1502;
+// 系统文件选择器里文件名组合框的控件编号。
+const FILE_NAME_ID: i32 = 1148;
+pub const ADDRESS: &str = "订阅地址或文件路径";
 // 系统菜单窗口按序号选中和执行菜单项的消息。用户正在别的窗口工作时，菜单拿不到前台，
 // UI Automation 的 Invoke 会没有效果，这两个消息不受影响。
 const MN_SELECTITEM: u32 = 0x01E5;
@@ -210,6 +216,15 @@ impl Ui {
         kind: UIA_CONTROLTYPE_ID,
         name: &str,
     ) -> Option<IUIAutomationElement> {
+        self.search(hwnd, kind, |v| v == name)
+    }
+
+    fn search(
+        &self,
+        hwnd: HWND,
+        kind: UIA_CONTROLTYPE_ID,
+        matches: impl Fn(&str) -> bool,
+    ) -> Option<IUIAutomationElement> {
         if !owned(hwnd, self.pid) {
             return None;
         }
@@ -227,7 +242,7 @@ impl Ui {
                     e.CurrentControlType().ok() == Some(kind)
                         && e.CurrentIsEnabled().is_ok_and(|enabled| enabled.as_bool())
                         && e.CurrentName()
-                            .is_ok_and(|v| v.to_string().replace('\r', "") == name)
+                            .is_ok_and(|v| matches(&v.to_string().replace('\r', "")))
                 })
         }
     }
@@ -244,6 +259,126 @@ impl Ui {
                 .and_then(|invoke| invoke.Invoke())
         }
         .map_err(|_| (Failed, "无法调用界面控件"))
+    }
+
+    pub fn press(&self, name: &str) -> Check {
+        self.click(self.main, UIA_ButtonControlTypeId, name, 10)
+    }
+
+    /// 代理卡片的名字后面还有来源和更新时间
+    pub fn open_card(&self, name: &str) -> Check {
+        let start = format!("{name} ");
+        let card = wait(10, "没有出现导入的代理", || {
+            self.search(self.main, UIA_ButtonControlTypeId, |v| {
+                v.starts_with(&start)
+            })
+        })?;
+        // SAFETY: 按控件实际提供的 Invoke 模式执行
+        unsafe {
+            card.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .and_then(|invoke| invoke.Invoke())
+        }
+        .map_err(|_| (Failed, "无法打开代理"))
+    }
+
+    /// 代理的节点列表。节点名后面紧跟类型和延迟，延迟会变
+    pub fn lists(&self, node: &str, kind: &str) -> Check {
+        let start = format!("{node}{kind}");
+        wait(20, "代理里没有预期的节点", || {
+            self.search(self.main, UIA_ListItemControlTypeId, |v| {
+                v.starts_with(&start)
+            })
+        })
+        .map(|_| ())
+    }
+
+    fn field(&self, name: &str) -> Check<IUIAutomationValuePattern> {
+        wait(10, "没有找到输入框", || {
+            let input = self.control(self.main, UIA_EditControlTypeId, name)?;
+            // SAFETY: 输入框提供 Value 模式，元素失效时返回错误
+            unsafe { input.GetCurrentPatternAs(UIA_ValuePatternId) }.ok()
+        })
+    }
+
+    /// 通过 UI Automation 填写网页输入框，不模拟键盘
+    pub fn fill(&self, name: &str, text: &str) -> Check {
+        let field = self.field(name)?;
+        // SAFETY: 字符串在调用期间有效
+        unsafe { field.SetValue(&BSTR::from(text)) }.map_err(|_| (Failed, "无法填写输入框"))
+    }
+
+    pub fn choose(&self, node: &str, kind: &str) -> Check {
+        let start = format!("{node} {kind}");
+        let option = wait(10, "新建档案里没有指定节点", || {
+            self.search(self.main, UIA_RadioButtonControlTypeId, |v| {
+                v.starts_with(&start)
+            })
+        })?;
+        // SAFETY: 单选项提供 SelectionItem 模式
+        unsafe {
+            option
+                .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                )
+                .and_then(|item| item.Select())
+        }
+        .map_err(|_| (Failed, "无法选择节点"))
+    }
+
+    /// 点「选择文件」，在系统的文件选择器里填入路径并打开，返回界面收到的路径
+    pub fn pick_file(&self, file: &str) -> Check<String> {
+        self.press("选择文件")?;
+        let dialog = wait(15, "没有弹出文件选择器", || {
+            window(self.pid, "#32770")
+        })?;
+        // 文件列表出现前点「打开」，系统会丢掉路径里的目录
+        wait(10, "文件选择器没有加载完", || {
+            // SAFETY: 只搜索本次打开的对话框，元素可随刷新失效
+            unsafe {
+                let root = self
+                    .automation
+                    .ElementFromHandle(AutomationHwnd(dialog))
+                    .ok()?;
+                let all = self.automation.CreateTrueCondition().ok()?;
+                let elements = root.FindAll(TreeScope_Descendants, &all).ok()?;
+                (0..elements.Length().ok()?)
+                    .filter_map(|i| elements.GetElement(i).ok())
+                    .any(|e| e.CurrentClassName().is_ok_and(|v| v == "UIItemsView"))
+                    .then_some(())
+            }
+        })?;
+        // 文件名输入框和「打开」按钮的编号固定，不随系统语言变化
+        let name = wait(10, "文件选择器没有文件名输入框", || {
+            // SAFETY: 找不到控件时返回空句柄，元素失效时返回错误
+            unsafe {
+                let combo = GetDlgItem(dialog, FILE_NAME_ID);
+                let inner = FindWindowExW(combo, ptr::null_mut(), w!("ComboBox"), ptr::null());
+                let edit = FindWindowExW(inner, ptr::null_mut(), w!("Edit"), ptr::null());
+                if combo.is_null() || inner.is_null() || !owned(edit, self.pid) {
+                    return None;
+                }
+                self.automation
+                    .ElementFromHandle(AutomationHwnd(edit))
+                    .and_then(|e| {
+                        e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    })
+                    .ok()
+            }
+        })?;
+        // SAFETY: 字符串在调用期间有效
+        unsafe { name.SetValue(&BSTR::from(file)) }.map_err(|_| (Failed, "无法填写文件选择器"))?;
+        // SAFETY: 只读取对话框的按钮句柄
+        let open = unsafe { GetDlgItem(dialog, IDOK) };
+        post(self.pid, open, BM_CLICK, 0, 0)?;
+        wait(10, "点击打开后文件选择器没有关闭", || {
+            (!owned(dialog, self.pid)).then_some(())
+        })?;
+        let field = self.field(ADDRESS)?;
+        wait(5, "界面没有收到选择的文件", || {
+            // SAFETY: 只读取输入框内容
+            let value = unsafe { field.CurrentValue() }.ok()?.to_string();
+            (!value.is_empty()).then_some(value)
+        })
     }
 
     pub fn activate(&self) -> Check {

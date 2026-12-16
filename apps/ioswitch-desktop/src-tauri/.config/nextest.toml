@@ -1,2 +1,7 @@
 [profile.default]
 test-threads = 8
+
+# 运行两分钟左右，最先启动才不会拖长总时间
+[[profile.default.overrides]]
+filter = "test(line_stays_up_for_two_minutes) | test(line_recovers_after_simulated_sleep)"
+priority = 100
