@@ -1,8 +1,11 @@
 pub mod app;
 pub mod network;
 pub mod proxies;
-pub mod tests;
 mod tray;
+
+#[cfg(feature = "desktop-e2e")]
+#[path = "../tests/e2e/fixture.rs"]
+mod fixture;
 
 use std::sync::Arc;
 
@@ -19,12 +22,18 @@ pub fn run() {
     if !tray::single_instance() {
         return;
     }
+    #[cfg_attr(not(feature = "desktop-e2e"), allow(unused_mut))]
+    let mut context = tauri::generate_context!();
+    #[cfg(feature = "desktop-e2e")]
+    fixture::keep_aside(context.config_mut());
     let application = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let core = app::Core::new(app.handle()).map_err(Box::<dyn std::error::Error>::from)?;
             app.manage(core.clone());
             tray::setup(app)?;
+            #[cfg(feature = "desktop-e2e")]
+            fixture::show_aside(app)?;
             // 启动内核和核对出口要几秒，不能挡住窗口
             let scheduler = core.clone();
             std::thread::spawn(move || core.resume());
@@ -47,9 +56,8 @@ pub fn run() {
             app::delete_proxy,
             app::update_proxy,
             app::test_proxy,
-            app::run_tests,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("启动 Tauri 应用失败");
     application.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {

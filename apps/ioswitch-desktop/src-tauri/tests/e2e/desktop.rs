@@ -1,0 +1,262 @@
+//! 真正启动、退出并重启 ioswitch-desktop.exe。驱动不持有应用的 Core。
+#[path = "ui.rs"]
+mod ui;
+
+use super::{Input, cleaned};
+use crate::{
+    Check,
+    clients::{Report, Shell},
+    current, identity, terminal,
+    verdict::Verdict::{self, *},
+};
+use ioswitch_desktop_lib::network::Endpoint;
+use std::{
+    env, fs,
+    os::windows::process::CommandExt,
+    path::Path,
+    process::{Child, Command, ExitCode, Stdio},
+    thread,
+    time::Duration,
+};
+use sysinfo::Pid;
+use ui::{Com, Overflow, Ui, wait};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Receipt {
+    client: u32,
+    core: u32,
+    proxy: u16,
+    controller: u16,
+    status: Verdict,
+    reason: String,
+}
+
+// 桌面启动的 PowerShell 只运行此固定客户端。按一次标记做一次请求，
+// 不开放控制端口，不接受外部传入的命令。退出时随受管进程树一起停止。
+pub fn client() -> ExitCode {
+    let Ok(run) = env::var("IOSWITCH_E2E_RUN") else {
+        return Unexecuted.into();
+    };
+    let Ok(session) = terminal() else {
+        return Failed.into();
+    };
+    let work = env::temp_dir().join(run);
+    let data = work.join("desktop");
+    let Some(profile) = current(&data) else {
+        return Failed.into();
+    };
+    let log = data.join("logs/mihomo.log");
+    let shell = Shell {
+        at: session.at,
+        exit: profile.exit,
+        log: &log,
+        pwsh: &session.pwsh,
+        manager: None,
+    };
+    let request = work.join("request");
+    let tmp = work.join("reply.tmp");
+    while work.is_dir() {
+        if fs::remove_file(&request).is_err() {
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        let (status, reason) = shell.probe(&work);
+        let receipt = Receipt {
+            client: std::process::id(),
+            core: shell.at.core_pid,
+            proxy: shell.at.proxy_port,
+            controller: shell.at.controller_port,
+            status,
+            reason,
+        };
+        let Ok(body) = serde_json::to_vec(&receipt) else {
+            return Failed.into();
+        };
+        if fs::write(&tmp, body)
+            .and_then(|()| fs::rename(&tmp, work.join("reply")))
+            .is_err()
+        {
+            return Failed.into();
+        }
+    }
+    Failed.into()
+}
+
+struct Desktop(Child);
+
+impl Desktop {
+    fn start(work: &Path) -> Check<Self> {
+        let exe = env::current_exe()
+            .ok()
+            .and_then(|p| Some(p.parent()?.parent()?.join("ioswitch-desktop.exe")))
+            .filter(|p| p.is_file())
+            .ok_or((Unexecuted, "请先构建桌面程序"))?;
+        let child = Command::new(exe)
+            .env("IOSWITCH_E2E_RUN", work.file_name().unwrap())
+            .env("WEBVIEW2_USER_DATA_FOLDER", work.join("webview"))
+            .env(
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                "--force-renderer-accessibility",
+            )
+            .env_remove("IOSWITCH_E2E_CONFIG")
+            .env_remove("IOSWITCH_E2E_NODE")
+            .env_remove("IOSWITCH_E2E_NODE_2")
+            .env_remove("IOSWITCH_E2E_PROVIDER_DIR")
+            .current_dir(work)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| (Failed, "无法启动桌面程序"))?;
+        Ok(Self(child))
+    }
+
+    fn exited(&mut self) -> Check {
+        let status = wait(15, "桌面进程没有退出", || {
+            self.0.try_wait().ok().flatten()
+        })?;
+        if !status.success() {
+            return Err((Failed, "桌面程序异常退出"));
+        }
+        Ok(())
+    }
+
+    fn probe(&self, report: &mut Report, phase: &str) -> Check<Session> {
+        let reply = report.work.join("reply");
+        fs::File::create_new(report.work.join("request"))
+            .map_err(|_| (Failed, "无法发起终端检查"))?;
+        let bytes = wait(90, "受管终端未返回请求结果", || {
+            fs::read(&reply).ok()
+        })?;
+        fs::remove_file(reply).map_err(|_| (Failed, "无法清理终端检查结果"))?;
+        let receipt: Receipt =
+            serde_json::from_slice(&bytes).map_err(|_| (Failed, "无效的终端检查结果"))?;
+        let (shell, _) =
+            identity(Pid::from_u32(receipt.client)).map_err(|_| (Failed, "终端客户端已结束"))?;
+        let (parent, _) = identity(shell).map_err(|_| (Failed, "受管终端已结束"))?;
+        if parent.as_u32() != self.0.id() {
+            return Err((Failed, "请求不属于本轮启动的桌面进程"));
+        }
+        let at = Endpoint {
+            core_pid: receipt.core,
+            proxy_port: receipt.proxy,
+            controller_port: receipt.controller,
+        };
+        report.step(
+            phase,
+            receipt.status,
+            &format!(
+                "桌面 PID {} → PowerShell PID {shell}，内核 PID {}，{}",
+                self.0.id(),
+                at.core_pid,
+                receipt.reason
+            ),
+        );
+        Ok(Session {
+            at,
+            apps: [shell.as_u32(), receipt.client],
+        })
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        // 异常中止只回收自己的进程句柄，不通过进程名杀其他实例。
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct Session {
+    at: Endpoint,
+    apps: [u32; 2],
+}
+
+fn same_ports(a: Endpoint, b: Endpoint) -> bool {
+    a.proxy_port == b.proxy_port && a.controller_port == b.controller_port
+}
+
+fn controller(profile: &crate::Current) -> Check<Vec<u8>> {
+    fs::read(profile.file.with_file_name("mihomo-controller.json"))
+        .map_err(|_| (Failed, "未找到当前档案的控制信息"))
+}
+
+pub(super) fn run(dir: &Path, name: &str, input: &Input, report: &mut Report) -> Check {
+    let _com = Com::start()?;
+    let _overflow = Overflow::keep();
+    let mut app = Desktop::start(&report.work)?;
+    let pid = app.0.id();
+    let ui = Ui::find(pid)?;
+    ui.activate()?;
+    let profile = wait(65, "未完成桌面档案激活", || current(dir))?;
+    if profile.node != input.node || input.expected.is_some_and(|exit| exit != profile.exit) {
+        return Err((Failed, "桌面节点或出口不符"));
+    }
+    ui.launch(name, profile.exit)?;
+    let saved = controller(&profile)?;
+    let session = app.probe(report, "桌面启动/终端")?;
+
+    ui.hide()?;
+    if app.probe(report, "关闭窗口后/终端")? != session {
+        return Err((Failed, "关闭窗口更换了内核或终端"));
+    }
+    ui.restore()?;
+    report.step("托盘左键", Passed, "恢复原窗口");
+    ui.hide()?;
+    ui.menu("打开")?;
+    ui.visible(true)?;
+    report.step("托盘菜单", Passed, "右键菜单「打开」恢复原窗口");
+
+    ui.hide()?;
+    Desktop::start(&report.work)?.exited()?;
+    ui.visible(true)?;
+    report.step("重复启动", Passed, "第二个进程退出，原窗口恢复");
+
+    ui.hide()?;
+    ui.quit(true, false)?;
+    ui.visible(false)?;
+    if app.probe(report, "取消退出后/终端")? != session {
+        return Err((Failed, "取消退出后内核或终端已变化"));
+    }
+    ui.quit(true, true)?;
+    app.exited()?;
+    cleaned(session.at, &session.apps)?;
+    report.step(
+        "确认退出",
+        Passed,
+        "退出提示列出 PowerShell，确认后桌面、内核、终端、子进程和监听均已清理",
+    );
+
+    let mut second = Desktop::start(&report.work)?;
+    let next = Ui::find(second.0.id())?;
+    // 不点击激活或重试。此时没有受管应用，提示不应包含上一次的 PowerShell。
+    next.quit(false, false)?;
+    next.visible(true)?;
+    next.launch(name, profile.exit)?;
+    let restarted = second.probe(report, "桌面重启后/终端")?;
+    let restored = current(dir).ok_or((Failed, "重启未恢复当前档案"))?;
+    if pid == second.0.id()
+        || session.at.core_pid == restarted.at.core_pid
+        || !same_ports(session.at, restarted.at)
+        || profile.file != restored.file
+        || profile.exit != restored.exit
+        || profile.node != restored.node
+        || saved != controller(&restored)?
+    {
+        return Err((Failed, "重启后进程、档案、出口、端口或密钥不符"));
+    }
+    next.quit(true, true)?;
+    second.exited()?;
+    cleaned(restarted.at, &restarted.apps)?;
+    report.step(
+        "真实桌面重启",
+        Passed,
+        "新进程自动恢复原档案、出口、端口和密钥，空闲退出提示和最终清理正常",
+    );
+    Ok(())
+}

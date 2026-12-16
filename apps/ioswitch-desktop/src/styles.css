@@ -95,11 +95,6 @@ h3 {
     font-size: 14px;
     line-height: 20px;
 }
-code,
-pre {
-    font-family: "Cascadia Mono", Consolas, monospace;
-    font-size: 12px;
-}
 [hidden] {
     display: none !important;
 }
@@ -192,11 +187,6 @@ pre {
     border-color: transparent;
     background: var(--bad);
     color: #fff;
-}
-.btn.small {
-    height: 30px;
-    padding: 0 12px;
-    font-size: 13px;
 }
 .icon {
     width: 36px;
@@ -301,9 +291,7 @@ pre {
 
 /* 文字可以选中复制的地方 */
 .error,
-.checks .value,
-pre,
-code {
+.checks .value {
     user-select: text;
 }
 * {
@@ -351,9 +339,6 @@ code {
     margin: 0 auto;
     padding: 20px 28px 40px;
 }
-.wrap.tests {
-    max-width: 1060px;
-}
 .top {
     display: flex;
     align-items: flex-start;
@@ -385,27 +370,6 @@ code {
     width: 16px;
     height: 16px;
     margin-top: 2px;
-}
-.warnbox {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    margin-bottom: 12px;
-    padding: 10px 12px;
-    border-radius: 12px;
-    background: var(--warn-soft);
-    color: var(--warn);
-    font-size: 13px;
-}
-.meta-grid {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin: 12px 0;
-}
-.meta-grid .chip {
-    height: 30px;
-    font-size: 12px;
 }
 .checks {
     margin: 14px 0 0;
@@ -1173,144 +1137,6 @@ dialog.edit {
     color: var(--muted);
 }
 
-/* 测试页 */
-.summary {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-bottom: 16px;
-}
-.test-list {
-    display: grid;
-    gap: 10px;
-}
-.test-card {
-    border: 1px solid var(--line);
-    border-radius: 16px;
-    background: var(--bg);
-    overflow: hidden;
-}
-.test-card.passed {
-    border-color: #b7d9c2;
-}
-.test-card.failed {
-    border-color: #e3b9b8;
-}
-.test-head {
-    display: flex;
-    align-items: flex-start;
-    gap: 12px;
-    padding: 14px 16px;
-}
-.test-head .mark {
-    width: 28px;
-    height: 28px;
-    display: grid;
-    place-items: center;
-    flex: none;
-    border-radius: 50%;
-    background: var(--soft);
-    color: var(--muted);
-}
-.test-card.passed .mark {
-    background: var(--ok-soft);
-    color: var(--ok);
-}
-.test-card.failed .mark {
-    background: var(--bad-soft);
-    color: var(--bad);
-}
-.test-head .mark svg {
-    width: 16px;
-    height: 16px;
-}
-.test-title-row {
-    display: flex;
-    align-items: baseline;
-    gap: 8px;
-    flex-wrap: wrap;
-}
-.test-id {
-    font-weight: 700;
-    font-size: 13px;
-    letter-spacing: 0.02em;
-}
-.test-title {
-    font-weight: 600;
-}
-.test-command {
-    margin-top: 4px;
-    color: var(--muted);
-    word-break: break-word;
-}
-.test-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex: none;
-}
-.verdict {
-    height: 24px;
-    padding: 0 10px;
-    display: inline-flex;
-    align-items: center;
-    border-radius: 12px;
-    background: var(--active);
-    color: var(--muted);
-    font-size: 12px;
-}
-.verdict.passed {
-    background: var(--ok-soft);
-    color: var(--ok);
-}
-.verdict.failed {
-    background: var(--bad-soft);
-    color: var(--bad);
-}
-.verdict.unexecuted {
-    background: var(--soft);
-    color: var(--muted);
-}
-.test-body {
-    padding: 0 16px 14px 56px;
-}
-.test-detail {
-    margin-bottom: 8px;
-    color: var(--muted);
-    font-size: 13px;
-}
-.output,
-.route pre {
-    margin: 0;
-    padding: 10px 12px;
-    border-radius: 10px;
-    background: var(--soft);
-    white-space: pre-wrap;
-    word-break: break-word;
-    line-height: 1.5;
-    max-height: 220px;
-    overflow: auto;
-    user-select: text;
-}
-.route {
-    margin-top: 8px;
-}
-.route-label {
-    display: block;
-    margin-bottom: 4px;
-    font-size: 12px;
-    color: var(--muted);
-}
-.route pre {
-    background: #f0f6f2;
-    color: #174b33;
-}
-.test-meta {
-    margin-top: 8px;
-    font-size: 12px;
-    color: var(--muted);
-}
-
 /* 弹窗、提示 */
 dialog {
     width: min(520px, calc(100vw - 40px));
@@ -1438,12 +1264,6 @@ dialog[open]::backdrop {
     }
     #setup .title h1 {
         flex-basis: auto;
-    }
-    .test-head {
-        flex-wrap: wrap;
-    }
-    .test-body {
-        padding-left: 16px;
     }
 }
 @media (prefers-reduced-motion: reduce) {

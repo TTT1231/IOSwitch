@@ -26,7 +26,18 @@ function main(): boolean {
         console.log("首次运行，正在安装 cargo-nextest，需要几分钟");
         if (!cargo(["install", "--locked", "cargo-nextest"])) return false;
     }
-    return cargo(["nextest", "run", "--lib", "--test", "acceptance", ...process.argv.slice(2)]);
+    return cargo([
+        "nextest",
+        "run",
+        "--lib",
+        "--test",
+        "acceptance",
+        "--example",
+        "terminal",
+        "--example",
+        "doh-check",
+        ...process.argv.slice(2),
+    ]);
 }
 
 if (!main()) process.exitCode = 1;

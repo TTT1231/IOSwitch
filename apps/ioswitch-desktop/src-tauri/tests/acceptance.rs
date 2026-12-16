@@ -1,4 +1,4 @@
-//! 网络验收 A03 到 A25。使用真实的 Mihomo，其余服务由 support/mock.mjs 模拟。
+//! 本机网络验收。使用真实的 Mihomo，其余服务由 support/mock.mjs 模拟。
 //! 运行前设置 IOSWITCH_MIHOMO，缺少内核时测试失败，不跳过。
 //! 用 `pnpm test:rust` 运行。每个用例要用独立进程，直接用 cargo test 时必须加 `-- --test-threads=1`。
 #![cfg(windows)]
@@ -1072,12 +1072,13 @@ fn proxies_are_shared_but_exits_are_not_mixed() {
 
     // 换代理但节点同名，也是换线路：端口和密钥都换新
     world.control("exit=198.51.100.7");
+    let previous = core.snapshot().manager.endpoint.unwrap();
     core.set_line(&first, &b, "甲").unwrap();
     let next = core.snapshot();
     assert_ne!(next.manager.endpoint.unwrap().proxy_port, old.proxy_port);
     let profile = next.profiles.iter().find(|it| it.id == first).unwrap();
     assert_eq!((&profile.proxy, profile.node.as_str()), (&b, "甲"));
-    assert!(next.last_switch.is_some());
+    assert!(!alive(previous.core_pid));
     core.stop().unwrap();
     assert_eq!(cores(), NONE);
 }
@@ -1849,10 +1850,10 @@ fn profile_keeps_identity_when_node_changes() {
     assert_eq!(find(&spare).node, "甲", "换节点影响了其他档案");
     assert!(!alive(old.core_pid) && next.manager.endpoint.unwrap() != old);
     assert!(!alive(shell) && core.running_apps().is_empty());
-    let switch = next.last_switch.unwrap();
-    assert_eq!(
-        (switch.from.as_str(), switch.to.as_str()),
-        ("工作 · 甲", "工作 · 乙")
+    let ports = [old.controller_port, old.proxy_port].map(|p| format!("127.0.0.1:{p}"));
+    assert!(
+        listeners().iter().all(|(addr, _)| !ports.contains(addr)),
+        "换节点后旧端口仍在监听"
     );
     assert!(world.saw("http", "exit.test:443"));
 
@@ -2043,7 +2044,9 @@ fn subscription_can_supply_the_exit_itself_and_refresh_expired_cache() {
         local_port,
         peer: (Ipv4Addr::LOCALHOST, at.proxy_port).into(),
     }];
-    assert!(ioswitch_desktop_lib::tests::profile_request(&log, "exit.test", &rows).is_some());
+    assert!(
+        ioswitch_desktop_lib::network::observe::profile_request(&log, "exit.test", &rows).is_some()
+    );
     assert!(
         world.running_config()["proxies"]
             .as_sequence()
@@ -2338,7 +2341,7 @@ fn running_config_matches_profile() {
     );
 }
 
-/// A06 补充：HTTP 节点能通过类型核对，并真的经模拟 HTTP 上游转发
+/// HTTP 节点能通过类型核对，并真的经模拟 HTTP 上游转发
 #[test]
 fn http_node_type_matches_running_profile() {
     let world = World::new();
@@ -3800,31 +3803,42 @@ fn quitting_while_starting_does_not_wait() {
     assert_eq!(cores(), NONE);
 }
 
-/// 测试页运行期间不能切档、启动应用或更新订阅，否则结果会张冠李戴
+/// 激活前、运行中和停止后各取一次本机网络设置，三次必须一致。应用自己不采集，也不写 host.json。
 #[test]
-fn running_tests_block_other_operations() {
+fn activation_preserves_host_network_settings() {
+    let snapshot = || {
+        let out = Command::new(test_shell())
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                include_str!("support/host-network.ps1"),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "未执行，无法读取本机网络设置");
+        let data: Json = serde_json::from_slice(&out.stdout).expect("宿主机网络快照无效");
+        for key in ["proxy", "env", "adapters"] {
+            assert!(
+                data[key].as_str().is_some_and(|v| v.len() == 64),
+                "快照缺少 {key}"
+            );
+        }
+        data
+    };
+    let before = snapshot();
     let world = World::new();
-    let manager = Manager::new(world.settings.clone());
-    let at = activate(&manager, &world.profile("A"), &[]);
-    let guard = manager.begin_tests().unwrap();
-    assert!(matches!(manager.begin_tests(), Err(Error::Busy(_))));
-    assert!(matches!(
-        manager.activate(&world.profile("B"), &[]),
-        Err(Error::Busy(_))
-    ));
-    assert!(matches!(
-        manager.launch(&world.app("app")),
-        Err(Error::Busy(_))
-    ));
-    assert!(matches!(
-        manager.refresh_subscriptions(),
-        Err(Error::Busy(_))
-    ));
-    assert_eq!(manager.state().endpoint, Some(at), "被拒绝的操作影响了内核");
-    assert!(!world.dir.join("app.json").exists());
-    drop(guard);
-    manager.launch(&world.app("app")).unwrap();
-    world.app_dumps("app");
+    let core = world.open();
+    let file = world.dir.join("host-test.yaml");
+    fs::write(&file, proxies(&[node("甲", "socks5", world.port("socks"))])).unwrap();
+    let proxy = import_file(&core, &file);
+    let id = core.create_profile("工作", &proxy, "甲").unwrap();
+    core.activate(&id).unwrap();
+    let running = snapshot();
+    core.stop().unwrap();
+    assert_eq!(before, running, "激活档案改变了本机网络设置");
+    assert_eq!(before, snapshot(), "停止档案改变了本机网络设置");
+    assert!(!world.dir.join("host.json").exists());
 }
 
 /// Controller 运行期失联：先确认正常，再置为失败，应用、内核和旧监听全部清理
