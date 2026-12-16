@@ -11,7 +11,8 @@ use std::{
     io::{self, Write},
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -72,24 +73,46 @@ impl Controller {
 /// 写入底稿和订阅缓存
 pub(super) fn save_base(dir: &Path, chain: &[Hop]) -> Result<(), Error> {
     protect(dir)?;
-    replace(&dir.join(BASE), &clash::base(chain)?)?;
+    write_base(dir, chain)?;
     config::seed_providers(dir, chain)
+}
+
+/// 只更新底稿。运行中的订阅缓存由内核使用，不能一起重写
+pub(super) fn write_base(dir: &Path, chain: &[Hop]) -> Result<(), Error> {
+    replace(&dir.join(BASE), &clash::base(chain)?)
+}
+
+/// 换了线路，原来的底稿、端口和密钥都不再适用
+pub(super) fn reset(dir: &Path) {
+    for name in [BASE, CONTROLLER] {
+        let _ = fs::remove_file(dir.join(name));
+    }
 }
 
 /// 从底稿解析线路。底稿属于别的节点或无法读取时返回 None
 pub(super) fn load_base(dir: &Path, node: &str) -> Option<Vec<Hop>> {
-    ClashConfig::load(&dir.join(BASE), dir.to_path_buf())
+    ClashConfig::load_base(&dir.join(BASE), dir.to_path_buf())
         .ok()?
         .chain(node)
         .ok()
 }
 
 /// 先写临时文件再替换，中途断电也不会留下半份
-pub(super) fn replace(file: &Path, text: &str) -> Result<(), Error> {
+pub(crate) fn replace(file: &Path, text: &str) -> Result<(), Error> {
     let temp = file.with_extension("tmp");
-    fs::write(&temp, text)
-        .and_then(|()| fs::rename(&temp, file))
-        .map_err(core_error)
+    fs::write(&temp, text).map_err(core_error)?;
+    let mut result = fs::rename(&temp, file);
+    // 内核监视着订阅文件，正在读取时不能替换，稍等再试
+    for _ in 0..10 {
+        match &result {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                thread::sleep(Duration::from_millis(50));
+                result = fs::rename(&temp, file);
+            }
+            _ => break,
+        }
+    }
+    result.map_err(core_error)
 }
 
 /// 内核长期运行，日志写满后换新文件，只保留最近两份

@@ -12,18 +12,20 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager as TauriManager, State};
+use tauri::{AppHandle, Emitter, Manager as TauriManager, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::{
     network::{
         self, App, Endpoint, Manager, Profile, Settings, State as NetworkState, Status, clash,
-        clash::{ClashConfig, Hop, Node},
+        latency,
     },
+    proxies::{Importable, Loaded, Proxy, ProxyInfo, Verge},
     tests::{self, CaseInfo, SwitchRecord, TestContext, TestResult, TestRunner},
 };
 
@@ -40,10 +42,9 @@ pub struct AppEntry {
 pub struct SavedProfile {
     pub id: String,
     pub name: String,
+    /// 节点来自哪个代理
+    pub proxy: String,
     pub node: String,
-    /// 节点来自哪份配置。来源换成别的配置后，档案改用自己的底稿
-    #[serde(default)]
-    pub origin: Option<String>,
     /// 激活成功过。之后打开软件时自动启动，不再要求激活
     #[serde(default)]
     pub activated: bool,
@@ -55,19 +56,11 @@ pub struct Snapshot {
     pub profiles: Vec<SavedProfile>,
     /// 正在使用的档案。停止后仍指向它，方便再次激活
     pub current: Option<String>,
-    /// 正在读取的配置文件
-    pub source: String,
-    pub source_name: String,
-    /// 用户自己指定的文件，为空时自动使用 Clash Verge 当前订阅
-    pub chosen: Option<String>,
-    pub origin: String,
-    pub clash_dir: String,
-    pub nodes: Vec<Node>,
-    pub config_error: Option<String>,
+    pub proxies: Vec<ProxyInfo>,
+    pub importable: Vec<Importable>,
     pub log_file: String,
     pub core_file: String,
     pub core_available: bool,
-    pub saved_exits: HashMap<String, Ipv4Addr>,
     pub cases: Vec<CaseInfo>,
     pub results: Vec<TestResult>,
     pub last_switch: Option<SwitchRecord>,
@@ -119,88 +112,84 @@ impl AppTarget {
 }
 
 pub struct Core {
-    manager: Manager,
-    /// 开发和测试时固定的默认来源
-    default: Option<PathBuf>,
-    clash_dir: Option<PathBuf>,
-    log_file: PathBuf,
-    profiles_file: PathBuf,
+    pub(crate) manager: Manager,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) clash_dir: Option<PathBuf>,
+    pub(crate) download_timeout: Duration,
+    pub(crate) log_file: PathBuf,
+    pub(crate) profiles_file: PathBuf,
     host_file: PathBuf,
     evidence_file: PathBuf,
     probe_log_file: PathBuf,
     core_file: PathBuf,
     apps: Vec<AppTarget>,
-    inner: Mutex<Inner>,
+    /// 启动档案和更新它的节点互斥。需要同时持有时先锁它，再锁 `inner`
+    pub(crate) line: Mutex<()>,
+    pub(crate) inner: Mutex<Inner>,
 }
 
-/// 节点来源：用户指定的文件，或 Clash Verge 当前启用的订阅
-#[derive(Clone, Default, PartialEq, Eq)]
-struct Source {
-    file: PathBuf,
-    name: String,
-    /// 区分不同来源。Clash Verge 切换订阅后会变
-    origin: String,
-}
-
-impl Source {
-    fn file(path: &Path) -> Self {
-        Self {
-            file: path.into(),
-            name: path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into(),
-            origin: path.display().to_string(),
-        }
-    }
-
-    fn clash_verge(dir: Option<&Path>) -> Result<Self, String> {
-        let dir = dir.ok_or("没有找到 Clash Verge，请选择配置文件")?;
-        let current = clash::current(dir)
-            .map_err(|_| "无法读取 Clash Verge 的当前订阅")?
-            .ok_or("Clash Verge 没有启用订阅")?;
-        Ok(Self {
-            file: current.file,
-            name: current.name,
-            origin: format!("clash-verge:{}", current.uid),
-        })
-    }
-}
-
-/// 来源文件的修改时间和大小，用来发现更新
-type Stamp = Vec<Option<(SystemTime, u64)>>;
-
-struct Inner {
-    source: Source,
-    stamp: Stamp,
-    /// 上次自动读取失败。Clash Verge 可能正写到一半，连续两次才算真有问题
-    unstable: bool,
-    nodes: Vec<Node>,
-    config_error: Option<String>,
-    saved: Saved,
+pub(crate) struct Inner {
+    pub saved: Saved,
+    pub loaded: HashMap<String, Loaded>,
+    pub verge: Verge,
+    /// 内核正在使用的线路，没有运行时为空
+    pub active: Option<Line>,
+    /// 正在下载的代理
+    pub updating: HashSet<String>,
+    pub delays: HashMap<String, BTreeMap<String, Option<u32>>>,
+    /// 正在测延迟的代理
+    pub measuring: HashMap<String, Arc<latency::Run>>,
     results: BTreeMap<String, TestResult>,
     last_switch: Option<SwitchRecord>,
     /// 当前环境是否由切换档案或节点得到
     switched: bool,
     host_ready: bool,
     host_error: Option<String>,
-    running_tests: bool,
+    pub running_tests: bool,
     resuming: bool,
 }
 
-/// `exits` 按节点记录出口，多个档案用同一节点时共用一条
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Line {
+    pub proxy: String,
+    pub node: String,
+}
+
+impl Line {
+    fn of(profile: &SavedProfile) -> Self {
+        Self {
+            proxy: profile.proxy.clone(),
+            node: profile.node.clone(),
+        }
+    }
+
+    /// 出口记录的键。不同代理里的同名节点分开记录
+    fn key(&self) -> String {
+        format!("{}/{}", self.proxy, self.node)
+    }
+}
+
+/// 核对过的出口。节点参数变了以后 IP 可以跟着变
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedExit {
+    ip: Ipv4Addr,
+    print: String,
+}
+
+/// `exits` 按代理和节点记录出口，多个档案用同一节点时共用一条
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Saved {
+pub(crate) struct Saved {
     #[serde(default)]
-    profiles: Vec<SavedProfile>,
+    pub profiles: Vec<SavedProfile>,
     #[serde(default)]
-    current: Option<String>,
-    /// 用户选的配置来源，为空时用默认位置
+    pub current: Option<String>,
     #[serde(default)]
-    source: Option<PathBuf>,
+    pub proxies: Vec<Proxy>,
     #[serde(default)]
-    exits: HashMap<String, Ipv4Addr>,
+    pub exits: HashMap<String, SavedExit>,
+    /// 已经有过代理。第一次打开时的自动导入只做一次
+    #[serde(default)]
+    pub seeded: bool,
 }
 
 impl Saved {
@@ -215,7 +204,7 @@ impl Saved {
         })
     }
 
-    fn save(&self, file: &Path) -> Result<(), String> {
+    pub fn save(&self, file: &Path) -> Result<(), String> {
         let text = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
         let temp = file.with_extension("json.tmp");
         fs::write(&temp, text)
@@ -235,6 +224,20 @@ impl Saved {
             .iter_mut()
             .find(|profile| profile.id == id)
             .ok_or_else(|| "这个档案已经不存在".into())
+    }
+
+    pub fn proxy(&self, id: &str) -> Result<&Proxy, String> {
+        self.proxies
+            .iter()
+            .find(|proxy| proxy.id == id)
+            .ok_or_else(|| "这个代理已经不存在".into())
+    }
+
+    pub fn proxy_mut(&mut self, id: &str) -> Result<&mut Proxy, String> {
+        self.proxies
+            .iter_mut()
+            .find(|proxy| proxy.id == id)
+            .ok_or_else(|| "这个代理已经不存在".into())
     }
 
     /// 打开软件时应当自动启动的档案
@@ -278,63 +281,48 @@ impl Core {
         let default = std::env::var_os("IOSWITCH_SETTING").map(PathBuf::from);
         let core_file = find_core();
         let mut settings = Settings::new(core_file, runtime_dir, log_file);
-        settings.timeout = std::time::Duration::from_secs(15);
+        settings.timeout = Duration::from_secs(15);
         Self::open(data_dir, default, clash::data_dir(), settings)
     }
 
-    /// 不依赖 Tauri，测试也从这里创建
+    /// 不依赖 Tauri，测试也从这里创建。`default` 是开发时第一次打开要导入的文件
     pub fn open(
         data_dir: PathBuf,
         default: Option<PathBuf>,
         clash_dir: Option<PathBuf>,
-        mut settings: Settings,
+        settings: Settings,
     ) -> Result<Arc<Self>, String> {
         let log_file = settings.log_file.clone();
-        let probe_log_file = settings.probe_log_file.clone();
-        let core_file = settings.core.clone();
-        let evidence_file = log_file.with_file_name("evidence.jsonl");
         let profiles_file = data_dir.join("profiles.json");
         let host_file = data_dir.join("host.json");
         let saved = Saved::load(&profiles_file);
         let resuming = saved.resumable().is_some();
-        let located = locate(
-            saved.source.as_deref(),
-            default.as_deref(),
-            clash_dir.as_deref(),
-        );
-        let (source, loaded) = match located {
-            Ok(source) => {
-                let loaded = load_config(&source.file, clash_dir.as_deref());
-                (source, loaded)
-            }
-            Err(error) => (Source::default(), LoadedConfig::failed(error)),
-        };
-        let stamp = stamp(&source, clash_dir.as_deref());
         let (host_ready, host_error) = match capture_host(&host_file) {
             Ok(()) => (true, None),
             Err(error) => (false, Some(error)),
         };
-        settings.known_proxies = network::known_proxy_ports(&loaded.ports);
-        let manager = Manager::new(settings);
-        let apps = app_targets();
-        Ok(Arc::new(Self {
-            manager,
-            default,
+        // 上次测延迟时被强制结束，目录里可能留有凭据
+        let _ = fs::remove_dir_all(latency::root(&settings));
+        let core = Arc::new(Self {
             clash_dir,
-            log_file,
+            download_timeout: settings.download_timeout,
             profiles_file,
             host_file,
-            evidence_file,
-            probe_log_file,
-            core_file,
-            apps,
+            evidence_file: log_file.with_file_name("evidence.jsonl"),
+            probe_log_file: settings.probe_log_file.clone(),
+            core_file: settings.core.clone(),
+            log_file,
+            data_dir,
+            apps: app_targets(),
+            line: Mutex::new(()),
             inner: Mutex::new(Inner {
-                source,
-                stamp,
-                unstable: false,
-                nodes: loaded.nodes,
-                config_error: loaded.error,
                 saved,
+                loaded: HashMap::new(),
+                verge: Verge::default(),
+                active: None,
+                updating: HashSet::new(),
+                delays: HashMap::new(),
+                measuring: HashMap::new(),
                 results: BTreeMap::new(),
                 last_switch: None,
                 switched: false,
@@ -343,78 +331,52 @@ impl Core {
                 running_tests: false,
                 resuming,
             }),
-        }))
+            manager: Manager::new(settings),
+        });
+        {
+            let mut inner = lock(&core.inner);
+            let proxies = inner.saved.proxies.clone();
+            for proxy in proxies {
+                let loaded = core.load_proxy(&proxy);
+                inner.loaded.insert(proxy.id, loaded);
+            }
+        }
+        core.sync_proxies();
+        core.seed_proxies(default.as_deref());
+        core.update_known_proxies();
+        Ok(core)
     }
 
-    /// 来源文件或 Clash Verge 的当前订阅变了就重新读取，界面不用手动刷新。
-    /// 只更新可选节点，不影响正在运行的内核
-    fn follow_source(&self) {
-        let (chosen, known) = {
-            let inner = lock(&self.inner);
-            if inner.running_tests {
-                return;
-            }
-            (inner.saved.source.clone(), inner.stamp.clone())
-        };
-        let dir = self.clash_dir.as_deref();
-        let current = lock(&self.inner).source.clone();
-        if stamp(&current, dir) == known {
-            return;
-        }
-        let (source, loaded) = match locate(chosen.as_deref(), self.default.as_deref(), dir) {
-            Ok(source) => {
-                let loaded = load_config(&source.file, dir);
-                (source, loaded)
-            }
-            Err(error) => (current, LoadedConfig::failed(error)),
-        };
-        let mut inner = lock(&self.inner);
-        if inner.saved.source != chosen {
-            return;
-        }
-        if loaded.error.is_some() && !inner.unstable {
-            inner.unstable = true;
-            return;
-        }
-        inner.unstable = false;
-        inner.stamp = stamp(&source, dir);
-        inner.source = source;
-        if loaded.error.is_none() || !loaded.nodes.is_empty() {
-            inner.nodes = loaded.nodes;
-        }
-        inner.config_error = loaded.error;
+    fn update_known_proxies(&self) {
+        self.manager
+            .update_known_proxies(network::known_proxy_ports(&self.proxy_ports()));
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        self.follow_source();
-        let manager = self.manager.state();
+        self.sync_proxies();
+        self.record_exit();
+        let mut manager = self.manager.state();
         let mut inner = lock(&self.inner);
         if manager.status != Status::Running && !inner.results.is_empty() {
             inner.results.clear();
         }
+        let current = inner.active.as_ref().map(|line| line.proxy.clone());
+        if let Some(proxy) = current.and_then(|id| inner.saved.proxy(&id).ok()) {
+            for sub in manager.subscriptions.iter_mut().filter(|sub| sub.managed) {
+                sub.interval = proxy.interval_minutes.saturating_mul(60);
+                sub.updated = proxy.updated;
+                sub.failure = proxy.failure.clone();
+            }
+        }
         Snapshot {
             manager,
-            source: inner.source.file.display().to_string(),
-            source_name: inner.source.name.clone(),
-            chosen: inner
-                .saved
-                .source
-                .as_ref()
-                .map(|path| path.display().to_string()),
-            origin: inner.source.origin.clone(),
-            clash_dir: self
-                .clash_dir
-                .as_ref()
-                .map(|dir| dir.display().to_string())
-                .unwrap_or_default(),
-            nodes: inner.nodes.clone(),
-            config_error: inner.config_error.clone(),
+            proxies: self.proxy_infos(&inner),
+            importable: Self::importable(&inner),
             log_file: self.log_file.display().to_string(),
             core_file: self.core_file.display().to_string(),
             core_available: self.core_file.is_file(),
             profiles: inner.saved.profiles.clone(),
             current: inner.saved.current.clone(),
-            saved_exits: inner.saved.exits.clone(),
             cases: tests::cases(),
             results: inner.results.values().cloned().collect(),
             last_switch: inner.last_switch.clone(),
@@ -430,28 +392,29 @@ impl Core {
     }
 
     /// 新建档案只保存，不启动内核。没有档案在运行时把它设为当前档案
-    pub fn create_profile(&self, name: &str, node: &str) -> Result<String, String> {
+    pub fn create_profile(&self, name: &str, proxy: &str, node: &str) -> Result<String, String> {
         let running = self.is_running();
-        let mut inner = lock(&self.inner);
-        if !inner.nodes.iter().any(|item| item.name == node) {
-            return Err("请先选择一个节点作为网络出口".into());
-        }
-        let mut saved = inner.saved.clone();
-        let profile = SavedProfile {
-            id: new_run_id(),
-            name: saved.check_name(name, None)?,
-            node: node.into(),
-            origin: Some(inner.source.origin.clone()),
-            activated: false,
+        let (id, source) = {
+            let mut inner = lock(&self.inner);
+            let source = inner.find_node(proxy, node)?;
+            let mut saved = inner.saved.clone();
+            let id = new_run_id();
+            let name = saved.check_name(name, None)?;
+            saved.profiles.push(SavedProfile {
+                id: id.clone(),
+                name,
+                proxy: proxy.into(),
+                node: node.into(),
+                activated: false,
+            });
+            if !running {
+                saved.current = Some(id.clone());
+            }
+            saved.save(&self.profiles_file)?;
+            inner.saved = saved;
+            (id, source)
         };
-        self.save_base(&profile.id, &inner.source, node);
-        let id = profile.id.clone();
-        saved.profiles.push(profile);
-        if !running {
-            saved.current = Some(id.clone());
-        }
-        saved.save(&self.profiles_file)?;
-        inner.saved = saved;
+        self.save_base(&id, &source, node);
         Ok(id)
     }
 
@@ -490,42 +453,36 @@ impl Core {
         Ok(())
     }
 
-    /// 从当前来源解析线路
-    fn resolve(&self, source: &Source, node: &str) -> Result<(ClashConfig, Vec<Hop>), String> {
-        let dir = provider_dir(&source.file, self.clash_dir.as_deref());
-        let config = ClashConfig::load(&source.file, dir).map_err(|error| error.to_string())?;
-        let chain = config.chain(node).map_err(|error| error.to_string())?;
-        Ok((config, chain))
-    }
-
     /// 选好节点就留一份底稿，之后来源变了也能激活。解析不了时留到激活时再报错
-    fn save_base(&self, id: &str, source: &Source, node: &str) {
-        if let Ok((_, chain)) = self.resolve(source, node) {
+    fn save_base(&self, id: &str, proxy: &Proxy, node: &str) {
+        if let Ok(chain) = self.resolve(proxy, node) {
             let _ = self.manager.save_base(id, &chain);
         }
     }
 
-    /// 更换档案的网络出口。档案正在使用时会停掉应用，用新节点重新启动内核
-    pub fn set_node(&self, id: &str, node: &str) -> Result<(), String> {
+    /// 更换档案的代理和节点。档案正在使用时会停掉应用，用新线路重新启动内核
+    pub fn set_line(&self, id: &str, proxy: &str, node: &str) -> Result<(), String> {
         let live = matches!(
             self.manager.state().status,
             Status::Running | Status::Failed
         );
         let current = lock(&self.inner).saved.current.as_deref() == Some(id);
         if live && current {
-            return self.start(id, Some(node));
+            return self.start(id, Some((proxy, node)));
         }
-        let mut inner = lock(&self.inner);
-        if !inner.nodes.iter().any(|item| item.name == node) {
-            return Err(format!("配置来源里没有节点“{node}”"));
-        }
-        let mut saved = inner.saved.clone();
-        let target = saved.find_mut(id)?;
-        target.node = node.into();
-        target.origin = Some(inner.source.origin.clone());
-        saved.save(&self.profiles_file)?;
-        self.save_base(id, &inner.source, node);
-        inner.saved = saved;
+        let source = {
+            let mut inner = lock(&self.inner);
+            let source = inner.find_node(proxy, node)?;
+            let mut saved = inner.saved.clone();
+            let target = saved.find_mut(id)?;
+            target.proxy = proxy.into();
+            target.node = node.into();
+            saved.save(&self.profiles_file)?;
+            inner.saved = saved;
+            source
+        };
+        self.manager.reset_line(id);
+        self.save_base(id, &source, node);
         Ok(())
     }
 
@@ -560,46 +517,38 @@ impl Core {
         )
     }
 
-    fn start(&self, id: &str, node: Option<&str>) -> Result<(), String> {
+    fn start(&self, id: &str, line: Option<(&str, &str)>) -> Result<(), String> {
         if self.manager.is_testing() {
             return Err("测试正在运行，不能切换档案或节点".into());
         }
+        let _line = lock(&self.line);
         let before = self.manager.state();
-        let (source, saved) = {
-            let inner = lock(&self.inner);
-            (inner.source.clone(), inner.saved.clone())
-        };
+        self.sync_proxies();
+        self.record_exit();
+        let saved = lock(&self.inner).saved.clone();
         let mut target = saved.find(id)?.clone();
-        if let Some(node) = node {
+        if let Some((proxy, node)) = line {
+            target.proxy = proxy.into();
             target.node = node.into();
         }
         // 先确认线路能解析，再动正在运行的环境和已保存的节点。
-        // 来源还是原来那份就用最新内容，换成别的订阅或读不到时用档案自己的底稿
-        let same = node.is_some()
-            || target
-                .origin
-                .as_ref()
-                .is_none_or(|from| *from == source.origin);
-        let live = self.resolve(&source, &target.node);
-        let ports = live
-            .as_ref()
-            .map(|(config, _)| config.ports())
-            .unwrap_or_default();
+        // 代理能解析就用最新内容，解析不了时用档案自己的底稿
+        let live = saved
+            .proxy(&target.proxy)
+            .and_then(|proxy| self.resolve(proxy, &target.node));
         let (live, problem) = match live {
-            Ok((_, chain)) if same => (Some(chain), None),
-            Ok(_) => (None, None),
-            Err(error) if node.is_some() => return Err(error),
+            Ok(chain) => (Some(chain), None),
+            Err(error) if line.is_some() => return Err(error),
             Err(error) => (None, Some(error)),
         };
-        if live.is_some() {
-            target.origin = Some(source.origin.clone());
+        if Line::of(&target) != Line::of(saved.find(id)?) {
+            self.manager.reset_line(id);
         }
         let chain = self
             .manager
             .line(id, &target.node, live)
             .ok_or_else(|| problem.unwrap_or_else(|| format!("找不到节点“{}”", target.node)))?;
-        self.manager
-            .update_known_proxies(network::known_proxy_ports(&ports));
+        self.update_known_proxies();
         let old = saved
             .current
             .as_deref()
@@ -608,18 +557,28 @@ impl Core {
         {
             let mut inner = lock(&self.inner);
             let mut saved = inner.saved.clone();
+            // 解析期间代理可能刚被删掉
+            saved.proxy(&target.proxy)?;
             let profile = saved.find_mut(id)?;
+            profile.proxy = target.proxy.clone();
             profile.node = target.node.clone();
-            profile.origin = target.origin.clone();
             saved.current = Some(id.into());
             saved.save(&self.profiles_file)?;
             inner.saved = saved;
+            inner.active = None;
         }
+        let key = Line::of(&target).key();
+        let print = chain.first().map(|hop| clash::fingerprint(&hop.node));
         let profile = Profile {
             id: target.id.clone(),
             name: target.name.clone(),
             chain,
-            exit_ip: saved.exits.get(&target.node).copied(),
+            // 出口节点的参数变过，就不再要求 IP 与记录一致
+            exit_ip: saved
+                .exits
+                .get(&key)
+                .filter(|exit| Some(&exit.print) == print.as_ref())
+                .map(|exit| exit.ip),
             lan: vec![],
         };
         let result = self.manager.activate(&profile, &[]);
@@ -632,10 +591,14 @@ impl Core {
         }
         let exit = self
             .manager
-            .state()
-            .exit_ip
+            .exit()
             .ok_or_else(|| "激活后没有记录出口 IP".to_string())?;
-        inner.saved.exits.insert(target.node.clone(), exit);
+        let exit = SavedExit {
+            ip: exit.ip,
+            print: exit.print,
+        };
+        inner.saved.exits.insert(key, exit);
+        inner.active = Some(Line::of(&target));
         if let Ok(profile) = inner.saved.find_mut(id) {
             profile.activated = true;
         }
@@ -643,7 +606,7 @@ impl Core {
         match (before.status, before.endpoint, old) {
             // 重启同一条线路沿用原端口，不算切换
             (Status::Running, Some(at), Some(old))
-                if old.id != target.id || old.node != target.node =>
+                if old.id != target.id || Line::of(&old) != Line::of(&target) =>
             {
                 inner.switched = true;
                 inner.last_switch = Some(SwitchRecord {
@@ -662,15 +625,51 @@ impl Core {
         Ok(())
     }
 
+    /// 订阅更新可能让出口 IP 跟着变，把内核核对过的结果记下来
+    pub(crate) fn record_exit(&self) {
+        let mut inner = lock(&self.inner);
+        let (Some(line), Some(exit)) = (&inner.active, self.manager.exit()) else {
+            return;
+        };
+        if inner.saved.current.as_ref() != Some(&exit.profile) {
+            return;
+        }
+        let key = line.key();
+        let exit = SavedExit {
+            ip: exit.ip,
+            print: exit.print,
+        };
+        if inner.saved.exits.get(&key) != Some(&exit) {
+            inner.saved.exits.insert(key, exit);
+            let _ = inner.saved.save(&self.profiles_file);
+        }
+    }
+
+    /// 立即更新当前线路用到的订阅。由谁下载就交给谁更新
     pub fn refresh_subscription(&self) -> Result<(), String> {
+        let subs = self.manager.state().subscriptions;
+        let proxy = lock(&self.inner)
+            .active
+            .as_ref()
+            .map(|line| line.proxy.clone());
+        if subs.iter().any(|sub| sub.managed)
+            && let Some(id) = proxy
+        {
+            self.update_proxy(&id)?;
+            if subs.iter().all(|sub| sub.managed) {
+                return Ok(());
+            }
+        }
         self.manager
             .refresh_subscriptions()
             .map_err(|error| error.to_string())
     }
 
     pub fn stop(&self) -> Result<(), String> {
+        self.record_exit();
         let result = self.manager.stop().map_err(|error| error.to_string());
         let mut inner = lock(&self.inner);
+        inner.active = None;
         inner.results.clear();
         inner.last_switch = None;
         inner.switched = false;
@@ -678,6 +677,8 @@ impl Core {
     }
 
     pub fn shutdown(&self) {
+        self.stop_measuring();
+        self.record_exit();
         self.manager.shutdown();
     }
 
@@ -692,62 +693,6 @@ impl Core {
             .as_ref()
             .ok_or_else(|| target.reason.clone().unwrap_or_else(|| "应用不可用".into()))?;
         self.manager.launch(app).map_err(|error| error.to_string())
-    }
-
-    pub fn reload_config(&self) -> Result<(), String> {
-        if self.manager.is_testing() {
-            return Err("测试正在运行，不能重新读取配置".into());
-        }
-        if self.manager.state().status == Status::Starting {
-            return Err("档案正在启动，请稍后再试".into());
-        }
-        let chosen = lock(&self.inner).saved.source.clone();
-        self.apply_source(chosen)
-    }
-
-    pub fn set_source(&self, path: String) -> Result<(), String> {
-        if self.manager.is_testing() {
-            return Err("测试正在运行，不能更换配置来源".into());
-        }
-        if self.manager.state().status == Status::Starting {
-            return Err("档案正在启动，请稍后再试".into());
-        }
-        let path = path.trim();
-        let chosen = (!path.is_empty()).then(|| PathBuf::from(path));
-        self.apply_source(chosen)
-    }
-
-    /// `chosen` 是用户指定的文件，为 None 时使用 Clash Verge 当前订阅
-    fn apply_source(&self, chosen: Option<PathBuf>) -> Result<(), String> {
-        let dir = self.clash_dir.as_deref();
-        let source = locate(chosen.as_deref(), self.default.as_deref(), dir)?;
-        if !source.file.is_file() {
-            return Err(format!("找不到配置文件：{}", source.file.display()));
-        }
-        let config = ClashConfig::load(&source.file, provider_dir(&source.file, dir))
-            .map_err(|error| error.to_string())?;
-        let known_proxies = network::known_proxy_ports(&config.ports());
-        let (nodes, error) = match config.candidates() {
-            Ok(nodes) => (nodes, None),
-            Err(error) => (config.nodes(), Some(error.to_string())),
-        };
-        let mut inner = lock(&self.inner);
-        if inner.saved.source != chosen {
-            let mut saved = inner.saved.clone();
-            saved.source = chosen;
-            saved.save(&self.profiles_file)?;
-            inner.saved = saved;
-        }
-        inner.stamp = stamp(&source, dir);
-        inner.unstable = false;
-        inner.source = source;
-        inner.nodes = nodes;
-        inner.config_error = error;
-        inner.results.clear();
-        inner.last_switch = None;
-        inner.switched = false;
-        self.manager.update_known_proxies(known_proxies);
-        Ok(())
     }
 
     pub fn run_tests(
@@ -859,14 +804,14 @@ fn label(profile: &SavedProfile) -> String {
 
 static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
 }
 
-fn new_run_id() -> String {
+pub(crate) fn new_run_id() -> String {
     format!("{}-{}", now_ms(), RUN_SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
@@ -892,73 +837,15 @@ fn append_evidence(path: &Path, record: &EvidenceRecord) -> Result<(), String> {
     writeln!(file, "{line}").map_err(|error| format!("{}：{error}", path.display()))
 }
 
-struct LoadedConfig {
-    nodes: Vec<Node>,
-    error: Option<String>,
-    ports: Vec<u16>,
-}
-
-impl LoadedConfig {
-    fn failed(error: String) -> Self {
-        Self {
-            nodes: vec![],
-            error: Some(error),
-            ports: vec![],
+impl Inner {
+    /// 确认代理里有这个节点，返回代理
+    fn find_node(&self, proxy: &str, node: &str) -> Result<Proxy, String> {
+        let found = self.saved.proxy(proxy)?;
+        let nodes = self.loaded.get(proxy).map(|loaded| &loaded.nodes);
+        if !nodes.is_some_and(|nodes| nodes.iter().any(|item| item.name == node)) {
+            return Err(format!("“{}”里没有节点“{node}”", found.name));
         }
-    }
-}
-
-fn locate(
-    chosen: Option<&Path>,
-    default: Option<&Path>,
-    clash: Option<&Path>,
-) -> Result<Source, String> {
-    match chosen.or(default) {
-        Some(file) => Ok(Source::file(file)),
-        None => Source::clash_verge(clash),
-    }
-}
-
-/// 订阅缓存的相对路径从哪里算起：Clash Verge 的目录，没装时用配置文件所在目录
-fn provider_dir(file: &Path, clash: Option<&Path>) -> PathBuf {
-    clash
-        .or_else(|| file.parent())
-        .unwrap_or(Path::new("."))
-        .into()
-}
-
-fn stamp(source: &Source, clash: Option<&Path>) -> Stamp {
-    let mut files = vec![source.file.clone()];
-    if let Some(dir) = clash {
-        files.push(dir.join("profiles.yaml"));
-        files.push(dir.join("clash-verge.yaml"));
-    }
-    files
-        .iter()
-        .map(|file| {
-            let meta = fs::metadata(file).ok()?;
-            Some((meta.modified().ok()?, meta.len()))
-        })
-        .collect()
-}
-
-fn load_config(source: &Path, clash: Option<&Path>) -> LoadedConfig {
-    let config = match ClashConfig::load(source, provider_dir(source, clash)) {
-        Ok(config) => config,
-        Err(error) => return LoadedConfig::failed(error.to_string()),
-    };
-    let ports = config.ports();
-    match config.candidates() {
-        Ok(nodes) => LoadedConfig {
-            nodes,
-            error: None,
-            ports,
-        },
-        Err(error) => LoadedConfig {
-            nodes: config.nodes(),
-            error: Some(error.to_string()),
-            ports,
-        },
+        Ok(found.clone())
     }
 }
 
@@ -1090,7 +977,7 @@ fn ps_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -1175,12 +1062,13 @@ async fn blocking<T: Send + 'static>(
 }
 
 #[tauri::command]
-pub fn create_profile(
+pub async fn create_profile(
     core: State<'_, Arc<Core>>,
     name: String,
+    proxy: String,
     node: String,
 ) -> Result<String, String> {
-    core.create_profile(&name, &node)
+    blocking(core, move |core| core.create_profile(&name, &proxy, &node)).await
 }
 
 #[tauri::command]
@@ -1194,8 +1082,68 @@ pub async fn delete_profile(core: State<'_, Arc<Core>>, id: String) -> Result<()
 }
 
 #[tauri::command]
-pub async fn set_node(core: State<'_, Arc<Core>>, id: String, node: String) -> Result<(), String> {
-    blocking(core, move |core| core.set_node(&id, &node)).await
+pub async fn set_line(
+    core: State<'_, Arc<Core>>,
+    id: String,
+    proxy: String,
+    node: String,
+) -> Result<(), String> {
+    blocking(core, move |core| core.set_line(&id, &proxy, &node)).await
+}
+
+#[tauri::command]
+pub async fn import_proxies(
+    core: State<'_, Arc<Core>>,
+    uids: Vec<String>,
+    address: String,
+) -> Result<Vec<String>, String> {
+    blocking(core, move |core| core.import_proxies(&uids, &address)).await
+}
+
+/// 网页的文件输入框拿不到完整路径，所以用系统对话框
+#[tauri::command]
+pub async fn pick_file(window: WebviewWindow) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let file = window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .add_filter("YAML", &["yaml", "yml"])
+            .blocking_pick_file()?;
+        Some(file.into_path().ok()?.display().to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn save_proxy(
+    core: State<'_, Arc<Core>>,
+    id: String,
+    name: String,
+    auto_update: bool,
+    interval_minutes: u32,
+) -> Result<(), String> {
+    blocking(core, move |core| {
+        core.save_proxy(&id, &name, auto_update, interval_minutes)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_proxy(core: State<'_, Arc<Core>>, id: String) -> Result<(), String> {
+    blocking(core, move |core| core.delete_proxy(&id)).await
+}
+
+#[tauri::command]
+pub async fn update_proxy(core: State<'_, Arc<Core>>, id: String) -> Result<(), String> {
+    blocking(core, move |core| core.update_proxy(&id)).await
+}
+
+/// 只启动测试，结果从快照里逐个读取
+#[tauri::command]
+pub fn test_proxy(core: State<'_, Arc<Core>>, id: String) -> Result<(), String> {
+    core.test_proxy(&id)
 }
 
 #[tauri::command]
@@ -1211,16 +1159,6 @@ pub async fn activate(core: State<'_, Arc<Core>>, id: String) -> Result<(), Stri
 #[tauri::command]
 pub fn launch_app(core: State<'_, Arc<Core>>, id: String) -> Result<u32, String> {
     core.launch(&id)
-}
-
-#[tauri::command]
-pub fn reload_config(core: State<'_, Arc<Core>>) -> Result<(), String> {
-    core.reload_config()
-}
-
-#[tauri::command]
-pub fn set_source(core: State<'_, Arc<Core>>, path: String) -> Result<(), String> {
-    core.set_source(path)
 }
 
 #[tauri::command]

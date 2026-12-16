@@ -5,7 +5,7 @@ use std::{fs, net::Ipv6Addr, path::Path};
 use serde_json::json;
 use serde_yaml_ng::{Mapping, Value};
 
-use super::{Error, Profile, Settings, clash::Hop};
+use super::{Error, Profile, Settings, clash::Hop, store};
 
 const TEMPLATE: &str = include_str!("base.yaml");
 /// 局域网授权必须放在默认拒绝规则之前
@@ -136,7 +136,11 @@ pub(super) fn provider_path(index: usize) -> String {
 /// 在受保护的目录只写入选中的节点。保留来源时间，切档不能令更新计时重新开始。
 pub(super) fn seed_providers(dir: &Path, chain: &[Hop]) -> Result<(), Error> {
     for (index, hop) in chain.iter().enumerate() {
-        let Some(sub) = &hop.subscription else {
+        if hop.managed() {
+            write_provider(dir, index, &hop.node)?;
+            continue;
+        }
+        let Some(sub) = hop.download() else {
             continue;
         };
         let Some(modified) = sub.modified else {
@@ -144,18 +148,47 @@ pub(super) fn seed_providers(dir: &Path, chain: &[Hop]) -> Result<(), Error> {
             let _ = fs::remove_file(dir.join(provider_path(index)));
             continue;
         };
-        let mut cache = Mapping::new();
-        cache.insert("proxies".into(), Value::Sequence(vec![hop.node.clone()]));
-        let data = serde_yaml_ng::to_string(&cache).map_err(yaml)?;
-        let fail = |_| Error::Config("无法初始化档案订阅缓存".into());
-        fs::create_dir_all(dir.join("providers")).map_err(fail)?;
-        let path = dir.join(provider_path(index));
-        fs::write(&path, data).map_err(fail)?;
+        write_provider(dir, index, &hop.node)?;
         fs::File::options()
             .write(true)
-            .open(path)
+            .open(dir.join(provider_path(index)))
             .and_then(|file| file.set_modified(modified))
-            .map_err(fail)?;
+            .map_err(|_| Error::Config("无法初始化档案订阅缓存".into()))?;
+    }
+    Ok(())
+}
+
+/// 写入只含一个节点的订阅文件。内核会监视它，所以先写临时文件再替换
+pub(super) fn write_provider(dir: &Path, index: usize, node: &Value) -> Result<(), Error> {
+    let mut cache = Mapping::new();
+    cache.insert("proxies".into(), Value::Sequence(vec![node.clone()]));
+    let data = serde_yaml_ng::to_string(&cache).map_err(yaml)?;
+    fs::create_dir_all(dir.join("providers"))
+        .map_err(|_| Error::Config("无法初始化档案订阅缓存".into()))?;
+    store::replace(&dir.join(provider_path(index)), &data)
+}
+
+/// 节点不在订阅里了。文件不能为空，否则内核继续用旧节点，所以换成一个选不中的名称
+pub(super) fn missing_node(name: &str) -> Value {
+    let mut node = Mapping::new();
+    node.insert("name".into(), format!("{name}（已移除）").into());
+    node.insert("type".into(), "socks5".into());
+    node.insert("server".into(), "127.0.0.1".into());
+    node.insert("port".into(), 1.into());
+    Value::Mapping(node)
+}
+
+/// 节点必须有服务器地址，且不能只有 IPv6
+pub(super) fn check_server(node: &Value) -> Result<(), Error> {
+    let server = node
+        .get("server")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if server.is_empty() {
+        return Err(Error::Config("节点缺少服务器地址".into()));
+    }
+    if server.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_ok() {
+        return Err(Error::Config("不支持只有 IPv6 地址的节点".into()));
     }
     Ok(())
 }
@@ -175,17 +208,10 @@ fn bind_chain(config: &mut Mapping, chain: &[Hop]) -> Result<(), Error> {
             .as_mapping()
             .cloned()
             .ok_or_else(|| Error::Config("节点格式不对".into()))?;
-        let server = node
-            .get("server")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if server.is_empty() && !hop.needs_initial_download() {
-            return Err(Error::Config("节点缺少服务器地址".into()));
+        if !hop.needs_initial_download() {
+            check_server(&hop.node)?;
         }
-        if server.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_ok() {
-            return Err(Error::Config("不支持只有 IPv6 地址的节点".into()));
-        }
-        if let Some(sub) = &hop.subscription {
+        if hop.subscription.is_some() {
             let name = node
                 .get("name")
                 .and_then(Value::as_str)
@@ -194,20 +220,22 @@ fn bind_chain(config: &mut Mapping, chain: &[Hop]) -> Result<(), Error> {
             // Mihomo 用反引号分隔多个正则。名称内的反引号也必须转义。
             let literal = regex::escape(name).replace('\x60', r"\x60");
             let id = provider_id(index);
-            let mut provider = serde_yaml_ng::to_value(json!({
-                "type": "http",
-                "url": sub.url,
+            let mut provider = json!({
+                "type": "file",
                 "path": provider_path(index),
-                "interval": sub.interval,
-                "proxy": sub.proxy,
                 "override": {
                     "ip-version": "ipv4", "udp": false,
                     "dialer-proxy": next.unwrap_or_default(),
                 },
-            }))
-            .map_err(yaml)?;
-            if let Some(header) = &sub.header {
-                provider["header"] = header.clone();
+            });
+            if let Some(sub) = hop.download() {
+                provider["type"] = "http".into();
+                provider["url"] = json!(sub.url);
+                provider["interval"] = sub.interval.into();
+                provider["proxy"] = sub.proxy.into();
+                if let Some(header) = &sub.header {
+                    provider["header"] = json!(header);
+                }
             }
             // 过滤放在组上。若在 provider 上过滤，零匹配会被视为下载失败并继续用旧节点。
             groups.push(
@@ -219,7 +247,7 @@ fn bind_chain(config: &mut Mapping, chain: &[Hop]) -> Result<(), Error> {
                 }))
                 .map_err(yaml)?,
             );
-            providers.insert(id.into(), provider);
+            providers.insert(id.into(), serde_yaml_ng::to_value(provider).map_err(yaml)?);
             continue;
         }
         node.insert("name".into(), hop_name(index).into());

@@ -9,7 +9,6 @@ use ioswitch_desktop_lib::{
     tests::{cases, check_listener, dns_evidence, profile_request, udp_evidence},
 };
 use std::{
-    collections::HashMap,
     env, fs,
     io::{Read, Seek, SeekFrom, Write},
     net::Ipv4Addr,
@@ -219,33 +218,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("找不到应用数据目录")?)
         .join("com.ioswitch.desktop");
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("profiles.json"))?)?;
-    let exits: HashMap<String, Ipv4Addr> = serde_json::from_value(saved["exits"].clone())?;
-    let profile_arg = env::args().nth(1);
-    let exit = match &profile_arg {
-        Some(name) => *exits.get(name).ok_or("无该节点的出口记录")?,
-        None => {
-            let ip = *exits.values().next().ok_or("没有出口记录")?;
-            if !exits.values().all(|v| *v == ip) {
-                return Err("多个出口不同，请把当前节点名作为唯一参数".into());
+    // 出口记录按“代理编号/节点名”保存。不带参数时检查当前档案
+    let records = saved["exits"].as_object().ok_or("没有出口记录")?;
+    let (key, profile_label) = match env::args().nth(1) {
+        Some(name) => {
+            let mut keys = records
+                .keys()
+                .filter(|key| key.split_once('/').is_some_and(|(_, node)| node == name));
+            let key = keys.next().ok_or("无该节点的出口记录")?;
+            if keys.next().is_some() {
+                return Err("多个代理有同名节点，请不带参数运行，检查当前档案".into());
             }
-            ip
+            (key.clone(), format!("{name}（参数）"))
+        }
+        None => {
+            let current = saved["profiles"]
+                .as_array()
+                .and_then(|all| all.iter().find(|item| item["id"] == saved["current"]))
+                .ok_or("没有当前档案")?;
+            let text = |key: &str| current[key].as_str().unwrap_or_default();
+            (
+                format!("{}/{}", text("proxy"), text("node")),
+                format!("{}（当前档案）", text("node")),
+            )
         }
     };
-    let profile_label = match &profile_arg {
-        Some(name) => format!("{name}（参数）"),
-        None => {
-            let mut names: Vec<&str> = exits
-                .iter()
-                .filter(|(_, ip)| **ip == exit)
-                .map(|(name, _)| name.as_str())
-                .collect();
-            names.sort_unstable();
-            match names.as_slice() {
-                [name] => format!("{name}（按出口自动匹配）"),
-                _ => format!("未指定（按出口自动匹配，候选 {}）", names.join("、")),
-            }
-        }
-    };
+    let exit: Ipv4Addr = records
+        .get(&key)
+        .and_then(|record| record["ip"].as_str())
+        .ok_or("当前节点没有出口记录")?
+        .parse()?;
     let exe = env::current_exe()?;
     let (timestamp, compact) = utc_now(SystemTime::now());
     let run = format!("{compact}-{}", std::process::id());
