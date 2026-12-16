@@ -4,18 +4,22 @@
 pub mod desktop;
 #[path = "line.rs"]
 mod line;
+#[path = "simulate.rs"]
+mod simulate;
 use crate::{
     Check, Current,
     clients::{EXTRA, Report, SMOKE, Shell},
-    current,
+    saved_profile,
     verdict::Verdict::*,
 };
 use ioswitch_desktop_lib::{
     app::{Core, powershell},
     network::{Endpoint, Settings, Status, latency, listeners},
 };
+use simulate::Simulation;
 use std::{
     env,
+    ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -29,32 +33,43 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 struct Input {
     file: PathBuf,
     node: String,
+    second: Option<String>,
+    providers: Option<PathBuf>,
     expected: Option<std::net::Ipv4Addr>,
 }
 
-fn input(data: &Path) -> Check<Input> {
-    match (
-        env::var_os("IOSWITCH_E2E_CONFIG"),
-        env::var("IOSWITCH_E2E_NODE").ok(),
-    ) {
+type Var<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+
+/// 优先用指定的配置，其次用已激活档案，两者都没有才返回 None。
+/// 选定以后跑失败就报失败，不再换成别的线路。
+fn input(data: &Path, var: Var) -> Check<Option<Input>> {
+    let text = |name| var(name).map(|v| v.to_string_lossy().into_owned());
+    let second = text("IOSWITCH_E2E_NODE_2");
+    let providers = var("IOSWITCH_E2E_PROVIDER_DIR").map(PathBuf::from);
+    match (var("IOSWITCH_E2E_CONFIG"), text("IOSWITCH_E2E_NODE")) {
         (Some(file), Some(node)) if !node.trim().is_empty() && Path::new(&file).is_file() => {
-            Ok(Input {
+            Ok(Some(Input {
                 file: file.into(),
                 node,
+                second,
+                providers,
                 expected: None,
-            })
+            }))
         }
-        (None, None) => {
-            let Current { file, node, exit } = current(data).ok_or((
-                Unexecuted,
-                "无已激活档案，请设置 IOSWITCH_E2E_CONFIG 和 IOSWITCH_E2E_NODE",
-            ))?;
-            Ok(Input {
+        (None, None) => match saved_profile(data)? {
+            Some(Current { file, node, exit }) => Ok(Some(Input {
                 file,
                 node,
+                second,
+                providers,
                 expected: Some(exit),
-            })
-        }
+            })),
+            None if second.is_none() && providers.is_none() => Ok(None),
+            None => Err((
+                Unexecuted,
+                "无已激活档案，请补上 IOSWITCH_E2E_CONFIG 和 IOSWITCH_E2E_NODE",
+            )),
+        },
         _ => Err((
             Unexecuted,
             "请同时指定有效的 IOSWITCH_E2E_CONFIG 和 IOSWITCH_E2E_NODE",
@@ -81,7 +96,7 @@ fn shell(core: &Core) -> Check<Shell<'_>> {
     })
 }
 
-fn alive(pid: u32) -> bool {
+pub fn alive(pid: u32) -> bool {
     let pid = Pid::from_u32(pid);
     let mut sys = System::new();
     sys.refresh_processes_specifics(
@@ -147,7 +162,14 @@ fn verify_switch(core: &Core, report: &mut Report, phase: &str) -> Check {
     Ok(())
 }
 
-fn workflow(core: &Core, input: &Input, proxy: &str, full: bool, report: &mut Report) -> Check {
+fn workflow(
+    core: &Core,
+    input: &Input,
+    proxy: &str,
+    full: bool,
+    mut simulation: Option<&mut Simulation>,
+    report: &mut Report,
+) -> Check {
     let id = core
         .create_profile("工作", proxy, &input.node)
         .map_err(|_| (Unexecuted, "未找到指定节点"))?;
@@ -215,11 +237,11 @@ fn workflow(core: &Core, input: &Input, proxy: &str, full: bool, report: &mut Re
     cleaned(session.at, &terminals)?;
     verify_switch(core, report, "切换档案")?;
 
-    if let Ok(node) = env::var("IOSWITCH_E2E_NODE_2") {
-        if node.trim().is_empty() || node == input.node {
+    if let Some(node) = &input.second {
+        if node.trim().is_empty() || *node == input.node {
             return Err((Unexecuted, "换节点需要不同的第二个节点"));
         }
-        for (phase, target) in [("换节点", &node), ("切回原节点", &input.node)] {
+        for (phase, target) in [("换节点", node), ("切回原节点", &input.node)] {
             let at = shell(core)?.at;
             let child = launch()?;
             core.set_line(&second, proxy, target)
@@ -234,7 +256,17 @@ fn workflow(core: &Core, input: &Input, proxy: &str, full: bool, report: &mut Re
                 return Err((Failed, "切换节点后档案身份或节点不符"));
             }
             cleaned(at, &[child])?;
+            let before = simulation.as_mut().map(|s| s.counts()).transpose()?;
             verify_switch(core, report, phase)?;
+            // 模拟节点的出口 IP 相同，只有转发记录能区分请求到了哪个节点。
+            if let Some((simulation, before)) = simulation.as_mut().zip(before) {
+                let after = simulation.counts()?;
+                let reached = [0, 1].map(|i| after[i] > before[i]);
+                if reached != simulate::NODES.map(|name| name == target) {
+                    return Err((Failed, "请求没有到达所选的模拟节点"));
+                }
+                report.step(phase, Passed, &format!("请求只到达{target}"));
+            }
         }
     } else {
         report.step("换节点", Unexecuted, "未指定 IOSWITCH_E2E_NODE_2");
@@ -251,7 +283,7 @@ fn stop(core: &Core) -> Check {
     Ok(())
 }
 
-pub fn run(data: &Path, mode: &str, report: &mut Report) -> Check {
+pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
     #[cfg(not(feature = "desktop-e2e"))]
     if matches!(mode, "--desktop" | "--installer") {
         return Err((
@@ -259,7 +291,7 @@ pub fn run(data: &Path, mode: &str, report: &mut Report) -> Check {
             "请使用 pnpm test:e2e:desktop 或 test:e2e:installer",
         ));
     }
-    let input = input(data)?;
+    let chosen = input(data, var)?;
     let exe = env::var_os("IOSWITCH_MIHOMO")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -268,6 +300,35 @@ pub fn run(data: &Path, mode: &str, report: &mut Report) -> Check {
     if !exe.is_file() || powershell().is_none() {
         return Err((Unexecuted, "需要 Mihomo 和 PowerShell 7"));
     }
+    let mut simulation = None;
+    let input = match chosen {
+        Some(input) => input,
+        None if matches!(mode, "--smoke" | "--full" | "--subscription") => {
+            println!(
+                "模拟线路  没有指定配置，也没有已激活档案。节点、中转和订阅由本机模拟，业务请求访问真实网站"
+            );
+            report.simulated = true;
+            let started = simulation.insert(Simulation::start(&report.work)?);
+            let [node, second] = simulate::NODES.map(String::from);
+            Input {
+                file: started.config(if mode == "--subscription" {
+                    "subscription.yaml"
+                } else {
+                    "nodes.yaml"
+                }),
+                node,
+                second: Some(second),
+                providers: None,
+                expected: None,
+            }
+        }
+        None => {
+            return Err((
+                Unexecuted,
+                "无已激活档案，请设置 IOSWITCH_E2E_CONFIG 和 IOSWITCH_E2E_NODE",
+            ));
+        }
+    };
     let dir = report.work.join("desktop");
     std::fs::create_dir(&dir).map_err(|_| (Unexecuted, "无法创建临时档案目录"))?;
     let mut settings = Settings::new(exe, dir.join("mihomo"), dir.join("mihomo.log"));
@@ -296,7 +357,7 @@ pub fn run(data: &Path, mode: &str, report: &mut Report) -> Check {
         .into_iter()
         .next()
         .ok_or((Unexecuted, "配置里没有可用代理"))?;
-    let result = workflow(&core, &input, &proxy, full, report);
+    let result = workflow(&core, &input, &proxy, full, simulation.as_mut(), report);
     let before = core.snapshot();
     stop(&core)?;
     drop(core);
@@ -321,4 +382,149 @@ pub fn run(data: &Path, mode: &str, report: &mut Report) -> Check {
         check?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp() -> Temp {
+        let dir = env::temp_dir().join(format!("ioswitch-source-{:x}", getrandom::u64().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        Temp(dir)
+    }
+
+    fn vars(set: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        |name| {
+            set.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, v)| v.into())
+        }
+    }
+
+    const SAVED: &str = r#"{"current":"work","profiles":[{"id":"work","node":"已激活","proxy":"p","activated":true}],"exits":{"p/已激活":{"ip":"203.0.113.24"}}}"#;
+
+    fn save(data: &Path, profiles: &str) {
+        fs::write(data.join("profiles.json"), profiles).unwrap();
+    }
+
+    #[test]
+    fn simulation_is_only_used_without_config_and_profile() {
+        let data = temp();
+        let data = data.0.as_path();
+        let yaml = data.join("given.yaml");
+        fs::write(&yaml, "proxies: []").unwrap();
+        let given = [
+            ("IOSWITCH_E2E_CONFIG", yaml.to_str().unwrap()),
+            ("IOSWITCH_E2E_NODE", "指定"),
+        ];
+        assert!(input(data, &vars(&[])).unwrap().is_none());
+        assert_eq!(
+            input(data, &vars(&given)).unwrap().unwrap().node,
+            "指定",
+            "没有档案时也用指定的配置"
+        );
+        save(data, SAVED);
+        assert_eq!(
+            input(data, &vars(&given)).unwrap().unwrap().node,
+            "指定",
+            "指定的配置优先于已激活档案"
+        );
+        let active = input(data, &vars(&[])).unwrap().unwrap();
+        assert_eq!(active.node, "已激活");
+        assert!(active.expected.is_some());
+        for none in [
+            r#"{"current":null,"profiles":[]}"#.into(),
+            SAVED.replace("true", "false"),
+        ] {
+            save(data, &none);
+            assert!(input(data, &vars(&[])).unwrap().is_none(), "{none}");
+        }
+    }
+
+    #[test]
+    fn incomplete_input_is_reported_instead_of_simulated() {
+        let data = temp();
+        let data = data.0.as_path();
+        let yaml = data.join("given.yaml");
+        fs::write(&yaml, "proxies: []").unwrap();
+        for only in [
+            ("IOSWITCH_E2E_CONFIG", yaml.to_str().unwrap()),
+            ("IOSWITCH_E2E_NODE", "指定"),
+            ("IOSWITCH_E2E_NODE_2", "第二个"),
+            ("IOSWITCH_E2E_PROVIDER_DIR", "."),
+        ] {
+            let result = input(data, &vars(&[only]));
+            assert!(matches!(result, Err((Unexecuted, _))), "{only:?}");
+        }
+        for broken in [
+            "{".into(),
+            "{}".into(),
+            SAVED.replace(r#""current":"work""#, r#""current":"gone""#),
+            SAVED.replace("exits", "other"),
+        ] {
+            save(data, &broken);
+            let result = input(data, &vars(&[]));
+            assert!(matches!(result, Err((Unexecuted, _))), "{broken}");
+        }
+    }
+
+    fn report(work: &Path) -> Report {
+        let file = fs::File::create(work.join("report.jsonl")).unwrap();
+        Report::new(work.into(), file)
+    }
+
+    #[test]
+    fn only_three_commands_are_simulated() {
+        for mode in ["--failure", "--desktop", "--installer"] {
+            let dir = temp();
+            let mut report = report(&dir.0);
+            let result = run(&dir.0, mode, &vars(&[]), &mut report);
+            assert!(matches!(result, Err((Unexecuted, _))), "{mode}");
+            assert!(!report.simulated, "{mode}");
+        }
+    }
+
+    #[test]
+    fn dead_node_fails_without_falling_back_to_simulation() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let yaml = |name| {
+            format!(
+                "proxies:\n  - {{name: {name}, type: http, server: 127.0.0.1, port: {closed}}}\n"
+            )
+        };
+        // 先测指定的配置，再测已激活档案。
+        for saved in [false, true] {
+            let dir = temp();
+            let file = if saved {
+                save(&dir.0, SAVED);
+                fs::create_dir_all(dir.0.join("mihomo/work")).unwrap();
+                dir.0.join("mihomo/work/config.yaml")
+            } else {
+                dir.0.join("given.yaml")
+            };
+            fs::write(&file, yaml(if saved { "已激活" } else { "指定" })).unwrap();
+            let given = [
+                ("IOSWITCH_E2E_CONFIG", file.to_str().unwrap()),
+                ("IOSWITCH_E2E_NODE", "指定"),
+            ];
+            let mut report = report(&dir.0);
+            let set = if saved { &[][..] } else { &given[..] };
+            let result = run(&dir.0, "--smoke", &vars(set), &mut report);
+            assert!(matches!(result, Err((Failed, _))), "{result:?}");
+            assert!(!report.simulated);
+        }
+    }
 }

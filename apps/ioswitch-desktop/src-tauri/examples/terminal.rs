@@ -119,12 +119,32 @@ struct Current {
 
 // 只读当前档案。独立验收使用自己的 Core 和目录，不打开或写回用户的运行目录。
 fn current(data: &Path) -> Option<Current> {
-    let saved: serde_json::Value =
-        serde_json::from_slice(&fs::read(data.join("profiles.json")).ok()?).ok()?;
-    let item = saved["profiles"]
-        .as_array()?
+    saved_profile(data).ok().flatten()
+}
+
+/// 确实没有已激活档案才返回 None。文件损坏或缺少出口记录要报错，不能当成没有档案去模拟。
+fn saved_profile(data: &Path) -> Check<Option<Current>> {
+    let bad = (Unexecuted, "已有档案无法读取或缺少出口记录");
+    let bytes = match fs::read(data.join("profiles.json")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        bytes => bytes.map_err(|_| bad)?,
+    };
+    let saved: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| bad)?;
+    let items = saved["profiles"].as_array().ok_or(bad)?;
+    if saved["current"].is_null() {
+        return Ok(None);
+    }
+    let item = items
         .iter()
-        .find(|p| p["id"] == saved["current"] && p["activated"] == true)?;
+        .find(|p| p["id"] == saved["current"])
+        .ok_or(bad)?;
+    if item["activated"] != true {
+        return Ok(None);
+    }
+    activated(data, &saved, item).ok_or(bad).map(Some)
+}
+
+fn activated(data: &Path, saved: &serde_json::Value, item: &serde_json::Value) -> Option<Current> {
     let id = item["id"].as_str()?;
     if id.is_empty()
         || !id
@@ -168,6 +188,22 @@ fn attached(data: &Path, node: Option<&str>, report: &mut Report) -> Check {
     Ok(())
 }
 
+/// 上次运行连同子进程一起被强制结束时，没有人能清理临时目录，留到这次删除。
+fn sweep(temp: &Path) {
+    for entry in fs::read_dir(temp).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let owner = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("ioswitch-e2e-"))
+            .and_then(|n| n.split_once('-'))
+            .filter(|(time, _)| time.parse::<u128>().is_ok())
+            .and_then(|(_, pid)| pid.parse().ok());
+        if owner.is_some_and(|pid| !workflow::alive(pid)) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn execute(data: &Path, mode: Option<&str>) -> std::io::Result<Verdict> {
     let name = format!(
         "ioswitch-e2e-{}-{}",
@@ -192,11 +228,12 @@ fn execute(data: &Path, mode: Option<&str>) -> std::io::Result<Verdict> {
     });
     writeln!(file, "{header}")?;
     println!("报告 {}", path.display());
+    sweep(&env::temp_dir());
     let work = env::temp_dir().join(name);
     fs::create_dir(&work)?;
     let mut report = Report::new(work, file);
     let result = match suite {
-        Some(suite) => workflow::run(data, suite, &mut report),
+        Some(suite) => workflow::run(data, suite, &|name| env::var_os(name), &mut report),
         None if mode.is_some_and(|s| s.starts_with('-')) => Err((Unexecuted, "未知验收选项")),
         None => attached(data, mode, &mut report),
     };
@@ -253,8 +290,25 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::is_core_exe;
+    use super::{is_core_exe, sweep};
     use std::path::Path;
+
+    #[test]
+    fn sweep_only_removes_directories_of_finished_runs() {
+        let temp =
+            std::env::temp_dir().join(format!("ioswitch-sweep-{:x}", getrandom::u64().unwrap()));
+        let stale = temp.join(format!("ioswitch-e2e-1-{}", u32::MAX));
+        let running = temp.join(format!("ioswitch-e2e-1-{}", std::process::id()));
+        let others = ["ioswitch-e2e-notes", "ioswitch-test-1-0"].map(|n| temp.join(n));
+        for dir in others.iter().chain([&stale, &running]) {
+            std::fs::create_dir_all(dir.join("desktop")).unwrap();
+        }
+        sweep(&temp);
+        let left = !stale.exists() && running.exists() && others.iter().all(|d| d.exists());
+        std::fs::remove_dir_all(&temp).unwrap();
+        assert!(left);
+    }
+
     #[test]
     fn accepts_sidecar_core_names_in_the_same_directory() {
         let app = Path::new(r"D:\app\ioswitch-desktop.exe");

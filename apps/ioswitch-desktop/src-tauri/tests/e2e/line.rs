@@ -14,7 +14,7 @@ use ioswitch_desktop_lib::{
 };
 use serde_yaml_ng::Value;
 use std::{
-    env, fs,
+    fs,
     io::{BufRead, BufReader, Write},
     path::Path,
     process::{Child, ChildStdout, Command, Stdio},
@@ -120,8 +120,9 @@ pub(super) fn run(
     failure: bool,
     report: &mut Report,
 ) -> Check {
-    let dir = env::var_os("IOSWITCH_E2E_PROVIDER_DIR")
-        .map(Into::into)
+    let dir = input
+        .providers
+        .clone()
         .unwrap_or_else(|| input.file.parent().unwrap_or(Path::new(".")).to_owned());
     let mut root: Value = fs::read_to_string(&input.file)
         .ok()
