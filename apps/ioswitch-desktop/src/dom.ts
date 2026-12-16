@@ -1,0 +1,114 @@
+/** 同级元素靠标签加 id 或 data-key 对应，会增减的元素需要写 data-key */
+const keyOf = (node: Node) =>
+    node instanceof Element ? `${node.localName}#${node.id || node.getAttribute("data-key") || ""}` : node.nodeName;
+
+/** 只改动有变化的部分，焦点、滚动位置、输入内容和过渡动画都保留 */
+export function morph(target: Element, html: string) {
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    syncChildren(target, template.content);
+}
+
+function syncChildren(old: Node, next: Node) {
+    let at = old.firstChild;
+    for (const want of Array.from(next.childNodes)) {
+        const key = keyOf(want);
+        let found = at;
+        while (found && keyOf(found) !== key) found = found.nextSibling;
+        if (!found) {
+            old.insertBefore(want, at);
+            continue;
+        }
+        if (found === at) at = at.nextSibling;
+        else old.insertBefore(found, at);
+        syncNode(found, want);
+    }
+    while (at) {
+        const gone = at;
+        at = at.nextSibling;
+        gone.remove();
+    }
+}
+
+function syncNode(old: Node, next: Node) {
+    if (old.isEqualNode(next)) return;
+    if (!(old instanceof Element) || !(next instanceof Element)) {
+        old.nodeValue = next.nodeValue;
+        return;
+    }
+    for (const { name } of Array.from(old.attributes)) if (!next.hasAttribute(name)) old.removeAttribute(name);
+    for (const { name, value } of Array.from(next.attributes)) {
+        if (old.getAttribute(name) === value) continue;
+        old.setAttribute(name, value);
+        if (name === "value" && old instanceof HTMLInputElement && old !== document.activeElement) old.value = value;
+    }
+    syncChildren(old, next);
+}
+
+/** 停留片刻才出现的提示，连续移动时立即跟随。data-tip-cut 只在文字被截断时显示 */
+export function bindTips(tip: HTMLElement) {
+    let timer: number | undefined;
+    let owner: Element | null = null;
+    let hiddenAt = 0;
+
+    const hide = () => {
+        clearTimeout(timer);
+        owner = null;
+        if (!tip.matches(":popover-open")) return;
+        tip.hidePopover();
+        hiddenAt = performance.now();
+    };
+    const show = (target: HTMLElement) => {
+        const text = target.dataset.tip;
+        if (!text || !target.isConnected) return;
+        if (target.hasAttribute("data-tip-cut") && target.scrollWidth <= target.clientWidth) return;
+        tip.textContent = text;
+        tip.showPopover();
+        const from = target.getBoundingClientRect();
+        const size = tip.getBoundingClientRect();
+        const aside = target.dataset.tipSide === "right";
+        const left = aside ? from.right + 8 : from.left + (from.width - size.width) / 2;
+        const below = from.bottom + 6;
+        const top = aside
+            ? from.top + (from.height - size.height) / 2
+            : below + size.height > innerHeight
+              ? from.top - size.height - 6
+              : below;
+        tip.style.left = `${Math.max(8, Math.min(left, innerWidth - size.width - 8))}px`;
+        tip.style.top = `${top}px`;
+    };
+    const enter = (target: HTMLElement | null) => {
+        if (target === owner) return;
+        hide();
+        if (!target) return;
+        owner = target;
+        timer = window.setTimeout(() => show(target), performance.now() - hiddenAt < 300 ? 0 : 500);
+    };
+    const tipOf = (event: Event) =>
+        event.target instanceof Element ? event.target.closest<HTMLElement>("[data-tip]") : null;
+
+    document.addEventListener("pointerover", event => enter(tipOf(event)));
+    document.addEventListener("focusin", event => {
+        const target = tipOf(event);
+        if (target?.matches(":focus-visible")) enter(target);
+    });
+    document.addEventListener("focusout", hide);
+    document.addEventListener("pointerdown", hide);
+    document.addEventListener("keydown", hide);
+    document.addEventListener("scroll", hide, true);
+    document.documentElement.addEventListener("pointerleave", hide);
+}
+
+/** 把弹出层放到按钮下方，放不下时收缩高度 */
+export function placeMenu(menu: HTMLElement, anchor: HTMLElement) {
+    const from = anchor.getBoundingClientRect();
+    const top = from.bottom + 6;
+    menu.style.maxHeight = `${Math.min(420, innerHeight - top - 12)}px`;
+    menu.style.top = `${top}px`;
+    const { offsetWidth: width } = menu;
+    // 按钮在右半边时与它右对齐
+    const right = from.left + from.width / 2 > innerWidth / 2;
+    const left = right ? from.right - width : from.left;
+    menu.style.left = `${Math.max(8, Math.min(left, innerWidth - width - 8))}px`;
+    menu.style.transformOrigin = right ? "top right" : "top left";
+}

@@ -1,0 +1,5 @@
+# Tauri 构建时生成的权限 schema
+src-tauri/gen/schemas/
+
+# 随应用打包的内核，体积大且不提交
+src-tauri/binaries/*.exe

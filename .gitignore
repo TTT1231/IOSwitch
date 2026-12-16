@@ -4,6 +4,7 @@ node_modules/
 dist/
 dist.zip
 .output/
+target/
 
 # 缓存与测试报告
 .turbo/

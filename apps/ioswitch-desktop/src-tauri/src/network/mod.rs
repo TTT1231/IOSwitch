@@ -1,0 +1,1695 @@
+//! 单档案网络：生成 Mihomo 配置、管理内核和受管应用。
+
+pub mod clash;
+mod config;
+mod controller;
+pub mod observe;
+mod process;
+mod store;
+mod subscription;
+pub mod system;
+
+use std::{
+    ffi::{OsStr, OsString},
+    fmt, fs,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    net::{IpAddr, Ipv4Addr, TcpListener},
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use clash::Subscription;
+pub use config::render;
+use process::{Apps, Job};
+pub use process::{Connection, UdpEndpoint, connections, listeners, udp_endpoints};
+use serde::{Deserialize, Serialize};
+use serde_yaml_ng::Value;
+pub use subscription::{Failure, SubscriptionStatus};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+/// 一个档案绑定一条线路。`chain` 第一项是出口节点，其余是它依赖的中转节点。
+#[derive(Clone)]
+pub struct Profile {
+    /// 档案的固定编号，也是它在运行目录下的文件夹名
+    pub id: String,
+    pub name: String,
+    pub chain: Vec<clash::Hop>,
+    /// 已记录的出口。首次激活时为空，核对成功后由调用方保存。
+    pub exit_ip: Option<Ipv4Addr>,
+    pub lan: Vec<LanRule>,
+}
+
+/// 允许当前档案访问的局域网 TCP 服务
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LanRule {
+    pub ip: Ipv4Addr,
+    pub port: u16,
+}
+
+#[derive(Clone)]
+pub struct App {
+    pub name: String,
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    /// 终端需要自己的控制台窗口
+    pub console: bool,
+}
+
+#[derive(Clone)]
+pub struct Settings {
+    pub core: PathBuf,
+    /// 各档案的内核文件，含密钥和节点凭据，只允许当前用户访问。停止后保留
+    pub runtime_dir: PathBuf,
+    /// 内核日志，不含密钥，放在运行目录之外
+    pub log_file: PathBuf,
+    /// 本机其他代理的端口，禁止回连
+    pub known_proxies: Vec<u16>,
+    pub exit_url: String,
+    /// 额外信任的根证书（DER），只用于测试
+    pub exit_ca: Option<Vec<u8>>,
+    pub nameservers: Vec<String>,
+    pub system_dns: Vec<String>,
+    /// 首次尝试使用的控制端口和代理端口
+    pub preferred_ports: Option<(u16, u16)>,
+    pub make_secret: fn() -> String,
+    pub timeout: Duration,
+    /// 运行期核对出口的间隔
+    pub exit_interval: Duration,
+    /// 出口探测诊断日志：保留首次失败和重试结果，不含密钥
+    pub probe_log_file: PathBuf,
+    /// 内核日志级别；生产默认 info，需要观察内部解析线路的诊断可设为 debug
+    pub log_level: String,
+}
+
+impl Settings {
+    pub fn new(core: PathBuf, runtime_dir: PathBuf, log_file: PathBuf) -> Self {
+        let probe_log_file = log_file.with_file_name("exit-probe.log");
+        Self {
+            core,
+            runtime_dir,
+            log_file,
+            known_proxies: vec![],
+            exit_url: "https://api.ipify.org".into(),
+            exit_ca: None,
+            nameservers: ["1.1.1.1", "8.8.8.8"]
+                .map(|ip| format!("https://{ip}/dns-query#profile-proxy"))
+                .to_vec(),
+            system_dns: vec!["system".into()],
+            preferred_ports: None,
+            make_secret: random_secret,
+            timeout: Duration::from_secs(10),
+            exit_interval: Duration::from_secs(60),
+            probe_log_file,
+            log_level: "info".into(),
+        }
+    }
+}
+
+/// 回连拒绝覆盖的端口：配置里的代理端口、系统代理和本机正在运行的代理程序
+pub fn known_proxy_ports(config_ports: &[u16]) -> Vec<u16> {
+    let mut ports = config_ports.to_vec();
+    ports.extend(system::system_proxy_ports());
+    ports.extend(system::proxy_process_ports());
+    ports.retain(|port| *port != 0);
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Stopped,
+    Starting,
+    Running,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Endpoint {
+    pub proxy_port: u16,
+    pub controller_port: u16,
+    pub core_pid: u32,
+}
+
+/// 测试注入的 Controller 健康检查；生产路径使用真实 `/version` 请求
+pub type ControllerProbe = Arc<dyn Fn(Endpoint, &str) -> Result<(), String> + Send + Sync>;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Check {
+    pub name: &'static str,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct State {
+    pub status: Status,
+    pub profile: Option<String>,
+    pub endpoint: Option<Endpoint>,
+    pub exit_ip: Option<Ipv4Addr>,
+    pub checks: Vec<Check>,
+    pub apps: Vec<String>,
+    /// 当前线路依赖的订阅。没有自动更新时为空
+    pub subscriptions: Vec<SubscriptionStatus>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    Config(String),
+    Core(String),
+    Exit(String),
+    /// 旧档案的进程没有清理干净
+    Leftover(Vec<u32>),
+    App(String),
+    /// 测试正在运行，相关操作暂时不能执行
+    Busy(String),
+    Command(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Config(m) => write!(f, "配置无效：{m}"),
+            Self::Core(m) => write!(f, "内核启动失败：{m}"),
+            Self::Exit(m) => write!(f, "出口核对失败：{m}"),
+            Self::Leftover(pids) => write!(f, "旧档案的进程没有退出：{pids:?}"),
+            Self::App(m) => write!(f, "应用启动失败：{m}"),
+            Self::Busy(m) => write!(f, "{m}"),
+            Self::Command(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+/// 结束受管应用，返回仍在运行的 PID
+pub type Stopper = Box<dyn Fn() -> Vec<u32> + Send + Sync>;
+
+const START_ATTEMPTS: usize = 3;
+/// 内核日志写到这么大就换新文件
+const LOG_LIMIT: u64 = 10 * 1024 * 1024;
+const WATCH_INTERVAL: Duration = Duration::from_millis(500);
+/// 管理接口连续失败这么多次才算失联，短暂卡顿不结束用户的应用
+const CONTROLLER_FAILURES: u32 = 3;
+/// 会绕过或覆盖档案代理的变量，启动应用时清除
+const CONFLICTING_ENV: [&str; 5] = [
+    "all_proxy",
+    "ftp_proxy",
+    "npm_config_proxy",
+    "npm_config_https_proxy",
+    "npm_config_noproxy",
+];
+
+pub struct Manager(Arc<Shared>);
+
+struct Shared {
+    settings: Settings,
+    stopper: Option<Stopper>,
+    controller_probe: Option<ControllerProbe>,
+    /// 当前回连拒绝端口。更换配置来源后由调用方更新
+    known_proxies: Mutex<Vec<u16>>,
+    /// 激活、停止和故障清理互斥，同一时间只运行一个流程
+    flow: Mutex<()>,
+    /// 测试运行期间禁止切换档案和启动应用
+    testing: Mutex<bool>,
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    session: Option<Session>,
+    last_ports: Vec<u16>,
+    state: State,
+}
+
+/// 一次激活的全部资源。丢弃时结束内核和应用，磁盘上的配置留给下次启动。
+struct Session {
+    apps: Apps,
+    children: Vec<RunningApp>,
+    core: Child,
+    core_job: Job,
+    log_thread: Option<thread::JoinHandle<()>>,
+    endpoint: Endpoint,
+    secret: String,
+    /// 当前档案的文件夹
+    dir: PathBuf,
+    subscriptions: Vec<subscription::Tracked>,
+    recorder: subscription::Recorder,
+}
+
+struct RunningApp {
+    name: String,
+    child: ManagedChild,
+}
+
+enum ManagedChild {
+    Standard(Child),
+    Console(process::RawChild),
+}
+
+impl ManagedChild {
+    fn is_running(&mut self) -> bool {
+        match self {
+            Self::Standard(child) => matches!(child.try_wait(), Ok(None)),
+            Self::Console(child) => matches!(child.try_wait(), Ok(None)),
+        }
+    }
+}
+
+impl Session {
+    fn healthy(&mut self) -> Result<(), String> {
+        if !matches!(self.core.try_wait(), Ok(None)) {
+            return Err("内核意外退出".into());
+        }
+        match owns_ports(self.endpoint) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("内核端口的归属发生变化".into()),
+            Err(e) => Err(format!("无法核对内核端口：{e}")),
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.apps.track_children();
+        self.apps.stop();
+        self.core_job.stop();
+        let _ = self.core.wait();
+        if let Some(thread) = self.log_thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Manager {
+    pub fn new(settings: Settings) -> Self {
+        Self::build(settings, None, None)
+    }
+
+    pub fn with_stopper(settings: Settings, stopper: Stopper) -> Self {
+        Self::build(settings, Some(stopper), None)
+    }
+
+    /// 测试用：用注入的检查替代真实 Controller 请求，以验证运行期失联处理
+    pub fn with_controller_probe(settings: Settings, probe: ControllerProbe) -> Self {
+        Self::build(settings, None, Some(probe))
+    }
+
+    fn build(
+        settings: Settings,
+        stopper: Option<Stopper>,
+        controller_probe: Option<ControllerProbe>,
+    ) -> Self {
+        let known = settings.known_proxies.clone();
+        let inner = Inner {
+            session: None,
+            last_ports: vec![],
+            state: State::empty(Status::Stopped),
+        };
+        Self(Arc::new(Shared {
+            settings,
+            stopper,
+            controller_probe,
+            known_proxies: Mutex::new(known),
+            flow: Mutex::new(()),
+            testing: Mutex::new(false),
+            inner: Mutex::new(inner),
+        }))
+    }
+
+    /// 更新回连拒绝端口。下一次生成配置和取端口时生效。
+    pub fn update_known_proxies(&self, ports: Vec<u16>) {
+        let mut known = lock(&self.0.known_proxies);
+        *known = ports;
+    }
+
+    fn dir(&self, id: &str) -> PathBuf {
+        self.0.settings.runtime_dir.join(id)
+    }
+
+    /// 决定档案用哪份线路。`live` 是刚从来源解析的结果，来源不可用时为 None，改用档案自己的底稿
+    pub fn line(
+        &self,
+        id: &str,
+        node: &str,
+        live: Option<Vec<clash::Hop>>,
+    ) -> Option<Vec<clash::Hop>> {
+        let dir = self.dir(id);
+        let Some(mut chain) = live else {
+            return store::load_base(&dir, node);
+        };
+        if let Some(saved) = store::load_base(&dir, node) {
+            clash::keep_newer(&mut chain, &saved);
+        }
+        Some(chain)
+    }
+
+    /// 给还没启动的档案留一份底稿
+    pub fn save_base(&self, id: &str, chain: &[clash::Hop]) -> Result<(), Error> {
+        store::save_base(&self.dir(id), chain)
+    }
+
+    /// 删除档案的全部内核文件
+    pub fn forget(&self, id: &str) {
+        if !id.is_empty() {
+            let _ = fs::remove_dir_all(self.dir(id));
+        }
+    }
+
+    /// 标记测试开始。守卫存活期间不允许切档、停止或启动应用
+    pub fn begin_tests(&self) -> Result<TestGuard, Error> {
+        let _flow = lock(&self.0.flow);
+        let mut testing = lock(&self.0.testing);
+        if *testing {
+            return Err(Error::Busy("已有测试正在运行".into()));
+        }
+        *testing = true;
+        Ok(TestGuard {
+            shared: self.0.clone(),
+        })
+    }
+
+    pub fn is_testing(&self) -> bool {
+        *lock(&self.0.testing)
+    }
+
+    /// 停掉当前档案，再启动并核对新档案，全部通过后才启动应用
+    pub fn activate(&self, profile: &Profile, apps: &[App]) -> Result<Endpoint, Error> {
+        let shared = &self.0;
+        let _flow = lock(&shared.flow);
+        if *lock(&shared.testing) {
+            return Err(Error::Busy("测试正在运行，不能切换档案".into()));
+        }
+        let result = shared.clean().and_then(|()| {
+            let mut state = State::empty(Status::Starting);
+            state.profile = Some(profile.name.clone());
+            lock(&shared.inner).state = state;
+            shared.start(profile)
+        });
+        let endpoint = match result {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                shared.fail(error.to_string());
+                return Err(error);
+            }
+        };
+        watch(Arc::downgrade(shared), endpoint);
+        for app in apps {
+            shared.launch(app)?;
+        }
+        Ok(endpoint)
+    }
+
+    /// 还没启动内核就已确定无法使用，例如节点不在配置里。已有会话时不覆盖它的状态
+    pub fn report_failure(&self, profile: &str, message: String) {
+        let _flow = lock(&self.0.flow);
+        {
+            let mut inner = lock(&self.0.inner);
+            if inner.session.is_some() {
+                return;
+            }
+            inner.state.profile = Some(profile.into());
+        }
+        self.0.fail(message);
+    }
+
+    /// 在当前档案中启动一个应用
+    pub fn launch(&self, app: &App) -> Result<u32, Error> {
+        let _flow = lock(&self.0.flow);
+        if *lock(&self.0.testing) {
+            return Err(Error::Busy("测试正在运行，不能启动应用".into()));
+        }
+        self.0.launch(app)
+    }
+
+    pub fn stop(&self) -> Result<(), Error> {
+        let _flow = lock(&self.0.flow);
+        match self.0.clean() {
+            Ok(()) => {
+                lock(&self.0.inner).state = State::empty(Status::Stopped);
+                Ok(())
+            }
+            Err(error) => {
+                self.0.fail(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// 退出软件前调用。正在启动时不等它超时：此时还没有应用，内核会随本进程一起结束
+    pub fn shutdown(&self) {
+        loop {
+            if let Ok(_flow) = self.0.flow.try_lock() {
+                let _ = self.0.clean();
+                return;
+            }
+            if lock(&self.0.inner).state.status == Status::Starting {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    pub fn state(&self) -> State {
+        let mut inner = lock(&self.0.inner);
+        inner.refresh_apps();
+        inner.state.subscriptions = inner.session.as_ref().map_or(vec![], |session| {
+            session
+                .subscriptions
+                .iter()
+                .map(|sub| sub.status(&session.dir, &session.recorder))
+                .collect()
+        });
+        inner.state.clone()
+    }
+
+    /// 让内核立即更新当前线路的订阅。不重启内核，也不影响正在运行的应用
+    pub fn refresh_subscriptions(&self) -> Result<(), Error> {
+        const DOWNLOAD_WAIT: Duration = Duration::from_secs(30);
+        if *lock(&self.0.testing) {
+            return Err(Error::Busy("测试正在运行，不能更新订阅".into()));
+        }
+        let (at, secret, recorder, indexes) = {
+            let inner = lock(&self.0.inner);
+            let session = inner
+                .session
+                .as_ref()
+                .ok_or_else(|| Error::Command("当前没有激活的档案".into()))?;
+            let indexes: Vec<_> = session.subscriptions.iter().map(|sub| sub.index).collect();
+            (
+                session.endpoint,
+                session.secret.clone(),
+                session.recorder.clone(),
+                indexes,
+            )
+        };
+        if indexes.is_empty() {
+            return Err(Error::Command("当前线路没有自动更新的订阅".into()));
+        }
+        for index in indexes {
+            let path = format!("/providers/proxies/{}", config::provider_id(index));
+            let reply = controller::request_within(at, Some(&secret), "PUT", &path, DOWNLOAD_WAIT)?;
+            if reply.code != 204 {
+                // 响应可能带订阅地址，只保留固定类别
+                let class = error_class(reply.body["message"].as_str().unwrap_or_default());
+                recorder.fail(index, class);
+                return Err(Error::Command(format!(
+                    "订阅更新失败：{}",
+                    subscription::reason(class)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 在当前档案的环境中运行命令并等待输出。命令在独立作业中运行，
+    /// 超时或档案停止时连同派生进程一起结束
+    pub fn run_command(
+        &self,
+        program: &str,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<CommandOutput, Error> {
+        let at = {
+            let inner = lock(&self.0.inner);
+            if inner.state.status != Status::Running {
+                return Err(Error::Command("当前没有激活的档案".into()));
+            }
+            inner
+                .session
+                .as_ref()
+                .map(|session| session.endpoint)
+                .ok_or_else(|| Error::Command("当前没有激活的档案".into()))?
+        };
+        let mut command = Command::new(program);
+        command.args(args);
+        apply_proxy_env(&mut command, at);
+        run_observed(command, timeout, || self.state().status == Status::Running)
+    }
+
+    pub fn log_offset(&self) -> u64 {
+        fs::metadata(&self.0.settings.log_file)
+            .map(|meta| meta.len())
+            .unwrap_or(0)
+    }
+
+    pub fn log_since(&self, offset: u64) -> String {
+        let mut bytes = vec![];
+        if let Ok(mut file) = fs::File::open(&self.0.settings.log_file) {
+            // 日志换过新文件时从头读
+            let start = file
+                .metadata()
+                .map_or(0, |meta| if meta.len() < offset { 0 } else { offset });
+            let _ = file
+                .seek(SeekFrom::Start(start))
+                .and_then(|_| file.read_to_end(&mut bytes));
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// 读取指定偏移之后，包含目标的最后一条内核日志
+    pub fn route_since(&self, offset: u64, target: &str) -> Option<String> {
+        self.log_since(offset)
+            .lines()
+            .rev()
+            .find(|line| line.contains(target))
+            .map(str::to_owned)
+    }
+
+    /// 通过当前内核的 Controller 查询 DNS。只接受 A/AAAA 和合法域名，
+    /// 不暴露任意 Controller 路径或密钥；供 DoH 诊断和测试页使用。
+    pub fn dns_query(&self, name: &str, qtype: &str) -> Result<DnsQueryResult, Error> {
+        if name.is_empty()
+            || name.len() > 253
+            || name
+                .chars()
+                .any(|char| matches!(char, '/' | '?' | '#' | '&' | '\\'))
+        {
+            return Err(Error::Command("DNS 查询域名格式不对".into()));
+        }
+        let qtype = qtype.to_ascii_uppercase();
+        if !matches!(qtype.as_str(), "A" | "AAAA") {
+            return Err(Error::Command("DNS 查询类型只支持 A 或 AAAA".into()));
+        }
+        let (at, secret) = {
+            let inner = lock(&self.0.inner);
+            if inner.state.status != Status::Running {
+                return Err(Error::Command("当前没有激活的档案".into()));
+            }
+            let session = inner
+                .session
+                .as_ref()
+                .ok_or_else(|| Error::Command("当前没有激活的档案".into()))?;
+            (session.endpoint, session.secret.clone())
+        };
+        let path = format!("/dns/query?name={}&type={qtype}", percent_encode(name));
+        let reply = controller::request(at, Some(&secret), "GET", &path)?;
+        Ok(DnsQueryResult {
+            code: reply.code,
+            body: reply.body,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DnsQueryResult {
+    pub code: u16,
+    pub body: serde_json::Value,
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// 在独立作业中执行并采样进程树的 TCP 连接。原样使用调用方提供的环境。
+pub fn run_observed(
+    mut command: Command,
+    timeout: Duration,
+    active: impl Fn() -> bool,
+) -> Result<CommandOutput, Error> {
+    const SAMPLE_INTERVAL: Duration = Duration::from_millis(10);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let job = Job::new().map_err(core_error)?;
+    let mut child = job
+        .spawn(&mut command, CREATE_NO_WINDOW)
+        .map_err(|e| Error::Command(format!("无法启动测试命令：{e}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Command("无法读取命令输出".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::Command("无法读取命令输出".into()))?;
+    let out_thread = read_pipe(stdout);
+    let err_thread = read_pipe(stderr);
+    let end = Instant::now() + timeout;
+    let mut connections = Vec::new();
+    let mut udp = Vec::new();
+    let mut sample_error = None;
+    let mut udp_error = None;
+    let outcome = loop {
+        // 先采样再检查退出，尽量保留子进程退出前的最后一段连接。
+        match process::connections(job.pids()) {
+            Ok(rows) => {
+                for row in rows {
+                    if !connections.contains(&row) {
+                        connections.push(row);
+                    }
+                }
+            }
+            Err(error) => sample_error = Some(error.to_string()),
+        }
+        match process::udp_endpoints(job.pids()) {
+            Ok(rows) => {
+                for row in rows {
+                    if !udp.contains(&row) {
+                        udp.push(row);
+                    }
+                }
+            }
+            Err(error) => udp_error = Some(error.to_string()),
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(error) => break Err(Error::Command(format!("等待命令失败：{error}"))),
+        }
+        if Instant::now() >= end {
+            break Err(Error::Command(format!(
+                "命令超过 {} 秒未结束",
+                timeout.as_secs()
+            )));
+        }
+        if !active() {
+            break Err(Error::Command("档案已停止，命令已结束".into()));
+        }
+        thread::sleep(SAMPLE_INTERVAL);
+    };
+    // 成功路径也收纳脱离作业的子进程，避免测试命令留下后台残留。
+    let _ = job.track_children();
+    // 退出后统一终止作业内/已跟踪的作业外后代；成功路径的主命令已退出。
+    job.stop();
+    if outcome.is_err() {
+        let _ = child.wait();
+    }
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    let status = outcome?;
+    Ok(CommandOutput {
+        code: status.code(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        connections: sample_error.map_or(Ok(connections), Err),
+        udp: udp_error.map_or(Ok(udp), Err),
+    })
+}
+
+fn read_pipe<R: Read + Send + 'static>(mut pipe: R) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = vec![];
+        let _ = pipe.read_to_end(&mut bytes);
+        bytes
+    })
+}
+
+/// 测试运行守卫，丢弃时解除限制
+pub struct TestGuard {
+    shared: Arc<Shared>,
+}
+
+impl Drop for TestGuard {
+    fn drop(&mut self) {
+        *lock(&self.shared.testing) = false;
+    }
+}
+
+pub struct CommandOutput {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub connections: Result<Vec<Connection>, String>,
+    pub udp: Result<Vec<UdpEndpoint>, String>,
+}
+
+impl State {
+    fn empty(status: Status) -> Self {
+        Self {
+            status,
+            profile: None,
+            endpoint: None,
+            exit_ip: None,
+            checks: vec![],
+            apps: vec![],
+            subscriptions: vec![],
+            error: None,
+        }
+    }
+}
+
+impl Inner {
+    /// 移除已经退出的应用，保证界面拿到的是当前仍在运行的列表
+    fn refresh_apps(&mut self) {
+        let mut running = vec![];
+        if let Some(session) = &mut self.session {
+            session.children.retain_mut(|app| app.child.is_running());
+            running = session
+                .children
+                .iter()
+                .map(|app| app.name.clone())
+                .collect();
+        }
+        self.state.apps = running;
+    }
+}
+
+impl Shared {
+    /// 清理当前会话。应用没有全部退出时仍会停掉内核，让残留进程断网。
+    fn clean(&self) -> Result<(), Error> {
+        let Some(session) = lock(&self.inner).session.take() else {
+            return Ok(());
+        };
+        // 先关掉连接，再依次停应用和内核
+        let _ = controller::request(
+            session.endpoint,
+            Some(&session.secret),
+            "DELETE",
+            "/connections",
+        );
+        let left = match &self.stopper {
+            Some(stop) => stop(),
+            None => {
+                let mut untracked = session.apps.track_children().map_err(core_error)?;
+                untracked.extend(session.apps.stop());
+                untracked
+            }
+        };
+        let core_pid = session.endpoint.core_pid;
+        drop(session);
+        if !left.is_empty() {
+            return Err(Error::Leftover(left));
+        }
+        match process::listeners() {
+            Ok(all) if all.iter().any(|x| x.pid == core_pid) => {
+                Err(Error::Leftover(vec![core_pid]))
+            }
+            Ok(_) => Ok(()),
+            Err(e) => Err(Error::Core(format!("无法确认旧端口已关闭：{e}"))),
+        }
+    }
+
+    fn fail(&self, message: String) {
+        let mut inner = lock(&self.inner);
+        let profile = inner.state.profile.take();
+        inner.state = State {
+            profile,
+            error: Some(message),
+            ..State::empty(Status::Failed)
+        };
+    }
+
+    fn start(&self, profile: &Profile) -> Result<Endpoint, Error> {
+        let mut session = self.start_core(profile)?;
+        let mut checks = verify_core(&session, profile, self.settings.timeout)?;
+        let exit = probe_exit(&self.settings, session.endpoint.proxy_port, "激活")?;
+        if let Some(expected) = profile.exit_ip.filter(|expected| *expected != exit) {
+            return Err(Error::Exit(format!("期望 {expected}，实际 {exit}")));
+        }
+        session.healthy().map_err(Error::Core)?;
+        checks.push(Check {
+            name: "出口 IP",
+            value: exit.to_string(),
+        });
+
+        let endpoint = session.endpoint;
+        store::Controller {
+            host: Ipv4Addr::LOCALHOST,
+            port: endpoint.controller_port,
+            secret: session.secret.clone(),
+            proxy_port: endpoint.proxy_port,
+            node: exit_name(profile),
+            updated_at: 0,
+        }
+        .save(&session.dir)?;
+        let mut inner = lock(&self.inner);
+        inner.session = Some(session);
+        inner.state.status = Status::Running;
+        inner.state.endpoint = Some(endpoint);
+        inner.state.exit_ip = Some(exit);
+        inner.state.checks = checks;
+        Ok(endpoint)
+    }
+
+    fn start_core(&self, profile: &Profile) -> Result<Session, Error> {
+        let mut last = String::new();
+        let dir = self.settings.runtime_dir.join(&profile.id);
+        // 重启同一条线路时沿用原来的端口和密钥，被占用才换新的
+        let mut saved = store::Controller::load(&dir, &exit_name(profile));
+        for attempt in 0..START_ATTEMPTS {
+            let (controller_port, proxy_port, secret) = match saved.take() {
+                Some(saved) => (saved.port, saved.proxy_port, saved.secret),
+                None => {
+                    let (controller, proxy) = match self.settings.preferred_ports {
+                        Some(ports) if attempt == 0 => ports,
+                        _ => self.free_ports()?,
+                    };
+                    (controller, proxy, (self.settings.make_secret)())
+                }
+            };
+            // 回连拒绝端口可能因配置来源、系统代理或本机代理进程变化而改变，
+            // 每次生成配置都使用当前值，而不是启动时的快照。
+            let mut settings = self.settings.clone();
+            settings.known_proxies = lock(&self.known_proxies).clone();
+            let text = render(&settings, profile, controller_port, proxy_port, &secret)?;
+            lock(&self.inner).last_ports = vec![controller_port, proxy_port];
+            match self.spawn_core(profile, &text, controller_port, proxy_port, secret) {
+                Ok(session) => return Ok(session),
+                Err(Error::Core(message)) => last = message,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::Core(last))
+    }
+
+    /// 取两个空闲端口，避开已知代理和上一轮用过的端口
+    fn free_ports(&self) -> Result<(u16, u16), Error> {
+        let mut avoid = lock(&self.known_proxies).clone();
+        avoid.extend(&lock(&self.inner).last_ports);
+        // 先全部占住再一起释放，保证两个端口不同
+        let mut held = vec![];
+        let mut ports = vec![];
+        while ports.len() < 2 {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(core_error)?;
+            let port = listener.local_addr().map_err(core_error)?.port();
+            held.push(listener);
+            if !avoid.contains(&port) {
+                ports.push(port);
+            }
+        }
+        Ok((ports[0], ports[1]))
+    }
+
+    fn spawn_core(
+        &self,
+        profile: &Profile,
+        text: &str,
+        controller_port: u16,
+        proxy_port: u16,
+        secret: String,
+    ) -> Result<Session, Error> {
+        let mut session = self.run_core(profile, text, controller_port, proxy_port, secret)?;
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            if !matches!(session.core.try_wait(), Ok(None)) {
+                return Err(Error::Core("内核启动后立即退出".into()));
+            }
+            if owns_ports(session.endpoint).map_err(core_error)? {
+                return Ok(session);
+            }
+            let all = process::listeners().map_err(core_error)?;
+            let core_pid = session.endpoint.core_pid;
+            let taken = all
+                .iter()
+                .find(|x| [controller_port, proxy_port].contains(&x.port) && x.pid != core_pid);
+            if let Some(taken) = taken {
+                return Err(Error::Core(format!("端口 {} 已被其他程序占用", taken.port)));
+            }
+            if Instant::now() > end {
+                return Err(Error::Core("内核没有按时监听端口".into()));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// 写入配置，通过内核自带的检查后启动
+    fn run_core(
+        &self,
+        profile: &Profile,
+        text: &str,
+        controller_port: u16,
+        proxy_port: u16,
+        secret: String,
+    ) -> Result<Session, Error> {
+        let dir = &self.settings.runtime_dir.join(&profile.id);
+        store::save_base(dir, &profile.chain)?;
+        // 内核自己的下载标记与这里重写过的订阅缓存对不上，每次都从头记
+        let _ = fs::remove_file(dir.join("cache.db"));
+        let file = dir.join(store::ACTIVE);
+        store::replace(&file, text)?;
+
+        let mut check = self.core_command();
+        check
+            .arg("-t")
+            .arg("-d")
+            .arg(dir)
+            .arg("-f")
+            .arg(&file)
+            .creation_flags(CREATE_NO_WINDOW);
+        let check = check.output().map_err(core_error)?;
+        if !check.status.success() {
+            // 内核的错误可能引用节点内容，不转给界面
+            return Err(Error::Config("内核不接受这个档案的节点配置".into()));
+        }
+
+        let log = store::Log::open(&self.settings.log_file, LOG_LIMIT).map_err(core_error)?;
+        let mut command = self.core_command();
+        command.arg("-d").arg(dir).arg("-f").arg(&file);
+        command.stdin(Stdio::null());
+        let recorder = subscription::Recorder::new(&self.settings.log_file);
+        // 合并两条输出流，由这里写日志，才能限制大小
+        let (reader, writer) = std::io::pipe().map_err(core_error)?;
+        command
+            .stderr(writer.try_clone().map_err(core_error)?)
+            .stdout(writer);
+        let filtered = profile
+            .chain
+            .iter()
+            .any(|hop| hop.subscription.is_some())
+            .then(|| recorder.clone());
+        let log_thread = Some(
+            thread::Builder::new()
+                .spawn(move || match filtered {
+                    // 网络错误可能带完整的订阅 URL，先脱敏再落盘
+                    Some(recorder) => write_provider_log(reader, log, Some(&recorder)),
+                    None => write_log(reader, log),
+                })
+                .map_err(core_error)?,
+        );
+        let core_job = Job::new().map_err(core_error)?;
+        let core = core_job
+            .spawn(&mut command, CREATE_NO_WINDOW)
+            .map_err(core_error)?;
+        let endpoint = Endpoint {
+            proxy_port,
+            controller_port,
+            core_pid: core.id(),
+        };
+        Ok(Session {
+            apps: Apps::default(),
+            children: vec![],
+            core,
+            core_job,
+            log_thread,
+            endpoint,
+            secret,
+            dir: dir.clone(),
+            subscriptions: subscription::track(profile),
+            recorder,
+        })
+    }
+
+    fn core_command(&self) -> Command {
+        let mut command = Command::new(&self.settings.core);
+        // 这些变量会覆盖配置文件中的管理接口设置
+        for (key, _) in
+            std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("CLASH_"))
+        {
+            command.env_remove(key);
+        }
+        command
+    }
+
+    fn launch(&self, app: &App) -> Result<u32, Error> {
+        let mut inner = lock(&self.inner);
+        let Some(session) = inner.session.as_mut() else {
+            return Err(Error::App("当前没有激活的档案".into()));
+        };
+        let (pid, child) = if app.console {
+            let env = profile_env(session.endpoint);
+            let child = session
+                .apps
+                .launch(|job| job.spawn_console(&app.program, &app.args, &env, app.cwd.as_deref()))
+                .map_err(|e| Error::App(format!("{}：{e}", app.name)))?;
+            (child.id(), ManagedChild::Console(child))
+        } else {
+            let mut command = Command::new(&app.program);
+            command.args(&app.args);
+            if let Some(cwd) = &app.cwd {
+                command.current_dir(cwd);
+            }
+            apply_proxy_env(&mut command, session.endpoint);
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let child = session
+                .apps
+                .launch(|job| job.spawn(&mut command, CREATE_NO_WINDOW))
+                .map_err(|e| Error::App(format!("{}：{e}", app.name)))?;
+            (child.id(), ManagedChild::Standard(child))
+        };
+        session.children.push(RunningApp {
+            name: app.name.clone(),
+            child,
+        });
+        inner.refresh_apps();
+        Ok(pid)
+    }
+}
+
+// 错误原文可能含完整的 URL、认证信息或订阅正文。仅输出固定类别。
+fn provider_error_class(line: &str) -> &'static str {
+    line.split_once(" pull error: ")
+        .map_or("unknown", |(_, message)| error_class(message))
+}
+
+fn error_class(message: &str) -> &'static str {
+    let message = message.trim_end_matches(['"', '\r']);
+    // v1.19.33 的 Get 错误带 URL，读取响应体超时则是裸 context 错误。
+    let detail = message.rsplit_once("\": ").map_or(message, |(_, e)| e);
+    match detail {
+        s if s.contains("TLS handshake timeout") => "tls_timeout",
+        s if s.contains("x509:") => "certificate",
+        s if s.contains("no such host") => "dns",
+        s if s.contains("connection reset") || s.contains("forcibly closed") => "reset",
+        s if s.contains("connection refused") => "refused",
+        s if s.contains("dial tcp") && s.contains("timeout") => "connect_timeout",
+        s if s.contains("context deadline exceeded") || s.contains("i/o timeout") => {
+            if message.starts_with("Get ") {
+                "request_timeout"
+            } else if message.starts_with("context deadline exceeded") || s.contains("reading body")
+            {
+                "body_timeout"
+            } else {
+                "timeout"
+            }
+        }
+        "EOF" | "unexpected EOF" => "incomplete",
+        s if s.starts_with("401 ") => "http_401",
+        s if s.starts_with("403 ") => "http_403",
+        s if s.starts_with("404 ") => "http_404",
+        s if s.starts_with("429 ") => "http_429",
+        s if s.starts_with("503 ") => "http_503",
+        s if s.starts_with("5") && s.get(3..4) == Some(" ") => "http_5xx",
+        s if s.contains("yaml:")
+            || s.contains("doesn't have any proxy")
+            || s.contains("file must have") =>
+        {
+            "parse"
+        }
+        _ => "unknown",
+    }
+}
+
+/// 当前线路的出口节点名
+fn exit_name(profile: &Profile) -> String {
+    profile
+        .chain
+        .first()
+        .and_then(|hop| hop.node["name"].as_str())
+        .unwrap_or_default()
+        .into()
+}
+
+fn write_log(reader: impl Read, mut log: impl Write) {
+    for mut line in BufReader::new(reader).split(b'\n').map_while(Result::ok) {
+        line.push(b'\n');
+        let _ = log.write_all(&line);
+    }
+}
+
+fn write_provider_log(
+    reader: impl Read,
+    mut log: impl Write,
+    recorder: Option<&subscription::Recorder>,
+) {
+    for bytes in BufReader::new(reader).split(b'\n').map_while(Result::ok) {
+        let line = String::from_utf8_lossy(&bytes);
+        // 订阅解析失败还可能回显原文。保留转发和 DoH 诊断，不保存下载器的详细报错。
+        let safe = if line.contains("[Provider]")
+            || line.contains("profile-provider-")
+            || (line.contains("://") && !line.contains("[DNS]"))
+        {
+            if line.contains("level=error") || line.contains("level=warning") {
+                let ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis();
+                let class = provider_error_class(&line);
+                let _ = writeln!(log, "[Provider] 订阅更新异常 class={class} ms={ms}");
+                // 缓存过期等提示不是下载失败，不计入
+                if let Some(recorder) = recorder
+                    && line.contains(" pull error: ")
+                    && let Some(index) = provider_index(&line)
+                {
+                    recorder.fail(index, class);
+                }
+                continue;
+            } else {
+                "[Provider] 已隐藏订阅详细信息"
+            }
+        } else {
+            &line
+        };
+        let _ = writeln!(log, "{safe}");
+    }
+}
+
+fn provider_index(line: &str) -> Option<usize> {
+    let (_, rest) = line.split_once("profile-provider-")?;
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+fn apply_proxy_env(command: &mut Command, at: Endpoint) {
+    // 测试命令、桌面应用、交互终端共用同一份环境。
+    command.env_clear().envs(profile_env(at));
+}
+
+fn profile_env(at: Endpoint) -> Vec<(OsString, OsString)> {
+    let proxy = format!("http://127.0.0.1:{}", at.proxy_port);
+    let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(key, _)| !proxy_env_overridden(key))
+        .collect();
+    env.push(("http_proxy".into(), proxy.clone().into()));
+    env.push(("https_proxy".into(), proxy.into()));
+    env.push(("no_proxy".into(), "localhost,127.0.0.1".into()));
+    // Node.js 的内置 fetch 和默认 HTTP(S) Agent 需要显式启用环境代理。
+    env.push(("NODE_USE_ENV_PROXY".into(), "1".into()));
+    env
+}
+
+fn proxy_env_overridden(key: &OsStr) -> bool {
+    let key = key.to_string_lossy();
+    [
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "NODE_USE_ENV_PROXY",
+    ]
+    .iter()
+    .chain(CONFLICTING_ENV.iter())
+    .any(|name| key.eq_ignore_ascii_case(name))
+}
+
+fn controller_healthy(shared: &Shared, at: Endpoint, secret: &str) -> Result<(), String> {
+    if let Some(probe) = &shared.controller_probe {
+        return probe(at, secret);
+    }
+    let reply = controller::request(at, Some(secret), "GET", "/version")
+        .map_err(|error| error.to_string())?;
+    if reply.code != 200 {
+        return Err(format!("管理接口返回状态码 {}", reply.code));
+    }
+    if reply.body["version"]
+        .as_str()
+        .is_none_or(|version| version.is_empty())
+    {
+        return Err("管理接口版本响应无效".into());
+    }
+    Ok(())
+}
+
+/// 持续检查内核、端口归属、Controller 和出口，异常时停掉受管应用
+fn watch(shared: Weak<Shared>, endpoint: Endpoint) {
+    thread::spawn(move || {
+        let Some(interval) = shared.upgrade().map(|s| s.settings.exit_interval) else {
+            return;
+        };
+        let mut next_exit = Instant::now() + interval;
+        let mut failures = 0;
+        loop {
+            thread::sleep(WATCH_INTERVAL);
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            // 只读取当前会话的凭据做一次 Controller 检查；请求在 flow 锁之外进行，
+            // 避免 Controller 卡住时阻塞停止/切档。随后在 flow 锁内核对会话未变。
+            let current = {
+                let inner = lock(&shared.inner);
+                inner
+                    .session
+                    .as_ref()
+                    .filter(|session| session.endpoint == endpoint)
+                    .map(|session| (session.endpoint, session.secret.clone()))
+            };
+            let Some((at, secret)) = current else {
+                return;
+            };
+            let mut changed = None;
+            if Instant::now() > next_exit {
+                let known = lock(&shared.inner).state.exit_ip;
+                // 暂时连不上不算出口变化：请求只会失败，不会改走其他线路
+                // 测试期间暂停后台出口探测，避免与业务请求的源端口/日志归因混淆。
+                let testing = *lock(&shared.testing);
+                if !testing
+                    && let (Some(known), Ok(exit)) = (
+                        known,
+                        probe_exit(&shared.settings, endpoint.proxy_port, "运行期"),
+                    )
+                    && known != exit
+                {
+                    changed = Some(format!("出口从 {known} 变成 {exit}"));
+                }
+                next_exit = Instant::now() + interval;
+            }
+            // 内核退出和端口变化由下面的 healthy 立即处理，不受这里的次数影响
+            let controller_error = match controller_healthy(&shared, at, &secret) {
+                Ok(()) => {
+                    failures = 0;
+                    None
+                }
+                Err(error) => {
+                    failures += 1;
+                    (failures >= CONTROLLER_FAILURES).then_some(error)
+                }
+            };
+            let _flow = lock(&shared.flow);
+            let problem = match &mut lock(&shared.inner).session {
+                Some(session) if session.endpoint == endpoint && session.secret == secret => {
+                    if !session.children.is_empty() {
+                        let _ = session.apps.track_children();
+                    }
+                    let Session {
+                        subscriptions,
+                        dir,
+                        recorder,
+                        ..
+                    } = session;
+                    for sub in subscriptions {
+                        if sub.poll(dir, recorder) && controller_error.is_none() {
+                            sub.check(at, &secret);
+                        }
+                    }
+                    session.healthy().err().or(controller_error).or(changed)
+                }
+                _ => return,
+            };
+            if let Some(problem) = problem {
+                shared.fail(match shared.clean() {
+                    Ok(()) => format!("{problem}，已停止受管应用"),
+                    Err(error) => format!("{problem}，{error}"),
+                });
+                return;
+            }
+        }
+    });
+}
+
+/// 内核只监听预期的两个回环端口
+fn owns_ports(at: Endpoint) -> std::io::Result<bool> {
+    let mut owned: Vec<_> = process::listeners()?
+        .into_iter()
+        .filter(|x| x.pid == at.core_pid)
+        .collect();
+    owned.sort_by_key(|x| x.port);
+    let mut expected = [at.proxy_port, at.controller_port];
+    expected.sort_unstable();
+    Ok(owned.iter().map(|x| x.port).eq(expected)
+        && owned.iter().all(|x| x.ip == Ipv4Addr::LOCALHOST))
+}
+
+/// 把配置里的节点类型和 Mihomo `/proxies` 返回的类型归一到同一个名字。
+/// 不认识的类型一律视为不可验证，不能用“只排除 Reject”来放行直连节点。
+fn canonical_proxy_type(kind: &str) -> Option<&'static str> {
+    match kind.to_ascii_lowercase().as_str() {
+        "socks5" | "socks" => Some("socks5"),
+        "http" => Some("http"),
+        "ss" | "shadowsocks" => Some("shadowsocks"),
+        "vmess" => Some("vmess"),
+        "vless" => Some("vless"),
+        "trojan" => Some("trojan"),
+        "snell" => Some("snell"),
+        "hysteria" => Some("hysteria"),
+        "hysteria2" | "hy2" => Some("hysteria2"),
+        "tuic" => Some("tuic"),
+        "wireguard" | "wg" => Some("wireguard"),
+        "ssh" => Some("ssh"),
+        "mieru" => Some("mieru"),
+        "anytls" => Some("anytls"),
+        "shadowtls" => Some("shadowtls"),
+        _ => None,
+    }
+}
+
+fn expected_proxy_type(node: &Value) -> Result<&'static str, Error> {
+    let kind = node
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::Core("档案节点缺少类型".into()))?;
+    canonical_proxy_type(kind)
+        .ok_or_else(|| Error::Core(format!("档案节点类型不受支持或不可作为代理：{kind}")))
+}
+
+/// 等内核刷新过期的订阅缓存。超时返回 false，此时内核仍在使用旧节点。
+fn wait_refresh(session: &Session, index: usize, sub: &Subscription, deadline: Instant) -> bool {
+    let file = session.dir.join(config::provider_path(index));
+    loop {
+        let modified = fs::metadata(&file).and_then(|meta| meta.modified()).ok();
+        if modified > sub.modified {
+            // 内核先写文件再替换节点，留出切换时间
+            thread::sleep(Duration::from_millis(100));
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Listener 可能早于首次订阅下载就绪。只等待空 provider，已加载却缺少固定节点时直接拒绝。
+fn subscription_member(
+    session: &Session,
+    index: usize,
+    name: &str,
+    deadline: Instant,
+) -> Result<serde_json::Value, Error> {
+    let get =
+        |path: &str| controller::request(session.endpoint, Some(&session.secret), "GET", path);
+    let path = format!("/providers/proxies/{}", config::provider_id(index));
+    loop {
+        let provider = get(&path)?.body;
+        if let Some(nodes) = provider["proxies"]
+            .as_array()
+            .filter(|nodes| !nodes.is_empty())
+        {
+            let group = get(&format!("/proxies/{}", config::hop_name(index)))?.body;
+            if group["type"] != "Selector"
+                || group["now"] != name
+                || group["all"] != serde_json::json!([name])
+            {
+                return Err(Error::Core(
+                    "订阅未提供档案绑定的唯一节点，已拒绝激活".into(),
+                ));
+            }
+            return nodes
+                .iter()
+                .find(|item| item["name"] == name)
+                .cloned()
+                .ok_or_else(|| Error::Core("无法核对档案订阅节点".into()));
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Core("订阅未按时加载，已拒绝激活".into()));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn verify_core(
+    session: &Session,
+    profile: &Profile,
+    timeout: Duration,
+) -> Result<Vec<Check>, Error> {
+    let get = |secret: Option<&str>, path: &str| {
+        controller::request(session.endpoint, secret, "GET", path)
+    };
+    let secret = Some(session.secret.as_str());
+    if get(None, "/version")?.code != 401 {
+        return Err(Error::Core("管理接口没有校验密钥".into()));
+    }
+    let version = get(secret, "/version")?;
+    let Some(version) = version.body["version"]
+        .as_str()
+        .filter(|_| version.code == 200)
+    else {
+        return Err(Error::Core("无法读取内核版本".into()));
+    };
+    let config = get(secret, "/configs")?.body;
+    let expected = config["mode"] == "rule"
+        && config["ipv6"] == false
+        && config["allow-lan"] == false
+        && config["tun"]["enable"] == false;
+    if !expected {
+        return Err(Error::Core("运行中的配置与档案不一致".into()));
+    }
+    let deadline = Instant::now() + timeout;
+    let mut exit_type = None;
+    let mut stale = vec![];
+    for (index, hop) in profile.chain.iter().enumerate() {
+        // 刚从订阅下载的节点可能换了协议，只要仍是可用的代理类型就接受
+        let mut downloaded = hop.needs_initial_download();
+        let node = if let Some(sub) = &hop.subscription {
+            if sub.expired() {
+                downloaded = wait_refresh(session, index, sub, deadline);
+                if !downloaded {
+                    stale.push(index);
+                }
+            }
+            let name = hop.node["name"].as_str().unwrap_or_default();
+            subscription_member(session, index, name, deadline)?
+        } else {
+            get(secret, &format!("/proxies/{}", config::hop_name(index)))?.body
+        };
+        let actual = node["type"].as_str().unwrap_or_default();
+        let actual_type = canonical_proxy_type(actual)
+            .ok_or_else(|| Error::Core("运行节点类型不可作为档案代理".into()))?;
+        if !downloaded {
+            let expected = expected_proxy_type(&hop.node)?;
+            if actual_type != expected {
+                return Err(Error::Core(format!(
+                    "运行节点类型与档案不一致：期望 {expected}，实际 {actual}"
+                )));
+            }
+        }
+        if index == 0 {
+            exit_type = Some(actual.to_string());
+        }
+    }
+    let mut checks = vec![
+        Check {
+            name: "内核版本",
+            value: version.into(),
+        },
+        Check {
+            name: "运行配置",
+            value: "已关闭 TUN、IPv6 和局域网访问".into(),
+        },
+        Check {
+            name: "节点类型",
+            value: exit_type.ok_or_else(|| Error::Core("档案没有绑定节点".into()))?,
+        },
+    ];
+    for (index, sub) in profile
+        .chain
+        .iter()
+        .enumerate()
+        .filter_map(|(index, hop)| Some((index, hop.subscription.as_ref()?)))
+    {
+        let interval = if sub.interval.is_multiple_of(3600) {
+            format!("{} 小时", sub.interval / 3600)
+        } else {
+            format!("{} 秒", sub.interval)
+        };
+        let route = if sub.proxy == "DIRECT" {
+            "仅订阅下载直连"
+        } else {
+            "经档案代理下载"
+        };
+        checks.push(Check {
+            name: "订阅更新",
+            value: if stale.contains(&index) {
+                format!("每 {interval}，{route}。本次刷新未完成，暂用旧缓存")
+            } else {
+                format!("每 {interval}，{route}")
+            },
+        });
+    }
+    Ok(checks)
+}
+
+/// 记录出口探测诊断。写入失败不影响激活，但正常的首次失败/重试结果会保留。
+fn record_probe(settings: &Settings, stage: &str, attempt: &str, message: &str) {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let message = message.replace(['\r', '\n'], " ");
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&settings.probe_log_file)
+    {
+        let _ = writeln!(
+            file,
+            "{timestamp} stage={stage} attempt={attempt} {message}"
+        );
+    }
+}
+
+/// 经 Listener 访问 HTTPS 服务，返回对方看到的 IPv4 地址。
+/// 首次失败即使被重试成功也会记录，避免丢失间歇性激活失败的诊断信息。
+fn probe_exit(settings: &Settings, proxy_port: u16, stage: &str) -> Result<Ipv4Addr, Error> {
+    use ureq::tls::{Certificate, RootCerts, TlsConfig};
+
+    let fail = |e: ureq::Error| Error::Exit(format!("无法通过档案线路访问检测服务：{e}"));
+    let roots = match &settings.exit_ca {
+        Some(der) => RootCerts::new_with_certs(&[Certificate::from_der(der).to_owned()]),
+        None => RootCerts::WebPki,
+    };
+    let agent = ureq::Agent::config_builder()
+        .proxy(Some(
+            ureq::Proxy::new(&format!("http://127.0.0.1:{proxy_port}")).map_err(fail)?,
+        ))
+        .timeout_global(Some(settings.timeout))
+        .max_redirects(0)
+        .tls_config(TlsConfig::builder().root_certs(roots).build())
+        .build()
+        .new_agent();
+    let request = || {
+        agent
+            .get(&settings.exit_url)
+            .call()?
+            .body_mut()
+            .read_to_string()
+    };
+    let first = request();
+    let first_error = first.as_ref().err().map(ToString::to_string);
+    if let Some(error) = &first_error {
+        record_probe(settings, stage, "首次", &format!("失败：{error}"));
+    }
+    let text = match first {
+        Ok(text) => text,
+        Err(_) => match request() {
+            Ok(text) => {
+                record_probe(settings, stage, "重试", "成功");
+                text
+            }
+            Err(error) => {
+                let second = error.to_string();
+                record_probe(settings, stage, "重试", &format!("失败：{second}"));
+                return Err(Error::Exit(format!(
+                    "无法通过档案线路访问检测服务：首次尝试：{}；重试：{second}",
+                    first_error.unwrap_or_default()
+                )));
+            }
+        },
+    };
+    match text.trim().parse() {
+        Ok(IpAddr::V4(ip)) => Ok(ip),
+        Ok(IpAddr::V6(ip)) => Err(Error::Exit(format!("出口不是 IPv4 地址：{ip}"))),
+        Err(_) => Err(Error::Exit("检测服务没有返回 IP 地址".into())),
+    }
+}
+
+/// 档案目录只允许当前用户访问，里面的配置含有密钥和节点凭据
+fn protect(dir: &Path) -> Result<(), Error> {
+    fs::create_dir_all(dir).map_err(core_error)?;
+    let user = format!("{}\\{}", env("USERDOMAIN")?, env("USERNAME")?);
+    let output = Command::new("icacls")
+        .arg(dir)
+        .args(["/inheritance:r", "/grant:r", &format!("{user}:(OI)(CI)F")])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(core_error)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(Error::Config("无法限制运行目录的访问权限".into()))
+    }
+}
+
+fn env(key: &str) -> Result<String, Error> {
+    std::env::var(key).map_err(|_| Error::Config(format!("缺少环境变量 {key}")))
+}
+
+fn random_secret() -> String {
+    let mut bytes = [0; 32];
+    // 随机源不可用时返回空串，生成配置会因此中止
+    match getrandom::fill(&mut bytes) {
+        Ok(()) => bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+        Err(_) => String::new(),
+    }
+}
+
+fn core_error(error: std::io::Error) -> Error {
+    Error::Core(error.to_string())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{canonical_proxy_type, percent_encode, write_provider_log};
+
+    #[test]
+    fn download_diagnostics_keep_only_the_failure_class() {
+        for (message, class) in [
+            (
+                "Get https://example.invalid/token: context deadline exceeded",
+                "request_timeout",
+            ),
+            ("context deadline exceeded", "body_timeout"),
+            (
+                "context deadline exceeded (Client.Timeout or context cancellation while reading body)",
+                "body_timeout",
+            ),
+            (
+                "Get https://example.invalid/token: net/http: TLS handshake timeout",
+                "tls_timeout",
+            ),
+            (
+                "Get https://example.invalid/token: x509: certificate signed by unknown authority",
+                "certificate",
+            ),
+            ("429 Too Many Requests", "http_429"),
+            ("yaml: line 2: secret", "parse"),
+            ("token=secret", "unknown"),
+        ] {
+            let line = format!(
+                "level=error msg=\"[Provider] profile-provider-1 pull error: {message}\"\n"
+            );
+            let mut out = vec![];
+            write_provider_log(line.as_bytes(), &mut out, None);
+            let safe = String::from_utf8(out).unwrap();
+            assert!(safe.contains(&format!("class={class}")));
+            assert!(
+                !safe.contains("token")
+                    && !safe.contains("example.invalid")
+                    && !safe.contains("secret")
+            );
+        }
+    }
+
+    #[test]
+    fn provider_log_filters_download_errors_and_keeps_dns_and_routes() {
+        let lines = concat!(
+            "level=error msg=\"Get https://example.invalid/private-path?token=secret: EOF\"\n",
+            "level=warning msg=\"[Provider] parse error with private-contents\"\n",
+            "[TCP] --> 1.1.1.1:443 using profile-proxy\n",
+            "[DNS] resolve example.test A from https://1.1.1.1/dns-query\n"
+        );
+        let mut log = vec![];
+        write_provider_log(lines.as_bytes(), &mut log, None);
+        let log = String::from_utf8(log).unwrap();
+        assert!(!log.contains("private") && !log.contains("secret"));
+        assert!(log.contains("订阅更新异常"));
+        assert!(log.contains("using profile-proxy") && log.contains("https://1.1.1.1/dns-query"));
+    }
+
+    #[test]
+    fn canonical_proxy_type_matches_mihomo_runtime_names() {
+        for (configured, runtime) in [
+            ("socks5", "Socks5"),
+            ("http", "Http"),
+            ("ss", "Shadowsocks"),
+            ("vmess", "Vmess"),
+            ("vless", "Vless"),
+            ("trojan", "Trojan"),
+            ("wireguard", "WireGuard"),
+            ("hysteria2", "Hysteria2"),
+            ("anytls", "AnyTLS"),
+        ] {
+            assert_eq!(
+                canonical_proxy_type(configured),
+                canonical_proxy_type(runtime),
+                "{configured} / {runtime}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_and_unknown_proxy_types_are_not_accepted() {
+        for kind in [
+            "direct", "Direct", "reject", "Reject", "fallback", "unknown",
+        ] {
+            assert!(canonical_proxy_type(kind).is_none(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn percent_encodes_dns_query_name() {
+        assert_eq!(percent_encode("registry.npmjs.org"), "registry.npmjs.org");
+        assert_eq!(percent_encode("a b.test"), "a%20b.test");
+        assert_eq!(percent_encode("x&y=1"), "x%26y%3D1");
+    }
+}

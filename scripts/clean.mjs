@@ -14,8 +14,8 @@ const CONCURRENCY_LIMIT = 10;
 // 版本控制与编辑器配置不属于构建产物，既不进入也不删除
 const SKIP_DIRS = new Set([".DS_Store", ".git", ".idea", ".vscode"]);
 
-// 默认清理的构建产物；--del-lock 时追加 pnpm-lock.yaml
-const DEFAULT_TARGETS = ["node_modules", "dist", ".turbo", "dist.zip"];
+// 默认清理的构建产物（target 为 Cargo 构建目录）；--del-lock 时追加 pnpm-lock.yaml
+const DEFAULT_TARGETS = ["node_modules", "dist", ".turbo", "dist.zip", "target"];
 
 /**
  * 递归扫描 currentDir，删除名字命中 targets 的文件或目录。

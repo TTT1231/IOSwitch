@@ -1,0 +1,51 @@
+[package]
+name = "ioswitch-desktop"
+version = "0.1.0"
+edition = "2024"
+
+# 库名加 _lib 后缀，避免 Windows 上与同名可执行文件的 pdb 冲突
+[lib]
+name = "ioswitch_desktop_lib"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+getrandom = "0.3"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+tauri = { version = "2", features = ["tray-icon"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+rcgen = "0.14"
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+
+# 开发构建只保留行号级调试信息，target 体积明显变小，报错堆栈仍能定位到行
+[profile.dev]
+debug = "line-tables-only"
+
+# 依赖不常改，开 opt-level 1 让运行时更快，增量编译只影响本项目代码
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
