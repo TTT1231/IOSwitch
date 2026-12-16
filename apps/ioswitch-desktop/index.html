@@ -8,12 +8,29 @@
     </head>
     <body>
         <nav class="rail" aria-label="主菜单">
-            <button id="nav-profiles" data-action="nav" data-page="profiles" aria-label="档案" aria-current="page"></button>
-            <button id="nav-tests" data-action="nav" data-page="tests" aria-label="测试"></button>
-            <div id="kernel" role="img" aria-label="内核未启动"></div>
+            <button
+                id="nav-profiles"
+                data-action="nav"
+                data-page="profiles"
+                aria-label="档案"
+                data-tip="档案"
+                data-tip-side="right"
+                aria-current="page"
+            ></button>
+            <button
+                id="nav-tests"
+                data-action="nav"
+                data-page="tests"
+                aria-label="测试"
+                data-tip="测试"
+                data-tip-side="right"
+            ></button>
+            <div id="kernel" role="img" aria-label="未激活" data-tip-side="right"></div>
         </nav>
         <main id="main" class="page"></main>
         <dialog id="dialog"></dialog>
+        <div id="menu" popover tabindex="-1"></div>
+        <div id="tip" popover="manual" role="tooltip"></div>
         <div id="toast" popover="manual" role="status"></div>
         <script type="module" src="/src/main.ts"></script>
     </body>
