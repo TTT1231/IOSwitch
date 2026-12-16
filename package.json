@@ -14,6 +14,7 @@
         "typecheck:scripts": "tsc --project tsconfig.json",
         "lint": "tsx scripts/run-oxlint.ts --type-aware",
         "test": "tsx scripts/run-affected.ts test",
+        "test:rust": "node scripts/test-rust.ts",
         "test:scripts": "node --import tsx --test scripts/*.test.ts",
         "check:msg": "node scripts/check-msg.ts",
         "check:ci:static": "pnpm lint && turbo run typecheck typecheck:scripts",

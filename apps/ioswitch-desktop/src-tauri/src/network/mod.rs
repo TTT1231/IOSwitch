@@ -72,6 +72,8 @@ pub struct Settings {
     pub exit_url: String,
     /// 额外信任的根证书（DER），只用于测试
     pub exit_ca: Option<Vec<u8>>,
+    /// 隐藏终端窗口，只用于测试
+    pub hide_console: bool,
     pub nameservers: Vec<String>,
     pub system_dns: Vec<String>,
     /// 首次尝试使用的控制端口和代理端口
@@ -96,6 +98,7 @@ impl Settings {
             known_proxies: vec![],
             exit_url: "https://api.ipify.org".into(),
             exit_ca: None,
+            hide_console: false,
             nameservers: ["1.1.1.1", "8.8.8.8"]
                 .map(|ip| format!("https://{ip}/dns-query#profile-proxy"))
                 .to_vec(),
@@ -1013,7 +1016,15 @@ impl Shared {
             let env = profile_env(session.endpoint);
             let child = session
                 .apps
-                .launch(|job| job.spawn_console(&app.program, &app.args, &env, app.cwd.as_deref()))
+                .launch(|job| {
+                    job.spawn_console(
+                        &app.program,
+                        &app.args,
+                        &env,
+                        app.cwd.as_deref(),
+                        self.settings.hide_console,
+                    )
+                })
                 .map_err(|e| Error::App(format!("{}：{e}", app.name)))?;
             (child.id(), ManagedChild::Console(child))
         } else {

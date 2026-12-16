@@ -6,41 +6,40 @@
 
 使用真实的 Mihomo，其余服务都在本机模拟，不访问外网。需要 Node、Python 和 PowerShell 7，以及一个内网 IPv4 地址。内核文件的获取方式见 [binaries](../../apps/ioswitch-desktop/src-tauri/binaries/README.md)。
 
-在仓库根目录用 PowerShell 7 执行：
+在仓库根目录执行：
 
 ```powershell
-$env:IOSWITCH_MIHOMO = (Resolve-Path apps/ioswitch-desktop/src-tauri/binaries/mihomo-x86_64-pc-windows-msvc.exe).Path
-cargo test --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --lib --test acceptance -- --test-threads=1
+pnpm test:rust
 ```
 
-约 5 分钟。必须单线程，用例会检查本机的进程和端口。只跑一条时，把测试名加在最后。CI 目前不跑这些测试。
+编译后约 50 秒。平时可以只跑名字里带某个词的测试，例如 `pnpm test:rust subscription`，提交前再跑全部。CI 目前不跑这些测试。
 
-| 验收内容                                             | 测试                                                                                                     |
-| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| 内核版本正确，管理接口必须有密钥                     | `controller_requires_secret`、`missing_secret_aborts_start`                                              |
-| 配置完整，只有一个入口，没有备用线路                 | `generated_config_is_complete`、`running_config_matches_profile`                                         |
-| 只监听本机的两个端口，不开 UDP                       | `listeners_belong_to_core`                                                                               |
-| 端口被占用时换端口和密钥，不给占用者发数据           | `port_conflict_uses_new_ports`                                                                           |
-| 出口核对不通过就不启动应用                           | `exit_mismatch_blocks_launch`、`exit_probe_*`                                                            |
-| 节点类型不对或是直连节点，不能激活                   | `unsupported_node_types_block_activation`、`http_node_type_matches_running_profile`                      |
-| 应用、终端和子进程都带上代理环境                     | `app_env_points_to_listener`、`node_env_off_*`、`ordinary_node_requests_obey_lan_policy`                 |
-| 密钥不出现在命令行、环境、日志和界面                 | `secret_is_not_exposed`、`reopening_keeps_ports_and_secret`                                              |
-| 外部域名完整交给上游，本机不解析                     | `external_domain_uses_profile`、`node_hostname_uses_system_dns_*`                                        |
-| 本机服务可访问，代理端口、遥测、IPv6、局域网被拒绝   | `loopback_service_*`、`known_prox*`、`telemetry_*`、`ipv6_*`、`lan_*`                                    |
-| DoH 走档案出口，都失败时不用系统 DNS                 | `doh_*`                                                                                                  |
-| **线路断开时只报错，不直连**                         | `upstream_down_never_direct`、`ordinary_children_fail_*`、`subscription_failed_update_with_dead_relay_*` |
-| 出口变化、内核退出、端口变化、管理接口失联时停掉应用 | `runtime_*`、`core_exit_stops_apps`、`controller_loss_*`                                                 |
-| 管理接口偶尔失败不误停                               | `controller_brief_failures_*`、`healthy_controller_*`                                                    |
-| 停止或切换后没有残留，清理失败就不启动新档案         | `stopping_profile_*`、`switch_*`、`node_change_rebuilds_core`                                            |
-| ioswitch 被强制结束，内核和应用也结束                | `killing_ioswitch_stops_core_and_apps`                                                                   |
-| 同一档案可以开多个终端，停止时一起关闭               | `second_terminal_opens_in_same_profile`                                                                  |
-| 订阅更新、失败、过期和直连范围                       | `subscription_*`                                                                                         |
-| 默认跟随 Clash Verge，档案靠自己的底稿启动           | `default_source_follows_clash_verge`                                                                     |
-| 激活一次后自动启动，端口和密钥不变                   | `only_activated_profile_resumes_on_open`、`reopening_keeps_ports_and_secret`                             |
-| 换节点不换档案                                       | `profile_keeps_identity_when_node_changes`                                                               |
-| 正在启动时退出，不用等超时                           | `quitting_while_starting_does_not_wait`                                                                  |
-| 测试运行时不能切换或启动应用                         | `running_tests_block_other_operations`                                                                   |
-| 能采集到子进程的连接，测试页的线路证据才可信         | `shell_child_connection_is_observed`                                                                     |
+| 验收内容                                             | 测试                                                                                     |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| 内核版本正确，管理接口必须有密钥                     | `controller_requires_secret`、`missing_secret_aborts_start`                              |
+| 配置完整，只有一个入口，没有备用线路                 | `generated_config_is_complete`、`running_config_matches_profile`                         |
+| 只监听本机的两个端口，不开 UDP                       | `listeners_belong_to_core`                                                               |
+| 端口被占用时换端口和密钥，不给占用者发数据           | `port_conflict_uses_new_ports`                                                           |
+| 出口核对不通过就不启动应用                           | `exit_mismatch_blocks_launch`、`exit_probe_*`                                            |
+| 节点类型不对或是直连节点，不能激活                   | `unsupported_node_types_block_activation`、`http_node_type_matches_running_profile`      |
+| 应用、终端和子进程都带上代理环境                     | `app_env_points_to_listener`、`node_env_off_*`、`ordinary_node_requests_obey_lan_policy` |
+| 密钥不出现在命令行、环境、日志和界面                 | `secret_is_not_exposed`、`reopening_keeps_ports_and_secret`                              |
+| 外部域名完整交给上游，本机不解析                     | `external_domain_uses_profile`、`node_hostname_uses_system_dns_*`                        |
+| 本机服务可访问，代理端口、遥测、IPv6、局域网被拒绝   | `loopback_service_*`、`known_prox*`、`telemetry_*`、`ipv6_*`、`lan_*`                    |
+| DoH 走档案出口，都失败时不用系统 DNS                 | `doh_*`                                                                                  |
+| **线路断开时只报错，不直连**                         | `upstream_down_never_direct`、`ordinary_children_fail_*`、`subscription_dead_relay_*`    |
+| 出口变化、内核退出、端口变化、管理接口失联时停掉应用 | `runtime_*`、`core_exit_stops_apps`、`controller_loss_*`                                 |
+| 管理接口偶尔失败不误停                               | `controller_brief_failures_*`、`healthy_controller_*`                                    |
+| 停止或切换后没有残留，清理失败就不启动新档案         | `stopping_profile_*`、`switch_*`、`node_change_rebuilds_core`                            |
+| ioswitch 被强制结束，内核和应用也结束                | `killing_ioswitch_stops_core_and_apps`                                                   |
+| 同一档案可以开多个终端，停止时一起关闭               | `second_terminal_opens_in_same_profile`                                                  |
+| 订阅更新、失败、过期和直连范围                       | `subscription_*`                                                                         |
+| 默认跟随 Clash Verge，档案靠自己的底稿启动           | `default_source_follows_clash_verge`                                                     |
+| 激活一次后自动启动，端口和密钥不变                   | `only_activated_profile_resumes_on_open`、`reopening_keeps_ports_and_secret`             |
+| 换节点不换档案                                       | `profile_keeps_identity_when_node_changes`                                               |
+| 正在启动时退出，不用等超时                           | `quitting_while_starting_does_not_wait`                                                  |
+| 测试运行时不能切换或启动应用                         | `running_tests_block_other_operations`                                                   |
+| 能采集到子进程的连接，测试页的线路证据才可信         | `shell_child_connection_is_observed`                                                     |
 
 ## 真实验收
 
