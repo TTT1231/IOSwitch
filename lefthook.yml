@@ -2,7 +2,7 @@ pre-commit:
     jobs:
         - name: lint (staged)
           glob: "*.{ts,tsx,cts,mts}"
-          run: node_modules/.bin/tsx scripts/run-oxlint.ts --fix --no-error-on-unmatched-pattern {staged_files}
+          run: node_modules/.bin/oxlint --fix --no-error-on-unmatched-pattern {staged_files}
           stage_fixed: true
         - name: oxfmt
           glob: "*.{js,jsx,ts,tsx,cjs,mjs,cts,mts,json,jsonc}"
@@ -14,5 +14,5 @@ commit-msg:
           run: node scripts/check-msg.ts "--file={1}"
 pre-push:
     jobs:
-        - name: typecheck (affected)
+        - name: typecheck
           run: pnpm run typecheck

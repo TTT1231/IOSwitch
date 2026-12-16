@@ -2,17 +2,18 @@
 node_modules/
 .pnpm-store/
 dist/
-dist.zip
-.output/
 target/
 
-# 缓存与测试报告
-.turbo/
+# Tauri 构建时生成的权限 schema
+apps/ioswitch-desktop/src-tauri/gen/schemas/
+
+# 随桌面端打包的内核，体积大且不提交
+apps/ioswitch-desktop/src-tauri/binaries/*.exe
+
+# 缓存与日志
 .vite/
 .vite-temp/
 .cache/
-*.tsbuildinfo
-coverage/
 *.log
 
 # 本地环境配置，保留可共享的示例

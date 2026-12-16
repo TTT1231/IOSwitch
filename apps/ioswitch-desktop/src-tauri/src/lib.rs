@@ -11,13 +11,6 @@ use std::sync::Arc;
 
 use tauri::Manager as _;
 
-/// 返回应用名与版本，前端启动时调用以确认 IPC 可用
-#[tauri::command]
-fn app_info(app: tauri::AppHandle) -> String {
-    let info = app.package_info();
-    format!("{} v{} 已就绪", info.name, info.version)
-}
-
 pub fn run() {
     if !tray::single_instance() {
         return;
@@ -41,7 +34,6 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            app_info,
             app::snapshot,
             app::activate,
             app::create_profile,

@@ -89,10 +89,8 @@ export interface Snapshot {
     current: string | null;
     proxies: Proxy[];
     importable: Importable[];
-    log_file: string;
     core_file: string;
     core_available: boolean;
-    probe_log_file: string;
     apps: AppEntry[];
     resuming: boolean;
 }

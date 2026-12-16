@@ -1,22 +1,5 @@
 {
-    "ignorePatterns": [
-        "dist",
-        ".local",
-        ".claude",
-        ".agent",
-        ".agents",
-        ".codex",
-        "node_modules",
-        ".nvmrc",
-        "coverage",
-        ".output",
-        "**/*.svg",
-        "**/*.sh",
-        "public",
-        ".npmrc",
-        "*-lock.yaml",
-        "skills-lock.json"
-    ],
+    "ignorePatterns": ["dist", ".claude", "node_modules", "**/*.svg", "*-lock.yaml"],
     "semi": true,
     "trailingComma": "all",
     "printWidth": 120,

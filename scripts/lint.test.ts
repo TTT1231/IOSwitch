@@ -19,9 +19,10 @@ import { fileURLToPath } from "node:url";
 const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
     scripts: { lint: string };
 };
+const oxlintCli = fileURLToPath(new URL("../node_modules/oxlint/bin/oxlint", import.meta.url));
 const hooks = readFileSync(new URL("../lefthook.yml", import.meta.url), "utf8");
-const hookCommand = hooks.match(/^\s+run: (node_modules\/\.bin\/tsx scripts\/run-oxlint\.ts .+)$/m)?.[1];
-assert.ok(hookCommand, "pre-commit 必须使用 lint 包装器");
+const hookCommand = hooks.match(/^\s+run: (node_modules\/\.bin\/oxlint .+)$/m)?.[1];
+assert.ok(hookCommand, "pre-commit 必须运行 oxlint");
 const commands = { full: manifest.scripts.lint, staged: hookCommand };
 
 function fixture(t: TestContext) {
@@ -40,9 +41,7 @@ function fixture(t: TestContext) {
         mkdirSync(dirname(target), { recursive: true });
         writeFileSync(target, content);
     }
-    for (const path of [".oxlintrc.json", "scripts/run-oxlint.ts"]) {
-        write(path, readFileSync(new URL(`../${path}`, import.meta.url), "utf8"));
-    }
+    write(".oxlintrc.json", readFileSync(new URL("../.oxlintrc.json", import.meta.url), "utf8"));
     write("package.json", JSON.stringify({ type: "module" }));
     write(
         "tsconfig.json",
@@ -52,11 +51,10 @@ function fixture(t: TestContext) {
     function lint(mode: keyof typeof commands, file: string) {
         // 使用实际 package.json 和 hook 命令，防止配置切换导致局部规则漏检。
         const [launcher, ...args] = commands[mode].split(/\s+/);
-        assert.ok(launcher === "tsx" || launcher === "node_modules/.bin/tsx");
+        assert.ok(launcher === "oxlint" || launcher === "node_modules/.bin/oxlint");
         const selected = mode === "staged" ? args.map(arg => (arg === "{staged_files}" ? file : arg)) : [...args, file];
-        const result = spawnSync(process.execPath, ["--import", "tsx", ...selected, "--format=json"], {
+        const result = spawnSync(process.execPath, [oxlintCli, ...selected, "--threads=1", "--format=json"], {
             cwd: root,
-            env: { ...process.env, OXLINT_THREADS: "1" },
             encoding: "utf8",
         });
         if (result.error) throw result.error;

@@ -8,12 +8,10 @@
     "author": "",
     "type": "module",
     "scripts": {
-        "postinstall": "pnpm -r run --if-present stub",
         "clean": "node scripts/clean.mjs",
-        "typecheck": "tsx scripts/run-affected.ts typecheck",
-        "typecheck:scripts": "tsc --project tsconfig.json",
-        "lint": "tsx scripts/run-oxlint.ts --type-aware",
-        "test": "tsx scripts/run-affected.ts test",
+        "typecheck": "tsc && tsc --project apps/ioswitch-desktop",
+        "lint": "oxlint --type-aware",
+        "test": "node --test scripts/*.test.ts",
         "test:rust": "node scripts/test-rust.ts",
         "test:e2e:smoke": "pnpm -C apps/ioswitch-desktop test:e2e:smoke",
         "test:e2e": "pnpm -C apps/ioswitch-desktop test:e2e",
@@ -21,23 +19,17 @@
         "test:e2e:doh": "pnpm -C apps/ioswitch-desktop test:e2e:doh",
         "test:e2e:subscription": "pnpm -C apps/ioswitch-desktop test:e2e:subscription",
         "test:e2e:failure": "pnpm -C apps/ioswitch-desktop test:e2e:failure",
-        "test:scripts": "node --import tsx --test scripts/*.test.ts",
         "check:msg": "node scripts/check-msg.ts",
-        "check:ci:static": "pnpm lint && turbo run typecheck typecheck:scripts",
-        "check:ci:unit": "turbo run test test:scripts"
+        "check:ci:static": "pnpm lint && pnpm typecheck",
+        "check:ci:unit": "pnpm test"
     },
     "devDependencies": {
-        "@ioswitch/tsconfig": "workspace:*",
         "@types/node": "catalog:",
         "lefthook": "catalog:",
         "oxfmt": "catalog:",
         "oxlint": "catalog:",
         "oxlint-tsgolint": "catalog:",
-        "tsdown": "catalog:",
-        "tsx": "catalog:",
-        "turbo": "catalog:",
-        "typescript": "catalog:",
-        "vitest": "catalog:"
+        "typescript": "catalog:"
     },
     "engines": {
         "node": ">=24"

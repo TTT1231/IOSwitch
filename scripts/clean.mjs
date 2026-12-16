@@ -2,9 +2,7 @@ import { promises as fs } from "node:fs";
 import { join } from "node:path";
 
 // 保持纯 JS 并用 node 直接运行，不依赖 node_modules：
-// 若用 tsx 执行，删除 node_modules 会连带删掉 .bin 下的 cmd shim，
-// cmd.exe 读不回批处理就会报「系统找不到指定的路径」并以退出码 1 结束；
-// 纯 node 脚本清理后重复执行也成立。
+// 清理会删掉 node_modules，之后仍可重复执行。
 
 const rootDir = process.cwd();
 
@@ -15,7 +13,7 @@ const CONCURRENCY_LIMIT = 10;
 const SKIP_DIRS = new Set([".DS_Store", ".git", ".idea", ".vscode"]);
 
 // 默认清理的构建产物（target 为 Cargo 构建目录）；--del-lock 时追加 pnpm-lock.yaml
-const DEFAULT_TARGETS = ["node_modules", "dist", ".turbo", "dist.zip", "target"];
+const DEFAULT_TARGETS = ["node_modules", "dist", "target"];
 
 /**
  * 递归扫描 currentDir，删除名字命中 targets 的文件或目录。
