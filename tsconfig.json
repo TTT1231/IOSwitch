@@ -1,6 +1,18 @@
 {
     "$schema": "https://json.schemastore.org/tsconfig",
-    "extends": "@ioswitch/tsconfig/node.json",
-    "include": ["scripts", "vitest.unit.config.ts"],
-    "exclude": ["node_modules", "dist"]
+    "compilerOptions": {
+        "target": "ESNext",
+        "module": "NodeNext",
+        "lib": ["ESNext"],
+        "types": ["node"],
+        "strict": true,
+        "noFallthroughCasesInSwitch": true,
+        "noImplicitOverride": true,
+        "noUnusedLocals": true,
+        "noUnusedParameters": true,
+        "isolatedModules": true,
+        "skipLibCheck": true,
+        "noEmit": true
+    },
+    "include": ["scripts"]
 }

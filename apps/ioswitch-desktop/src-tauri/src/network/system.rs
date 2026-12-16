@@ -1,9 +1,6 @@
 //! 宿主机上已经存在的代理设置和代理程序，用来生成回连拒绝规则。
 
-use std::{
-    collections::HashMap,
-    net::{IpAddr, Ipv4Addr, UdpSocket},
-};
+use std::collections::HashMap;
 
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
@@ -80,16 +77,6 @@ pub fn proxy_process_ports() -> Vec<u16> {
     ports.sort_unstable();
     ports.dedup();
     ports
-}
-
-/// 本机的内网 IPv4 地址，用于模拟局域网设备
-pub fn lan_ipv4() -> Option<Ipv4Addr> {
-    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("192.168.0.1:9").ok()?;
-    match socket.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) if ip.is_private() => Some(ip),
-        _ => None,
-    }
 }
 
 fn wide(text: &str) -> Vec<u16> {

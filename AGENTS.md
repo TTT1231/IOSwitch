@@ -4,10 +4,7 @@
 
 ```text
 apps/                 应用
-packages/             共享包，直接导出 TypeScript 源码
-├── request/          Axios 客户端，依赖 utils
-└── utils/            通用工具函数
-internal              配置内部包
+└── ioswitch-desktop/ 桌面端，Tauri
 scripts/              检查与清理
 .github/workflows/    CI 与 PR 检查
 docs/                 项目文档
@@ -16,7 +13,6 @@ docs/                 项目文档
 ## 注意事项
 
 - [测试与 CI](docs/testing.md)
-- [新增应用或包](docs/testing.md#新增应用或共享包)
 - [提交规范](scripts/check-msg.ts)
 - 如实报告测试结果：跳过、没匹配到用例、缺环境都不等于通过。
 - 桌面端按[改了什么，跑什么](docs/desktop/acceptance.md#改了什么跑什么)选择命令，优先由 Agent 执行。日常用 `pnpm test:e2e`，不弹窗。`pnpm test:e2e:desktop` 会短暂抢焦点，只在改了窗口、托盘、退出逻辑或发布前跑，不要为了测试临时去掉退出确认框。PR 说明本次实际验证的版本、命令、结果及未执行项。真实线路只在本机显式触发，个人配置、订阅、节点凭据、出口记录、报告不得写入代码或提交。

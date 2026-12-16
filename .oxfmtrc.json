@@ -8,8 +8,6 @@
         ".codex",
         "node_modules",
         ".nvmrc",
-        "coverage",
-        ".output",
         "**/*.svg",
         "**/*.sh",
         "public",

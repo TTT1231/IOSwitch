@@ -2,17 +2,12 @@
 node_modules/
 .pnpm-store/
 dist/
-dist.zip
-.output/
 target/
 
-# 缓存与测试报告
-.turbo/
+# 缓存与日志
 .vite/
 .vite-temp/
 .cache/
-*.tsbuildinfo
-coverage/
 *.log
 
 # 本地环境配置，保留可共享的示例
