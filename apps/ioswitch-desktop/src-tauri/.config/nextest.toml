@@ -5,3 +5,12 @@ test-threads = 8
 [[profile.default.overrides]]
 filter = "test(line_stays_up_for_two_minutes) | test(line_recovers_after_simulated_sleep)"
 priority = 100
+
+# 提 PR 前在本机用，跳过上面两个长用例，由 CI 补跑
+[profile.fast]
+default-filter = "not (test(line_stays_up_for_two_minutes) | test(line_recovers_after_simulated_sleep))"
+
+# CI 只有 4 核，同时跑 8 个会因为太忙而误报出口核对失败
+[profile.ci]
+test-threads = 4
+fail-fast = false
