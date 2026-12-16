@@ -2965,6 +2965,7 @@ fn app_env_points_to_listener() {
             get("no_proxy")
         );
     }
+    manager.stop().unwrap();
 }
 
 /// 不传代理参数。若客户端没有使用 Listener，本机内网地址上的服务会返回 lan。
