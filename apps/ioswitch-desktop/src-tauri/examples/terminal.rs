@@ -184,7 +184,7 @@ fn execute(data: &Path, mode: Option<&str>) -> std::io::Result<Verdict> {
     let suite = mode.filter(|s| {
         matches!(
             *s,
-            "--smoke" | "--full" | "--desktop" | "--subscription" | "--failure"
+            "--smoke" | "--full" | "--desktop" | "--installer" | "--subscription" | "--failure"
         )
     });
     let header = serde_json::json!({
@@ -226,7 +226,9 @@ fn main() -> ExitCode {
         return workflow::desktop::client();
     }
     if args.next().is_some() || matches!(mode.as_deref(), Some("-h" | "--help")) {
-        println!("terminal [节点名] | --smoke | --full | --desktop | --subscription | --failure");
+        println!(
+            "terminal [节点名] | --smoke | --full | --desktop | --installer | --subscription | --failure"
+        );
         return if matches!(mode.as_deref(), Some("-h" | "--help")) {
             ExitCode::SUCCESS
         } else {

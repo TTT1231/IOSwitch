@@ -1,0 +1,5 @@
+{
+    "productName": "ioswitch-e2e",
+    "identifier": "com.ioswitch.desktop.e2e",
+    "bundle": { "publisher": "ioswitch-e2e" }
+}

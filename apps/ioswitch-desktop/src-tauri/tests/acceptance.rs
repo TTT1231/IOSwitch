@@ -1469,6 +1469,252 @@ fn proxies_latency_uses_a_separate_core() {
     assert!(wait(|| cores().is_empty()));
 }
 
+/// 机场节点经中转到出口。只换中转的端口，出口节点不变
+fn relayed(world: &World, relay: &str) -> String {
+    proxies(&[
+        node("中转", "http", world.port(relay)),
+        node("出口", "socks5", world.port("socks")).replace('}', ", dialer-proxy: 中转}"),
+    ])
+}
+
+/// 打开软件、导入每分钟更新的订阅、激活并打开终端，定时更新由软件自己触发
+fn open_scheduled(world: &World) -> (Arc<Core>, Endpoint, u32) {
+    world.airport(&relayed(world, "relay_a"));
+    let core = world.open();
+    let id = core
+        .import_proxies(&[], &world.airport_url())
+        .unwrap()
+        .remove(0);
+    core.save_proxy(&id, "机场", true, 1).unwrap();
+    let work = core.create_profile("工作", &id, "出口").unwrap();
+    core.activate(&work).unwrap();
+    let shell = core.launch("powershell").unwrap();
+    core.schedule();
+    let at = core.snapshot().manager.endpoint.unwrap();
+    (core, at, shell)
+}
+
+/// 连续使用两分钟，期间订阅到期更新两次、出口反复核对。每个请求都要成功，
+/// 内核、终端和一直开着的长连接都不能断
+#[test]
+fn line_stays_up_for_two_minutes() {
+    let mut world = World::new();
+    world.settings.exit_interval = Duration::from_secs(5);
+    let (core, at, shell) = open_scheduled(&world);
+    let mut stream = Command::new("curl.exe")
+        .args(["-s", "-N", "--noproxy", "", "-x"])
+        .arg(format!("http://127.0.0.1:{}", at.proxy_port))
+        .arg("http://long.test/slow")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut body = stream.stdout.take().unwrap();
+    body.read_exact(&mut [0; 1]).unwrap();
+
+    let exits = || {
+        let seen = world.control("");
+        let all = seen["socks"].as_array().unwrap().iter();
+        all.filter(|x| *x == "exit.test:443").count()
+    };
+    let (checked, started) = (exits(), Instant::now());
+    let (mut count, mut relay) = (0, "a");
+    while started.elapsed() < Duration::from_secs(125) {
+        // 每次更新前换掉订阅内容，更新后请求应改走新的中转
+        let next = match world.downloads() {
+            1 => "b",
+            _ => "a",
+        };
+        if next != relay {
+            world.airport(&relayed(&world, &format!("relay_{next}")));
+            relay = next;
+        }
+        let (code, body) = via(at, &format!("http://n{count}.soak.test/"));
+        assert_eq!(
+            (code.as_str(), body.as_str()),
+            ("200", "via-upstream"),
+            "第 {count} 次请求失败，已运行 {:?}",
+            started.elapsed()
+        );
+        let state = core.snapshot().manager;
+        assert_eq!(state.status, Status::Running, "{:?}", state.error);
+        assert_eq!(state.endpoint, Some(at), "内核重启了");
+        assert!(state.subscriptions[0].failure.is_none());
+        assert!(alive(shell), "终端意外关闭");
+        count += 1;
+        thread::sleep(Duration::from_secs(1));
+    }
+    assert!(count >= 60, "两分钟内只完成了 {count} 次请求");
+    assert!(world.downloads() >= 3, "订阅没有按时更新两次");
+    assert!(exits() - checked >= 15, "出口没有反复核对");
+    let hops = world.control("");
+    let hops = hops["relay"].as_array().unwrap();
+    let last = |id: &str| {
+        hops.iter()
+            .rposition(|x| x.as_str().unwrap().starts_with(id))
+    };
+    assert!(last("b ").is_some(), "第一次更新没有生效");
+    assert!(last("a ") > last("b "), "第二次更新没有生效");
+    body.read_exact(&mut [0; 600]).unwrap();
+    assert!(stream.try_wait().unwrap().is_none(), "长连接断了");
+    stream.kill().unwrap();
+    stream.wait().unwrap();
+    assert!(!world.saw("direct", "") && !world.saw("dns", "soak.test"));
+    core.shutdown();
+    assert!(wait(|| !alive(shell) && cores().is_empty()), "退出后有残留");
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtSuspendProcess(process: windows_sys::Win32::Foundation::HANDLE) -> i32;
+    fn NtResumeProcess(process: windows_sys::Win32::Foundation::HANDLE) -> i32;
+}
+
+fn freeze(pid: u32, frozen: bool) {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME},
+    };
+    // SAFETY: 只操作本测试启动的进程，句柄检查后使用并关闭
+    let status = unsafe {
+        let process = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+        assert!(!process.is_null(), "无法打开进程 {pid}");
+        let status = if frozen {
+            NtSuspendProcess(process)
+        } else {
+            NtResumeProcess(process)
+        };
+        CloseHandle(process);
+        status
+    };
+    assert!(status >= 0, "无法冻结或恢复进程 {pid}：{status:#x}");
+}
+
+/// 模拟电脑睡眠：同时冻结 ioswitch、内核和终端 65 秒，期间断开全部旧连接，
+/// 醒来后网络先不可用再恢复。没有让电脑真正睡眠
+#[test]
+fn line_recovers_after_simulated_sleep() {
+    const CHILD: &str = "IOSWITCH_TEST_SLEEP";
+    if std::env::var_os(CHILD).is_some() {
+        // 由下面的父进程启动，扮演 ioswitch
+        let mut world = World::new();
+        world.settings.exit_interval = Duration::from_secs(2);
+        let (_core, at, shell) = open_scheduled(&world);
+        println!(
+            "\nREADY {} {} {shell} {} {} {} {} {}",
+            at.core_pid,
+            world.mock.id(),
+            at.proxy_port,
+            at.controller_port,
+            world.port("control"),
+            world.port("relay_b"),
+            world.dir.display()
+        );
+        thread::sleep(Duration::from_secs(180));
+        return;
+    }
+
+    struct Host(Child, Option<(u32, PathBuf)>);
+    impl Drop for Host {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            // 模拟服务不归 ioswitch 管，由测试自己收尾
+            if let Some((mock, dir)) = &self.1 {
+                let _ = Command::new("taskkill")
+                    .args(["/F", "/PID", &mock.to_string()])
+                    .output();
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+    let host = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "line_recovers_after_simulated_sleep",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut host = Host(host, None);
+    let ready = BufReader::new(host.0.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| line.strip_prefix("READY ").map(str::to_owned))
+        .expect("子进程没有激活档案");
+    let mut parts = ready.splitn(8, ' ');
+    let mut next = || parts.next().unwrap().parse::<u32>().unwrap();
+    let [core, mock, shell, proxy, controller_port, control, relay_b] =
+        [next(), next(), next(), next(), next(), next(), next()];
+    host.1 = Some((mock, parts.next().unwrap().into()));
+    let at = Endpoint {
+        core_pid: core,
+        proxy_port: proxy as u16,
+        controller_port: controller_port as u16,
+    };
+    let control = |query: &str| -> Json {
+        let url = format!("http://127.0.0.1:{control}/?{query}");
+        serde_json::from_str(&curl(&["--noproxy", "*", &url]).1).expect("模拟服务没有响应")
+    };
+    let last_relay = || {
+        let events = control("");
+        let last = events["relay"].as_array().unwrap().last().cloned();
+        last.unwrap().as_str().unwrap()[..1].to_owned()
+    };
+    let request = |host: &str| via(at, &format!("http://{host}/"));
+    assert_eq!(request("before.sleep.test").0, "200");
+    assert_eq!(last_relay(), "a");
+
+    let sleeping = [host.0.id(), core, shell];
+    sleeping.iter().for_each(|pid| freeze(*pid, true));
+    assert_eq!(request("asleep.test").0, "000", "进程没有真正冻结");
+    // 睡眠期间旧连接失效，机场也换了中转
+    control("socks=off");
+    let body = control("");
+    let socks = body["relay"].as_array().unwrap()[0].as_str().unwrap();
+    let socks: u16 = socks.rsplit_once(':').unwrap().1.parse().unwrap();
+    let updated = proxies(&[
+        node("中转", "http", relay_b as u16),
+        node("出口", "socks5", socks).replace('}', ", dialer-proxy: 中转}"),
+    ]);
+    let encoded: String = updated.bytes().map(|byte| format!("%{byte:02X}")).collect();
+    control(&format!("airport={encoded}"));
+    thread::sleep(Duration::from_secs(65));
+    sleeping.iter().rev().for_each(|pid| freeze(*pid, false));
+
+    // 刚醒来网络还没恢复：请求报错但不直连，应用不停
+    for index in 0..5 {
+        let (code, body) = request(&format!("offline{index}.sleep.test"));
+        assert!(!code.starts_with('2') && body.is_empty(), "断网时仍有响应");
+        thread::sleep(Duration::from_secs(1));
+    }
+    assert!(alive(core) && alive(shell), "醒来后停掉了内核或终端");
+
+    control("socks=on");
+    assert!(
+        wait(|| request("after.sleep.test").0 == "200"),
+        "网络恢复后没有恢复"
+    );
+    // 睡眠期间到期的订阅在醒来后补上更新
+    assert!(
+        wait(|| request("updated.sleep.test").0 == "200" && last_relay() == "b"),
+        "醒来后没有更新到期的订阅"
+    );
+    // 再经过几轮出口和管理接口检查，确认不是刚好还没发现问题
+    thread::sleep(Duration::from_secs(6));
+    assert!(sleeping.iter().all(|pid| alive(*pid)));
+    assert_eq!(request("stable.sleep.test").0, "200");
+    let events = control("");
+    for kind in ["direct", "dns"] {
+        let list = events[kind].as_array().unwrap();
+        let leaked = list
+            .iter()
+            .any(|x| x.as_str().unwrap().contains("sleep.test"));
+        assert!(!leaked, "{kind} 收到了业务请求");
+    }
+}
+
 /// 测延迟时 ioswitch 被强制结束，临时内核也不能留在后台
 #[test]
 fn proxies_latency_core_dies_with_ioswitch() {

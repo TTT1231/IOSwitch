@@ -1,4 +1,6 @@
 //! 真正启动、退出并重启 ioswitch-desktop.exe。驱动不持有应用的 Core。
+#[path = "installer.rs"]
+pub mod installer;
 #[path = "ui.rs"]
 mod ui;
 
@@ -11,15 +13,20 @@ use crate::{
 };
 use ioswitch_desktop_lib::network::Endpoint;
 use std::{
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
     os::windows::process::CommandExt,
     path::Path,
     process::{Child, Command, ExitCode, Stdio},
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
 use sysinfo::Pid;
-use ui::{Com, Overflow, Ui, wait};
+use ui::{ADDRESS, Com, Overflow, Ui, wait};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -92,9 +99,20 @@ impl Desktop {
             .and_then(|p| Some(p.parent()?.parent()?.join("ioswitch-desktop.exe")))
             .filter(|p| p.is_file())
             .ok_or((Unexecuted, "请先构建桌面程序"))?;
+        let webview = work.join("webview");
+        Self::open(
+            &exe,
+            work,
+            &[
+                ("IOSWITCH_E2E_RUN", work.file_name().unwrap()),
+                ("WEBVIEW2_USER_DATA_FOLDER", webview.as_os_str()),
+            ],
+        )
+    }
+
+    fn open(exe: &Path, dir: &Path, vars: &[(&str, &OsStr)]) -> Check<Self> {
         let child = Command::new(exe)
-            .env("IOSWITCH_E2E_RUN", work.file_name().unwrap())
-            .env("WEBVIEW2_USER_DATA_FOLDER", work.join("webview"))
+            .envs(vars.iter().copied())
             .env(
                 "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
                 "--force-renderer-accessibility",
@@ -103,7 +121,7 @@ impl Desktop {
             .env_remove("IOSWITCH_E2E_NODE")
             .env_remove("IOSWITCH_E2E_NODE_2")
             .env_remove("IOSWITCH_E2E_PROVIDER_DIR")
-            .current_dir(work)
+            .current_dir(dir)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -186,12 +204,109 @@ fn controller(profile: &crate::Current) -> Check<Vec<u8>> {
         .map_err(|_| (Failed, "未找到当前档案的控制信息"))
 }
 
-pub(super) fn run(dir: &Path, name: &str, input: &Input, report: &mut Report) -> Check {
+/// 本机模拟的机场，返回的节点可以随时更换
+struct Airport {
+    url: String,
+    node: Arc<Mutex<&'static str>>,
+}
+
+impl Airport {
+    fn start(node: &'static str) -> Check<Self> {
+        let err = |_| (Unexecuted, "无法启动模拟订阅服务");
+        let server = TcpListener::bind("127.0.0.1:0").map_err(err)?;
+        let port = server.local_addr().map_err(err)?.port();
+        let node = Arc::new(Mutex::new(node));
+        let current = node.clone();
+        // 随验收进程一起结束
+        thread::spawn(move || {
+            for mut socket in server.incoming().flatten() {
+                let request = BufReader::new(&socket).lines().map_while(Result::ok);
+                request.take_while(|line| !line.is_empty()).for_each(drop);
+                let body = format!(
+                    "proxies: [{{name: {}, type: socks5, server: 127.0.0.1, port: 1}}]",
+                    current.lock().unwrap()
+                );
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=airport.yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Ok(Self {
+            url: format!("http://127.0.0.1:{port}/sub"),
+            node,
+        })
+    }
+}
+
+/// 从空白环境开始，全部在界面上操作：选文件导入代理、填订阅地址导入并更新、新建档案
+fn set_up(ui: &Ui, name: &str, input: &Input, report: &mut Report) -> Check {
+    let file = std::path::absolute(&input.file).map_err(|_| (Unexecuted, "无法读取 YAML"))?;
+    let file = file.to_string_lossy();
+    let kind = node_kind(&file, &input.node).ok_or((Unexecuted, "未找到指定节点"))?;
+    ui.press("代理")?;
+    ui.press("导入")?;
+    if !ui.pick_file(&file)?.eq_ignore_ascii_case(&file) {
+        return Err((Failed, "界面收到的文件与选择的不同"));
+    }
+    ui.press("导入")?;
+    let stem = Path::new(&*file).file_stem().unwrap_or_default();
+    ui.open_card(&stem.to_string_lossy())?;
+    ui.lists(&input.node, &kind)?;
+    ui.press("关闭")?;
+    report.step(
+        "选择文件导入",
+        Passed,
+        "在系统文件选择器里选中 YAML，代理和节点已导入",
+    );
+
+    let airport = Airport::start("更新前")?;
+    ui.press("导入")?;
+    ui.fill(ADDRESS, &airport.url)?;
+    ui.press("导入")?;
+    ui.open_card("airport")?;
+    ui.lists("更新前", "socks5")?;
+    ui.press("关闭")?;
+    *airport.node.lock().unwrap() = "更新后";
+    ui.press("更新 airport")?;
+    ui.open_card("airport")?;
+    ui.lists("更新后", "socks5")?;
+    ui.press("关闭")?;
+    report.step(
+        "订阅地址导入",
+        Passed,
+        "模拟订阅已导入，内容更换后点「更新」显示新节点",
+    );
+
+    ui.press("档案")?;
+    ui.press("新建档案")?;
+    ui.fill("名称", name)?;
+    ui.choose(&input.node, &kind)?;
+    ui.press("创建")?;
+    report.step("新建档案", Passed, "在界面上填写名称、选择节点并创建");
+    Ok(())
+}
+
+fn node_kind(file: &str, node: &str) -> Option<String> {
+    let root: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(file).ok()?).ok()?;
+    let found = root["proxies"]
+        .as_sequence()?
+        .iter()
+        .find(|it| it["name"] == node)?;
+    Some(found["type"].as_str()?.to_owned())
+}
+
+pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
+    let name = "工作";
+    fs::write(dir.join("profiles.json"), "{}").map_err(|_| (Unexecuted, "无法创建临时档案目录"))?;
     let _com = Com::start()?;
     let _overflow = Overflow::keep();
     let mut app = Desktop::start(&report.work)?;
     let pid = app.0.id();
     let ui = Ui::find(pid)?;
+    set_up(&ui, name, input, report)?;
     ui.activate()?;
     let profile = wait(65, "未完成桌面档案激活", || current(dir))?;
     if profile.node != input.node || input.expected.is_some_and(|exit| exit != profile.exit) {
