@@ -44,9 +44,11 @@ use windows_sys::Win32::{
             CREATE_NEW_CONSOLE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_INFORMATION,
             PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-            QueryFullProcessImageNameW, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+            QueryFullProcessImageNameW, STARTF_USESHOWWINDOW, STARTUPINFOW, TerminateProcess,
+            WaitForSingleObject,
         },
     },
+    UI::WindowsAndMessaging::SW_HIDE,
 };
 
 #[link(name = "ntdll")]
@@ -154,6 +156,7 @@ impl Job {
         args: &[String],
         env: &[(OsString, OsString)],
         cwd: Option<&Path>,
+        hidden: bool,
     ) -> io::Result<RawChild> {
         let mut line = vec![];
         push_arg(&mut line, program.as_os_str());
@@ -165,10 +168,14 @@ impl Job {
         let application = wide(program.as_os_str());
         let directory = cwd.map(|path| wide(path.as_os_str()));
         let block = environment_block(env);
-        let startup = STARTUPINFOW {
+        let mut startup = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
             ..Default::default()
         };
+        if hidden {
+            startup.dwFlags = STARTF_USESHOWWINDOW;
+            startup.wShowWindow = SW_HIDE as u16;
+        }
         let mut info = PROCESS_INFORMATION::default();
         // SAFETY: 所有指针都指向本函数内有效且以 0 结尾的缓冲区
         let ok = unsafe {

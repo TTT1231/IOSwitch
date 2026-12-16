@@ -1,6 +1,6 @@
 //! 网络验收 A03 到 A25。使用真实的 Mihomo，其余服务由 support/mock.mjs 模拟。
-//! 运行前设置 IOSWITCH_MIHOMO，缺少内核时测试失败，不跳过。用例会检查进程和端口，必须单线程运行：
-//! `cargo test --test acceptance -- --test-threads=1`
+//! 运行前设置 IOSWITCH_MIHOMO，缺少内核时测试失败，不跳过。
+//! 用 `pnpm test:rust` 运行。每个用例要用独立进程，直接用 cargo test 时必须加 `-- --test-threads=1`。
 #![cfg(windows)]
 
 use std::{
@@ -91,6 +91,8 @@ impl World {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        // 进程号会重复使用，被中断的测试可能留下同名目录和旧密钥
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let mut mock = Command::new("node")
             .arg(support("mock.mjs"))
@@ -108,6 +110,7 @@ impl World {
         let mut settings = Settings::new(core(), dir.join("run"), dir.join("core.log"));
         settings.exit_url = "https://exit.test/ip".into();
         settings.exit_ca = Some(cert().1.clone());
+        settings.hide_console = true;
         settings.nameservers = ["1.1.1.1", "8.8.8.8"]
             .map(|ip| format!("https://{ip}/dns-query#profile-proxy&skip-cert-verify=true"))
             .to_vec();
@@ -629,49 +632,65 @@ fn subscription_failure_never_bypasses_relay_or_switches_to_similar_name() {
 }
 
 /// 更新失败后沿用旧中转，旧中转随后端口关闭或失去响应时只能阻断，不能绕过中转或直连
-#[test]
-fn subscription_failed_update_with_dead_relay_stays_blocked() {
-    for (name, isp) in [("SOCKS", "socks"), ("HTTP", "http")] {
-        for dead in ["close_relay=a", "hang_relay=a"] {
-            let world = World::new();
-            let manager = Manager::new(world.settings.clone());
-            let at = activate(&manager, &subscription_profile(&world, name, 2, true), &[]);
-            wait_for_subscription(&world, "reset");
-            // 对照：更新失败后旧中转仍可用
-            assert_subscription_route(&world, at, isp, "a", "alive.biz.test");
+fn assert_dead_relay_stays_blocked(name: &str, isp: &str, dead: &str) {
+    let world = World::new();
+    let manager = Manager::new(world.settings.clone());
+    let at = activate(&manager, &subscription_profile(&world, name, 2, true), &[]);
+    wait_for_subscription(&world, "reset");
+    // 对照：更新失败后旧中转仍可用
+    assert_subscription_route(&world, at, isp, "a", "alive.biz.test");
 
-            world.control(dead);
-            let before = world.control("");
-            let offset = manager.log_offset();
-            for url in ["http://dead.biz.test/", "https://dead-tls.biz.test/"] {
-                let (code, body) = via(at, url);
-                assert!(
-                    !code.starts_with('2') && body.is_empty(),
-                    "{name} {dead} {url}：{code} {body}"
-                );
-            }
-            assert_eq!(dns_query(&world, at, "dead-dns.biz.test").0, "500");
-
-            let after = world.control("");
-            for kind in ["socks", "http", "doh", "dns", "direct"] {
-                assert_eq!(
-                    after[kind], before[kind],
-                    "{name} {dead} 绕过中转到了 {kind}"
-                );
-            }
-            let log = manager.log_since(offset);
-            let download = format!("127.0.0.1:{} ", world.port("subscription"));
-            assert!(log.contains("dead.biz.test") || log.contains("dead-tls.biz.test"));
-            assert!(
-                log.lines()
-                    .filter(|line| line.contains("using DIRECT"))
-                    .all(|line| line.contains(&download)),
-                "{name} {dead} 出现订阅下载以外的直连"
-            );
-            // 线路不通只让请求失败，不结束应用和内核
-            assert_eq!(manager.state().status, Status::Running);
-        }
+    world.control(dead);
+    let before = world.control("");
+    let offset = manager.log_offset();
+    for url in ["http://dead.biz.test/", "https://dead-tls.biz.test/"] {
+        let (code, body) = via(at, url);
+        assert!(
+            !code.starts_with('2') && body.is_empty(),
+            "{name} {dead} {url}：{code} {body}"
+        );
     }
+    assert_eq!(dns_query(&world, at, "dead-dns.biz.test").0, "500");
+
+    let after = world.control("");
+    for kind in ["socks", "http", "doh", "dns", "direct"] {
+        assert_eq!(
+            after[kind], before[kind],
+            "{name} {dead} 绕过中转到了 {kind}"
+        );
+    }
+    let log = manager.log_since(offset);
+    let download = format!("127.0.0.1:{} ", world.port("subscription"));
+    assert!(log.contains("dead.biz.test") || log.contains("dead-tls.biz.test"));
+    assert!(
+        log.lines()
+            .filter(|line| line.contains("using DIRECT"))
+            .all(|line| line.contains(&download)),
+        "{name} {dead} 出现订阅下载以外的直连"
+    );
+    // 线路不通只让请求失败，不结束应用和内核
+    assert_eq!(manager.state().status, Status::Running);
+}
+
+// 每种组合要等请求超时，分开写才能并行
+#[test]
+fn subscription_dead_relay_closed_blocks_socks() {
+    assert_dead_relay_stays_blocked("SOCKS", "socks", "close_relay=a");
+}
+
+#[test]
+fn subscription_dead_relay_silent_blocks_socks() {
+    assert_dead_relay_stays_blocked("SOCKS", "socks", "hang_relay=a");
+}
+
+#[test]
+fn subscription_dead_relay_closed_blocks_http() {
+    assert_dead_relay_stays_blocked("HTTP", "http", "close_relay=a");
+}
+
+#[test]
+fn subscription_dead_relay_silent_blocks_http() {
+    assert_dead_relay_stays_blocked("HTTP", "http", "hang_relay=a");
 }
 
 #[test]
@@ -2272,6 +2291,8 @@ fn shell_child_connection_is_observed() {
             stream.is_some()
         }));
         let (mut stream, source) = stream.unwrap();
+        // Windows 上连接会沿用监听的非阻塞模式，请求还没到时会读失败
+        stream.set_nonblocking(false).unwrap();
         let mut buf = [0u8; 1024];
         assert!(stream.read(&mut buf).unwrap() > 0);
         thread::sleep(Duration::from_millis(400));

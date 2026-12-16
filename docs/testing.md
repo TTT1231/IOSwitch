@@ -9,7 +9,7 @@
 | 仓库脚本                               | `pnpm test:scripts`                        | `pnpm typecheck:scripts`              |
 | 复现 [CI](../.github/workflows/ci.yml) | `pnpm check:ci:unit`                       | `pnpm check:ci:static`（含全量 lint） |
 
-桌面端的 Rust 测试不在上表和 CI 内，见[桌面端网络验收](desktop/acceptance.md)。
+桌面端的 Rust 测试用 `pnpm test:rust`，只能在 Windows 运行，CI 不包含，见[桌面端网络验收](desktop/acceptance.md)。
 
 ## 检查范围
 
