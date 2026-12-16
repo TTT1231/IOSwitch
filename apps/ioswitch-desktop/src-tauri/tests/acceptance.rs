@@ -37,6 +37,16 @@ const TELEMETRY: [&str; 4] = [
     "o1.ingest.sentry.io",
     "static.cloudflareinsights.com",
 ];
+/// 订阅地址里的路径和 token，以及跳转后的 token，编码前后都算
+const ADDRESS_SECRETS: [&str; 7] = [
+    "airport-secret",
+    "abc%2B1",
+    "abc+1",
+    "moved%2B1",
+    "moved+1",
+    "令牌",
+    "%E4%BB%A4%E7%89%8C",
+];
 type SecretCase = (fn() -> String, Option<(u16, u16)>);
 
 fn core() -> PathBuf {
@@ -886,10 +896,30 @@ impl World {
             let path = entry.unwrap().path();
             if path.extension().is_some_and(|it| it == "log") {
                 let text = fs::read_to_string(&path).unwrap();
-                assert!(!text.contains("airport-secret"), "{}", path.display());
+                assert_no_address(&text);
             }
         }
     }
+
+    /// 机场收到的订阅请求，包括跳转前后的
+    fn airport_requests(&self) -> Vec<Json> {
+        let events = self.control("");
+        events["airport_requests"].as_array().unwrap().clone()
+    }
+
+    fn proxy_folders(&self) -> usize {
+        fs::read_dir(self.dir.join("proxies")).map_or(0, |dirs| dirs.count())
+    }
+}
+
+fn assert_no_address(text: &str) {
+    for secret in ADDRESS_SECRETS {
+        assert!(!text.contains(secret), "出现了订阅地址 {secret}：{text}");
+    }
+}
+
+fn assert_snapshot_clean(core: &Core) {
+    assert_no_address(&serde_json::to_string(&core.snapshot()).unwrap());
 }
 
 #[test]
@@ -1126,6 +1156,155 @@ fn proxies_download_directly_and_keep_old_nodes_on_failure() {
 
     let log = fs::read_to_string(world.dir.join("subscription.log")).unwrap();
     assert!(log.contains("class=timeout") && log.contains("更新成功"));
+    world.assert_logs_clean();
+}
+
+/// 参数原样送到机场，直接写的中文编码后再发。导入和更新都一样
+#[test]
+fn proxies_address_keeps_parameters_and_chinese() {
+    let world = World::new();
+    let core = world.open();
+    let socks = world.port("socks");
+    let params = serde_json::json!({"token": "abc+1", "flag": "clash", "x": "a b"});
+    let chinese = serde_json::json!({"token": "令牌", "名称": "香港"});
+    let encoded =
+        "/%E6%9C%BA%E5%9C%BA?token=%E4%BB%A4%E7%89%8C&%E5%90%8D%E7%A7%B0=%E9%A6%99%E6%B8%AF";
+    let plain = "?token=abc%2B1&flag=clash&x=a+b";
+    for (suffix, sent, path, params) in [
+        (plain, plain, "", &params),
+        ("/机场?token=令牌&名称=香港", encoded, "/机场", &chinese),
+        // 从浏览器复制出来的是编码后的，不能再编码一遍
+        (encoded, encoded, "/机场", &chinese),
+    ] {
+        let before = world.airport_requests().len();
+        world.airport(&proxies(&[node("甲", "socks5", socks)]));
+        let url = world.airport_url() + suffix;
+        let id = core.import_proxies(&[], &url).unwrap().remove(0);
+        assert_eq!(proxy(&core, &id).nodes[0].name, "甲");
+        world.airport(&proxies(&[node("乙", "socks5", socks)]));
+        core.update_proxy(&id).unwrap();
+        assert_eq!(proxy(&core, &id).nodes[0].name, "乙");
+
+        let requests = world.airport_requests();
+        assert_eq!(requests.len(), before + 2);
+        for request in &requests[before..] {
+            assert_eq!(request["raw"], format!("/airport-secret{sent}"));
+            assert_eq!(request["path"], format!("/airport-secret{path}"));
+            assert_eq!(&request["params"], params);
+        }
+        assert_snapshot_clean(&core);
+    }
+    world.assert_logs_clean();
+}
+
+/// 跳转后的订阅能导入和更新，下次仍从填写的地址开始
+#[test]
+fn proxies_address_follows_redirects() {
+    let world = World::new();
+    let core = world.open();
+    let socks = world.port("socks");
+    for code in [301, 302] {
+        let before = world.airport_requests().len();
+        world.airport(&proxies(&[node("甲", "socks5", socks)]));
+        let url = format!("{}/{code}?token=abc%2B1", world.airport_url());
+        let id = core.import_proxies(&[], &url).unwrap().remove(0);
+        assert_eq!(proxy(&core, &id).nodes[0].name, "甲");
+        world.airport(&proxies(&[node("乙", "socks5", socks)]));
+        core.update_proxy(&id).unwrap();
+        assert_eq!(proxy(&core, &id).nodes[0].name, "乙");
+
+        let requests = world.airport_requests();
+        let seen: Vec<&str> = requests[before..]
+            .iter()
+            .map(|request| request["raw"].as_str().unwrap())
+            .collect();
+        let first = format!("/airport-secret/{code}?token=abc%2B1");
+        let moved = "/airport-secret/moved?token=moved%2B1";
+        assert_eq!(seen, [first.as_str(), moved, first.as_str(), moved]);
+        assert_snapshot_clean(&core);
+    }
+    world.assert_logs_clean();
+}
+
+/// 首次导入失败什么都不留下，更新失败保留旧节点和更新时间。
+/// 失败的响应里也带着可用的新节点，误用就会被发现
+#[test]
+fn proxies_address_failures_leave_nothing_and_keep_old_nodes() {
+    let world = World::new();
+    let socks = world.port("socks");
+    let plain = world.airport_url() + "?token=abc%2B1";
+    let moved = world.airport_url() + "/302?token=abc%2B1";
+    let secure = format!(
+        "https://127.0.0.1:{}/airport-secret?token=abc%2B1",
+        world.port("tls")
+    );
+    let cases = [
+        ("401", &plain, "订阅网站拒绝访问"),
+        ("403", &plain, "订阅网站拒绝访问"),
+        ("404", &plain, "订阅地址不存在"),
+        ("429", &plain, "请求过于频繁"),
+        ("cut", &plain, "连接中断"),
+        ("403", &moved, "订阅网站拒绝访问"),
+        ("cut", &moved, "连接中断"),
+        ("", &secure, "证书无效"),
+    ];
+    let mut core = world.open();
+    for (index, (fail, url, reason)) in cases.into_iter().enumerate() {
+        let case = format!("第 {} 种：{fail} {reason}", index + 1);
+
+        // 首次导入
+        world.airport(&proxies(&[node("乙", "socks5", socks)]));
+        world.control(&format!("airport_fail={fail}"));
+        let count = (world.proxy_folders(), core.snapshot().proxies.len());
+        let error = core.import_proxies(&[], url).expect_err(&case);
+        assert!(error.contains(reason), "{case}：{error}");
+        assert_no_address(&error);
+        assert_eq!(
+            (world.proxy_folders(), core.snapshot().proxies.len()),
+            count,
+            "{case}：留下了代理或目录"
+        );
+        assert_snapshot_clean(&core);
+
+        // 先正常导入，再更新失败。证书无效的地址导入不了，所以导入后改成它
+        world.airport(&proxies(&[node("甲", "socks5", socks)]));
+        world.control("airport_fail=");
+        let good = if *url == secure { &plain } else { url };
+        let id = core.import_proxies(&[], good).unwrap().remove(0);
+        if good != url {
+            drop(core);
+            let mut saved = world.saved();
+            let all = saved["proxies"].as_array_mut().unwrap();
+            let own = all.iter_mut().find(|it| it["id"] == id.as_str()).unwrap();
+            assert_eq!(own["source"]["url"], good.as_str());
+            own["source"]["url"] = url.as_str().into();
+            fs::write(world.dir.join("profiles.json"), saved.to_string()).unwrap();
+            core = world.open();
+        }
+        let before = proxy(&core, &id);
+        assert!(before.updated.is_some() && before.failure.is_none());
+        let file = world.dir.join("proxies").join(&id).join("source.yaml");
+        let source = fs::read_to_string(&file).unwrap();
+
+        world.airport(&proxies(&[node("乙", "socks5", socks)]));
+        world.control(&format!("airport_fail={fail}"));
+        let error = core.update_proxy(&id).expect_err(&case);
+        assert!(error.contains(reason), "{case}：{error}");
+        assert_no_address(&error);
+        let now = proxy(&core, &id);
+        assert_eq!(now.failure.unwrap().reason, reason, "{case}");
+        assert_eq!((now.nodes.len(), now.nodes[0].name.as_str()), (1, "甲"));
+        assert_eq!(now.updated, before.updated, "{case}：改了更新时间");
+        assert!(!now.updating);
+        assert_eq!(fs::read_to_string(&file).unwrap(), source, "{case}");
+        let saved = world.saved();
+        let all = saved["proxies"].as_array().unwrap();
+        let own = all.iter().find(|it| it["id"] == id.as_str()).unwrap();
+        assert_eq!(own["updated"].as_u64(), before.updated, "{case}");
+        assert_snapshot_clean(&core);
+    }
+    let log = fs::read_to_string(world.dir.join("subscription.log")).unwrap();
+    assert_eq!(log.matches("更新失败").count(), cases.len(), "{log}");
     world.assert_logs_clean();
 }
 

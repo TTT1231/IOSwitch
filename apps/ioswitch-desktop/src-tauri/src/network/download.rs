@@ -21,13 +21,18 @@ pub struct Download {
 
 /// 失败时返回错误类别，用 `subscription::reason` 转成说明
 pub fn fetch(url: &str, timeout: Duration) -> Result<Download, &'static str> {
+    // ureq 原样发送中文，有些服务器会拒绝。先编码，已经编码的部分不变
+    let url = tauri::Url::parse(url).map_err(|_| "unknown")?;
     let agent = ureq::Agent::config_builder()
         .proxy(None)
         .timeout_global(Some(timeout))
         .user_agent(USER_AGENT)
         .build()
         .new_agent();
-    let mut reply = agent.get(url).call().map_err(|error| class(&error))?;
+    let mut reply = agent
+        .get(url.as_str())
+        .call()
+        .map_err(|error| class(&error))?;
     let header = |name: &str| {
         let value = reply.headers().get(name)?;
         Some(String::from_utf8_lossy(value.as_bytes()).into_owned())

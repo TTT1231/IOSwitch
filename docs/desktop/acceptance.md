@@ -58,6 +58,8 @@ pnpm test:rust
 | 代理的导入、改名、删除限制，快照不含订阅地址               | `proxies_can_be_imported_*`                                                              |
 | 多个档案共用代理，同名节点的出口记录不串                   | `proxies_are_shared_*`                                                                   |
 | 订阅直连下载，失败保留旧节点，按时更新和重试               | `proxies_download_*`、`proxies_update_only_when_due`                                     |
+| 订阅地址的参数、中文和跳转正确，报错和日志不含地址         | `proxies_address_keeps_*`、`proxies_address_follows_redirects`                           |
+| 拒绝访问、证书无效、下载中断时不留残余，保留旧节点         | `proxies_address_failures_*`                                                             |
 | 更新后原地换节点，节点消失时拒绝请求                       | `proxies_update_running_line_in_place`、`proxies_file_replacement_*`                     |
 | 出口参数变了才接受新 IP                                    | `proxies_exit_*`、`subscription_exit_*`                                                  |
 | 测延迟不影响运行中的档案，不留进程和目录                   | `proxies_latency_*`                                                                      |
