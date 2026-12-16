@@ -236,7 +236,7 @@ impl World {
                 .lines()
                 .any(|line| line.contains(target) && line.contains("REJECT"))
         });
-        assert!(hit, "{url} 失败了，但不是规则拒绝的：{}", &read()[before..]);
+        assert!(hit, "{url} 失败了（{code}），但不是规则拒绝的：{}", read());
     }
 }
 
@@ -567,7 +567,12 @@ fn subscription_live_updates_keep_isp_and_doh_on_chain() {
             .filter(|line| line.contains("using DIRECT"))
             .collect();
         let sub = format!("127.0.0.1:{} ", world.port("subscription"));
-        assert!(!direct.is_empty() && direct.iter().all(|line| line.contains(&sub)));
+        // 除了下载订阅，只有启动时的就绪检查会直连，目标也在本机
+        assert!(direct.iter().any(|line| line.contains(&sub)), "{direct:?}");
+        assert!(
+            direct.iter().all(|line| line.contains("--> 127.0.0.1:")),
+            "{direct:?}"
+        );
         assert!(!log.contains("private-test-path"));
         manager.stop().unwrap();
         assert_eq!(fs::read(&original).unwrap(), saved);
@@ -1452,7 +1457,17 @@ fn proxies_latency_uses_a_separate_core() {
     }
     assert!(world.saw("relay", &format!("a 127.0.0.1:{socks}")));
     let clean = || fs::read_dir(world.dir.join("latency")).map_or(0, Iterator::count) == 0;
-    assert!(clean(), "留下了目录");
+    let left = || {
+        Command::new("cmd")
+            .args(["/c", "dir", "/s", "/q"])
+            .arg(world.dir.join("latency"))
+            .output()
+    };
+    assert!(
+        clean(),
+        "留下了目录：{}",
+        String::from_utf8_lossy(&left().unwrap().stdout)
+    );
     assert_eq!(cores(), mine, "留下了进程或影响了运行中的档案");
     assert_eq!(via(at, "http://still.biz.test/").0, "200");
 
@@ -3317,6 +3332,12 @@ fn secret_is_not_exposed() {
     // 配置停止后保留，但只有当前用户能读
     let file = world.run_dir().join("mihomo-controller.json");
     assert!(fs::read_to_string(&file).unwrap().contains(&secret));
+    let acl = Command::new("icacls")
+        .arg(world.run_dir())
+        .arg("/T")
+        .output()
+        .unwrap();
+    println!("{}", String::from_utf8_lossy(&acl.stdout));
     let acl = Command::new("icacls").arg(&file).output().unwrap();
     let acl = String::from_utf8_lossy(&acl.stdout).to_lowercase();
     let user = std::env::var("USERNAME").unwrap().to_lowercase();
@@ -4380,7 +4401,9 @@ fn node_change_rebuilds_core() {
     profile.exit_ip = None;
     let new = activate(&manager, &profile, &[]);
     assert_ne!(new.core_pid, old.core_pid);
-    assert!(!alive(old.core_pid) && !pids.iter().any(|pid| alive(*pid)));
+    assert!(wait(
+        || !alive(old.core_pid) && !pids.iter().any(|pid| alive(*pid))
+    ));
     let state = manager.state();
     assert_eq!(state.exit_ip, Some("198.51.100.7".parse().unwrap()));
     assert!(

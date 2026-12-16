@@ -201,7 +201,7 @@ fn start(
             controller_port: port,
             core_pid: core.id(),
         };
-        if ready(at, &secret, &mut core) {
+        if ready(at, &secret, &node_name(left[0], 0), &mut core) {
             return Ok((at, secret, core));
         }
         // 端口可能刚被占用，换一个再试
@@ -214,10 +214,11 @@ fn start(
     }
 }
 
-fn ready(at: Endpoint, secret: &str, core: &mut std::process::Child) -> bool {
+/// 管理接口先于节点可用，能查到节点才算就绪
+fn ready(at: Endpoint, secret: &str, node: &str, core: &mut std::process::Child) -> bool {
     let end = Instant::now() + Duration::from_secs(5);
     while Instant::now() < end && matches!(core.try_wait(), Ok(None)) {
-        if controller::request(at, Some(secret), "GET", "/version")
+        if controller::request(at, Some(secret), "GET", &format!("/proxies/{node}"))
             .is_ok_and(|reply| reply.code == 200)
         {
             return true;

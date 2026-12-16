@@ -24,6 +24,8 @@ use crate::{
 };
 
 const NAME_LIMIT: usize = 30;
+/// 每分钟检查一次。系统校准时钟会让两次检查略少于一分钟，不留余量就会漏掉一轮（毫秒）
+const CLOCK_SLACK: u64 = 5_000;
 const MINUTES: u32 = 1440;
 const MINUTES_LIMIT: u32 = 999_999;
 const MINUTE: u64 = 60_000;
@@ -172,6 +174,7 @@ impl Proxy {
         if !self.is_url() || !self.auto_update {
             return false;
         }
+        let now = now + CLOCK_SLACK;
         let interval = u64::from(self.interval_minutes) * MINUTE;
         let stale = self.updated.is_none_or(|at| now >= at + interval);
         let waited = self
@@ -995,6 +998,7 @@ mod tests {
         let at = |minutes: u64| start + minutes * MINUTE;
         assert!(!item.due(at(1439), false));
         assert!(item.due(at(1440), false));
+        assert!(item.due(at(1440) - 100, false), "时钟校准后漏掉一轮");
 
         item.failure = Some(Failure {
             at: at(1440),

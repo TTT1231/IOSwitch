@@ -15,7 +15,7 @@ use std::{
     ffi::{OsStr, OsString},
     fmt, fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    net::{IpAddr, Ipv4Addr, TcpListener},
+    net::{IpAddr, Ipv4Addr, TcpListener, TcpStream},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -927,6 +927,7 @@ impl Shared {
     fn start(&self, profile: &Profile) -> Result<Endpoint, Error> {
         let mut session = self.start_core(profile)?;
         let mut checks = verify_core(&session, profile, self.settings.timeout)?;
+        wait_forwarding(&mut session, self.settings.timeout)?;
         let exit = probe_exit(&self.settings, session.endpoint.proxy_port, "激活")?;
         let planned = session.exit_print.clone();
         if let Some(print) = session.live_print() {
@@ -1653,6 +1654,39 @@ fn verify_core(
         });
     }
     Ok(checks)
+}
+
+/// 内核先监听端口，加载完才开始转发，其间会直接断开连接，不能当成线路不通。
+/// 请求一个本机临时端口，收到连接就说明已经开始转发，不访问外网。
+fn wait_forwarding(session: &mut Session, timeout: Duration) -> Result<(), Error> {
+    let end = Instant::now() + timeout;
+    while Instant::now() < end {
+        session.healthy().map_err(Error::Core)?;
+        if forwards(session.endpoint.proxy_port).unwrap_or(false) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err(Error::Core("内核没有按时开始转发".into()))
+}
+
+fn forwards(proxy_port: u16) -> std::io::Result<bool> {
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    target.set_nonblocking(true)?;
+    let address = target.local_addr()?;
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy_port))?;
+    write!(
+        stream,
+        "CONNECT {address} HTTP/1.1\r\nHost: {address}\r\n\r\n"
+    )?;
+    let end = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < end {
+        if target.accept().is_ok() {
+            return Ok(true);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(false)
 }
 
 /// 记录出口探测诊断。写入失败不影响激活，但正常的首次失败/重试结果会保留。
