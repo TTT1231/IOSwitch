@@ -236,7 +236,7 @@ impl World {
                 .lines()
                 .any(|line| line.contains(target) && line.contains("REJECT"))
         });
-        assert!(hit, "{url} 失败了，但不是规则拒绝的：{}", &read()[before..]);
+        assert!(hit, "{url} 失败了（{code}），但不是规则拒绝的：{}", read());
     }
 }
 
@@ -342,8 +342,22 @@ fn processes() -> System {
     system
 }
 
+/// 进程退出后还会在系统的进程列表里短暂停留，所以要问系统它是否真的结束
 fn alive(pid: u32) -> bool {
-    processes().process(Pid::from_u32(pid)).is_some()
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_TIMEOUT},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    // SAFETY: 只查询状态，句柄检查后使用并关闭
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        CloseHandle(process);
+        running
+    }
 }
 
 /// 由本测试进程启动、仍在运行的内核
@@ -355,7 +369,10 @@ fn cores() -> Vec<u32> {
         .processes()
         .values()
         .filter(|p| p.parent() == Some(me) && p.name() == name);
-    owned.map(|p| p.pid().as_u32()).collect()
+    owned
+        .map(|p| p.pid().as_u32())
+        .filter(|pid| alive(*pid))
+        .collect()
 }
 
 fn pid(dump: &Json) -> u32 {
@@ -581,7 +598,12 @@ fn subscription_live_updates_keep_isp_and_doh_on_chain() {
             .filter(|line| line.contains("using DIRECT"))
             .collect();
         let sub = format!("127.0.0.1:{} ", world.port("subscription"));
-        assert!(!direct.is_empty() && direct.iter().all(|line| line.contains(&sub)));
+        // 除了下载订阅，只有启动时的就绪检查会直连，目标也在本机
+        assert!(direct.iter().any(|line| line.contains(&sub)), "{direct:?}");
+        assert!(
+            direct.iter().all(|line| line.contains("--> 127.0.0.1:")),
+            "{direct:?}"
+        );
         assert!(!log.contains("private-test-path"));
         manager.stop().unwrap();
         assert_eq!(fs::read(&original).unwrap(), saved);
@@ -2974,6 +2996,7 @@ fn app_env_points_to_listener() {
             get("no_proxy")
         );
     }
+    manager.stop().unwrap();
 }
 
 /// 不传代理参数。若客户端没有使用 Listener，本机内网地址上的服务会返回 lan。
@@ -3544,7 +3567,9 @@ fn ipv6_target_is_rejected() {
     let at = activate(&manager, &world.profile("A"), &[]);
     let local = format!("http://[::1]:{}/", world.port("direct6"));
     assert_eq!(curl(&["--noproxy", "*", &local]).1, "direct6");
-    world.rejected(at, &local, "::1");
+    // curl 8.21 经代理访问 http://[::1] 时自己报错，不发请求。用 https 走 CONNECT 避开
+    let tunnel = local.replace("http:", "https:");
+    world.rejected(at, &tunnel, "::1");
     world.rejected(
         at,
         "https://[2606:4700:4700::1111]/",
@@ -4264,23 +4289,33 @@ fn runtime_port_change_stops_profile() {
     let manager = Manager::new(world.settings.clone());
     let at = activate(&manager, &world.profile("A"), &[world.app("app")]);
     let pids = world.app_dumps("app").map(|dump| pid(&dump));
-    let extra = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let (code, _) = curl(&[
-        "--noproxy",
-        "*",
-        "-X",
-        "PATCH",
-        "-H",
-        &format!("Authorization: Bearer {}", world.secret()),
-        "-d",
-        &format!("{{\"mixed-port\":{extra}}}"),
-        &format!("http://127.0.0.1:{}/configs", at.controller_port),
-    ]);
-    assert_eq!(code, "204");
+    // 选好的端口可能被并行的测试抢先占用，此时内核也返回 204 但没有监听，要换一个再试
+    let changed = (0..5).any(|_| {
+        let extra = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let (code, _) = curl(&[
+            "--noproxy",
+            "*",
+            "-X",
+            "PATCH",
+            "-H",
+            &format!("Authorization: Bearer {}", world.secret()),
+            "-d",
+            &format!("{{\"mixed-port\":{extra}}}"),
+            &format!("http://127.0.0.1:{}/configs", at.controller_port),
+        ]);
+        assert_eq!(code, "204");
+        // 发现变化后内核很快会被停掉，所以监听和停止都算改动已生效
+        let suffix = format!(":{extra}");
+        listeners()
+            .iter()
+            .any(|(address, pid)| *pid == at.core_pid && address.ends_with(&suffix))
+            || !alive(at.core_pid)
+    });
+    assert!(changed, "内核没有监听新端口");
     assert!(
         wait(|| manager.state().status == Status::Failed),
         "没有发现端口变化"
@@ -4394,7 +4429,9 @@ fn node_change_rebuilds_core() {
     profile.exit_ip = None;
     let new = activate(&manager, &profile, &[]);
     assert_ne!(new.core_pid, old.core_pid);
-    assert!(!alive(old.core_pid) && !pids.iter().any(|pid| alive(*pid)));
+    assert!(wait(
+        || !alive(old.core_pid) && !pids.iter().any(|pid| alive(*pid))
+    ));
     let state = manager.state();
     assert_eq!(state.exit_ip, Some("198.51.100.7".parse().unwrap()));
     assert!(
