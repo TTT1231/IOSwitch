@@ -571,15 +571,15 @@ button.chip:is(.warn, .bad):hover:enabled {
     margin: 10px auto 0;
 }
 
-/* 延迟，单位毫秒。测试中先显示“…” */
+/* 延迟，单位毫秒。测试中先显示“…”。颜色和 Clash Verge 相同 */
 .ms {
-    width: 48px;
+    width: 66px;
     flex: none;
-    border-radius: 11px;
+    border-radius: 12px;
     text-align: center;
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 400;
-    line-height: 22px;
+    line-height: 24px;
     font-variant-numeric: tabular-nums;
     color: var(--muted);
 }
@@ -587,16 +587,17 @@ button.chip:is(.warn, .bad):hover:enabled {
     color: #fff;
 }
 .ms.good {
-    background: #08873b;
+    background: #06943d;
 }
 .ms.fair {
-    background: #0067c0;
+    background: #007aff;
 }
 .ms.slow {
-    background: #b45309;
+    background: #ff9500;
+    color: #000000de;
 }
 .ms.bad {
-    background: var(--bad);
+    background: #ff3b30;
 }
 .list-head {
     flex: none;
