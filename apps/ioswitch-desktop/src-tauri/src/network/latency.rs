@@ -101,20 +101,29 @@ pub fn run(
         }
         return;
     };
-    let next = AtomicUsize::new(0);
-    thread::scope(|scope| {
-        for _ in 0..PARALLEL.min(left.len()) {
-            scope.spawn(|| {
-                while let Some(index) = left.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let delay = measure(settings, at, &secret, *index);
-                    if run.is_stopped() {
-                        return;
+    // 偶尔失败一次不算超时，其余节点测完后再测一次
+    for last in [false, true] {
+        let next = AtomicUsize::new(0);
+        let failed = Mutex::new(vec![]);
+        thread::scope(|scope| {
+            for _ in 0..PARALLEL.min(left.len()) {
+                scope.spawn(|| {
+                    while let Some(index) = left.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let delay = measure(settings, at, &secret, *index);
+                        if run.is_stopped() {
+                            return;
+                        }
+                        if delay == 0 && !last {
+                            lock(&failed).push(*index);
+                        } else {
+                            report(&lines[*index].0, delay);
+                        }
                     }
-                    report(&lines[*index].0, delay);
-                }
-            });
-        }
-    });
+                });
+            }
+        });
+        left = std::mem::take(&mut *lock(&failed));
+    }
     lock(&run.job).take();
     let _ = core.wait();
 }
@@ -264,6 +273,8 @@ fn render(
         "mode": "rule",
         "log-level": "silent",
         "ipv6": false,
+        // 连测两次只取第二次，不把建立连接和握手的时间算进延迟
+        "unified-delay": true,
         "allow-lan": false,
         "tun": { "enable": false },
         "external-controller": format!("127.0.0.1:{port}"),

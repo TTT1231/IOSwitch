@@ -18,7 +18,8 @@
         "test:e2e:failure": "cargo run --quiet --manifest-path src-tauri/Cargo.toml --example terminal -- --failure"
     },
     "dependencies": {
-        "@tauri-apps/api": "catalog:"
+        "@tauri-apps/api": "catalog:",
+        "country-flag-emoji-polyfill": "catalog:"
     },
     "devDependencies": {
         "@tauri-apps/cli": "catalog:",

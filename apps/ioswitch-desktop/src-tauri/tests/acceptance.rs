@@ -4,13 +4,14 @@
 #![cfg(windows)]
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -353,19 +354,31 @@ fn processes() -> System {
 }
 
 /// 进程退出后还会在系统的进程列表里短暂停留，所以要问系统它是否真的结束
+/// 看到进程活着后一直持有它的句柄，否则它退出后进程号会被别的程序重用，误判成还活着
 fn alive(pid: u32) -> bool {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, WAIT_TIMEOUT},
+        Foundation::WAIT_TIMEOUT,
         System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     };
-    // SAFETY: 只查询状态，句柄检查后使用并关闭
+    static SEEN: Mutex<BTreeMap<u32, OwnedHandle>> = Mutex::new(BTreeMap::new());
+    let mut seen = SEEN.lock().unwrap();
+    // SAFETY: 句柄检查后交给 OwnedHandle，只查询状态
     unsafe {
+        let running =
+            |process: &OwnedHandle| WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT;
+        if let Some(process) = seen.get(&pid) {
+            return running(process);
+        }
         let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
         if process.is_null() {
             return false;
         }
-        let running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
-        CloseHandle(process);
+        let process = OwnedHandle::from_raw_handle(process);
+        let running = running(&process);
+        if running {
+            seen.insert(pid, process);
+        }
         running
     }
 }
@@ -1622,6 +1635,64 @@ fn subscription_exit_may_change_with_its_parameters() {
     assert!(wait(|| manager.state().status == Status::Failed));
 }
 
+/// 转发到 `target` 的节点。每个连接先交给 `accept`，返回 false 就断开
+fn gate(target: u16, accept: impl Fn(usize) -> bool + Send + Sync + 'static) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept = Arc::new(accept);
+    thread::spawn(move || {
+        for (count, client) in listener.incoming().map_while(Result::ok).enumerate() {
+            let accept = accept.clone();
+            thread::spawn(move || {
+                if !accept(count) {
+                    return;
+                }
+                let server = TcpStream::connect(("127.0.0.1", target)).unwrap();
+                let (mut from, mut to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+                let (mut from, mut to) = (server, client);
+                let _ = std::io::copy(&mut from, &mut to);
+                let _ = to.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+    port
+}
+
+/// 延迟不含建立连接的时间，偶尔失败一次的节点会再测一次
+#[test]
+fn proxies_latency_skips_setup_time_and_retries() {
+    const SETUP: Duration = Duration::from_millis(1500);
+    let mut world = World::new();
+    world.settings.latency_url = "http://delay.test/".into();
+    let socks = world.port("socks");
+    let slow = gate(socks, |_| {
+        thread::sleep(SETUP);
+        true
+    });
+    let flaky = gate(socks, |count| count > 0);
+    let file = world.dir.join("nodes.yaml");
+    let body = proxies(&[
+        node("连接慢", "socks5", slow),
+        node("偶尔失败", "socks5", flaky),
+    ]);
+    fs::write(&file, body).unwrap();
+    let core = world.open();
+    let id = import_file(&core, &file);
+    core.test_proxy(&id).unwrap();
+    assert!(wait(|| !proxy(&core, &id).testing), "测试没有结束");
+    let delays = proxy(&core, &id).delays;
+    let slow = delays["连接慢"].unwrap();
+    assert!(
+        slow > 0 && u128::from(slow) < SETUP.as_millis(),
+        "延迟含有建立连接的时间：{delays:?}"
+    );
+    assert!(delays["偶尔失败"].unwrap() > 0, "没有再测一次：{delays:?}");
+}
+
 /// 测延迟用独立的临时内核，逐个给出结果，结束后不留进程和目录
 #[test]
 fn proxies_latency_uses_a_separate_core() {
@@ -2296,6 +2367,7 @@ fn profile_keeps_identity_when_node_changes() {
     // 界面上的 PowerShell 能启动。AI 客户端本期不提供
     let shell = core.launch("powershell").unwrap();
     assert_eq!(core.running_apps(), ["PowerShell 7"]);
+    assert!(alive(old.core_pid) && alive(shell));
     assert!(core.launch("chatgpt").unwrap_err().contains("下期"));
 
     // 新节点解析失败时，正在运行的环境和已选节点都不变

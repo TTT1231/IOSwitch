@@ -14,3 +14,4 @@ catalog:
     "oxlint-tsgolint": ^7.0.2009
     "typescript": ^7.0.2
     "lefthook": ^2.3.2
+    "country-flag-emoji-polyfill": ^0.1.10

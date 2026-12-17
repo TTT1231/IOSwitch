@@ -291,7 +291,6 @@ function menuItems(snapshot: Snapshot, menu: NonNullable<UiState["menu"]>): Menu
         return proxy.nodes.map(item => ({
             value: item.name,
             name: item.name,
-            note: item.kind,
             tail: delayTag(proxy, item.name),
             used: proxy.id === current?.proxy && item.name === current.node,
         }));
