@@ -5,6 +5,8 @@ on:
         branches: [main]
     pull_request:
 
+permissions: { contents: read }
+
 jobs:
     ci:
         name: static & unit
@@ -21,3 +23,46 @@ jobs:
               run: pnpm check:ci:static
             - name: Unit tests
               run: pnpm check:ci:unit
+
+    changes:
+        runs-on: ubuntu-latest
+        outputs:
+            rust: ${{ steps.diff.outputs.rust }}
+        steps:
+            # PR 检出的是合并结果，main 上每个 PR 只有一个提交，所以都和第一个父提交比较
+            - uses: actions/checkout@v7
+              with: { fetch-depth: 2, persist-credentials: false }
+            - id: diff
+              run: |
+                  files=$(git diff --name-only HEAD^1 HEAD -- apps/ioswitch-desktop/src-tauri scripts/test-rust.ts .github/workflows/ci.yml)
+                  echo "$files"
+                  echo "rust=$([ -n "$files" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+    rust:
+        name: desktop rust
+        needs: changes
+        # 没判断出来时照常运行，避免把出错当成不用跑
+        if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+        runs-on: windows-latest
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@v7
+              with: { persist-credentials: false }
+            - uses: actions/setup-node@v7
+              with: { node-version: 24, package-manager-cache: false }
+            - uses: Swatinem/rust-cache@v2
+              with: { workspaces: apps/ioswitch-desktop/src-tauri }
+            - uses: taiki-e/install-action@v2
+              with: { tool: cargo-nextest }
+            - name: Download Mihomo
+              working-directory: apps/ioswitch-desktop/src-tauri/binaries
+              env:
+                  URL: https://github.com/MetaCubeX/mihomo/releases/download/v1.19.33/mihomo-windows-amd64-v1-v1.19.33.zip
+                  SHA256: fb0b960eff568459502d4ebe53e9cca203053d86ec9024fe935f19615d74d9aa
+              run: |
+                  curl.exe -fsSL --retry 3 -o mihomo.zip $env:URL
+                  if ((Get-FileHash mihomo.zip).Hash -ne $env:SHA256) { throw 'Mihomo 校验失败' }
+                  Expand-Archive mihomo.zip .
+                  Move-Item mihomo-windows-amd64-v1.exe mihomo-x86_64-pc-windows-msvc.exe
+            - name: Rust tests
+              run: node scripts/test-rust.ts --profile ci
