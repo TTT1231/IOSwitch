@@ -73,6 +73,8 @@ struct Evidence {
 
 pub struct Report {
     pub work: PathBuf,
+    /// 线路由本机模拟。终端和报告的每条结果都要标明。
+    pub simulated: bool,
     file: fs::File,
     passed: usize,
     failed: usize,
@@ -83,6 +85,7 @@ impl Report {
     pub fn new(work: PathBuf, file: fs::File) -> Self {
         Self {
             work,
+            simulated: false,
             file,
             passed: 0,
             failed: 0,
@@ -91,14 +94,15 @@ impl Report {
     }
 
     fn record(&mut self, name: &str, verdict: Verdict, reason: &str, details: serde_json::Value) {
-        println!("{}  {name}  {reason}", verdict.label());
+        let mark = if self.simulated { "（模拟）" } else { "" };
+        println!("{}{mark}  {name}  {reason}", verdict.label());
         match verdict {
             Passed => self.passed += 1,
             Failed => self.failed += 1,
             Unexecuted => self.missing += 1,
         }
         let entry = json!({
-            "case": name, "status": verdict, "reason": reason, "details": details,
+            "case": name, "status": verdict, "simulated": self.simulated, "reason": reason, "details": details,
             "timestamp_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()
         });
         if writeln!(self.file, "{entry}").is_err() {
@@ -113,8 +117,15 @@ impl Report {
 
     pub fn result(&self) -> Verdict {
         println!(
-            "通过 {}，失败 {}，未执行 {}",
-            self.passed, self.failed, self.missing
+            "{}通过 {}，失败 {}，未执行 {}",
+            if self.simulated {
+                "模拟线路："
+            } else {
+                ""
+            },
+            self.passed,
+            self.failed,
+            self.missing
         );
         if self.failed > 0 {
             Failed

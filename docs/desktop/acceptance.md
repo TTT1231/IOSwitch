@@ -87,11 +87,17 @@ pnpm test:rust
 | `pnpm test:e2e:subscription` | 缩短临时内核的订阅周期，检查自动刷新前后的业务连续性                                                                                                                           | 在用线路依赖有更新周期的 HTTP provider |
 | `pnpm test:e2e:failure`      | 断开本次测试到中转的 TCP 连接，核对请求失败、恢复及进程状态                                                                                                                    | 已解析、有 SNI 的 AnyTLS 中转          |
 
-桌面目录也提供同名命令，如 `pnpm -C apps/ioswitch-desktop test:e2e:smoke`。本机验收入口为 `pnpm -C apps/ioswitch-desktop test:acceptance`，与 `pnpm test:rust` 相同。选择完整验收时无需再单跑冒烟。普通 `pnpm test`、`pnpm test:rust` 和 CI 都不会触发真实线路验收。
+冒烟、完整和订阅验收没有线路时会自动[模拟](#模拟线路)。桌面目录也提供同名命令，如 `pnpm -C apps/ioswitch-desktop test:e2e:smoke`。本机验收入口为 `pnpm -C apps/ioswitch-desktop test:acceptance`，与 `pnpm test:rust` 相同。选择完整验收时无需再单跑冒烟。普通 `pnpm test`、`pnpm test:rust` 和 CI 都不会触发真实线路验收。
 
 ### 本机配置
 
-不指定配置时，冒烟和完整验收优先读取当前已激活档案的底稿和出口记录。底稿通常只有一条线路，换节点需指定包含两个节点的 YAML。个人配置保存在仓库之外。在 PowerShell 7 中设置当前会话的环境变量，后续可以反复运行命令。
+线路按这个顺序选，选定后跑失败就报失败，不会换成别的：
+
+1. 用环境变量指定的配置和节点。
+2. 当前已激活档案的底稿和出口记录。底稿通常只有一条线路，换节点需指定包含两个节点的 YAML。
+3. 两者都没有时，冒烟、完整和订阅验收自动[模拟线路](#模拟线路)，不用准备任何东西。其他命令报未执行。
+
+个人配置保存在仓库之外。在 PowerShell 7 中设置当前会话的环境变量，后续可以反复运行命令。
 
 ```powershell
 $env:IOSWITCH_E2E_CONFIG = (Resolve-Path -LiteralPath (Read-Host 'Clash YAML 路径')).Path
@@ -102,10 +108,19 @@ $env:IOSWITCH_E2E_NODE_2 = Read-Host '仅用于切换验证的第二个节点名
 pnpm test:e2e
 ```
 
-- 仅指定配置或节点其中一项会报未执行。提供 YAML 时，激活核对到的出口作为本次后续请求的基准。第二个节点只用于换节点检查，完成后切回主节点。
+- 设置了环境变量但缺少配置或主节点，或者档案文件损坏、缺少出口记录，都报未执行，不会改用模拟。提供 YAML 时，激活核对到的出口作为本次后续请求的基准。第二个节点只用于换节点检查，完成后切回主节点。
 - 订阅缓存相对路径默认从 YAML 所在目录算起。订阅和故障专项可以用 `IOSWITCH_E2E_PROVIDER_DIR` 指定缓存相对路径的起点。来源文件和缓存保持只读。
 - 需要 Git、curl、npm，完整验收还需要 Node、Python、pip 和 pnpm。实际执行的[业务命令](../../apps/ioswitch-desktop/src-tauri/tests/e2e/client.ps1)在新建的临时目录里克隆或下载，验证提交和检出文件、包名和版本、wheel 内容，禁用依赖安装脚本。每条命令单独检查进程树和线路。
 - 只想检查已打开的真实桌面终端时，可用 `cargo build --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --example terminal` 构建，再在 ioswitch 打开的 PowerShell 里直接运行 `apps\ioswitch-desktop\src-tauri\target\debug\examples\terminal.exe`。它会核对父进程链和代理监听者，与完整验收共用客户端检查。
+
+### 模拟线路
+
+[simulate.mjs](../../apps/ioswitch-desktop/src-tauri/tests/e2e/simulate.mjs) 在 `127.0.0.1` 上启动两个 HTTP 节点、一个中转和一份 HTTP 订阅。终端和报告的每条结果都标明“模拟”，写进 PR 时也要注明。
+
+- 覆盖：Mihomo、受管终端、代理环境、换节点和订阅定时更新都是真的，业务请求访问真实的 GitHub、npm、PyPI 和出口查询服务。换节点时还会核对请求只到达所选的节点。
+- 不覆盖：服务商的真实节点和加密协议、真实订阅的格式和网络状况、出口 IP 的变化。两个模拟节点的出口 IP 相同。
+- 模拟节点经环境变量 `https_proxy` 或 `http_proxy` 里的 HTTP 代理访问外网，没有设置就直连。代理地址不写入输出和文件。连不上外网时报失败。
+- 中断后由模拟服务清理进程和临时目录。整棵进程树被一起强制结束时来不及清理，临时目录由下一次验收删除。
 
 ### 桌面界面
 
@@ -162,6 +177,7 @@ cargo run --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --example d
 终端和专项命令返回 0 表示通过、1 表示失败、2 表示未执行。有失败时优先报告失败。报告保存在 `%LOCALAPPDATA%\com.ioswitch.desktop\logs`，每次新建 `ioswitch-e2e-*.jsonl` 或 `ioswitch-doh-*.json`。报告记录运行时的 Git 提交和工作区是否有改动。报告及个人配置、订阅地址、出口记录和节点凭据均不提交。
 
 - 只有通过、失败、未执行三种。跳过、缺环境、没有证据都算未执行。
+- 没有档案不是未执行的理由，直接运行会自动模拟。只有模拟不了的才算未执行，例如缺少 Node、PowerShell 7 或内核文件。
 - 失败后重跑成功，两次都要写明。
 - 出口 IP 正确不代表线路正确，两个节点的出口可能相同。以内核日志里的 `profile-proxy` 和请求的源端口为准。
 - 系统 DNS 缓存里没有业务域名，只说明没观察到，不等于证明没有泄露。
