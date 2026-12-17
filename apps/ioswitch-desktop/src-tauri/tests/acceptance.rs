@@ -244,8 +244,22 @@ impl Drop for World {
     fn drop(&mut self) {
         let _ = self.mock.kill();
         let _ = self.mock.wait();
-        let _ = fs::remove_dir_all(&self.dir);
+        remove(&self.dir);
     }
+}
+
+/// 进程刚退出时文件可能还被占用，删一次会留下一半。目录里有环境变量，不能留在本机
+fn remove(dir: &Path) {
+    let gone = wait(|| {
+        let _ = fs::remove_dir_all(dir);
+        !dir.exists()
+    });
+    // 测试已经失败时保留原来的错误
+    assert!(
+        gone || thread::panicking(),
+        "临时目录没有删掉：{}",
+        dir.display()
+    );
 }
 
 fn support(name: &str) -> PathBuf {
@@ -1645,7 +1659,7 @@ fn line_recovers_after_simulated_sleep() {
                 let _ = Command::new("taskkill")
                     .args(["/F", "/PID", &mock.to_string()])
                     .output();
-                let _ = fs::remove_dir_all(dir);
+                remove(dir);
             }
         }
     }
@@ -1791,8 +1805,8 @@ fn proxies_latency_core_dies_with_ioswitch() {
     let stopped = wait(|| !alive(core));
     // 模拟服务不归 ioswitch 管，由测试自己收尾
     let _ = Command::new("taskkill").args(["/F", "/PID", mock]).output();
-    let _ = fs::remove_dir_all(dir);
     assert!(stopped, "ioswitch 被结束后临时内核仍在运行：{core}");
+    remove(&dir);
 }
 
 /// 打开软件时只自动启动激活过的档案，启动不了时给出原因
@@ -4042,8 +4056,8 @@ fn killing_ioswitch_stops_core_and_apps() {
     let _ = Command::new("taskkill")
         .args(["/F", "/PID", &mock.to_string()])
         .output();
-    let _ = fs::remove_dir_all(dir);
     assert!(stopped, "ioswitch 被结束后仍有进程存活：{ready}");
+    remove(&dir);
 }
 
 /// 线路迟迟没有回应时从托盘退出，不必等启动流程超时
