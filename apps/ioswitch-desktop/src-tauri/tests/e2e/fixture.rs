@@ -40,7 +40,7 @@ pub fn show_aside(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-// 由真实“启动 PowerShell 7”按钮启动。仅传入固定的验收客户端，不向终端发送按键。
+// 由真实的“终端”菜单启动。仅传入固定的验收客户端，不向终端发送按键。
 pub fn shell_args() -> Result<Vec<String>, String> {
     let client = env::current_exe()
         .map_err(|_| "无法定位验收客户端")?
