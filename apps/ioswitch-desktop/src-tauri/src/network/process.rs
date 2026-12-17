@@ -1,6 +1,7 @@
 //! Windows 进程和端口：作业对象保证派生进程能一起结束，TCP 表用来核对端口归属。
 
 use std::{
+    collections::HashMap,
     ffi::OsString,
     ffi::c_void,
     io,
@@ -18,10 +19,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use windows_sys::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SystemProcessInformation,
+};
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, FILETIME, GetLastError,
-        HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, STATUS_INFO_LENGTH_MISMATCH,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
@@ -30,10 +34,6 @@ use windows_sys::Win32::{
     },
     Networking::WinSock::{AF_INET, AF_INET6},
     System::{
-        Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-            TH32CS_SNAPPROCESS,
-        },
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -47,6 +47,7 @@ use windows_sys::Win32::{
             QueryFullProcessImageNameW, STARTF_USESHOWWINDOW, STARTUPINFOW, TerminateProcess,
             WaitForSingleObject,
         },
+        WindowsProgramming::SYSTEM_PROCESS_INFORMATION,
     },
     UI::WindowsAndMessaging::SW_HIDE,
 };
@@ -586,31 +587,80 @@ pub struct UdpEndpoint {
     pub local: SocketAddr,
 }
 
-/// 返回当前父子进程号，不获取命令行和环境。
-fn process_tree() -> io::Result<Vec<(u32, u32)>> {
-    let mut tree = Vec::new();
-    // SAFETY: 只读取进程号和父进程号，按结构体大小初始化，快照使用完即关闭。
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        let mut row = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
+struct Process {
+    pid: u32,
+    parent: u32,
+    created: i64,
+}
+
+/// 系统里的全部进程。不逐个打开进程，没有权限的系统进程也能读到启动时间
+fn processes() -> io::Result<Vec<Process>> {
+    let mut size = 0u32;
+    // 条目含指针，按 8 字节对齐
+    let mut buffer: Vec<u64> = vec![];
+    loop {
+        // SAFETY: size 与缓冲区字节数一致，首次长度为 0，只查询所需大小
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SystemProcessInformation,
+                buffer.as_mut_ptr().cast(),
+                size_of_val(&buffer[..]) as u32,
+                &mut size,
+            )
         };
-        let mut available = Process32FirstW(snapshot, &mut row);
-        while available != 0 {
-            tree.push((row.th32ParentProcessID, row.th32ProcessID));
-            available = Process32NextW(snapshot, &mut row);
-        }
-        let code = GetLastError();
-        CloseHandle(snapshot);
-        if code != ERROR_NO_MORE_FILES {
-            return Err(io::Error::from_raw_os_error(code as i32));
+        match status {
+            0 => break,
+            // 两次查询之间可能有新进程，多留一些空间
+            STATUS_INFO_LENGTH_MISMATCH => buffer = vec![0; size as usize / 8 + 8192],
+            _ => {
+                return Err(io::Error::other(format!(
+                    "NtQuerySystemInformation {status:#x}"
+                )));
+            }
         }
     }
-    Ok(tree)
+    let mut found = vec![];
+    let mut offset = 0;
+    loop {
+        // SAFETY: 系统写入的条目首尾相接，offset 始终指向其中一个条目的开头
+        let row = unsafe {
+            &*buffer
+                .as_ptr()
+                .byte_add(offset)
+                .cast::<SYSTEM_PROCESS_INFORMATION>()
+        };
+        let mut created = [0; 8];
+        // 启动时间和父进程号在官方绑定里没有命名，分别是 Reserved1 的第 24 字节起和 Reserved2
+        created.copy_from_slice(&row.Reserved1[24..32]);
+        found.push(Process {
+            pid: row.UniqueProcessId as usize as u32,
+            parent: row.Reserved2 as usize as u32,
+            created: i64::from_le_bytes(created),
+        });
+        if row.NextEntryOffset == 0 {
+            return Ok(found);
+        }
+        offset += row.NextEntryOffset as usize;
+    }
+}
+
+/// 返回当前父子进程号，不获取命令行和环境。
+fn process_tree() -> io::Result<Vec<(u32, u32)>> {
+    Ok(tree(&processes()?))
+}
+
+/// 父进程退出后，它的进程号可能分给新进程，原来的子进程看起来就成了新进程的子进程。
+/// 真正的子进程不会比父进程启动得早
+fn tree(all: &[Process]) -> Vec<(u32, u32)> {
+    let created: HashMap<u32, i64> = all.iter().map(|x| (x.pid, x.created)).collect();
+    all.iter()
+        .filter(|x| {
+            created
+                .get(&x.parent)
+                .is_none_or(|parent| *parent <= x.created)
+        })
+        .map(|x| (x.parent, x.pid))
+        .collect()
 }
 
 fn include_descendants(pids: &mut Vec<u32>) -> io::Result<()> {
@@ -752,5 +802,48 @@ pub fn process_name(pid: u32) -> Option<String> {
         Path::new(&path)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reused_pid_does_not_adopt_older_processes() {
+        let process = |pid, parent, created| Process {
+            pid,
+            parent,
+            created,
+        };
+        // 612 的父进程 1392 早已退出，进程号后来分给了应用
+        let all = [
+            process(612, 1392, 10),
+            process(1392, 500, 90),
+            process(700, 1392, 95),
+            process(800, 900, 20),
+        ];
+        assert_eq!(tree(&all), [(500, 1392), (1392, 700), (900, 800)]);
+    }
+
+    #[test]
+    fn process_list_has_start_times_without_opening_processes() {
+        let mut child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        let (all, tree) = (processes().unwrap(), process_tree().unwrap());
+        let handle = open_process(child.id(), PROCESS_QUERY_LIMITED_INFORMATION).unwrap();
+        let expected = created(&handle).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let row = all.iter().find(|x| x.pid == child.id()).unwrap();
+        assert_eq!(row.created as u64, expected);
+        assert!(tree.contains(&(std::process::id(), child.id())));
+        // 进程号 4 是 System，普通权限打不开
+        assert!(all.iter().any(|x| x.pid == 4 && x.created > 0));
     }
 }

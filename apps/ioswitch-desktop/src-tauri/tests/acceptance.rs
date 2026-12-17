@@ -2356,9 +2356,13 @@ fn profile_keeps_identity_when_node_changes() {
     assert_eq!(cores(), NONE);
 }
 
+/// 订阅故意晚 1.5 秒返回时的启动时限，与正式版一致。CI 繁忙时加载要 5 秒多
+const SLOW_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[test]
 fn subscription_bootstraps_fixed_relay_without_source_cache() {
-    let world = World::new();
+    let mut world = World::new();
+    world.settings.timeout = SLOW_TIMEOUT;
     let manager = Manager::new(world.settings.clone());
     world.control("subscription=slow");
     let profile = subscription_profile(&world, "HTTP", 86400, false);
@@ -2422,7 +2426,10 @@ fn expired_profile(world: &World) -> Profile {
 fn subscription_expired_cache_prefers_refresh_then_falls_back() {
     // 来源缓存已过期。下载慢时等新节点，下载失败才沿用旧节点。
     for (state, relay) in [("slow", "b"), ("down", "a"), ("reset", "a")] {
-        let world = World::new();
+        let mut world = World::new();
+        if state == "slow" {
+            world.settings.timeout = SLOW_TIMEOUT;
+        }
         let manager = Manager::new(world.settings.clone());
         let profile = expired_profile(&world);
         world.control(&format!("subscription={state}"));
