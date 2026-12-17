@@ -12,11 +12,12 @@ use windows::Win32::{
         CoUninitialize,
     },
     UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-        IUIAutomationSelectionItemPattern, IUIAutomationValuePattern, TreeScope_Descendants,
-        UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_EditControlTypeId, UIA_InvokePatternId,
-        UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
-        UIA_SelectionItemPatternId, UIA_TextControlTypeId, UIA_ValuePatternId,
+        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+        IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationValuePattern,
+        TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_EditControlTypeId,
+        UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
+        UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId,
+        UIA_TextControlTypeId, UIA_ValuePatternId,
     },
 };
 use windows::core::BSTR;
@@ -91,6 +92,22 @@ fn post(pid: u32, hwnd: HWND, msg: u32, item: usize, param: isize) -> Check {
         return Err((Failed, "目标窗口已关闭或不属于本次验收"));
     }
     Ok(())
+}
+
+/// 节点名后面的延迟：还没测时是空的，测试中是“…”
+fn is_delay(text: &str) -> bool {
+    let text = text.trim();
+    matches!(text, "" | "…" | "超时") || text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// 单选项和菜单项没有 Invoke，用 SelectionItem 选中
+fn select(item: &IUIAutomationElement) -> Check {
+    // SAFETY: 元素失效或不支持时返回错误
+    unsafe {
+        item.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+            .and_then(|item| item.Select())
+    }
+    .map_err(|_| (Failed, "无法选中界面上的选项"))
 }
 
 pub struct Com;
@@ -281,12 +298,11 @@ impl Ui {
         .map_err(|_| (Failed, "无法打开代理"))
     }
 
-    /// 代理的节点列表。节点名后面紧跟类型和延迟，延迟会变
-    pub fn lists(&self, node: &str, kind: &str) -> Check {
-        let start = format!("{node}{kind}");
+    /// 代理的节点列表。节点名后面紧跟延迟
+    pub fn lists(&self, node: &str) -> Check {
         wait(20, "代理里没有预期的节点", || {
             self.search(self.main, UIA_ListItemControlTypeId, |v| {
-                v.starts_with(&start)
+                v.strip_prefix(node).is_some_and(is_delay)
             })
         })
         .map(|_| ())
@@ -307,22 +323,16 @@ impl Ui {
         unsafe { field.SetValue(&BSTR::from(text)) }.map_err(|_| (Failed, "无法填写输入框"))
     }
 
-    pub fn choose(&self, node: &str, kind: &str) -> Check {
-        let start = format!("{node} {kind}");
+    pub fn choose(&self, node: &str) -> Check {
         let option = wait(10, "新建档案里没有指定节点", || {
             self.search(self.main, UIA_RadioButtonControlTypeId, |v| {
-                v.starts_with(&start)
+                // 名称和延迟之间有空格，避免把“香港 10”当成“香港 1”
+                v.strip_prefix(node).is_some_and(|rest| {
+                    (rest.is_empty() || rest.starts_with(' ')) && is_delay(rest)
+                })
             })
         })?;
-        // SAFETY: 单选项提供 SelectionItem 模式
-        unsafe {
-            option
-                .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
-                    UIA_SelectionItemPatternId,
-                )
-                .and_then(|item| item.Select())
-        }
-        .map_err(|_| (Failed, "无法选择节点"))
+        select(&option)
     }
 
     /// 点「选择文件」，在系统的文件选择器里填入路径并打开，返回界面收到的路径
@@ -388,15 +398,38 @@ impl Ui {
     pub fn launch(&self, profile: &str, exit: std::net::Ipv4Addr) -> Check {
         wait(
             65,
-            "界面未显示已核对的档案、出口和检查结果",
+            "界面未显示已核对的档案和检查结果",
             || {
-                for label in [profile, &format!("出口 {exit}"), "检查通过"] {
+                for label in [profile, "检查通过"] {
                     self.control(self.main, UIA_ButtonControlTypeId, label)?;
                 }
                 Some(())
             },
         )?;
-        self.click(self.main, UIA_ButtonControlTypeId, "启动 PowerShell 7", 10)
+        self.press("检查通过")?;
+        let exit = exit.to_string();
+        wait(5, "检查结果里没有已核对的出口", || {
+            self.search(self.main, UIA_ListItemControlTypeId, |v| {
+                v.strip_prefix("出口 IP")
+                    .is_some_and(|ip| ip.trim() == exit)
+            })
+        })?;
+        self.press("关闭")?;
+        let menu = wait(10, "界面上没有终端菜单", || {
+            self.control(self.main, UIA_ButtonControlTypeId, "终端")
+        })?;
+        // SAFETY: 弹出菜单的按钮提供 ExpandCollapse，没有 Invoke
+        unsafe {
+            menu.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                UIA_ExpandCollapsePatternId,
+            )
+            .and_then(|menu| menu.Expand())
+        }
+        .map_err(|_| (Failed, "无法展开终端菜单"))?;
+        let terminal = wait(10, "终端菜单里没有 PowerShell", || {
+            self.control(self.main, UIA_ListItemControlTypeId, "PowerShell")
+        })?;
+        select(&terminal)
     }
 
     pub fn visible(&self, show: bool) -> Check {

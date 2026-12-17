@@ -2,15 +2,15 @@
 
 在仓库根目录运行，需要 Node 24 或更高版本。
 
-| 命令                   | 检查内容                                                  |
-| ---------------------- | --------------------------------------------------------- |
-| `pnpm test`            | 仓库脚本和 lint 配置的测试，即 `scripts/*.test.ts`        |
-| `pnpm typecheck`       | 仓库脚本和桌面端界面的类型                                |
-| `pnpm lint`            | 全部 TypeScript 和 JavaScript，含类型感知规则             |
-| `pnpm check:ci:static` | 复现 [CI](../.github/workflows/ci.yml) 的 lint 和类型检查 |
-| `pnpm check:ci:unit`   | 复现 CI 的脚本测试，与 `pnpm test` 相同                   |
-| `pnpm test:rust:fast`  | 桌面端 Rust 测试，跳过两个长用例，约 1 分钟               |
-| `pnpm test:rust`       | 桌面端全部 Rust 测试，约 2 分半                           |
+| 命令                   | 检查内容                                                        |
+| ---------------------- | --------------------------------------------------------------- |
+| `pnpm test`            | 仓库脚本、lint 配置和界面报错文案的测试，即 `scripts/*.test.ts` |
+| `pnpm typecheck`       | 仓库脚本和桌面端界面的类型                                      |
+| `pnpm lint`            | 全部 TypeScript 和 JavaScript，含类型感知规则                   |
+| `pnpm check:ci:static` | 复现 [CI](../.github/workflows/ci.yml) 的 lint 和类型检查       |
+| `pnpm check:ci:unit`   | 复现 CI 的脚本测试，与 `pnpm test` 相同                         |
+| `pnpm test:rust:fast`  | 桌面端 Rust 测试，跳过两个长用例，约 1 分钟                     |
+| `pnpm test:rust`       | 桌面端全部 Rust 测试，约 2 分半                                 |
 
 ## 什么时候跑
 
@@ -27,6 +27,7 @@
 
 ## 其他说明
 
+- 后端新增的报错如果带内部用语，[errors.test.ts](../scripts/errors.test.ts) 会失败，在 [errors.ts](../apps/ioswitch-desktop/src/errors.ts) 里加上看得懂的说法。
 - 只跑一个测试文件用 `node --test scripts/check-msg.test.ts`，按名称筛选再加 `--test-name-pattern=<用例>`。没匹配到文件或用例时也会返回成功，要看输出里的 `pass` 数量。
 - `pnpm lint <文件或目录>` 只检查指定范围，加 `--fix` 可自动修复。
 - [Git hooks](../lefthook.yml) 不运行测试。`pre-commit` 对暂存文件做快速 lint 和格式化，`pre-push` 运行 `pnpm typecheck`。

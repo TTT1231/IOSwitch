@@ -244,7 +244,6 @@ impl Airport {
 fn set_up(ui: &Ui, name: &str, input: &Input, report: &mut Report) -> Check {
     let file = std::path::absolute(&input.file).map_err(|_| (Unexecuted, "无法读取 YAML"))?;
     let file = file.to_string_lossy();
-    let kind = node_kind(&file, &input.node).ok_or((Unexecuted, "未找到指定节点"))?;
     ui.press("代理")?;
     ui.press("导入")?;
     if !ui.pick_file(&file)?.eq_ignore_ascii_case(&file) {
@@ -253,7 +252,7 @@ fn set_up(ui: &Ui, name: &str, input: &Input, report: &mut Report) -> Check {
     ui.press("导入")?;
     let stem = Path::new(&*file).file_stem().unwrap_or_default();
     ui.open_card(&stem.to_string_lossy())?;
-    ui.lists(&input.node, &kind)?;
+    ui.lists(&input.node)?;
     ui.press("关闭")?;
     report.step(
         "选择文件导入",
@@ -266,12 +265,12 @@ fn set_up(ui: &Ui, name: &str, input: &Input, report: &mut Report) -> Check {
     ui.fill(ADDRESS, &airport.url)?;
     ui.press("导入")?;
     ui.open_card("airport")?;
-    ui.lists("更新前", "socks5")?;
+    ui.lists("更新前")?;
     ui.press("关闭")?;
     *airport.node.lock().unwrap() = "更新后";
     ui.press("更新 airport")?;
     ui.open_card("airport")?;
-    ui.lists("更新后", "socks5")?;
+    ui.lists("更新后")?;
     ui.press("关闭")?;
     report.step(
         "订阅地址导入",
@@ -282,20 +281,10 @@ fn set_up(ui: &Ui, name: &str, input: &Input, report: &mut Report) -> Check {
     ui.press("档案")?;
     ui.press("新建档案")?;
     ui.fill("名称", name)?;
-    ui.choose(&input.node, &kind)?;
+    ui.choose(&input.node)?;
     ui.press("创建")?;
     report.step("新建档案", Passed, "在界面上填写名称、选择节点并创建");
     Ok(())
-}
-
-fn node_kind(file: &str, node: &str) -> Option<String> {
-    let root: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(&fs::read_to_string(file).ok()?).ok()?;
-    let found = root["proxies"]
-        .as_sequence()?
-        .iter()
-        .find(|it| it["name"] == node)?;
-    Some(found["type"].as_str()?.to_owned())
 }
 
 pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {

@@ -5,7 +5,7 @@
         "module": "ESNext",
         "moduleResolution": "bundler",
         "lib": ["ESNext", "DOM", "DOM.Iterable"],
-        "types": [],
+        "types": ["vite/client"],
         "strict": true,
         "noFallthroughCasesInSwitch": true,
         "noImplicitOverride": true,
