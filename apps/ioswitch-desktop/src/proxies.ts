@@ -1,8 +1,21 @@
 /** 代理页，以及导入和编辑弹窗 */
 import { invoke } from "@tauri-apps/api/core";
 
+import { plainError } from "./errors";
 import type { Proxy, Snapshot } from "./types";
-import { closeDialog, dialog, esc, formatAgo, formatDate, icon, openDialog, toast } from "./ui";
+import {
+    closeDialog,
+    dialog,
+    errorLine,
+    esc,
+    formatAgo,
+    formatDate,
+    icon,
+    liveTag,
+    openDialog,
+    toast,
+    usageLevel,
+} from "./ui";
 
 interface Host {
     snapshot: () => Snapshot | null;
@@ -63,19 +76,20 @@ const gigabytes = (bytes: number) => String(Number((bytes / 1024 ** 3).toFixed(1
 function card(proxy: Proxy, used: boolean): string {
     const problem = proxy.failure ? ["更新失败", proxy.failure.reason] : proxy.error ? ["读取失败", proxy.error] : null;
     const time = problem
-        ? `<span class="s-warn" data-tip="${esc(problem[1])}">${problem[0]}</span>`
+        ? `<span class="s-warn" data-tip="${esc(plainError(problem[1]!))}">${problem[0]}</span>`
         : `<span>${esc(formatAgo(proxy.updated))}</span>`;
     const { usage } = proxy;
+    const percent = usage ? Math.min(100, Math.round((usage.used / usage.total) * 100)) : 0;
     const traffic = usage
-        ? `<span class="pair" data-key="usage"><span>${gigabytes(usage.used)} / ${gigabytes(usage.total)} GB</span>${usage.expire ? `<span>${formatDate(usage.expire * 1000)} 到期</span>` : ""}</span><span class="meter" data-key="meter"><i style="width:${Math.min(100, Math.round((usage.used / usage.total) * 100))}%"></i></span>`
+        ? `<span class="pair" data-key="usage"><span>${gigabytes(usage.used)} / ${gigabytes(usage.total)} GB</span>${usage.expire ? `<span>${formatDate(usage.expire * 1000)} 到期</span>` : ""}</span><span class="meter ${usageLevel(percent)[0]}" data-key="meter"><i style="width:${percent}%"></i></span>`
         : "";
     const sync =
         proxy.kind === "url"
             ? `<button type="button" class="icon sync" data-action="update-proxy" data-id="${esc(proxy.id)}" data-tip="更新" aria-label="更新 ${esc(proxy.name)}" ${proxy.updating ? "disabled" : ""}>${icon("sync", proxy.updating ? "spin" : "")}</button>`
             : "";
-    return `<article class="proxy ${proxy.kind} ${used ? "on" : ""}" data-key="${esc(proxy.id)}">
+    return `<article class="proxy ${proxy.kind} ${used ? "live" : ""}" data-key="${esc(proxy.id)}">
         <button type="button" class="face" data-action="edit-proxy" data-id="${esc(proxy.id)}">
-            <span class="face-top">${icon(proxy.kind)}<span class="cut" data-tip="${esc(proxy.name)}" data-tip-cut>${esc(proxy.name)}</span>${used ? '<span class="tag on" data-key="on">使用中</span>' : ""}</span>
+            <span class="face-top">${icon(proxy.kind)}<span class="cut" data-tip="${esc(proxy.name)}" data-tip-cut>${esc(proxy.name)}</span>${used ? liveTag("使用中") : ""}</span>
             <span class="pair" data-key="from">${proxy.host ? `<span class="cut" data-key="host">${esc(proxy.host)}</span>` : ""}${time}</span>${traffic}
         </button>${sync}
     </article>`;
@@ -90,8 +104,6 @@ export function proxiesPage(snapshot: Snapshot): string {
     const cards = snapshot.proxies.map(proxy => card(proxy, proxy.id === current?.proxy));
     return `<div class="wrap enter" data-key="proxies"><div class="row title"><h1 class="grow">代理</h1>${add}</div><div class="proxies" data-key="list">${cards.join("")}</div></div>`;
 }
-
-const errorLine = (text: string) => `<div class="form-error" role="alert" ${text ? "" : "hidden"}>${esc(text)}</div>`;
 
 // ===== 导入 =====
 /** `done` 在导入成功后收到新代理的编号 */
@@ -143,10 +155,15 @@ async function submitImport(form: HTMLFormElement) {
     // 下载期间弹窗可能已经关掉
     const open = importing === task;
     if (task.error) return open ? drawImport() : toast(task.error, true);
+    const names = ids.map(id => findProxy(host.snapshot(), id)?.name).filter(Boolean);
+    toast(names.length === 1 ? `已导入“${names[0]}”` : `已导入 ${ids.length} 个代理`);
     if (!open) return;
     closeDialog();
     const last = ids.at(-1);
-    if (last) task.done?.(last);
+    if (!last) return;
+    task.done?.(last);
+    // 代理多时新卡片在最后，可能在屏幕外
+    document.querySelector(`.proxy[data-key="${CSS.escape(last)}"]`)?.scrollIntoView({ block: "nearest" });
 }
 
 async function pickFile() {
@@ -185,12 +202,21 @@ function drawEdit() {
     const proxy = findProxy(snapshot, editing?.id);
     if (!editing || !snapshot) return;
     if (!proxy) return closeDialog();
+    if (editing.confirming) {
+        const { busy } = editing;
+        const off = busy ? "disabled" : "";
+        return openDialog(
+            "删除代理",
+            `<div class="dbody"><p>删除“${esc(proxy.name)}”后无法恢复。</p></div>`,
+            `<button type="button" class="btn" autofocus data-action="cancel-delete-proxy" ${off}>取消</button><button type="button" class="btn danger" data-action="confirm-delete-proxy" ${off}>${busy ? icon("run", "spin") : ""}删除代理</button>`,
+        );
+    }
     const users = snapshot.profiles.filter(profile => profile.proxy === proxy.id);
     const people = users.length
         ? `<h3 id="users-label" data-key="users-label">${users.length} 个档案正在使用</h3><ul class="users" aria-labelledby="users-label">${users
               .map(
                   user =>
-                      `<li data-key="${esc(user.id)}"><span class="tile">${icon("layers")}</span><span class="grow"><span class="cut" data-tip="${esc(user.name)}" data-tip-cut>${esc(user.name)}</span><small class="cut" data-tip="${esc(user.node)}" data-tip-cut>${esc(user.node)}</small></span>${user.id === snapshot.current ? '<span class="tag on">当前档案</span>' : ""}</li>`,
+                      `<li data-key="${esc(user.id)}"><span class="tile">${icon("layers")}</span><span class="grow"><span class="cut" data-tip="${esc(user.name)}" data-tip-cut>${esc(user.name)}</span><small class="cut" data-tip="${esc(user.node)}" data-tip-cut>${esc(user.node)}</small></span>${user.id === snapshot.current ? liveTag("使用中") : ""}</li>`,
               )
               .join("")}</ul>`
         : "";
@@ -200,14 +226,12 @@ function drawEdit() {
             : "";
     const rows = proxy.nodes.map(
         node =>
-            `<li data-key="${esc(node.name)}"><span class="grow cut" data-tip="${esc(node.name)}" data-tip-cut>${esc(node.name)}</span><small>${esc(node.kind)}</small>${delayTag(proxy, node.name)}</li>`,
+            `<li data-key="${esc(node.name)}"><span class="grow cut" data-tip="${esc(node.name)}" data-tip-cut>${esc(node.name)}</span>${delayTag(proxy, node.name)}</li>`,
     );
-    const remove = users.length
-        ? ""
-        : `<button type="button" class="remove" data-action="delete-proxy">${editing.confirming ? "确认删除" : "删除"}</button>`;
+    const remove = users.length ? "" : `<button type="button" class="remove" data-action="delete-proxy">删除</button>`;
     openDialog(
         "编辑代理",
-        `<form class="dbody" id="proxy-form" novalidate><section class="about"><label class="name" for="proxy-name">名称</label><input class="field" id="proxy-name" maxlength="30" autocomplete="off" autofocus value="${esc(editing.name)}" />${people}${schedule}${errorLine(editing.error)}</section><section class="node-list"><div class="list-head"><h3>节点</h3>${testButton(proxy)}</div><ul class="rows" tabindex="0" aria-label="节点">${rows.join("")}</ul></section></form>`,
+        `<form class="dbody" id="proxy-form" novalidate><section class="about"><label class="name" for="proxy-name">名称</label><input class="field" id="proxy-name" maxlength="30" autocomplete="off" autofocus value="${esc(editing.name)}" />${people}${schedule}${errorLine(editing.error)}</section><section class="node-list"><div class="list-head"><h3>节点</h3>${testButton(proxy)}</div><ul class="rows" aria-label="节点">${rows.join("")}</ul></section></form>`,
         `${remove}<button class="btn primary" form="proxy-form" data-key="save" ${editing.busy ? "disabled" : ""}>保存</button>`,
         "form edit",
     );
@@ -243,27 +267,53 @@ async function submitEdit() {
     }
     task.busy = false;
     await host.refresh();
-    if (editing !== task) return problem ? toast(problem, true) : undefined;
-    if (problem) fail(problem, "proxy-name");
-    else closeDialog();
+    const open = editing === task;
+    if (problem) return open ? fail(problem, "proxy-name") : toast(problem, true);
+    if (open) closeDialog();
+    toast(`已保存“${name}”`);
+}
+
+/** 先确认再删除。输入到一半的内容先记下，取消后还在 */
+function confirmDelete() {
+    if (!editing || editing.busy) return;
+    const field = (id: string) => dialog.querySelector<HTMLInputElement>(`#${id}`);
+    editing.name = field("proxy-name")?.value ?? editing.name;
+    editing.minutes = field("proxy-minutes")?.value || editing.minutes;
+    editing.typed = editing.minutes;
+    editing.auto = editing.autoNow;
+    editing.error = "";
+    editing.confirming = true;
+    drawEdit();
+}
+
+function cancelDelete() {
+    if (!editing || editing.busy) return;
+    editing.confirming = false;
+    drawEdit();
 }
 
 async function deleteProxy() {
     const task = editing;
-    if (!task || task.busy) return;
-    if (!task.confirming) {
-        task.confirming = true;
-        return drawEdit();
-    }
+    if (!task?.confirming || task.busy) return;
+    const name = findProxy(host.snapshot(), task.id)?.name ?? "";
     task.busy = true;
+    drawEdit();
+    let problem = "";
     try {
         await invoke("delete_proxy", { id: task.id });
-        if (editing === task) closeDialog();
     } catch (error) {
-        task.error = String(error);
-        task.confirming = false;
+        problem = String(error);
     }
     task.busy = false;
+    const open = editing === task;
+    if (!problem) {
+        if (open) closeDialog();
+        toast(`已删除“${name}”`);
+    } else if (open) {
+        // 回到编辑弹窗，原因写在里面
+        task.error = problem;
+        task.confirming = false;
+    } else toast(problem, true);
     await host.refresh();
     drawEdit();
 }
@@ -272,12 +322,14 @@ async function updateProxy(id: string) {
     const work = invoke("update_proxy", { id });
     // 先显示转圈，再等下载结束
     void host.refresh();
+    let problem = "";
     try {
         await work;
     } catch (error) {
-        toast(String(error), true);
+        problem = String(error);
     }
     await host.refresh();
+    toast(problem || `已更新“${findProxy(host.snapshot(), id)?.name ?? ""}”`, Boolean(problem));
 }
 
 /** 快照更新后重画打开着的弹窗，正在输入的内容不变 */
@@ -300,7 +352,9 @@ export function bindProxies(target: Host) {
         else if (action === "edit-proxy" && proxy) openEdit(proxy);
         else if (action === "update-proxy") void updateProxy(id);
         else if (action === "test-proxy" && !proxy?.testing) void testProxy(id);
-        else if (action === "delete-proxy") void deleteProxy();
+        else if (action === "delete-proxy") confirmDelete();
+        else if (action === "cancel-delete-proxy") cancelDelete();
+        else if (action === "confirm-delete-proxy") void deleteProxy();
     });
     dialog.addEventListener("submit", event => {
         const form = event.target;

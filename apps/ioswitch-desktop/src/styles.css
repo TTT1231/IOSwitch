@@ -25,6 +25,11 @@
     --warn-soft: #fbf3e4;
     --focus: #0067c0;
     --shadow: 0 0 0 1px #00000012, 0 2px 6px #0000000a, 0 12px 32px #0000001f;
+    /* 圆角只用这几种：小标签、控件、卡片和弹层、胶囊 */
+    --r-tag: 6px;
+    --r: 10px;
+    --r-card: 14px;
+    --r-pill: 999px;
     --fast: 0.14s cubic-bezier(0.2, 0, 0, 1);
     color-scheme: light;
     font:
@@ -123,7 +128,7 @@ h3 {
     display: grid;
     place-items: center;
     border: 0;
-    border-radius: 12px;
+    border-radius: var(--r);
     background: none;
     color: var(--muted);
 }
@@ -138,24 +143,12 @@ h3 {
     background: var(--active);
     color: var(--text);
 }
-.rail #kernel {
-    margin-top: auto;
-}
 .dot {
     width: 8px;
     height: 8px;
     border-radius: 50%;
     background: #12a150;
     flex: none;
-}
-.dot.off {
-    background: #9b9b9b;
-}
-.dot.bad {
-    background: var(--bad);
-}
-.dot.warn {
-    background: #d68b00;
 }
 .spin {
     animation: spin 0.8s linear infinite;
@@ -174,7 +167,7 @@ h3 {
     justify-content: center;
     gap: 6px;
     border: 1px solid var(--line-strong);
-    border-radius: 18px;
+    border-radius: var(--r-pill);
     background: var(--bg);
 }
 .btn svg {
@@ -197,6 +190,9 @@ h3 {
     background: var(--bad);
     color: #fff;
 }
+.btn.danger:hover:enabled {
+    background: #a32216;
+}
 .icon {
     width: 36px;
     height: 36px;
@@ -205,7 +201,7 @@ h3 {
     flex: none;
     padding: 0;
     border: 0;
-    border-radius: 10px;
+    border-radius: var(--r);
     background: none;
     color: var(--muted);
 }
@@ -218,7 +214,7 @@ h3 {
     height: 40px;
     padding: 0 14px;
     border: 1px solid var(--line-strong);
-    border-radius: 12px;
+    border-radius: var(--r);
     background: var(--bg);
 }
 .field:focus {
@@ -257,7 +253,7 @@ h3 {
     align-items: center;
     gap: 4px;
     flex: none;
-    border-radius: 11px;
+    border-radius: var(--r-pill);
     background: var(--active);
     color: var(--muted);
     font-size: 12px;
@@ -265,8 +261,13 @@ h3 {
     white-space: nowrap;
 }
 .tag.on {
-    background: var(--primary);
+    background: var(--ok);
     color: #fff;
+}
+.tag.on .dot {
+    width: 6px;
+    height: 6px;
+    background: currentColor;
 }
 .tag.ok {
     background: var(--ok-soft);
@@ -287,7 +288,7 @@ h3 {
     align-items: center;
     gap: 6px;
     border: 1px solid var(--line);
-    border-radius: 16px;
+    border-radius: var(--r-pill);
     background: var(--bg);
     font-size: 13px;
     white-space: nowrap;
@@ -368,7 +369,7 @@ h3 {
     gap: 8px;
     margin-top: 10px;
     padding: 10px 12px;
-    border-radius: 12px;
+    border-radius: var(--r);
     background: var(--bad-soft);
     color: var(--bad);
     font-size: 13px;
@@ -417,6 +418,7 @@ h3 {
     color: var(--ok);
 }
 .title {
+    min-height: 36px;
     margin-bottom: 20px;
 }
 .picker {
@@ -480,11 +482,11 @@ button.chip:is(.warn, .bad):hover:enabled {
     z-index: 1;
 }
 .line .chip:first-child {
-    border-radius: 16px 0 0 16px;
+    border-radius: var(--r-pill) 0 0 var(--r-pill);
 }
 .line .chip:last-child {
     border-left: 0;
-    border-radius: 0 16px 16px 0;
+    border-radius: 0 var(--r-pill) var(--r-pill) 0;
 }
 .bar {
     min-height: 32px;
@@ -498,7 +500,7 @@ button.chip:is(.warn, .bad):hover:enabled {
     padding: 14px 16px;
     margin-bottom: 8px;
     border: 1px solid var(--line);
-    border-radius: 14px;
+    border-radius: var(--r-card);
 }
 .card h2 {
     font-size: 15px;
@@ -509,14 +511,215 @@ button.chip:is(.warn, .bad):hover:enabled {
     display: grid;
     place-items: center;
     flex: none;
-    border-radius: 10px;
+    border-radius: var(--r);
     background: var(--soft);
 }
 .logo svg {
     width: 22px;
     height: 22px;
 }
-/* 断网提示，和下面的应用卡片对齐 */
+/* 账号。放不下时用量换到第二行，名称和标签不会被挤掉 */
+.accounts {
+    container-type: inline-size;
+}
+.tabs {
+    position: relative;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--r-pill);
+    background: var(--soft);
+}
+/* 选中的白底，切换时滑过去 */
+.tabs::before {
+    content: "";
+    position: absolute;
+    inset: 3px auto 3px 3px;
+    width: calc(50% - 4px);
+    border-radius: var(--r-pill);
+    background: var(--bg);
+    box-shadow: 0 1px 3px #0000001f;
+    transition: translate 0.2s cubic-bezier(0.2, 0, 0, 1);
+}
+.tabs[data-tab="Claude"]::before {
+    translate: calc(100% + 2px);
+}
+.tabs button {
+    position: relative;
+    justify-content: center;
+    height: 34px;
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    border: 0;
+    border-radius: var(--r-pill);
+    background: none;
+    color: var(--muted);
+}
+.tabs button:hover {
+    color: var(--text);
+}
+.tabs [aria-pressed="true"] {
+    color: var(--text);
+}
+/* 列表从所选标签的方向滑入 */
+.slide {
+    transition:
+        opacity 0.2s ease-out,
+        translate 0.2s cubic-bezier(0.2, 0, 0, 1);
+}
+@starting-style {
+    .slide {
+        opacity: 0;
+        translate: 16px;
+    }
+    .slide[data-from="left"] {
+        translate: -16px;
+    }
+}
+.tabs .count {
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+/* 正在运行的账号和正在使用的代理：整张变绿，左边加粗 */
+.account,
+.proxy {
+    transition:
+        background var(--fast),
+        border-color var(--fast),
+        box-shadow var(--fast);
+}
+:is(.account, .proxy).live {
+    border-color: var(--ok);
+    background: var(--ok-soft);
+    box-shadow: inset 4px 0 0 var(--ok);
+}
+.live .logo {
+    background: var(--bg);
+}
+.live .meter {
+    background: #d5e6da;
+}
+/* 切换档案和节点时列表不动，只变淡 */
+.accounts {
+    transition:
+        opacity 0.2s ease-out,
+        translate 0.18s ease-out;
+}
+.accounts.waiting {
+    opacity: 0.4;
+}
+/* 展开收拢，下面的内容跟着平滑移动 */
+.fold {
+    display: grid;
+    grid-template-rows: 0fr;
+    opacity: 0;
+    transition:
+        grid-template-rows 0.24s cubic-bezier(0.2, 0, 0, 1),
+        opacity 0.24s ease-out;
+}
+.fold.shown {
+    grid-template-rows: 1fr;
+    opacity: 1;
+}
+.fold > div {
+    min-height: 0;
+    overflow: hidden;
+}
+/* 档位用方角，胶囊只留给运行状态 */
+.plan {
+    height: 22px;
+    padding: 0 7px;
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    border-radius: var(--r-tag);
+    background: #ececec;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+/* Claude 官网的暖米色和衬线字 */
+.plan[data-kind="Claude"] {
+    background: #f0eee6;
+    color: #141413;
+    font-family: Georgia, serif;
+    font-size: 13px;
+    font-weight: 400;
+}
+.plan.free {
+    background: none;
+    box-shadow: inset 0 0 0 1px var(--line-strong);
+    color: var(--muted);
+    font-weight: 400;
+}
+.live :is(.plan, .tag[data-key="ticket"]) {
+    background: var(--bg);
+}
+.account .tag[data-key="ticket"] {
+    height: 22px;
+    padding: 0 6px;
+    border-radius: var(--r-tag);
+}
+.account .tag svg {
+    width: 14px;
+    height: 14px;
+}
+.who {
+    flex: 1;
+    min-width: 0;
+}
+.who .row {
+    gap: 6px;
+}
+.usage {
+    display: grid;
+    grid-template-columns: 38px 100px 36px 96px;
+    gap: 4px 10px;
+    align-items: center;
+    font-size: 13px;
+    line-height: 20px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.usage > :nth-child(4n + 3) {
+    text-align: right;
+}
+.usage .meter {
+    height: 6px;
+    margin: 0;
+    border-radius: var(--r-pill);
+}
+/* 黄、橙、红依次更急，数字跟着加粗变色 */
+.meter.high i {
+    background: #dba000;
+}
+.meter.low i {
+    background: #e8590c;
+}
+.meter.full i {
+    background: #a51d1d;
+}
+.used:is(.high, .low, .full) {
+    font-weight: 600;
+}
+.used.high {
+    color: #7a5700;
+}
+.used.low {
+    color: #b54100;
+}
+.used.full {
+    color: #a51d1d;
+}
+.acts {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+/* 断网提示，和下面的账号卡片对齐 */
 .offline {
     gap: 8px;
     margin-bottom: 24px;
@@ -538,6 +741,13 @@ button.chip:is(.warn, .bad):hover:enabled {
     width: 44px;
     padding: 0;
 }
+/* 执行中变灰转圈，完成后才能再点 */
+.open[aria-busy] {
+    border-color: transparent;
+    background: #e2e2e2;
+    color: var(--muted);
+    opacity: 1;
+}
 .blank {
     display: grid;
     justify-items: center;
@@ -555,7 +765,7 @@ button.chip:is(.warn, .bad):hover:enabled {
     align-items: center;
     gap: 16px;
     border: 1px solid var(--line);
-    border-radius: 14px;
+    border-radius: var(--r-card);
 }
 .ready h2 {
     overflow-wrap: anywhere;
@@ -564,7 +774,7 @@ button.chip:is(.warn, .bad):hover:enabled {
     height: 40px;
     padding: 0 20px;
     flex: none;
-    border-radius: 20px;
+    border-radius: var(--r-pill);
 }
 .ready-error {
     max-width: 520px;
@@ -575,7 +785,7 @@ button.chip:is(.warn, .bad):hover:enabled {
 .ms {
     width: 66px;
     flex: none;
-    border-radius: 12px;
+    border-radius: var(--r-pill);
     text-align: center;
     font-size: 13px;
     font-weight: 400;
@@ -599,6 +809,14 @@ button.chip:is(.warn, .bad):hover:enabled {
 .ms.bad {
     background: #ff3b30;
 }
+/* 节点按钮里的延迟，宽度固定，出结果时按钮不变宽 */
+.chip .ms {
+    margin: 0 2px 0 6px;
+    width: 44px;
+    border-radius: var(--r-pill);
+    font-size: 12px;
+    line-height: 20px;
+}
 .list-head {
     flex: none;
     height: 32px;
@@ -612,7 +830,7 @@ button.chip:is(.warn, .bad):hover:enabled {
 :is(.list-head, .menu-head, .proxy) .icon {
     width: 32px;
     height: 32px;
-    border-radius: 8px;
+    border-radius: var(--r);
 }
 :is(.list-head, .menu-head, .proxy) .icon svg {
     width: 16px;
@@ -648,7 +866,7 @@ button.chip:is(.warn, .bad):hover:enabled {
 }
 .entry .field {
     padding: 0 12px;
-    border-radius: 10px;
+    border-radius: var(--r);
 }
 button.field {
     display: flex;
@@ -680,7 +898,7 @@ button.field svg {
     align-items: center;
     gap: 10px;
     border: 0;
-    border-radius: 8px;
+    border-radius: var(--r);
     background: none;
     text-align: left;
 }
@@ -698,12 +916,6 @@ button.field svg {
 }
 .option[aria-checked="true"] svg {
     visibility: visible;
-}
-.option small {
-    flex: none;
-    font-size: 13px;
-    font-weight: 400;
-    color: var(--muted);
 }
 :is(.option, .choice):focus-visible {
     outline-offset: -2px;
@@ -725,15 +937,10 @@ button.field svg {
     min-width: 0;
     min-height: 112px;
     border: 1px solid var(--line);
-    border-radius: 12px;
-    transition: border-color var(--fast);
+    border-radius: var(--r-card);
 }
-.proxy:hover {
+.proxy:not(.live):hover {
     border-color: var(--line-strong);
-}
-.proxy.on {
-    border-color: var(--text);
-    box-shadow: inset 0 0 0 1px var(--text);
 }
 .face {
     width: 100%;
@@ -743,7 +950,7 @@ button.field svg {
     flex-direction: column;
     gap: 4px;
     border: 0;
-    border-radius: 12px;
+    border-radius: var(--r-card);
     background: none;
     text-align: left;
 }
@@ -777,14 +984,15 @@ button.field svg {
     width: 100%;
     height: 3px;
     margin-top: 6px;
-    border-radius: 2px;
+    border-radius: var(--r-pill);
     background: var(--active);
     overflow: hidden;
 }
 .meter i {
     display: block;
     height: 100%;
-    background: #777777;
+    background: var(--ok);
+    border-radius: inherit;
 }
 .proxy .sync {
     position: absolute;
@@ -817,7 +1025,7 @@ dialog.edit {
 }
 .form .field {
     padding: 0 12px;
-    border-radius: 10px;
+    border-radius: var(--r);
 }
 .form hr {
     height: 1px;
@@ -840,7 +1048,7 @@ dialog.edit {
     margin: 0;
     padding: 0 10px;
     gap: 10px;
-    border-radius: 8px;
+    border-radius: var(--r);
 }
 .pick-list .choice:hover {
     background: var(--soft);
@@ -867,21 +1075,7 @@ dialog.edit {
 .add .btn {
     flex: none;
     height: 40px;
-    border-radius: 10px;
-}
-.form-error {
-    margin-top: 8px;
-    font-size: 13px;
-    color: var(--bad);
-    overflow-wrap: anywhere;
-}
-/* 窗口矮时中间滚动，标题和“保存”不动 */
-#proxy-form {
-    display: flex;
-    flex-direction: column;
-}
-#proxy-form .about {
-    flex: none;
+    border-radius: var(--r);
 }
 #proxy-form .name {
     display: block;
@@ -893,10 +1087,8 @@ dialog.edit {
     margin: 20px 0 6px;
 }
 .users {
-    max-height: 156px;
     margin: 0;
     padding: 0;
-    overflow: auto;
     list-style: none;
 }
 .users li {
@@ -912,7 +1104,7 @@ dialog.edit {
     place-items: center;
     flex: none;
     border: 1px solid var(--line);
-    border-radius: 10px;
+    border-radius: var(--r);
 }
 .users .cut {
     display: block;
@@ -946,7 +1138,7 @@ dialog.edit {
     height: 32px;
     padding: 0 10px;
     border: 1px solid var(--line-strong);
-    border-radius: 8px;
+    border-radius: var(--r);
     color: var(--text);
     text-align: right;
 }
@@ -956,7 +1148,7 @@ dialog.edit {
     width: 36px;
     height: 20px;
     margin: 0;
-    border-radius: 10px;
+    border-radius: var(--r-pill);
     background: #8c8c8c;
     cursor: pointer;
     transition: background var(--fast);
@@ -978,30 +1170,23 @@ dialog.edit {
 .switch:checked::after {
     translate: 16px 0;
 }
+/* 整个弹窗只有一条滚动条，节点标题滚到顶部后停住 */
 .node-list {
-    flex: 0 1 auto;
-    min-height: 206px;
-    display: flex;
-    flex-direction: column;
     margin-top: 16px;
 }
 .node-list .list-head {
-    margin-bottom: 6px;
+    position: sticky;
+    top: -4px;
+    height: 40px;
+    background: var(--bg);
 }
 .rows {
-    flex: 0 1 auto;
-    min-height: 0;
-    max-height: 296px;
     margin: 0;
     padding: 0;
-    overflow: auto;
     list-style: none;
-    border: 1px solid var(--line);
-    border-radius: 12px;
 }
 .rows li {
     height: 42px;
-    padding: 0 14px;
     display: flex;
     align-items: center;
     gap: 12px;
@@ -1009,16 +1194,12 @@ dialog.edit {
 .rows li + li {
     border-top: 1px solid var(--line);
 }
-.rows small {
-    font-size: 13px;
-    color: var(--muted);
-}
 .remove {
     height: 36px;
     margin: 0 auto 0 -10px;
     padding: 0 10px;
     border: 0;
-    border-radius: 8px;
+    border-radius: var(--r);
     background: none;
     color: var(--bad);
 }
@@ -1035,7 +1216,7 @@ dialog.edit {
     padding: 0;
     flex-direction: column;
     border: 0;
-    border-radius: 12px;
+    border-radius: var(--r-card);
     outline: 0;
     background: var(--bg);
     color: inherit;
@@ -1047,6 +1228,9 @@ dialog.edit {
 }
 #menu:is([data-kind="proxy"], [data-kind="node"]) {
     width: min(360px, calc(100vw - 16px));
+}
+#menu:is([data-kind="terminal"], [data-kind="account"]) {
+    width: 190px;
 }
 .menu-head {
     flex: none;
@@ -1076,7 +1260,7 @@ dialog.edit {
     margin: 0;
     padding: 0 10px;
     gap: 10px;
-    border-radius: 8px;
+    border-radius: var(--r);
 }
 #menu .choice small {
     flex: 0 1 auto;
@@ -1108,7 +1292,7 @@ dialog.edit {
     max-width: 420px;
     padding: 4px 9px;
     border: 0;
-    border-radius: 7px;
+    border-radius: var(--r-tag);
     background: var(--primary);
     color: #fff;
     font-size: 12px;
@@ -1129,7 +1313,7 @@ dialog.edit {
     padding: 8px 12px;
     margin-bottom: 2px;
     border: 0;
-    border-radius: 10px;
+    border-radius: var(--r);
     background: none;
     text-align: left;
 }
@@ -1144,7 +1328,7 @@ dialog.edit {
 }
 .choice .field {
     height: 36px;
-    border-radius: 8px;
+    border-radius: var(--r);
 }
 .choice small {
     display: block;
@@ -1158,18 +1342,19 @@ dialog {
     max-height: min(620px, calc(100vh - 48px));
     padding: 0;
     border: 0;
-    border-radius: 16px;
+    border-radius: var(--r-card);
     background: var(--bg);
     color: inherit;
     box-shadow: var(--shadow);
     overflow: hidden;
+    /* 写在这里而不是 [open] 上，关闭时的淡出才不会变成横排 */
+    flex-direction: column;
 }
 dialog.wide {
     width: min(600px, calc(100vw - 40px));
 }
 dialog[open] {
     display: flex;
-    flex-direction: column;
 }
 dialog::backdrop {
     background: #0000004d;
@@ -1247,7 +1432,7 @@ dialog[open]::backdrop {
     max-width: min(520px, calc(100vw - 40px));
     padding: 10px 18px;
     border: 0;
-    border-radius: 10px;
+    border-radius: var(--r);
     background: var(--primary);
     color: #fff;
     box-shadow: 0 4px 16px #00000029;
@@ -1257,6 +1442,16 @@ dialog[open]::backdrop {
     background: var(--bad);
 }
 
+@container (max-width: 780px) {
+    .account {
+        flex-wrap: wrap;
+    }
+    .account .usage {
+        order: 1;
+        flex-basis: 100%;
+        grid-template-columns: 38px 1fr 36px 96px;
+    }
+}
 @media (max-width: 720px) {
     .wrap {
         padding: 16px;

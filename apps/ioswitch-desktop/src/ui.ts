@@ -1,4 +1,5 @@
 import { morph } from "./dom";
+import { plainError } from "./errors";
 
 const ICONS: Record<string, string> = {
     layers: '<path d="m12 3 9 5-9 5-9-5zM3 12.5l9 5 9-5M3 17l9 5 9-5"/>',
@@ -14,7 +15,6 @@ const ICONS: Record<string, string> = {
     fail: '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6M15 9l-6 6"/>',
     run: '<path d="M12 3a9 9 0 1 0 9 9"/>',
     globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18"/>',
-    code: '<path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 4l-4 16"/>',
     down: '<path d="m7 10 5 5 5-5"/>',
     plus: '<path d="M12 5v14M5 12h14"/>',
     sliders:
@@ -23,6 +23,9 @@ const ICONS: Record<string, string> = {
     offline:
         '<path d="M4 4l16 16M8.5 16.4a5 5 0 0 1 7 0M5 12.9a10 10 0 0 1 4.2-2.5M14.6 10.3A10 10 0 0 1 19 12.9M2 9.2a15 15 0 0 1 4.6-3M10.5 5.1A15 15 0 0 1 22 9.2M12 20h.01"/>',
     edit: '<path d="M4 20h4L19.5 8.5a2.8 2.8 0 0 0-4-4L4 16zM13.5 6.5l4 4"/>',
+    ticket: '<path d="M3 7h18v3a2 2 0 0 0 0 4v3H3v-3a2 2 0 0 0 0-4zM14 7v2M14 11v2M14 15v2"/>',
+    more: '<path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3"/>',
+    stop: '<rect x="6" y="6" width="12" height="12" rx="1" fill="currentColor"/>',
     trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
 };
 
@@ -41,10 +44,14 @@ export const icon = (name: string, cls = "") =>
 export const iconButton = (name: string, label: string, action: string, id = "", off = false) =>
     `<button type="button" class="icon" data-tip="${esc(label)}" aria-label="${esc(label)}" data-action="${action}" data-id="${esc(id)}" ${off ? "disabled" : ""}>${icon(name)}</button>`;
 
+/** 弹窗里的报错，写在输入框下面 */
+export const errorLine = (text: string) =>
+    `<div class="error" role="alert" ${text ? "" : "hidden"}>${icon("fail")}<span>${esc(plainError(text))}</span></div>`;
+
 let toastTimer: number | undefined;
 
 export function toast(text: string, bad = false) {
-    toastEl.textContent = text;
+    toastEl.textContent = bad ? plainError(text) : text;
     toastEl.classList.toggle("bad", bad);
     if (!toastEl.matches(":popover-open")) toastEl.showPopover();
     clearTimeout(toastTimer);
@@ -82,4 +89,31 @@ export function formatAgo(ms: number | null): string {
     if (minutes < 60) return `${minutes} 分钟前`;
     if (minutes < 1440) return `${Math.floor(minutes / 60)} 小时前`;
     return formatDate(ms);
+}
+
+/** 正在运行、正在使用的统一标签 */
+export const liveTag = (text: string) => `<span class="tag on enter" data-key="on"><i class="dot"></i>${text}</span>`;
+
+/** 80% 变黄提醒留意，90% 变橙，用完变红 */
+export function usageLevel(used: number): [level: string, note: string] {
+    if (used >= 100) return ["full", "，已用完"];
+    if (used >= 90) return ["low", "，即将用完"];
+    if (used >= 80) return ["high", "，用量较高"];
+    return ["", ""];
+}
+
+const clock = (at: Date) => `${two(at.getHours())}:${two(at.getMinutes())}`;
+
+/** 5 小时额度的恢复时间和还要多久，例如 22:42 · 1h50m */
+export function formatReset(ms: number): string {
+    const left = Math.ceil((ms - Date.now()) / 60_000);
+    if (left <= 0) return "";
+    const hours = Math.floor(left / 60);
+    const rest = left % 60;
+    return `${clock(new Date(ms))} · ${hours ? `${hours}h` : ""}${rest || !hours ? `${rest}m` : ""}`;
+}
+
+export function formatDay(ms: number): string {
+    const at = new Date(ms);
+    return `${two(at.getMonth() + 1)}/${two(at.getDate())} ${clock(at)}`;
 }
