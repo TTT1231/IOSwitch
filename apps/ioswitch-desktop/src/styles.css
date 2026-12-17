@@ -490,8 +490,12 @@ button.chip:is(.warn, .bad):hover:enabled {
 }
 .bar {
     min-height: 32px;
-    margin-bottom: 12px;
+    margin-bottom: 16px;
     gap: 12px;
+    flex-wrap: wrap;
+}
+.bar > label {
+    white-space: nowrap;
 }
 .card {
     display: flex;
@@ -522,36 +526,33 @@ button.chip:is(.warn, .bad):hover:enabled {
 .accounts {
     container-type: inline-size;
 }
+/* 只有选中的套着胶囊，不靠底色区分 */
 .tabs {
     position: relative;
     display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 2px;
-    padding: 3px;
-    border-radius: var(--r-pill);
-    background: var(--soft);
+    grid-template-columns: repeat(3, 100px);
+    gap: 4px;
 }
-/* 选中的白底，切换时滑过去 */
+/* 选中的胶囊，切换时滑过去 */
 .tabs::before {
     content: "";
     position: absolute;
-    inset: 3px auto 3px 3px;
-    width: calc(50% - 4px);
+    inset: 0 auto 0 0;
+    width: 100px;
+    border: 1px solid var(--line-strong);
     border-radius: var(--r-pill);
     background: var(--bg);
-    box-shadow: 0 1px 3px #0000001f;
+    box-shadow: 0 1px 4px #00000012;
+    translate: calc(var(--at) * (100% + 4px));
     transition: translate 0.2s cubic-bezier(0.2, 0, 0, 1);
-}
-.tabs[data-tab="Claude"]::before {
-    translate: calc(100% + 2px);
 }
 .tabs button {
     position: relative;
-    justify-content: center;
-    height: 34px;
-    padding: 0 14px;
+    height: 36px;
+    padding: 0;
     display: flex;
     align-items: center;
+    justify-content: center;
     gap: 8px;
     border: 0;
     border-radius: var(--r-pill);
@@ -563,6 +564,14 @@ button.chip:is(.warn, .bad):hover:enabled {
 }
 .tabs [aria-pressed="true"] {
     color: var(--text);
+    font-weight: 600;
+}
+/* 没选中的图标也收着，移上去才亮 */
+.tabs svg {
+    transition: opacity var(--fast);
+}
+.tabs [aria-pressed="false"]:not(:hover) svg {
+    opacity: 0.8;
 }
 /* 列表从所选标签的方向滑入 */
 .slide {
@@ -578,10 +587,6 @@ button.chip:is(.warn, .bad):hover:enabled {
     .slide[data-from="left"] {
         translate: -16px;
     }
-}
-.tabs .count {
-    color: var(--muted);
-    font-variant-numeric: tabular-nums;
 }
 /* 正在运行的账号和正在使用的代理：整张变绿，左边加粗 */
 .account,
@@ -628,34 +633,39 @@ button.chip:is(.warn, .bad):hover:enabled {
     min-height: 0;
     overflow: hidden;
 }
-/* 档位用方角，胶囊只留给运行状态 */
+/* 档位用方角，胶囊只留给运行状态。白底黑字，细边取自各家图标的颜色 */
 .plan {
+    --edge: #1f1f1f, #b5b5b5 50%, #1f1f1f;
     height: 22px;
-    padding: 0 7px;
+    padding: 0 6px;
     display: inline-flex;
     align-items: center;
     flex: none;
+    border: 1px solid transparent;
     border-radius: var(--r-tag);
-    background: #ececec;
+    background:
+        linear-gradient(var(--bg), var(--bg)) padding-box,
+        linear-gradient(100deg, var(--edge)) border-box;
     font-size: 12px;
     font-weight: 600;
     white-space: nowrap;
 }
-/* Claude 官网的暖米色和衬线字 */
+/* 衬线字跟随 Claude 官网 */
 .plan[data-kind="Claude"] {
-    background: #f0eee6;
-    color: #141413;
+    --edge: #c9572f, #f0b59d 50%, #c9572f;
     font-family: Georgia, serif;
     font-size: 13px;
     font-weight: 400;
 }
+.plan[data-kind="Gemini"] {
+    --edge: #f2b705, #ee5a4f 35%, #4c8df6 68%, #2fb463;
+}
 .plan.free {
-    background: none;
-    box-shadow: inset 0 0 0 1px var(--line-strong);
+    --edge: var(--line-strong), var(--line-strong);
     color: var(--muted);
     font-weight: 400;
 }
-.live :is(.plan, .tag[data-key="ticket"]) {
+.live .tag[data-key="ticket"] {
     background: var(--bg);
 }
 .account .tag[data-key="ticket"] {
@@ -1143,6 +1153,7 @@ dialog.edit {
     text-align: right;
 }
 .switch {
+    flex: none;
     appearance: none;
     position: relative;
     width: 36px;
@@ -1442,6 +1453,12 @@ dialog[open]::backdrop {
     background: var(--bad);
 }
 
+/* 放不下时切换栏独占一行，开关和按钮一起换到下一行 */
+@container (max-width: 560px) {
+    .tabs {
+        width: 100%;
+    }
+}
 @container (max-width: 780px) {
     .account {
         flex-wrap: wrap;

@@ -64,4 +64,28 @@ export const DEMO_ACCOUNTS: AccountInit[] = [
         hours: [6, after(280)],
         week: [11, after(8496)],
     },
+    {
+        kind: "Gemini",
+        name: "Gemini 1",
+        email: "gemini1@example.com",
+        plan: "Plus",
+        hours: [64, after(95)],
+        week: [38, after(4100)],
+    },
+    {
+        kind: "Gemini",
+        name: "Gemini 2",
+        email: "gemini2@example.com",
+        plan: "Pro",
+        hours: [85, after(48)],
+        week: [52, after(7300)],
+    },
+    {
+        kind: "Gemini",
+        name: "Gemini 3",
+        email: "gemini3@example.com",
+        plan: "Ultra",
+        hours: [9, after(210)],
+        week: [14, after(8800)],
+    },
 ];
