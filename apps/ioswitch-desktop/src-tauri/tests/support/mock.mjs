@@ -1,7 +1,7 @@
 // 验收测试用的本机模拟服务：上游 SOCKS5/HTTP、出口探测、DoH、系统 DNS 和直连目标。
 // 用法：node mock.mjs <证书目录> [内网 IPv4]。启动后在 stdout 输出一行端口 JSON。
 // 控制接口：GET /?key=value 修改 mode 并返回目前收到的事件：
-//   airport=<订阅正文>|down|hang、
+//   airport=<订阅正文>|down|hang、airport_fail=<状态码>|cut（正文照发，cut 在发完声明的长度前断开）、
 //   socks=on|off、doh=on|off、doh_off=cf|google|both、exit=<IP>|none、exit_failures=<次数>。
 import dgram from "node:dgram";
 import { readFileSync } from "node:fs";
@@ -21,6 +21,7 @@ const events = {
     subscription: [],
     relay: [],
     airport: [],
+    airport_requests: [],
     exit_failures: 0,
 };
 const mode = {
@@ -245,8 +246,25 @@ const relayA = relay("a");
 const subscription = http.createServer((req, res) => {
     const state = mode.subscription;
     if (req.url === "/business") return res.end("business");
-    if (req.url === "/airport-secret") {
+    const url = new URL(req.url, "http://mock");
+    if (url.pathname.startsWith("/airport-secret")) {
+        events.airport_requests.push({
+            raw: req.url,
+            path: decodeURIComponent(url.pathname),
+            params: Object.fromEntries(url.searchParams),
+        });
+        // 一种跳转给完整地址，另一种给相对地址
+        const moved = "/airport-secret/moved?token=moved%2B1";
+        if (url.pathname === "/airport-secret/301")
+            return res.writeHead(301, { location: `http://${req.headers.host}${moved}` }).end();
+        if (url.pathname === "/airport-secret/302") return res.writeHead(302, { location: moved }).end();
         events.airport.push(req.headers["user-agent"]);
+        if (mode.airport_fail === "cut") {
+            // 收到的部分本身是可用的配置，没核对长度就会被当成新内容
+            res.writeHead(200, { "content-length": Buffer.byteLength(mode.airport) + 100 });
+            return res.write(mode.airport, () => req.socket.end());
+        }
+        if (mode.airport_fail) return res.writeHead(Number(mode.airport_fail)).end(mode.airport);
         if (mode.airport === "hang") return;
         if (mode.airport === "down") return res.writeHead(503).end();
         res.setHeader("subscription-userinfo", "upload=1; download=2; total=10; expire=1824287356");
