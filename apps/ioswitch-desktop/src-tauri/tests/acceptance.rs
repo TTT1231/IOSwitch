@@ -328,8 +328,22 @@ fn processes() -> System {
     system
 }
 
+/// 进程退出后还会在系统的进程列表里短暂停留，所以要问系统它是否真的结束
 fn alive(pid: u32) -> bool {
-    processes().process(Pid::from_u32(pid)).is_some()
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_TIMEOUT},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    // SAFETY: 只查询状态，句柄检查后使用并关闭
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        CloseHandle(process);
+        running
+    }
 }
 
 /// 由本测试进程启动、仍在运行的内核
@@ -341,7 +355,10 @@ fn cores() -> Vec<u32> {
         .processes()
         .values()
         .filter(|p| p.parent() == Some(me) && p.name() == name);
-    owned.map(|p| p.pid().as_u32()).collect()
+    owned
+        .map(|p| p.pid().as_u32())
+        .filter(|pid| alive(*pid))
+        .collect()
 }
 
 fn pid(dump: &Json) -> u32 {
@@ -4258,23 +4275,33 @@ fn runtime_port_change_stops_profile() {
     let manager = Manager::new(world.settings.clone());
     let at = activate(&manager, &world.profile("A"), &[world.app("app")]);
     let pids = world.app_dumps("app").map(|dump| pid(&dump));
-    let extra = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let (code, _) = curl(&[
-        "--noproxy",
-        "*",
-        "-X",
-        "PATCH",
-        "-H",
-        &format!("Authorization: Bearer {}", world.secret()),
-        "-d",
-        &format!("{{\"mixed-port\":{extra}}}"),
-        &format!("http://127.0.0.1:{}/configs", at.controller_port),
-    ]);
-    assert_eq!(code, "204");
+    // 选好的端口可能被并行的测试抢先占用，此时内核也返回 204 但没有监听，要换一个再试
+    let changed = (0..5).any(|_| {
+        let extra = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let (code, _) = curl(&[
+            "--noproxy",
+            "*",
+            "-X",
+            "PATCH",
+            "-H",
+            &format!("Authorization: Bearer {}", world.secret()),
+            "-d",
+            &format!("{{\"mixed-port\":{extra}}}"),
+            &format!("http://127.0.0.1:{}/configs", at.controller_port),
+        ]);
+        assert_eq!(code, "204");
+        // 发现变化后内核很快会被停掉，所以监听和停止都算改动已生效
+        let suffix = format!(":{extra}");
+        listeners()
+            .iter()
+            .any(|(address, pid)| *pid == at.core_pid && address.ends_with(&suffix))
+            || !alive(at.core_pid)
+    });
+    assert!(changed, "内核没有监听新端口");
     assert!(
         wait(|| manager.state().status == Status::Failed),
         "没有发现端口变化"
