@@ -37,6 +37,16 @@ const TELEMETRY: [&str; 4] = [
     "o1.ingest.sentry.io",
     "static.cloudflareinsights.com",
 ];
+/// 订阅地址里的路径和 token，以及跳转后的 token，编码前后都算
+const ADDRESS_SECRETS: [&str; 7] = [
+    "airport-secret",
+    "abc%2B1",
+    "abc+1",
+    "moved%2B1",
+    "moved+1",
+    "令牌",
+    "%E4%BB%A4%E7%89%8C",
+];
 type SecretCase = (fn() -> String, Option<(u16, u16)>);
 
 fn core() -> PathBuf {
@@ -236,7 +246,7 @@ impl World {
                 .lines()
                 .any(|line| line.contains(target) && line.contains("REJECT"))
         });
-        assert!(hit, "{url} 失败了，但不是规则拒绝的：{}", &read()[before..]);
+        assert!(hit, "{url} 失败了（{code}），但不是规则拒绝的：{}", read());
     }
 }
 
@@ -244,8 +254,22 @@ impl Drop for World {
     fn drop(&mut self) {
         let _ = self.mock.kill();
         let _ = self.mock.wait();
-        let _ = fs::remove_dir_all(&self.dir);
+        remove(&self.dir);
     }
+}
+
+/// 进程刚退出时文件可能还被占用，删一次会留下一半。目录里有环境变量，不能留在本机
+fn remove(dir: &Path) {
+    let gone = wait(|| {
+        let _ = fs::remove_dir_all(dir);
+        !dir.exists()
+    });
+    // 测试已经失败时保留原来的错误
+    assert!(
+        gone || thread::panicking(),
+        "临时目录没有删掉：{}",
+        dir.display()
+    );
 }
 
 fn support(name: &str) -> PathBuf {
@@ -328,8 +352,22 @@ fn processes() -> System {
     system
 }
 
+/// 进程退出后还会在系统的进程列表里短暂停留，所以要问系统它是否真的结束
 fn alive(pid: u32) -> bool {
-    processes().process(Pid::from_u32(pid)).is_some()
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_TIMEOUT},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    // SAFETY: 只查询状态，句柄检查后使用并关闭
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        CloseHandle(process);
+        running
+    }
 }
 
 /// 由本测试进程启动、仍在运行的内核
@@ -341,7 +379,10 @@ fn cores() -> Vec<u32> {
         .processes()
         .values()
         .filter(|p| p.parent() == Some(me) && p.name() == name);
-    owned.map(|p| p.pid().as_u32()).collect()
+    owned
+        .map(|p| p.pid().as_u32())
+        .filter(|pid| alive(*pid))
+        .collect()
 }
 
 fn pid(dump: &Json) -> u32 {
@@ -567,7 +608,12 @@ fn subscription_live_updates_keep_isp_and_doh_on_chain() {
             .filter(|line| line.contains("using DIRECT"))
             .collect();
         let sub = format!("127.0.0.1:{} ", world.port("subscription"));
-        assert!(!direct.is_empty() && direct.iter().all(|line| line.contains(&sub)));
+        // 除了下载订阅，只有启动时的就绪检查会直连，目标也在本机
+        assert!(direct.iter().any(|line| line.contains(&sub)), "{direct:?}");
+        assert!(
+            direct.iter().all(|line| line.contains("--> 127.0.0.1:")),
+            "{direct:?}"
+        );
         assert!(!log.contains("private-test-path"));
         manager.stop().unwrap();
         assert_eq!(fs::read(&original).unwrap(), saved);
@@ -886,10 +932,30 @@ impl World {
             let path = entry.unwrap().path();
             if path.extension().is_some_and(|it| it == "log") {
                 let text = fs::read_to_string(&path).unwrap();
-                assert!(!text.contains("airport-secret"), "{}", path.display());
+                assert_no_address(&text);
             }
         }
     }
+
+    /// 机场收到的订阅请求，包括跳转前后的
+    fn airport_requests(&self) -> Vec<Json> {
+        let events = self.control("");
+        events["airport_requests"].as_array().unwrap().clone()
+    }
+
+    fn proxy_folders(&self) -> usize {
+        fs::read_dir(self.dir.join("proxies")).map_or(0, |dirs| dirs.count())
+    }
+}
+
+fn assert_no_address(text: &str) {
+    for secret in ADDRESS_SECRETS {
+        assert!(!text.contains(secret), "出现了订阅地址 {secret}：{text}");
+    }
+}
+
+fn assert_snapshot_clean(core: &Core) {
+    assert_no_address(&serde_json::to_string(&core.snapshot()).unwrap());
 }
 
 #[test]
@@ -1126,6 +1192,155 @@ fn proxies_download_directly_and_keep_old_nodes_on_failure() {
 
     let log = fs::read_to_string(world.dir.join("subscription.log")).unwrap();
     assert!(log.contains("class=timeout") && log.contains("更新成功"));
+    world.assert_logs_clean();
+}
+
+/// 参数原样送到机场，直接写的中文编码后再发。导入和更新都一样
+#[test]
+fn proxies_address_keeps_parameters_and_chinese() {
+    let world = World::new();
+    let core = world.open();
+    let socks = world.port("socks");
+    let params = serde_json::json!({"token": "abc+1", "flag": "clash", "x": "a b"});
+    let chinese = serde_json::json!({"token": "令牌", "名称": "香港"});
+    let encoded =
+        "/%E6%9C%BA%E5%9C%BA?token=%E4%BB%A4%E7%89%8C&%E5%90%8D%E7%A7%B0=%E9%A6%99%E6%B8%AF";
+    let plain = "?token=abc%2B1&flag=clash&x=a+b";
+    for (suffix, sent, path, params) in [
+        (plain, plain, "", &params),
+        ("/机场?token=令牌&名称=香港", encoded, "/机场", &chinese),
+        // 从浏览器复制出来的是编码后的，不能再编码一遍
+        (encoded, encoded, "/机场", &chinese),
+    ] {
+        let before = world.airport_requests().len();
+        world.airport(&proxies(&[node("甲", "socks5", socks)]));
+        let url = world.airport_url() + suffix;
+        let id = core.import_proxies(&[], &url).unwrap().remove(0);
+        assert_eq!(proxy(&core, &id).nodes[0].name, "甲");
+        world.airport(&proxies(&[node("乙", "socks5", socks)]));
+        core.update_proxy(&id).unwrap();
+        assert_eq!(proxy(&core, &id).nodes[0].name, "乙");
+
+        let requests = world.airport_requests();
+        assert_eq!(requests.len(), before + 2);
+        for request in &requests[before..] {
+            assert_eq!(request["raw"], format!("/airport-secret{sent}"));
+            assert_eq!(request["path"], format!("/airport-secret{path}"));
+            assert_eq!(&request["params"], params);
+        }
+        assert_snapshot_clean(&core);
+    }
+    world.assert_logs_clean();
+}
+
+/// 跳转后的订阅能导入和更新，下次仍从填写的地址开始
+#[test]
+fn proxies_address_follows_redirects() {
+    let world = World::new();
+    let core = world.open();
+    let socks = world.port("socks");
+    for code in [301, 302] {
+        let before = world.airport_requests().len();
+        world.airport(&proxies(&[node("甲", "socks5", socks)]));
+        let url = format!("{}/{code}?token=abc%2B1", world.airport_url());
+        let id = core.import_proxies(&[], &url).unwrap().remove(0);
+        assert_eq!(proxy(&core, &id).nodes[0].name, "甲");
+        world.airport(&proxies(&[node("乙", "socks5", socks)]));
+        core.update_proxy(&id).unwrap();
+        assert_eq!(proxy(&core, &id).nodes[0].name, "乙");
+
+        let requests = world.airport_requests();
+        let seen: Vec<&str> = requests[before..]
+            .iter()
+            .map(|request| request["raw"].as_str().unwrap())
+            .collect();
+        let first = format!("/airport-secret/{code}?token=abc%2B1");
+        let moved = "/airport-secret/moved?token=moved%2B1";
+        assert_eq!(seen, [first.as_str(), moved, first.as_str(), moved]);
+        assert_snapshot_clean(&core);
+    }
+    world.assert_logs_clean();
+}
+
+/// 首次导入失败什么都不留下，更新失败保留旧节点和更新时间。
+/// 失败的响应里也带着可用的新节点，误用就会被发现
+#[test]
+fn proxies_address_failures_leave_nothing_and_keep_old_nodes() {
+    let world = World::new();
+    let socks = world.port("socks");
+    let plain = world.airport_url() + "?token=abc%2B1";
+    let moved = world.airport_url() + "/302?token=abc%2B1";
+    let secure = format!(
+        "https://127.0.0.1:{}/airport-secret?token=abc%2B1",
+        world.port("tls")
+    );
+    let cases = [
+        ("401", &plain, "订阅网站拒绝访问"),
+        ("403", &plain, "订阅网站拒绝访问"),
+        ("404", &plain, "订阅地址不存在"),
+        ("429", &plain, "请求过于频繁"),
+        ("cut", &plain, "连接中断"),
+        ("403", &moved, "订阅网站拒绝访问"),
+        ("cut", &moved, "连接中断"),
+        ("", &secure, "证书无效"),
+    ];
+    let mut core = world.open();
+    for (index, (fail, url, reason)) in cases.into_iter().enumerate() {
+        let case = format!("第 {} 种：{fail} {reason}", index + 1);
+
+        // 首次导入
+        world.airport(&proxies(&[node("乙", "socks5", socks)]));
+        world.control(&format!("airport_fail={fail}"));
+        let count = (world.proxy_folders(), core.snapshot().proxies.len());
+        let error = core.import_proxies(&[], url).expect_err(&case);
+        assert!(error.contains(reason), "{case}：{error}");
+        assert_no_address(&error);
+        assert_eq!(
+            (world.proxy_folders(), core.snapshot().proxies.len()),
+            count,
+            "{case}：留下了代理或目录"
+        );
+        assert_snapshot_clean(&core);
+
+        // 先正常导入，再更新失败。证书无效的地址导入不了，所以导入后改成它
+        world.airport(&proxies(&[node("甲", "socks5", socks)]));
+        world.control("airport_fail=");
+        let good = if *url == secure { &plain } else { url };
+        let id = core.import_proxies(&[], good).unwrap().remove(0);
+        if good != url {
+            drop(core);
+            let mut saved = world.saved();
+            let all = saved["proxies"].as_array_mut().unwrap();
+            let own = all.iter_mut().find(|it| it["id"] == id.as_str()).unwrap();
+            assert_eq!(own["source"]["url"], good.as_str());
+            own["source"]["url"] = url.as_str().into();
+            fs::write(world.dir.join("profiles.json"), saved.to_string()).unwrap();
+            core = world.open();
+        }
+        let before = proxy(&core, &id);
+        assert!(before.updated.is_some() && before.failure.is_none());
+        let file = world.dir.join("proxies").join(&id).join("source.yaml");
+        let source = fs::read_to_string(&file).unwrap();
+
+        world.airport(&proxies(&[node("乙", "socks5", socks)]));
+        world.control(&format!("airport_fail={fail}"));
+        let error = core.update_proxy(&id).expect_err(&case);
+        assert!(error.contains(reason), "{case}：{error}");
+        assert_no_address(&error);
+        let now = proxy(&core, &id);
+        assert_eq!(now.failure.unwrap().reason, reason, "{case}");
+        assert_eq!((now.nodes.len(), now.nodes[0].name.as_str()), (1, "甲"));
+        assert_eq!(now.updated, before.updated, "{case}：改了更新时间");
+        assert!(!now.updating);
+        assert_eq!(fs::read_to_string(&file).unwrap(), source, "{case}");
+        let saved = world.saved();
+        let all = saved["proxies"].as_array().unwrap();
+        let own = all.iter().find(|it| it["id"] == id.as_str()).unwrap();
+        assert_eq!(own["updated"].as_u64(), before.updated, "{case}");
+        assert_snapshot_clean(&core);
+    }
+    let log = fs::read_to_string(world.dir.join("subscription.log")).unwrap();
+    assert_eq!(log.matches("更新失败").count(), cases.len(), "{log}");
     world.assert_logs_clean();
 }
 
@@ -1623,7 +1838,7 @@ fn line_recovers_after_simulated_sleep() {
                 let _ = Command::new("taskkill")
                     .args(["/F", "/PID", &mock.to_string()])
                     .output();
-                let _ = fs::remove_dir_all(dir);
+                remove(dir);
             }
         }
     }
@@ -1769,8 +1984,8 @@ fn proxies_latency_core_dies_with_ioswitch() {
     let stopped = wait(|| !alive(core));
     // 模拟服务不归 ioswitch 管，由测试自己收尾
     let _ = Command::new("taskkill").args(["/F", "/PID", mock]).output();
-    let _ = fs::remove_dir_all(dir);
     assert!(stopped, "ioswitch 被结束后临时内核仍在运行：{core}");
+    remove(&dir);
 }
 
 /// 打开软件时只自动启动激活过的档案，启动不了时给出原因
@@ -2960,6 +3175,7 @@ fn app_env_points_to_listener() {
             get("no_proxy")
         );
     }
+    manager.stop().unwrap();
 }
 
 /// 不传代理参数。若客户端没有使用 Listener，本机内网地址上的服务会返回 lan。
@@ -3530,7 +3746,9 @@ fn ipv6_target_is_rejected() {
     let at = activate(&manager, &world.profile("A"), &[]);
     let local = format!("http://[::1]:{}/", world.port("direct6"));
     assert_eq!(curl(&["--noproxy", "*", &local]).1, "direct6");
-    world.rejected(at, &local, "::1");
+    // curl 8.21 经代理访问 http://[::1] 时自己报错，不发请求。用 https 走 CONNECT 避开
+    let tunnel = local.replace("http:", "https:");
+    world.rejected(at, &tunnel, "::1");
     world.rejected(
         at,
         "https://[2606:4700:4700::1111]/",
@@ -4017,8 +4235,8 @@ fn killing_ioswitch_stops_core_and_apps() {
     let _ = Command::new("taskkill")
         .args(["/F", "/PID", &mock.to_string()])
         .output();
-    let _ = fs::remove_dir_all(dir);
     assert!(stopped, "ioswitch 被结束后仍有进程存活：{ready}");
+    remove(&dir);
 }
 
 /// 线路迟迟没有回应时从托盘退出，不必等启动流程超时
@@ -4250,23 +4468,33 @@ fn runtime_port_change_stops_profile() {
     let manager = Manager::new(world.settings.clone());
     let at = activate(&manager, &world.profile("A"), &[world.app("app")]);
     let pids = world.app_dumps("app").map(|dump| pid(&dump));
-    let extra = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let (code, _) = curl(&[
-        "--noproxy",
-        "*",
-        "-X",
-        "PATCH",
-        "-H",
-        &format!("Authorization: Bearer {}", world.secret()),
-        "-d",
-        &format!("{{\"mixed-port\":{extra}}}"),
-        &format!("http://127.0.0.1:{}/configs", at.controller_port),
-    ]);
-    assert_eq!(code, "204");
+    // 选好的端口可能被并行的测试抢先占用，此时内核也返回 204 但没有监听，要换一个再试
+    let changed = (0..5).any(|_| {
+        let extra = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let (code, _) = curl(&[
+            "--noproxy",
+            "*",
+            "-X",
+            "PATCH",
+            "-H",
+            &format!("Authorization: Bearer {}", world.secret()),
+            "-d",
+            &format!("{{\"mixed-port\":{extra}}}"),
+            &format!("http://127.0.0.1:{}/configs", at.controller_port),
+        ]);
+        assert_eq!(code, "204");
+        // 发现变化后内核很快会被停掉，所以监听和停止都算改动已生效
+        let suffix = format!(":{extra}");
+        listeners()
+            .iter()
+            .any(|(address, pid)| *pid == at.core_pid && address.ends_with(&suffix))
+            || !alive(at.core_pid)
+    });
+    assert!(changed, "内核没有监听新端口");
     assert!(
         wait(|| manager.state().status == Status::Failed),
         "没有发现端口变化"
@@ -4380,7 +4608,9 @@ fn node_change_rebuilds_core() {
     profile.exit_ip = None;
     let new = activate(&manager, &profile, &[]);
     assert_ne!(new.core_pid, old.core_pid);
-    assert!(!alive(old.core_pid) && !pids.iter().any(|pid| alive(*pid)));
+    assert!(wait(
+        || !alive(old.core_pid) && !pids.iter().any(|pid| alive(*pid))
+    ));
     let state = manager.state();
     assert_eq!(state.exit_ip, Some("198.51.100.7".parse().unwrap()));
     assert!(
