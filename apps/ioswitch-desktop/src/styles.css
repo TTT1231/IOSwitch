@@ -562,24 +562,32 @@ button.chip:is(.warn, .bad):hover:enabled {
     margin: 10px auto 0;
 }
 
-/* 延迟。测试中先显示“…” */
+/* 延迟，单位毫秒。测试中先显示“…” */
 .ms {
-    width: 56px;
+    width: 48px;
     flex: none;
-    text-align: right;
-    font-size: 13px;
+    border-radius: 11px;
+    text-align: center;
+    font-size: 12px;
     font-weight: 400;
+    line-height: 22px;
     font-variant-numeric: tabular-nums;
     color: var(--muted);
 }
+.ms:is(.good, .fair, .slow, .bad) {
+    color: #fff;
+}
 .ms.good {
-    color: var(--ok);
+    background: #08873b;
+}
+.ms.fair {
+    background: #0067c0;
 }
 .ms.slow {
-    color: var(--warn);
+    background: #b45309;
 }
 .ms.bad {
-    color: var(--bad);
+    background: var(--bad);
 }
 .list-head {
     flex: none;
@@ -1063,9 +1071,6 @@ dialog.edit {
 #menu .choice small {
     flex: 0 1 auto;
     max-width: 60%;
-}
-#menu .choice .ms {
-    width: 52px;
 }
 #menu .choice[data-active] {
     background: var(--soft);

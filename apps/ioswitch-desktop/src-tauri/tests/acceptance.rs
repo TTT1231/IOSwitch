@@ -1622,6 +1622,64 @@ fn subscription_exit_may_change_with_its_parameters() {
     assert!(wait(|| manager.state().status == Status::Failed));
 }
 
+/// 转发到 `target` 的节点。每个连接先交给 `accept`，返回 false 就断开
+fn gate(target: u16, accept: impl Fn(usize) -> bool + Send + Sync + 'static) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept = Arc::new(accept);
+    thread::spawn(move || {
+        for (count, client) in listener.incoming().map_while(Result::ok).enumerate() {
+            let accept = accept.clone();
+            thread::spawn(move || {
+                if !accept(count) {
+                    return;
+                }
+                let server = TcpStream::connect(("127.0.0.1", target)).unwrap();
+                let (mut from, mut to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+                let (mut from, mut to) = (server, client);
+                let _ = std::io::copy(&mut from, &mut to);
+                let _ = to.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+    port
+}
+
+/// 延迟不含建立连接的时间，偶尔失败一次的节点会再测一次
+#[test]
+fn proxies_latency_skips_setup_time_and_retries() {
+    const SETUP: Duration = Duration::from_millis(1500);
+    let mut world = World::new();
+    world.settings.latency_url = "http://delay.test/".into();
+    let socks = world.port("socks");
+    let slow = gate(socks, |_| {
+        thread::sleep(SETUP);
+        true
+    });
+    let flaky = gate(socks, |count| count > 0);
+    let file = world.dir.join("nodes.yaml");
+    let body = proxies(&[
+        node("连接慢", "socks5", slow),
+        node("偶尔失败", "socks5", flaky),
+    ]);
+    fs::write(&file, body).unwrap();
+    let core = world.open();
+    let id = import_file(&core, &file);
+    core.test_proxy(&id).unwrap();
+    assert!(wait(|| !proxy(&core, &id).testing), "测试没有结束");
+    let delays = proxy(&core, &id).delays;
+    let slow = delays["连接慢"].unwrap();
+    assert!(
+        slow > 0 && u128::from(slow) < SETUP.as_millis(),
+        "延迟含有建立连接的时间：{delays:?}"
+    );
+    assert!(delays["偶尔失败"].unwrap() > 0, "没有再测一次：{delays:?}");
+}
+
 /// 测延迟用独立的临时内核，逐个给出结果，结束后不留进程和目录
 #[test]
 fn proxies_latency_uses_a_separate_core() {

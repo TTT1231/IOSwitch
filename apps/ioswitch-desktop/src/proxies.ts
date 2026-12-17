@@ -36,7 +36,8 @@ export function delayTag(proxy: Proxy, node: string): string {
     if (delay === undefined) return '<span class="ms"></span>';
     if (delay === null) return '<span class="ms">…</span>';
     if (delay === 0) return '<span class="ms bad">超时</span>';
-    return `<span class="ms ${delay < 200 ? "good" : "slow"}">${delay} ms</span>`;
+    const level = delay < 250 ? "good" : delay < 400 ? "fair" : "slow";
+    return `<span class="ms ${level}">${delay}</span>`;
 }
 
 /** 测试中不禁用按钮，否则键盘焦点会丢。后端会忽略重复的请求 */
