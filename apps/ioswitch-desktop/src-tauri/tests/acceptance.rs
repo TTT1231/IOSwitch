@@ -21,8 +21,8 @@ use std::{
 use ioswitch_desktop_lib::{
     app::Core,
     network::{
-        App, ControllerProbe, Endpoint, Error, LanRule, Manager, Profile, Settings, Status,
-        clash::ClashConfig, render,
+        App, ControllerProbe, Endpoint, Error, Host, LanRule, Manager, Profile, Settings, Shell,
+        Status, clash::ClashConfig, render,
     },
     proxies::ProxyInfo,
 };
@@ -3410,6 +3410,139 @@ fn stopping_profile_stops_shell_child() {
     manager.stop().unwrap();
     thread::sleep(Duration::from_millis(300));
     assert!(!alive(node), "档案停止后终端的子进程仍存活");
+}
+
+/// 在 Windows Terminal 里打开的终端不是 ioswitch 的子进程，也要带上代理变量，
+/// 停止档案时一起关闭。PowerShell、cmd 和 Git Bash 各开一个，再用 conhost 当作用户选的
+/// 其他终端程序开一个 PowerShell。
+/// 会弹出窗口，需要显式运行：`pnpm test:rust windows_terminal -- --ignored`
+#[test]
+#[ignore = "会打开 Windows Terminal 窗口"]
+fn windows_terminal_shell_is_managed() {
+    let wt = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+        .join(r"Microsoft\WindowsApps\wt.exe");
+    assert!(fs::symlink_metadata(&wt).is_ok(), "需要 Windows Terminal");
+    let world = World::new();
+    let mut settings = world.settings.clone();
+    settings.hide_console = false;
+    let manager = Manager::new(settings);
+    let at = activate(&manager, &world.profile("A"), &[]);
+    // 用户在设置里选的常是商店的快捷方式，它和实际运行的路径不同
+    let alias = wt.with_file_name("pwsh.exe");
+    let pwsh = if fs::symlink_metadata(&alias).is_ok() {
+        alias
+    } else {
+        test_shell().to_owned()
+    };
+    let bash = ioswitch_desktop_lib::app::git_bash().expect("需要 Git Bash");
+    let windows_terminal = |name: &str| Host {
+        program: wt.clone(),
+        args: ["-w", "new", "--title", name, "--", Host::COMMAND]
+            .map(String::from)
+            .to_vec(),
+    };
+    // 设置里选“其他”、参数留空的情况：命令直接加在终端程序后面。系统自带的 conhost 也是这样用的
+    let other = Host {
+        program: PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join(r"System32\conhost.exe"),
+        args: vec![],
+    };
+    let shells = [
+        (
+            Shell::PowerShell,
+            "PowerShell 7",
+            pwsh.clone(),
+            vec!["-NoProfile", "-NoExit"],
+            windows_terminal("PowerShell 7"),
+        ),
+        (
+            Shell::Cmd,
+            "Cmd",
+            PathBuf::from(std::env::var_os("ComSpec").unwrap()),
+            vec![],
+            windows_terminal("Cmd"),
+        ),
+        (
+            Shell::Bash,
+            "Git Bash",
+            bash,
+            vec![],
+            windows_terminal("Git Bash"),
+        ),
+        (
+            Shell::PowerShell,
+            "PowerShell 7（其他）",
+            pwsh,
+            vec!["-NoProfile", "-NoExit"],
+            other,
+        ),
+    ];
+    let proxy = format!("http://127.0.0.1:{}", at.proxy_port);
+    let mut pids = vec![];
+    for (kind, name, program, args, host) in shells {
+        let app = App {
+            name: name.into(),
+            program: program.clone(),
+            args: args.into_iter().map(String::from).collect(),
+            cwd: Some(world.dir.clone()),
+            console: true,
+        };
+        let pid = manager
+            .launch_terminal(&app, kind, Some(&host))
+            .unwrap_or_else(|error| panic!("{name} 没有打开：{error}"));
+        assert!(alive(pid), "{name} 已退出");
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+            true,
+            ProcessRefreshKind::nothing()
+                .with_environ(UpdateKind::Always)
+                .with_exe(UpdateKind::Always),
+        );
+        let process = system.process(Pid::from_u32(pid)).expect("终端已退出");
+        assert_eq!(
+            process.exe().and_then(Path::file_name),
+            program.file_name(),
+            "{name} 接管的进程不对"
+        );
+        assert_ne!(
+            process.parent().map(|parent| parent.as_u32()),
+            Some(std::process::id()),
+            "{name} 应由 Windows Terminal 启动"
+        );
+        // bash 的 export 只改它自己的环境表，系统里看到的还是启动时的，留给下面的子进程核对
+        if kind != Shell::Bash {
+            let env: Vec<String> = process
+                .environ()
+                .iter()
+                .map(|item| item.to_string_lossy().to_lowercase())
+                .collect();
+            for expected in [
+                format!("http_proxy={proxy}"),
+                format!("https_proxy={proxy}"),
+                "node_use_env_proxy=1".into(),
+            ] {
+                assert!(env.contains(&expected), "{name} 缺少 {expected}");
+            }
+        }
+        pids.push(pid);
+    }
+    assert_eq!(
+        manager.state().apps,
+        ["PowerShell 7", "Cmd", "Git Bash", "PowerShell 7（其他）"]
+    );
+    let leftovers: Vec<_> = fs::read_dir(&world.dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("terminal-"))
+        .collect();
+    assert!(leftovers.is_empty(), "启动文件没有清理：{leftovers:?}");
+    manager.stop().unwrap();
+    assert!(
+        wait(|| !pids.iter().any(|pid| alive(*pid))),
+        "停止后终端仍在运行：{pids:?}"
+    );
 }
 
 /// 同一档案里可以再开一个终端，停止时全部关闭

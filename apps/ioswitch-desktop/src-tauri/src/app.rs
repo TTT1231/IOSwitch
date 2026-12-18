@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::{
     network::{
-        self, App, Manager, Profile, Settings, State as NetworkState, Status, clash, latency,
+        self, App, Host, Manager, Profile, Settings, State as NetworkState, Status, clash, latency,
     },
     proxies::{Importable, Loaded, Proxy, ProxyInfo, Verge},
 };
@@ -62,6 +62,8 @@ pub struct Snapshot {
     pub apps: Vec<AppEntry>,
     /// 打开软件后正在自动启动上次的档案
     pub resuming: bool,
+    /// 设置页的终端，顺序和“终端”菜单一致
+    pub shells: Vec<ShellSettings>,
 }
 
 struct AppTarget {
@@ -109,6 +111,8 @@ pub struct Core {
     pub(crate) profiles_file: PathBuf,
     core_file: PathBuf,
     apps: Vec<AppTarget>,
+    /// Windows Terminal 的 wt.exe
+    windows_terminal: Option<PathBuf>,
     /// 启动档案和更新它的节点互斥。需要同时持有时先锁它，再锁 `inner`
     pub(crate) line: Mutex<()>,
     pub(crate) inner: Mutex<Inner>,
@@ -169,6 +173,110 @@ pub(crate) struct Saved {
     /// 已经有过代理。第一次打开时的自动导入只做一次
     #[serde(default)]
     pub seeded: bool,
+    /// 用户对各个终端的设置。没设过的项自动选
+    #[serde(default, skip_serializing_if = "ShellChoice::is_default")]
+    pub powershell: ShellChoice,
+    #[serde(default, skip_serializing_if = "ShellChoice::is_default")]
+    pub cmd: ShellChoice,
+    #[serde(default, skip_serializing_if = "ShellChoice::is_default")]
+    pub git_bash: ShellChoice,
+}
+
+/// 设置页和“终端”菜单里的终端
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ShellId {
+    Powershell,
+    Cmd,
+    GitBash,
+}
+
+impl ShellId {
+    const ALL: [Self; 3] = [Self::Powershell, Self::Cmd, Self::GitBash];
+
+    /// 和 `AppTarget` 的 id 相同
+    fn id(self) -> &'static str {
+        match self {
+            Self::Powershell => "powershell",
+            Self::Cmd => "cmd",
+            Self::GitBash => "git-bash",
+        }
+    }
+
+    fn of(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|shell| shell.id() == id)
+    }
+
+    /// 标签页标题和设置页的名字
+    fn title(self) -> &'static str {
+        match self {
+            Self::Powershell => "PowerShell",
+            Self::Cmd => "Cmd",
+            Self::GitBash => "Git Bash",
+        }
+    }
+
+    fn kind(self) -> network::Shell {
+        match self {
+            Self::Powershell => network::Shell::PowerShell,
+            Self::Cmd => network::Shell::Cmd,
+            Self::GitBash => network::Shell::Bash,
+        }
+    }
+}
+
+/// 终端在哪种窗口里打开
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Window {
+    WindowsTerminal,
+    Console,
+    /// 用户自己选的终端程序
+    Custom,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellChoice {
+    /// shell 本体，例如 pwsh.exe
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<Window>,
+    /// 选“其他”时的终端程序和它的参数，参数里用 `{command}` 代表要运行的命令
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub terminal_args: String,
+}
+
+impl ShellChoice {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// 界面上显示的设置，没设过的项是自动选的结果
+#[derive(Clone, Serialize)]
+pub struct ShellSettings {
+    pub id: ShellId,
+    pub name: &'static str,
+    /// 找不到时为空
+    pub program: String,
+    pub window: Window,
+    /// 找到了 Windows Terminal
+    pub windows_terminal: bool,
+    pub terminal: String,
+    pub terminal_args: String,
+}
+
+/// 设置页每次只改其中几项
+#[derive(Deserialize)]
+pub struct ShellPatch {
+    shell: ShellId,
+    program: Option<String>,
+    window: Option<Window>,
+    terminal: Option<String>,
+    terminal_args: Option<String>,
 }
 
 impl Saved {
@@ -196,6 +304,22 @@ impl Saved {
             .iter()
             .find(|profile| profile.id == id)
             .ok_or_else(|| "这个档案已经不存在".into())
+    }
+
+    fn shell(&self, shell: ShellId) -> &ShellChoice {
+        match shell {
+            ShellId::Powershell => &self.powershell,
+            ShellId::Cmd => &self.cmd,
+            ShellId::GitBash => &self.git_bash,
+        }
+    }
+
+    fn shell_mut(&mut self, shell: ShellId) -> &mut ShellChoice {
+        match shell {
+            ShellId::Powershell => &mut self.powershell,
+            ShellId::Cmd => &mut self.cmd,
+            ShellId::GitBash => &mut self.git_bash,
+        }
     }
 
     fn find_mut(&mut self, id: &str) -> Result<&mut SavedProfile, String> {
@@ -306,6 +430,7 @@ impl Core {
             log_file,
             data_dir,
             apps: app_targets(),
+            windows_terminal: windows_terminal(),
             line: Mutex::new(()),
             inner: Mutex::new(Inner {
                 saved,
@@ -364,9 +489,127 @@ impl Core {
             core_available: self.core_file.is_file(),
             profiles: inner.saved.profiles.clone(),
             current: inner.saved.current.clone(),
-            apps: self.apps.iter().map(AppTarget::info).collect(),
+            apps: self
+                .apps
+                .iter()
+                .map(|target| self.app_info(target, &inner.saved))
+                .collect(),
             resuming: inner.resuming,
+            shells: ShellId::ALL
+                .map(|shell| self.shell_settings(shell, inner.saved.shell(shell)))
+                .to_vec(),
         }
+    }
+
+    /// 用户选了终端的位置就算可用，找不到等打开时再说
+    fn app_info(&self, target: &AppTarget, saved: &Saved) -> AppEntry {
+        let mut info = target.info();
+        if ShellId::of(target.id).is_some_and(|shell| saved.shell(shell).program.is_some()) {
+            info.available = true;
+            info.reason = None;
+        }
+        info
+    }
+
+    fn shell_program(&self, shell: ShellId, choice: &ShellChoice) -> Option<PathBuf> {
+        choice.program.clone().or_else(|| {
+            self.apps
+                .iter()
+                .find(|target| target.id == shell.id())
+                .and_then(|target| target.app.as_ref())
+                .map(|app| app.program.clone())
+        })
+    }
+
+    fn window(&self, choice: &ShellChoice) -> Window {
+        choice.window.unwrap_or(if self.windows_terminal.is_some() {
+            Window::WindowsTerminal
+        } else {
+            Window::Console
+        })
+    }
+
+    fn shell_settings(&self, shell: ShellId, choice: &ShellChoice) -> ShellSettings {
+        let shown = |path: Option<&PathBuf>| path.map(|path| path.display().to_string());
+        ShellSettings {
+            id: shell,
+            name: shell.title(),
+            program: shown(self.shell_program(shell, choice).as_ref()).unwrap_or_default(),
+            window: self.window(choice),
+            windows_terminal: self.windows_terminal.is_some(),
+            terminal: shown(choice.terminal.as_ref()).unwrap_or_default(),
+            terminal_args: choice.terminal_args.clone(),
+        }
+    }
+
+    pub fn set_shell(&self, patch: ShellPatch) -> Result<(), String> {
+        let mut inner = lock(&self.inner);
+        let mut choice = inner.saved.shell(patch.shell).clone();
+        if let Some(program) = patch.program {
+            choice.program = Some(existing(&program)?);
+        }
+        if let Some(terminal) = patch.terminal {
+            choice.terminal = Some(existing(&terminal)?);
+        }
+        if let Some(args) = patch.terminal_args {
+            choice.terminal_args = args.trim().into();
+        }
+        if let Some(window) = patch.window {
+            if window == Window::WindowsTerminal && self.windows_terminal.is_none() {
+                return Err("没有找到 Windows Terminal，可以从微软商店安装".into());
+            }
+            if window == Window::Custom && choice.terminal.is_none() {
+                return Err("先选择终端程序".into());
+            }
+            choice.window = Some(window);
+        }
+        let mut saved = inner.saved.clone();
+        *saved.shell_mut(patch.shell) = choice;
+        saved.save(&self.profiles_file)?;
+        inner.saved = saved;
+        Ok(())
+    }
+
+    /// 按设置打开终端
+    fn launch_shell(&self, shell: ShellId, target: &AppTarget) -> Result<u32, String> {
+        let choice = lock(&self.inner).saved.shell(shell).clone();
+        let mut app = target.app.clone().unwrap_or_else(|| App {
+            name: target.name.into(),
+            program: PathBuf::new(),
+            args: default_args(shell),
+            cwd: None,
+            console: true,
+        });
+        app.program = self.shell_program(shell, &choice).ok_or_else(|| {
+            let gap = if target.name.is_ascii() { " " } else { "" };
+            format!("没有找到{gap}{}，请在设置里选择它的位置", target.name)
+        })?;
+        existing(&app.program.to_string_lossy())?;
+        let host = match self.window(&choice) {
+            Window::Console => None,
+            Window::WindowsTerminal => Some(Host {
+                program: self
+                    .windows_terminal
+                    .clone()
+                    .ok_or("没有找到 Windows Terminal，请在设置里换一种窗口")?,
+                args: terminal_args(shell, &app.program),
+            }),
+            Window::Custom => {
+                let program = choice.terminal.clone().ok_or("先在设置里选择终端程序")?;
+                existing(&program.to_string_lossy())?;
+                Some(Host {
+                    program,
+                    args: split_args(&choice.terminal_args),
+                })
+            }
+        };
+        // 默认在用户目录打开，以后改成可以设置
+        if app.cwd.is_none() {
+            app.cwd = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        }
+        self.manager
+            .launch_terminal(&app, shell.kind(), host.as_ref())
+            .map_err(|error| error.to_string())
     }
 
     /// 新建档案只保存，不启动内核。没有档案在运行时把它设为当前档案
@@ -627,6 +870,9 @@ impl Core {
             .iter()
             .find(|target| target.id == id)
             .ok_or_else(|| format!("未知应用 {id}"))?;
+        if let Some(shell) = ShellId::of(id) {
+            return self.launch_shell(shell, target);
+        }
         let app = target
             .app
             .as_ref()
@@ -692,25 +938,32 @@ pub fn powershell() -> Option<&'static Path> {
 
 fn app_targets() -> Vec<AppTarget> {
     let mut targets = vec![];
-    match powershell() {
-        Some(pwsh) => {
-            targets.push(AppTarget::available(
-                "powershell",
-                "PowerShell 7",
+    let shells: [(ShellId, &str, Option<PathBuf>, &str); 3] = [
+        (
+            ShellId::Powershell,
+            "PowerShell 7",
+            powershell().map(Path::to_owned),
+            "找不到 pwsh",
+        ),
+        (ShellId::Cmd, "Cmd", cmd(), "找不到 cmd"),
+        (ShellId::GitBash, "Git Bash", git_bash(), "找不到 Git Bash"),
+    ];
+    for (shell, name, program, missing) in shells {
+        let id = shell.id();
+        targets.push(match program {
+            Some(program) => AppTarget::available(
+                id,
+                name,
                 App {
-                    name: "PowerShell 7".into(),
-                    program: pwsh.to_owned(),
-                    args: vec!["-NoLogo".into(), "-NoExit".into()],
+                    name: name.into(),
+                    program,
+                    args: default_args(shell),
                     cwd: None,
                     console: true,
                 },
-            ));
-        }
-        None => targets.push(AppTarget::missing(
-            "powershell",
-            "PowerShell 7",
-            "找不到 pwsh",
-        )),
+            ),
+            None => AppTarget::missing(id, name, missing),
+        });
     }
     // 桌面客户端的界面流量通常不读取代理环境变量，完成接入和实测前不提供启动入口。
     for (id, name) in [
@@ -721,6 +974,124 @@ fn app_targets() -> Vec<AppTarget> {
         targets.push(AppTarget::missing(id, name, "下期支持"));
     }
     targets
+}
+
+fn default_args(shell: ShellId) -> Vec<String> {
+    match shell {
+        ShellId::Powershell => vec!["-NoLogo".into(), "-NoExit".into()],
+        ShellId::Cmd | ShellId::GitBash => vec![],
+    }
+}
+
+fn cmd() -> Option<PathBuf> {
+    let path = std::env::var_os("ComSpec")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+    path.is_file().then_some(path)
+}
+
+/// Git for Windows 的 bin\bash.exe。它会设好 Git Bash 的环境再启动真正的 bash。
+/// 从 PATH 里的 git.exe 往上找安装目录，找不到再看默认安装位置
+pub fn git_bash() -> Option<PathBuf> {
+    let from_path = find_on_path("git").into_iter().flat_map(|git| {
+        git.ancestors()
+            .skip(1)
+            .take(3)
+            .map(Path::to_owned)
+            .collect::<Vec<_>>()
+    });
+    let defaults = ["ProgramFiles", "LOCALAPPDATA"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|dir| {
+            let dir = PathBuf::from(dir);
+            if dir.ends_with("Local") {
+                dir.join(r"Programs\Git")
+            } else {
+                dir.join("Git")
+            }
+        });
+    from_path
+        .chain(defaults)
+        .map(|root| root.join(r"bin\bash.exe"))
+        .find(|bash| bash.is_file())
+}
+
+/// 用户选的程序要存在。商店应用的快捷方式不能当普通文件读，只核对它在
+fn existing(path: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(path.trim().trim_matches('"'));
+    if path.as_os_str().is_empty() || fs::symlink_metadata(&path).is_err() {
+        return Err(format!("找不到 {}", path.display()));
+    }
+    Ok(path)
+}
+
+/// 按空格分开参数，双引号里的空格不分
+fn split_args(text: &str) -> Vec<String> {
+    let mut args = vec![];
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    for char in text.chars() {
+        match char {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            char if char.is_whitespace() && !quoted => {
+                if started {
+                    args.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            char => {
+                current.push(char);
+                started = true;
+            }
+        }
+    }
+    if started {
+        args.push(current);
+    }
+    args
+}
+
+/// Windows Terminal 的参数。带上它自带的配置，标签页才有对应的图标和配色；
+/// 用户删掉了这个配置时 Windows Terminal 会改用默认配置，照样能打开
+fn terminal_args(shell: ShellId, program: &Path) -> Vec<String> {
+    let name = program
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase());
+    let profile = match (shell, name.as_deref()) {
+        (ShellId::Powershell, Some("pwsh.exe")) => Some("{574e775e-4f2a-5b96-ac1e-a2962a402336}"),
+        (ShellId::Powershell, Some("powershell.exe")) => {
+            Some("{61c54bbd-c2c6-5271-96e7-009a87ff44bf}")
+        }
+        (ShellId::Cmd, Some("cmd.exe")) => Some("{0caa0dad-35be-5f56-a8ff-afceeeaa6101}"),
+        // Git for Windows 安装时加的配置
+        (ShellId::GitBash, Some("bash.exe")) => Some("{2ece5bfe-50ed-5f3a-ab87-5cd4baafed2b}"),
+        _ => None,
+    };
+    let mut args = vec!["-w", "new"];
+    if let Some(profile) = profile {
+        args.extend(["-p", profile]);
+    }
+    // shell 的提示符会改写标题，例如 Git Bash 改成当前目录，固定用终端名
+    args.extend([
+        "--title",
+        shell.title(),
+        "--suppressApplicationTitle",
+        "--",
+        Host::COMMAND,
+    ]);
+    args.into_iter().map(String::from).collect()
+}
+
+/// 商店版的 wt.exe 是应用执行别名，不能当普通文件读，只核对它存在
+fn windows_terminal() -> Option<PathBuf> {
+    let alias =
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\WindowsApps\wt.exe");
+    fs::symlink_metadata(&alias).is_ok().then_some(alias)
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
@@ -877,7 +1248,61 @@ pub async fn activate(core: State<'_, Arc<Core>>, id: String) -> Result<(), Stri
     blocking(core, move |core| core.activate(&id)).await
 }
 
+/// Windows Terminal 第一次打开要等它报告进程，不能挡住界面
 #[tauri::command]
-pub fn launch_app(core: State<'_, Arc<Core>>, id: String) -> Result<u32, String> {
-    core.launch(&id)
+pub async fn launch_app(core: State<'_, Arc<Core>>, id: String) -> Result<u32, String> {
+    blocking(core, move |core| core.launch(&id)).await
+}
+
+#[tauri::command]
+pub fn set_shell(core: State<'_, Arc<Core>>, patch: ShellPatch) -> Result<(), String> {
+    core.set_shell(patch)
+}
+
+/// 选 PowerShell 或终端程序的位置
+#[tauri::command]
+pub async fn pick_program(window: WebviewWindow) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let file = window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .add_filter("程序", &["exe"])
+            .blocking_pick_file()?;
+        Some(file.into_path().ok()?.display().to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{ShellId, split_args, terminal_args};
+
+    #[test]
+    fn windows_terminal_uses_its_own_profiles() {
+        let args = terminal_args(ShellId::Powershell, Path::new(r"C:\Apps\PWSH.EXE"));
+        assert_eq!(args[2..4], ["-p", "{574e775e-4f2a-5b96-ac1e-a2962a402336}"]);
+        assert_eq!(args.last().map(String::as_str), Some("{command}"));
+        let args = terminal_args(ShellId::Cmd, Path::new(r"C:\Windows\System32\cmd.exe"));
+        assert_eq!(args[2..4], ["-p", "{0caa0dad-35be-5f56-a8ff-afceeeaa6101}"]);
+        assert!(args.contains(&"Cmd".into()));
+        let args = terminal_args(ShellId::Powershell, Path::new("nu.exe"));
+        assert!(!args.contains(&"-p".into()));
+    }
+
+    #[test]
+    fn terminal_args_keep_quoted_spaces() {
+        assert_eq!(
+            split_args("start -- {command}"),
+            ["start", "--", "{command}"]
+        );
+        assert_eq!(
+            split_args(r#"  --title "My Shell"  -e {command} "" "#),
+            ["--title", "My Shell", "-e", "{command}", ""]
+        );
+        assert!(split_args("   ").is_empty());
+    }
 }

@@ -8,10 +8,11 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::windows::ffi::OsStrExt,
     os::windows::{
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        ffi::OsStringExt,
+        io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
         process::CommandExt,
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command},
     ptr,
     sync::{Mutex, MutexGuard},
@@ -19,8 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use windows_sys::Wdk::System::SystemInformation::{
-    NtQuerySystemInformation, SystemProcessInformation,
+use windows_sys::Wdk::System::{
+    SystemInformation::{NtQuerySystemInformation, SystemProcessInformation},
+    Threading::{NtQueryInformationProcess, ProcessCommandLineInformation},
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -43,9 +45,9 @@ use windows_sys::Win32::{
         Threading::{
             CREATE_NEW_CONSOLE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_INFORMATION,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-            QueryFullProcessImageNameW, STARTF_USESHOWWINDOW, STARTUPINFOW, TerminateProcess,
-            WaitForSingleObject,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE, QueryFullProcessImageNameW, STARTF_USESHOWWINDOW, STARTUPINFOW,
+            TerminateProcess, WaitForSingleObject,
         },
         WindowsProgramming::SYSTEM_PROCESS_INFORMATION,
     },
@@ -268,7 +270,10 @@ impl Job {
         let p = open_process(parent, PROCESS_QUERY_LIMITED_INFORMATION)?;
         let c = open_process(
             child,
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE,
+            PROCESS_QUERY_LIMITED_INFORMATION
+                | PROCESS_SET_QUOTA
+                | PROCESS_TERMINATE
+                | PROCESS_SYNCHRONIZE,
         )?;
         // 持有两个句柄后重查父子关系和创建时间，防止退出后 PID 复用。
         let child_created = created(&c)?;
@@ -291,6 +296,34 @@ impl Job {
             return Ok(true);
         }
         Ok(true)
+    }
+
+    /// 接管别的程序替我们启动的进程，例如 Windows Terminal 里的 PowerShell。
+    /// 核对程序文件名，且创建时间不早于 `since`，防止 PID 已被复用。
+    /// 只比文件名：商店应用的快捷路径和实际运行的路径不同
+    /// 能加入作业就加入；不能加入的保留句柄，停止时按句柄终止。
+    pub fn adopt(&self, pid: u32, program: &Path, since: u64) -> io::Result<RawChild> {
+        let process = open_process(
+            pid,
+            PROCESS_QUERY_LIMITED_INFORMATION
+                | PROCESS_SET_QUOTA
+                | PROCESS_TERMINATE
+                | PROCESS_SYNCHRONIZE,
+        )?;
+        let started = created(&process)?;
+        let image = image_path(&process)?;
+        if started < since || !same_name(&image, program) {
+            return Err(io::Error::other("进程已经不是刚打开的终端"));
+        }
+        let child = RawChild {
+            handle: process.try_clone()?.into_raw_handle() as HANDLE,
+            pid,
+        };
+        // SAFETY: 两个句柄在调用期间都有效
+        if unsafe { AssignProcessToJobObject(self.0, process.as_raw_handle()) } == 0 {
+            self.remember_extra(pid, started, process);
+        }
+        Ok(child)
     }
 
     fn extra(&self) -> MutexGuard<'_, Vec<TrackedProcess>> {
@@ -316,13 +349,18 @@ impl Job {
 
     /// 结束作业内和已跟踪的作业外进程，返回超时后仍未退出的 PID
     pub fn stop(&self) -> Vec<u32> {
+        self.stop_with(1)
+    }
+
+    /// `code` 是被结束进程的退出码
+    fn stop_with(&self, code: u32) -> Vec<u32> {
         // SAFETY: 句柄在 self 存活期间有效
-        unsafe { TerminateJobObject(self.0, 1) };
+        unsafe { TerminateJobObject(self.0, code) };
         {
             let extra = self.extra();
             for tracked in extra.iter() {
                 // SAFETY: handle 由 remember_extra 持有的进程句柄
-                unsafe { TerminateProcess(tracked.handle.as_raw_handle() as HANDLE, 1) };
+                unsafe { TerminateProcess(tracked.handle.as_raw_handle() as HANDLE, code) };
             }
         }
         let end = Instant::now() + Duration::from_secs(5);
@@ -387,8 +425,9 @@ impl Apps {
         Ok(missing)
     }
 
+    /// 按正常退出结束。Windows Terminal 这类程序看到非 0 退出码会留着标签页
     pub fn stop(&self) -> Vec<u32> {
-        self.0.iter().flat_map(Job::stop).collect()
+        self.0.iter().flat_map(|job| job.stop_with(0)).collect()
     }
 }
 
@@ -408,7 +447,8 @@ fn open_process(pid: u32, access: u32) -> io::Result<OwnedHandle> {
     }
 }
 
-fn created(process: &OwnedHandle) -> io::Result<u64> {
+/// 进程的创建时间，FILETIME 格式
+pub fn created(process: &impl AsRawHandle) -> io::Result<u64> {
     let mut start = FILETIME::default();
     let mut end = FILETIME::default();
     let mut kernel = FILETIME::default();
@@ -427,6 +467,27 @@ fn created(process: &OwnedHandle) -> io::Result<u64> {
         return Err(io::Error::last_os_error());
     }
     Ok((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime))
+}
+
+fn image_path(process: &OwnedHandle) -> io::Result<PathBuf> {
+    let mut buffer = vec![0u16; 32768];
+    let mut size = buffer.len() as u32;
+    // SAFETY: 缓冲区长度如实传入，句柄具有查询权限
+    if unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut size)
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(PathBuf::from(OsString::from_wide(&buffer[..size as usize])))
+}
+
+fn same_name(a: &Path, b: &Path) -> bool {
+    let name = |path: &Path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+    };
+    name(a).is_some() && name(a) == name(b)
 }
 
 pub struct RawChild {
@@ -591,6 +652,56 @@ struct Process {
     pid: u32,
     parent: u32,
     created: i64,
+}
+
+/// 运行 `program`、命令行里带着 `marker`、不早于 `since` 创建的进程。用来找到别的
+/// 程序替我们启动、又不能自己报告进程号的终端，例如 Windows Terminal 里的 cmd。
+/// 转交命令的 wt.exe 命令行里也有记号，所以还要核对程序
+pub fn find_by_marker(marker: &str, program: &Path, since: u64) -> io::Result<Option<u32>> {
+    for process in processes()? {
+        if (process.created as u64) < since {
+            continue;
+        }
+        let Ok(handle) = open_process(process.pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+            continue;
+        };
+        if command_line(&handle).is_some_and(|line| line.contains(marker))
+            && image_path(&handle).is_ok_and(|image| same_name(&image, program))
+        {
+            return Ok(Some(process.pid));
+        }
+    }
+    Ok(None)
+}
+
+fn command_line(process: &OwnedHandle) -> Option<String> {
+    // 开头是一个 UNICODE_STRING，文字紧跟在后面
+    let mut buffer = vec![0u64; 4096];
+    let mut size = 0u32;
+    // SAFETY: 缓冲区长度如实传入，句柄具有查询权限
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process.as_raw_handle(),
+            ProcessCommandLineInformation,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer[..]) as u32,
+            &mut size,
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    // SAFETY: 系统写入的 UNICODE_STRING，Buffer 指向本缓冲区内长度为 Length 字节的文字
+    let text = unsafe {
+        let header = &*buffer
+            .as_ptr()
+            .cast::<windows_sys::Win32::Foundation::UNICODE_STRING>();
+        if header.Buffer.is_null() {
+            return None;
+        }
+        std::slice::from_raw_parts(header.Buffer, usize::from(header.Length) / 2)
+    };
+    Some(String::from_utf16_lossy(text))
 }
 
 /// 系统里的全部进程。不逐个打开进程，没有权限的系统进程也能读到启动时间

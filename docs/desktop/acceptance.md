@@ -9,6 +9,7 @@
 | 改了什么                                                     | 在 Rust 测试之外再跑                                |
 | ------------------------------------------------------------ | --------------------------------------------------- |
 | 内核启停、进程管理、档案、节点切换、代理环境                 | `pnpm test:e2e`                                     |
+| 终端的启动脚本、窗口设置、接管终端进程                       | `pnpm test:rust windows_terminal -- --ignored`      |
 | 配置生成、线路规则                                           | `pnpm test:e2e`、`pnpm test:e2e:doh`                |
 | DNS                                                          | `pnpm test:e2e:smoke`、`pnpm test:e2e:doh`          |
 | 订阅下载和更新                                               | `pnpm test:e2e:smoke`、`pnpm test:e2e:subscription` |
@@ -18,13 +19,15 @@
 | 验收脚本本身                                                 | 用到它的命令                                        |
 | 发布前                                                       | 完整、桌面界面、安装包、DoH、订阅、故障各一遍       |
 
+业务请求只依赖终端留给子进程的环境，完整验收只在 PowerShell 里跑。PowerShell、Cmd 和 Git Bash 不同的只有启动脚本，由 Rust 测试 `startup_scripts_give_children_the_proxy` 各跑一次真实脚本，用同一个子程序核对代理变量、起始目录和版本行。`windows_terminal` 会弹出 Windows Terminal 和控制台窗口，核对三种终端都能被接管、停止档案时一起关闭。
+
 只改前端样式或文字时不用跑这些，按[测试与 CI](../testing.md)检查。界面验收按按钮和输入框的文字查找控件，改了界面文字要同步改 [desktop.rs](../../apps/ioswitch-desktop/src-tauri/tests/e2e/desktop.rs) 和 [ui.rs](../../apps/ioswitch-desktop/src-tauri/tests/e2e/ui.rs)。
 
 写进 PR 的真实验收结果要在提交后运行。报告会记下提交编号，有未提交的改动时无法说明测的是哪一版。Rust 测试以 CI 的结果为准，不用为了写 PR 在本机重跑。
 
 ## 自动化测试
 
-使用真实的 Mihomo，其余服务都在本机模拟，不访问外网。需要 Node、Python 和 PowerShell 7，以及一个内网 IPv4 地址。内核文件的获取方式见 [binaries](../../apps/ioswitch-desktop/src-tauri/binaries/README.md)。
+使用真实的 Mihomo，其余服务都在本机模拟，不访问外网。需要 Node、Python、PowerShell 7 和 Git Bash，以及一个内网 IPv4 地址。内核文件的获取方式见 [binaries](../../apps/ioswitch-desktop/src-tauri/binaries/README.md)。
 
 在仓库根目录执行：
 

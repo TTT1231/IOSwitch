@@ -83,6 +83,21 @@ export interface AppEntry {
     reason: string | null;
 }
 
+export type Window = "windows-terminal" | "console" | "custom";
+
+export type ShellId = "powershell" | "cmd" | "git-bash";
+
+/** 没设过的项是自动选的结果，找不到时路径为空 */
+export interface ShellSettings {
+    id: ShellId;
+    name: string;
+    program: string;
+    window: Window;
+    windows_terminal: boolean;
+    terminal: string;
+    terminal_args: string;
+}
+
 export interface Snapshot {
     manager: ManagerState;
     profiles: Profile[];
@@ -93,4 +108,5 @@ export interface Snapshot {
     core_available: boolean;
     apps: AppEntry[];
     resuming: boolean;
+    shells: ShellSettings[];
 }
