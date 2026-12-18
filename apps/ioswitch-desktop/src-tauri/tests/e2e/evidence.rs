@@ -168,7 +168,8 @@ pub fn region(code: &str) -> Region {
     }
 }
 
-/// 受管 PowerShell 里 curl 或 Node 的一次访问，失败时最多重试一次。
+/// 受管 PowerShell 里 curl 或 Node 的一次访问。收到响应头就记下状态码，
+/// 之后传输中断再记下错误，所以 429 后正文中断仍算限流。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Attempt {
     pub status: u16,
@@ -177,28 +178,55 @@ pub struct Attempt {
     pub error: Option<String>,
 }
 
+/// 一个地址的全部尝试。PowerShell 每个地址只请求一次，要不要重试由 Rust 按返回内容决定。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Fetched {
     pub url: String,
     pub attempts: Vec<Attempt>,
+    /// 最后一次尝试的正文。空正文可能被序列化成 null。
     #[serde(default, skip_serializing)]
-    pub body: String,
+    pub body: Option<String>,
 }
 
 impl Fetched {
+    pub fn missing(url: &str) -> Self {
+        Self {
+            url: url.into(),
+            attempts: vec![],
+            body: None,
+        }
+    }
+    /// 最后一次尝试的状态码。传输没有完成时算 0，正文不能用。
     pub fn status(&self) -> u16 {
-        self.attempts.last().map_or(0, |a| a.status)
+        self.attempts
+            .last()
+            .filter(|a| a.error.is_none())
+            .map_or(0, |a| a.status)
+    }
+    pub fn body(&self) -> &str {
+        self.body.as_deref().unwrap_or_default()
     }
     pub fn limited(&self) -> bool {
         self.attempts.iter().any(|a| a.status == 429)
     }
 }
 
+/// 逐条解析，一条坏了不影响其他地址。条数或顺序对不上才算整批没有结果。
 pub fn parse_fetched(stdout: &str, urls: &[String]) -> Option<Vec<Fetched>> {
-    let rows: Vec<Fetched> =
+    let rows: Vec<serde_json::Value> =
         serde_json::from_str(stdout.trim().trim_start_matches('\u{feff}')).ok()?;
-    (rows.len() == urls.len() && rows.iter().zip(urls).all(|(row, url)| row.url == *url))
-        .then_some(rows)
+    if rows.len() != urls.len() {
+        return None;
+    }
+    rows.into_iter()
+        .zip(urls)
+        .map(|(row, url)| {
+            if row["url"].as_str() != Some(url.as_str()) {
+                return None;
+            }
+            Some(serde_json::from_value(row).unwrap_or_else(|_| Fetched::missing(url)))
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -223,30 +251,58 @@ pub fn parse_trace(status: u16, body: &str) -> Option<Trace> {
     })
 }
 
-/// IPLeak `dnsdetection` 的返回。会话必须和本次一致，服务器地址必须有效。
-pub fn parse_dns_reply(status: u16, body: &str, session: &str) -> Result<Vec<IpAddr>, String> {
-    if status != 200 {
-        return Err(format!("HTTP {status}"));
-    }
-    let value: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| "返回内容不是 JSON".to_string())?;
-    if value["session"].as_str() != Some(session) {
-        return Err("返回的会话与本次不符".into());
-    }
-    let keys: Vec<&str> = match &value["ip"] {
-        serde_json::Value::Object(map) => map.keys().map(String::as_str).collect(),
-        serde_json::Value::Array(items) => items.iter().filter_map(|v| v.as_str()).collect(),
-        serde_json::Value::Null => vec![],
-        _ => return Err("服务器列表格式不对".into()),
-    };
-    let mut servers = vec![];
-    for key in keys {
-        let ip: IpAddr = key.parse().map_err(|_| "服务器地址无效".to_string())?;
-        if !servers.contains(&ip) {
-            servers.push(ip);
+/// 一次 `dnsdetection` 请求看到的服务器。有问题时仍保留能判定的地址。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct DnsReply {
+    pub servers: Vec<IpAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+impl DnsReply {
+    fn failed(problem: impl Into<String>) -> Self {
+        Self {
+            servers: vec![],
+            problem: Some(problem.into()),
         }
     }
-    Ok(servers)
+}
+
+/// IPLeak `dnsdetection` 的返回。会话必须和本次一致，否则一个地址都不用。
+/// 列表里有无效条目时，其余地址照常判定，无效条目算缺证据。
+pub fn parse_dns_reply(status: u16, body: &str, session: &str) -> DnsReply {
+    if status != 200 {
+        return DnsReply::failed(if status == 0 {
+            "传输没有完成".into()
+        } else {
+            format!("HTTP {status}")
+        });
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return DnsReply::failed("返回内容不是 JSON");
+    };
+    if value["session"].as_str() != Some(session) {
+        return DnsReply::failed("返回的会话与本次不符");
+    }
+    let keys: Vec<Option<&str>> = match &value["ip"] {
+        serde_json::Value::Object(map) => map.keys().map(|k| Some(k.as_str())).collect(),
+        serde_json::Value::Array(items) => items.iter().map(|v| v.as_str()).collect(),
+        serde_json::Value::Null => vec![],
+        _ => return DnsReply::failed("服务器列表格式不对"),
+    };
+    let mut reply = DnsReply::default();
+    let mut bad = 0;
+    for key in keys {
+        match key.and_then(|k| k.parse::<IpAddr>().ok()) {
+            Some(ip) if !reply.servers.contains(&ip) => reply.servers.push(ip),
+            Some(_) => {}
+            None => bad += 1,
+        }
+    }
+    if bad > 0 {
+        reply.problem = Some(format!("有 {bad} 个服务器地址无效"));
+    }
+    reply
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -326,6 +382,8 @@ pub struct Site {
     pub host: String,
     pub trace: Option<Trace>,
     pub limited: bool,
+    /// 实际请求了几次。
+    pub attempts: usize,
 }
 
 pub type Judged = (Verdict, String);
@@ -348,7 +406,9 @@ pub fn judge_sites(sites: &[Site]) -> Judged {
                 }
             }
             None if site.limited => missing.push(format!("{name}（被限流）")),
-            None => missing.push(format!("{name}（重试后仍无效）")),
+            None if site.attempts > 1 => missing.push(format!("{name}（重试后仍无效）")),
+            None if site.attempts == 1 => missing.push(format!("{name}（无效）")),
+            None => missing.push(format!("{name}（没有请求结果）")),
         }
     }
     if !failed.is_empty() {
@@ -407,13 +467,13 @@ pub fn judge_profile(code: Option<&str>, source: &str) -> Judged {
 pub struct DnsSeen {
     pub client: &'static str,
     pub session: String,
-    pub replies: Vec<Result<Vec<IpAddr>, String>>,
+    pub replies: Vec<DnsReply>,
 }
 
 impl DnsSeen {
     pub fn servers(&self) -> Vec<IpAddr> {
         let mut all = vec![];
-        for ip in self.replies.iter().flatten().flatten() {
+        for ip in self.replies.iter().flat_map(|r| &r.servers) {
             if !all.contains(ip) {
                 all.push(*ip);
             }
@@ -438,7 +498,7 @@ pub fn judge_dns(seen: &[DnsSeen], geo: &[(IpAddr, Option<Geo>)]) -> Judged {
     let mut missing = vec![];
     for client in seen {
         for (i, reply) in client.replies.iter().enumerate() {
-            if let Err(reason) = reply {
+            if let Some(reason) = &reply.problem {
                 missing.push(format!("{} 第 {} 次：{reason}", client.client, i + 1));
             }
         }
@@ -672,7 +732,19 @@ mod ip_dns {
                 loc: loc.into(),
             }),
             limited: false,
+            attempts: 1,
         }
+    }
+
+    fn ok(servers: &[IpAddr]) -> DnsReply {
+        DnsReply {
+            servers: servers.to_vec(),
+            problem: None,
+        }
+    }
+
+    fn bad(problem: &str) -> DnsReply {
+        DnsReply::failed(problem)
     }
 
     fn geo(country: &str) -> Option<Geo> {
@@ -774,24 +846,38 @@ mod ip_dns {
     #[test]
     fn ipleak_replies_must_match_the_session() {
         let reply = |ips: &str| format!(r#"{{"ip":{{{ips}}},"session":"{SESSION}"}}"#);
+        let parse = |body: &str| parse_dns_reply(200, body, SESSION);
         let v4 = reply(r#""172.70.32.18":1"#);
-        assert_eq!(parse_dns_reply(200, &v4, SESSION).unwrap().len(), 1);
+        assert_eq!(parse(&v4).servers.len(), 1);
         let mixed = reply(r#""172.70.32.18":1,"2001:db8::53":2"#);
-        assert_eq!(parse_dns_reply(200, &mixed, SESSION).unwrap().len(), 2);
-        let v6 = reply(r#""2001:db8::53":1"#);
-        assert!(parse_dns_reply(200, &v6, SESSION).unwrap()[0].is_ipv6());
-        assert!(
-            parse_dns_reply(200, &reply(""), SESSION)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            parse(&mixed),
+            ok(&[
+                "172.70.32.18".parse().unwrap(),
+                "2001:db8::53".parse().unwrap()
+            ])
         );
-        assert!(parse_dns_reply(200, &v4, "other").is_err(), "会话不符");
+        assert!(parse(&reply(r#""2001:db8::53":1"#)).servers[0].is_ipv6());
+        assert_eq!(parse(&reply("")), ok(&[]));
         assert!(
-            parse_dns_reply(200, &reply(r#""bad":1"#), SESSION).is_err(),
-            "地址无效"
+            parse_dns_reply(200, &v4, "other").servers.is_empty(),
+            "会话不符时一个地址都不用"
         );
-        assert!(parse_dns_reply(503, &v4, SESSION).is_err());
-        assert!(parse_dns_reply(200, "<html>", SESSION).is_err());
+        assert!(parse_dns_reply(200, &v4, "other").problem.is_some());
+        assert!(parse_dns_reply(503, &v4, SESSION).problem.is_some());
+        assert!(
+            parse_dns_reply(0, &v4, SESSION).problem.is_some(),
+            "传输没有完成"
+        );
+        assert!(parse("<html>").problem.is_some());
+        // 有无效条目时保留能判定的地址，无效条目算缺证据。
+        let partly = parse(&reply(r#""172.70.32.18":1,"bad":1"#));
+        assert_eq!(partly.servers.len(), 1);
+        assert!(partly.problem.is_some());
+        let array = format!(r#"{{"ip":["172.70.32.18",{{"x":1}},7],"session":"{SESSION}"}}"#);
+        let partly = parse(&array);
+        assert_eq!(partly.servers.len(), 1, "数组里的非字符串不能被静默丢掉");
+        assert_eq!(partly.problem.as_deref(), Some("有 2 个服务器地址无效"));
     }
 
     #[test]
@@ -803,27 +889,80 @@ mod ip_dns {
             session: SESSION.into(),
             replies,
         };
-        let ok = [seen(vec![Ok(vec![a]), Ok(vec![a, b])])];
-        assert_eq!(dns_servers(&ok), vec![a, b]);
-        let judged = judge_dns(&ok, &[(a, geo("TW")), (b, geo("JP"))]);
+        let both_ok = [seen(vec![ok(&[a]), ok(&[a, b])])];
+        assert_eq!(dns_servers(&both_ok), vec![a, b]);
+        let judged = judge_dns(&both_ok, &[(a, geo("TW")), (b, geo("JP"))]);
         assert_eq!(judged.0, Passed, "{}", judged.1);
         assert!(judged.1.contains("IPv4 1，IPv6 1"));
         // 不支持地区只出现在第二次返回里，也要判失败。
-        let judged = judge_dns(&ok, &[(a, geo("TW")), (b, geo("HK"))]);
+        let judged = judge_dns(&both_ok, &[(a, geo("TW")), (b, geo("HK"))]);
         assert_eq!(judged.0, Failed);
         assert!(judged.1.contains("不支持的地区"));
         assert!(!judged.1.contains("泄露"));
-        assert_eq!(judge_dns(&ok, &[(a, geo("TW")), (b, None)]).0, Unexecuted);
         assert_eq!(
-            judge_dns(&[seen(vec![Ok(vec![]), Ok(vec![])])], &[]).0,
+            judge_dns(&both_ok, &[(a, geo("TW")), (b, None)]).0,
+            Unexecuted
+        );
+        assert_eq!(
+            judge_dns(&[seen(vec![ok(&[]), ok(&[])])], &[]).0,
             Unexecuted,
             "空结果"
         );
-        let one_failed = [seen(vec![Err("返回的会话与本次不符".into()), Ok(vec![a])])];
+        let one_failed = [seen(vec![bad("返回的会话与本次不符"), ok(&[a])])];
         assert_eq!(judge_dns(&one_failed, &[(a, geo("TW"))]).0, Unexecuted);
         // 有失败时，即使别的证据缺失也判失败。
-        let both = [seen(vec![Err("HTTP 503".into()), Ok(vec![a])])];
-        assert_eq!(judge_dns(&both, &[(a, geo("HK"))]).0, Failed);
+        let failed = [seen(vec![bad("HTTP 503"), ok(&[a])])];
+        assert_eq!(judge_dns(&failed, &[(a, geo("HK"))]).0, Failed);
+        // 合法地址和异常条目混在一起：都在支持地区时未执行，有不支持地区时仍失败。
+        let partly = DnsReply {
+            servers: vec![a],
+            problem: Some("有 1 个服务器地址无效".into()),
+        };
+        let mixed = [seen(vec![partly.clone(), ok(&[a])])];
+        assert_eq!(judge_dns(&mixed, &[(a, geo("TW"))]).0, Unexecuted);
+        assert_eq!(judge_dns(&mixed, &[(a, geo("HK"))]).0, Failed);
+    }
+
+    #[test]
+    fn transport_errors_and_empty_bodies_are_handled_per_request() {
+        let urls: Vec<String> = ["https://a.test/", "https://b.test/", "https://c.test/"]
+            .map(String::from)
+            .to_vec();
+        let out = r#"[
+            {"url":"https://a.test/","attempts":[{"status":200,"ms":5,"error":"curl 18"}],"body":"ip=203.0.113.7\nloc=TW"},
+            {"url":"https://b.test/","attempts":[{"status":302,"ms":6}],"body":null},
+            {"url":"https://c.test/","attempts":[{"status":429,"ms":7,"error":"UND_ERR_SOCKET"}],"body":""}
+        ]"#;
+        let rows = parse_fetched(out, &urls).expect("空正文不能让整批解析失败");
+        assert_eq!(rows[0].status(), 0, "传输中断的 200 不能用");
+        assert_eq!(parse_trace(rows[0].status(), rows[0].body()), None);
+        assert_eq!(rows[1].status(), 302);
+        assert_eq!(rows[1].body(), "");
+        assert!(rows[2].limited(), "收到 429 响应头后正文中断仍算限流");
+        // 一条格式坏了，其余照常。
+        let broken = out.replace(
+            r#""attempts":[{"status":302,"ms":6}]"#,
+            r#""attempts":"oops""#,
+        );
+        let rows = parse_fetched(&broken, &urls).unwrap();
+        assert!(rows[1].attempts.is_empty());
+        assert!(rows[2].limited());
+    }
+
+    #[test]
+    fn invalid_sites_report_the_real_number_of_attempts() {
+        let mut once = site("curl", "claude.ai", None);
+        assert!(judge_sites(&[once.clone()]).1.contains("claude.ai（无效）"));
+        once.attempts = 2;
+        assert!(judge_sites(&[once.clone()]).1.contains("重试后仍无效"));
+        once.attempts = 0;
+        assert!(judge_sites(&[once]).1.contains("没有请求结果"));
+        // 一个网站明确不支持，另一个没有结果：保留失败。
+        let sites = [
+            site("curl", "claude.ai", Some(("203.0.113.7", "HK"))),
+            site("curl", "chatgpt.com", None),
+        ];
+        assert_eq!(judge_sites(&sites).0, Failed);
     }
 
     #[test]

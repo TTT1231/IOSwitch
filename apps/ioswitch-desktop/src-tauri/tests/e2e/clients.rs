@@ -1,6 +1,6 @@
 //! 真实业务命令只在 ioswitch 的受管 PowerShell 里执行，附着模式核对原进程链。
 use crate::{
-    evidence::{self, Cache, DnsSeen, Fetched, Site, check_listener, udp_evidence},
+    evidence::{self, Cache, DnsReply, DnsSeen, Fetched, Site, check_listener, udp_evidence},
     terminal,
     verdict::Verdict::{self, *},
 };
@@ -66,6 +66,8 @@ struct Evidence {
     code: Option<i32>,
     routes: Vec<String>,
     udp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stderr: Option<String>,
 }
 
 /// 汇总时分开写的三部分。
@@ -261,13 +263,7 @@ impl Shell<'_> {
         dir: &Path,
         timeout: Duration,
     ) -> Result<CommandOutput, ()> {
-        let work = dir.to_string_lossy().replace('\'', "''");
-        let extra = extra.replace('\'', "''");
-        let command = format!(
-            "$case='{case}'\n$work='{work}'\n$extra='{extra}'\n$listener='http://127.0.0.1:{}'\n{}",
-            self.at.proxy_port,
-            include_str!("client.ps1")
-        );
+        let command = script(case, extra, dir, self.at.proxy_port);
         let args = ["-NoProfile", "-NonInteractive", "-Command", &command].map(String::from);
         if let Some(manager) = self.manager {
             manager
@@ -310,10 +306,26 @@ impl Shell<'_> {
             "ok".into()
         };
         if out.code != Some(0) {
-            return (
-                Failed,
-                format!("命令失败，退出码 {}", out.code.unwrap_or(-1)),
-            );
+            let reason = format!("命令失败，退出码 {}", out.code.unwrap_or(-1));
+            evidence.stderr = Some(stderr_tail(&out.stderr)).filter(|s| !s.is_empty());
+            // 失败时也核对已经采到的连接和日志，留下证据；有错误线路就写明。
+            if let (Ok(rows), Ok(offset)) = (out.connections, offset)
+                && !rows.is_empty()
+            {
+                let rows = match check_listener(rows, Some(self.at)) {
+                    Ok(rows) => rows,
+                    Err(other) => return (Failed, format!("{reason}；{other}")),
+                };
+                let log = read_log(self.log, offset).unwrap_or_default();
+                for host in targets {
+                    match request_route(&log, host, &rows, true) {
+                        Ok(Some(line)) => evidence.routes.push(line),
+                        Ok(None) => {}
+                        Err(other) => return (Failed, format!("{reason}；{other}")),
+                    }
+                }
+            }
+            return (Failed, reason);
         }
         if out.stdout.trim() != expected {
             return (Failed, "出口或命令响应不符".into());
@@ -357,6 +369,16 @@ impl Shell<'_> {
             thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// 受管 PowerShell 执行的脚本。调用方只传固定用例名、地址和临时工作目录。
+fn script(case: &str, extra: &str, dir: &Path, proxy_port: u16) -> String {
+    let work = dir.to_string_lossy().replace('\'', "''");
+    let extra = extra.replace('\'', "''");
+    format!(
+        "$case='{case}'\n$work='{work}'\n$extra='{extra}'\n$listener='http://127.0.0.1:{proxy_port}'\n{}",
+        include_str!("client.ps1")
+    )
 }
 
 fn request_route(
@@ -412,15 +434,32 @@ const SITES: [&str; 4] = [
 ];
 const CLIENTS: [(&str, &str); 2] = [("curl", "get-curl"), ("Node", "get-node")];
 
-/// 一次 IP 或 DNS 用例收齐的证据。中途出错也照样返回，由调用方统一判定。
+/// 一轮请求收齐的证据：命令输出、进程树连接和内核日志。中途出错也照样返回。
 #[derive(Default)]
+struct Round {
+    rows: Option<Vec<Fetched>>,
+    /// 明确的问题，例如连了档案入口以外的地址、日志里走了别的线路。
+    failed: Vec<String>,
+    /// 缺证据，例如命令没跑完、输出格式不对、没有 TCP 样本。
+    unexecuted: Vec<String>,
+    /// 缺依赖或代理环境不符时重试也没用。
+    final_: bool,
+    routes: Vec<(String, String)>,
+    /// 内核日志里找不到 `profile-proxy` 记录的目标。
+    absent: Vec<String>,
+}
+
+/// 一次 IP 或 DNS 用例的结果，含重试。
 struct Fetch {
     rows: Option<Vec<Fetched>>,
-    /// 线路核对失败、命令没跑完等，影响用到这次结果的检查。
-    problem: Option<(Verdict, String)>,
+    problems: Vec<(Verdict, String)>,
     routes: Vec<String>,
-    /// 找不到内核日志或 TCP 采样的目标。
-    missing: Vec<String>,
+    absent: Vec<String>,
+}
+
+fn url_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split(['/', ':']).next().unwrap_or(rest)
 }
 
 fn token(len: usize) -> String {
@@ -430,6 +469,65 @@ fn token(len: usize) -> String {
             CHARS[(getrandom::u64().unwrap_or_default() % CHARS.len() as u64) as usize] as char
         })
         .collect()
+}
+
+/// 无效的结果重试一次，限流不重试。整批没有结果时全部重试。
+fn retry_targets(first: &Round, urls: &[String], valid: &dyn Fn(&Fetched) -> bool) -> Vec<usize> {
+    if first.final_ {
+        return vec![];
+    }
+    match &first.rows {
+        Some(rows) => rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !r.limited() && !valid(r))
+            .map(|(i, _)| i)
+            .collect(),
+        None => (0..urls.len()).collect(),
+    }
+}
+
+/// 合并两轮。明确的问题都保留；第一轮缺的证据，第二轮补上了才去掉。
+fn merge(first: Round, second: Option<Round>, retry: &[usize], urls: &[String]) -> Fetch {
+    let mut problems: Vec<(Verdict, String)> =
+        first.failed.iter().map(|r| (Failed, r.clone())).collect();
+    let mut rows = first.rows.clone();
+    let mut routes = first.routes.clone();
+    let mut absent = first.absent.clone();
+    let mut unexecuted = first.unexecuted.clone();
+    if let Some(second) = second {
+        problems.extend(second.failed.iter().map(|r| (Failed, r.clone())));
+        if let Some(again) = &second.rows {
+            let mut merged = rows
+                .take()
+                .unwrap_or_else(|| urls.iter().map(|u| Fetched::missing(u)).collect());
+            for (k, &i) in retry.iter().enumerate() {
+                merged[i].attempts.extend(again[k].attempts.iter().cloned());
+                merged[i].body = again[k].body.clone();
+            }
+            rows = Some(merged);
+            // 整批重试成功后，第一轮“命令失败”之类的问题不再适用。
+            if first.rows.is_none() && second.unexecuted.is_empty() {
+                unexecuted.clear();
+            }
+        }
+        unexecuted.extend(second.unexecuted);
+        absent.retain(|h| !second.routes.iter().any(|(host, _)| host == h));
+        for host in second.absent {
+            if !absent.contains(&host) && !routes.iter().any(|(h, _)| *h == host) {
+                absent.push(host);
+            }
+        }
+        routes.extend(second.routes);
+    }
+    unexecuted.dedup();
+    problems.extend(unexecuted.into_iter().map(|r| (Unexecuted, r)));
+    Fetch {
+        rows,
+        problems,
+        routes: routes.into_iter().map(|(_, line)| line).collect(),
+        absent,
+    }
 }
 
 /// 把额外问题并进检查结果。失败优先，多项都列出。
@@ -451,6 +549,13 @@ fn settle((verdict, reason): evidence::Judged, problems: &[(Verdict, String)]) -
     (worst, parts.join("；"))
 }
 
+fn labeled(client: &str, problems: &[(Verdict, String)]) -> Vec<(Verdict, String)> {
+    problems
+        .iter()
+        .map(|(v, r)| (*v, format!("{client}：{r}")))
+        .collect()
+}
+
 impl Report {
     fn scratch(&mut self) -> Option<PathBuf> {
         self.runs += 1;
@@ -458,18 +563,34 @@ impl Report {
         fs::create_dir(&dir).ok().map(|()| dir)
     }
 
-    /// 由受管 PowerShell 依次访问 `urls`，再核对进程树只连了档案入口、内核日志里每个目标都经过 `profile-proxy`。
-    fn fetch(&mut self, shell: &Shell<'_>, case: &str, urls: &[String], hosts: &[String]) -> Fetch {
-        let mut fetch = Fetch::default();
+    fn round(&mut self, shell: &Shell<'_>, case: &str, urls: &[String]) -> Round {
+        let mut round = Round::default();
         let Some(dir) = self.scratch() else {
-            fetch.problem = Some((Unexecuted, "无法创建临时工作目录".into()));
-            return fetch;
+            round.unexecuted.push("无法创建临时工作目录".into());
+            return round;
         };
-        fetch.collect(shell, case, urls, hosts, &dir);
+        round.collect(shell, case, urls, &dir);
         if fs::remove_dir_all(&dir).is_err() {
-            fetch.problem = Some((Failed, "未能清理临时目录".into()));
+            round.failed.push("未能清理临时目录".into());
         }
-        fetch
+        round
+    }
+
+    /// 由受管 PowerShell 依次访问 `urls`，每个地址一次。`valid` 判为无效的再重试一次。
+    fn fetch(
+        &mut self,
+        shell: &Shell<'_>,
+        case: &str,
+        urls: &[String],
+        valid: &dyn Fn(&Fetched) -> bool,
+    ) -> Fetch {
+        let first = self.round(shell, case, urls);
+        let retry = retry_targets(&first, urls, valid);
+        let second = (!retry.is_empty()).then(|| {
+            let again: Vec<String> = retry.iter().map(|&i| urls[i].clone()).collect();
+            self.round(shell, case, &again)
+        });
+        merge(first, second, &retry, urls)
     }
 
     /// 只读查询本机 DNS 缓存里有没有这两个随机域名。
@@ -497,28 +618,25 @@ impl Report {
 
         let mut sites = vec![];
         let mut site_problems = vec![];
+        let trace_ok = |r: &Fetched| evidence::parse_trace(r.status(), r.body()).is_some();
         for (client, case) in CLIENTS {
             let urls = SITES.map(|h| format!("https://{h}/cdn-cgi/trace"));
-            let fetch = self.fetch(shell, case, &urls, &SITES.map(String::from));
+            let fetch = self.fetch(shell, case, &urls, &trace_ok);
+            site_problems.extend(labeled(client, &fetch.problems));
             site_problems.extend(
                 fetch
-                    .problem
+                    .absent
                     .iter()
-                    .map(|(v, r)| (*v, format!("{client}：{r}"))),
-            );
-            site_problems.extend(
-                fetch
-                    .missing
-                    .iter()
-                    .map(|m| (Unexecuted, format!("{client}：{m}"))),
+                    .map(|h| (Unexecuted, format!("{client}：{h} 缺少 profile-proxy 日志"))),
             );
             for (i, host) in SITES.iter().enumerate() {
                 let row = fetch.rows.as_ref().map(|rows| &rows[i]);
                 sites.push(Site {
                     client,
                     host: (*host).into(),
-                    trace: row.and_then(|r| evidence::parse_trace(r.status(), &r.body)),
+                    trace: row.and_then(|r| evidence::parse_trace(r.status(), r.body())),
                     limited: row.is_some_and(Fetched::limited),
+                    attempts: row.map_or(0, |r| r.attempts.len()),
                 });
             }
             requests.push(json!({ "client": client, "kind": "trace", "requests": fetch.rows, "routes": fetch.routes }));
@@ -537,39 +655,47 @@ impl Report {
             let urls = domains
                 .clone()
                 .map(|d| format!("https://{d}/dnsdetection/"));
-            let fetch = self.fetch(shell, case, &urls, &domains);
+            let dns_ok = |r: &Fetched| {
+                evidence::parse_dns_reply(r.status(), r.body(), &session)
+                    .problem
+                    .is_none()
+            };
+            let fetch = self.fetch(shell, case, &urls, &dns_ok);
             caches.push((client, self.cache(shell, &domains)));
-            if let Some((verdict, reason)) = &fetch.problem {
-                let item = (*verdict, format!("{client}：{reason}"));
-                local_problems.push(item.clone());
-                dns_problems.push(item);
-            }
+            let problems = labeled(client, &fetch.problems);
+            local_problems.extend(problems.iter().cloned());
+            dns_problems.extend(problems);
             local_problems.extend(
                 fetch
-                    .missing
+                    .absent
                     .iter()
-                    .map(|m| (Unexecuted, format!("{client}：{m}"))),
+                    .map(|h| (Unexecuted, format!("{client}：{h} 缺少 profile-proxy 日志"))),
             );
             let replies = match &fetch.rows {
                 Some(rows) => rows
                     .iter()
-                    .map(|r| evidence::parse_dns_reply(r.status(), &r.body, &session))
+                    .map(|r| evidence::parse_dns_reply(r.status(), r.body(), &session))
                     .collect(),
-                None => vec![Err("没有返回".into())],
+                None => vec![DnsReply {
+                    servers: vec![],
+                    problem: Some("没有返回".into()),
+                }],
             };
             let seen_now = DnsSeen {
                 client,
                 session,
                 replies,
             };
-            if let [Ok(first), Ok(second)] = seen_now.replies.as_slice() {
-                late += second.iter().filter(|ip| !first.contains(ip)).count();
+            if let [first, second] = seen_now.replies.as_slice() {
+                late += second
+                    .servers
+                    .iter()
+                    .filter(|ip| !first.servers.contains(ip))
+                    .count();
             }
             requests.push(json!({
                 "client": client, "kind": "dns", "requests": fetch.rows, "routes": fetch.routes,
-                "replies": seen_now.replies.iter().map(|r| match r {
-                    Ok(ips) => json!(ips), Err(e) => json!({ "error": e })
-                }).collect::<Vec<_>>()
+                "replies": seen_now.replies
             }));
             seen.push(seen_now);
         }
@@ -581,28 +707,37 @@ impl Report {
             ips.push(exit);
         }
         let mut geo = vec![];
-        let mut geo_problem = None;
+        let mut geo_problems = vec![];
         if !ips.is_empty() {
             let urls: Vec<_> = ips
                 .iter()
                 .map(|ip| format!("https://ipleak.net/json/{ip}"))
                 .collect();
-            let fetch = self.fetch(shell, "get-curl", &urls, &["ipleak.net".into()]);
-            geo_problem = fetch
-                .problem
-                .clone()
-                .or_else(|| fetch.missing.first().map(|m| (Unexecuted, m.clone())))
-                .map(|(v, r)| (v, format!("IPLeak 地区查询：{r}")));
+            let geo_ok = |r: &Fetched| {
+                r.url
+                    .rsplit('/')
+                    .next()
+                    .and_then(|ip| ip.parse().ok())
+                    .and_then(|ip| evidence::parse_geo(r.status(), r.body(), ip))
+                    .is_some()
+            };
+            let fetch = self.fetch(shell, "get-curl", &urls, &geo_ok);
+            geo_problems = labeled("IPLeak 地区查询", &fetch.problems);
+            geo_problems.extend(fetch.absent.iter().map(|h| {
+                (
+                    Unexecuted,
+                    format!("IPLeak 地区查询：{h} 缺少 profile-proxy 日志"),
+                )
+            }));
             for (i, ip) in ips.iter().enumerate() {
                 let row = fetch.rows.as_ref().map(|rows| &rows[i]);
                 geo.push((
                     *ip,
-                    row.and_then(|r| evidence::parse_geo(r.status(), &r.body, *ip)),
+                    row.and_then(|r| evidence::parse_geo(r.status(), r.body(), *ip)),
                 ));
             }
             requests.push(json!({ "client": "curl", "kind": "geo", "requests": fetch.rows, "routes": fetch.routes, "geo": geo }));
         }
-        let geo_problems: Vec<_> = geo_problem.into_iter().collect();
 
         let (code, source) = match &loc {
             Some(loc) => (Some(loc.clone()), "Cloudflare"),
@@ -623,7 +758,7 @@ impl Report {
 
         let sites_json: Vec<_> = sites
             .iter()
-            .map(|s| json!({ "client": s.client, "host": s.host, "trace": s.trace, "limited": s.limited }))
+            .map(|s| json!({ "client": s.client, "host": s.host, "trace": s.trace, "limited": s.limited, "attempts": s.attempts }))
             .collect();
         self.record_in(
             Part::Ip,
@@ -653,26 +788,26 @@ impl Report {
         for text in evidence::ip_notes(exit, code.as_deref(), &sites, &geo, &servers) {
             self.note("IP 检测", &text, serde_json::Value::Null);
         }
-        let total: usize = requests
-            .iter()
-            .filter_map(|r| r["requests"].as_array())
-            .flatten()
-            .filter_map(|r| r["attempts"].as_array())
-            .map(Vec::len)
-            .sum();
-        let limited = requests
+        let attempts: Vec<&serde_json::Value> = requests
             .iter()
             .filter_map(|r| r["requests"].as_array())
             .flatten()
             .filter_map(|r| r["attempts"].as_array())
             .flatten()
-            .filter(|a| a["status"] == 429)
+            .collect();
+        let limited = attempts.iter().filter(|a| a["status"] == 429).count();
+        let retried = requests
+            .iter()
+            .filter_map(|r| r["requests"].as_array())
+            .flatten()
+            .filter(|r| r["attempts"].as_array().is_some_and(|a| a.len() > 1))
             .count();
         let v4 = servers.iter().filter(|ip| ip.is_ipv4()).count();
         self.note(
             "IP 检测/统计",
             &format!(
-                "第三方请求 {total} 次，限流 {limited} 次；DNS 服务器 IPv4 {v4} 个、IPv6 {} 个，第二次请求多出 {late} 个",
+                "第三方请求 {} 次，重试 {retried} 个地址，限流 {limited} 次；DNS 服务器 IPv4 {v4} 个、IPv6 {} 个，第二次请求多出 {late} 个",
+                attempts.len(),
                 servers.len() - v4
             ),
             json!({ "requests": requests }),
@@ -680,91 +815,94 @@ impl Report {
     }
 }
 
-impl Fetch {
-    fn collect(
-        &mut self,
-        shell: &Shell<'_>,
-        case: &str,
-        urls: &[String],
-        hosts: &[String],
-        dir: &Path,
-    ) {
+impl Round {
+    fn collect(&mut self, shell: &Shell<'_>, case: &str, urls: &[String], dir: &Path) {
         if !shell.active() {
-            self.problem = Some((Failed, "档案或内核已变化".into()));
+            self.failed.push("档案或内核已变化".into());
+            self.final_ = true;
             return;
         }
         let offset = fs::metadata(shell.log).map(|m| m.len());
-        let timeout = Duration::from_secs(20 + 35 * urls.len() as u64);
+        let timeout = Duration::from_secs(20 + 20 * urls.len() as u64);
         let out = match shell.run(case, &urls.join(" "), dir, timeout) {
             Ok(out) => out,
             Err(()) if shell.active() => {
-                self.problem = Some((Unexecuted, "命令无法启动或超时".into()));
+                self.unexecuted.push("命令无法启动或超时".into());
                 return;
             }
             Err(()) => {
-                self.problem = Some((Failed, "命令运行时档案停止".into()));
+                self.failed.push("命令运行时档案停止".into());
+                self.final_ = true;
                 return;
             }
         };
+        // 命令失败也照样核对已经采到的连接和日志，有错误线路就判失败。
         match out.code {
-            Some(0) => {}
+            Some(0) => {
+                self.rows = evidence::parse_fetched(&out.stdout, urls);
+                if self.rows.is_none() {
+                    self.unexecuted.push("命令输出格式不对".into());
+                }
+            }
             Some(2) => {
-                self.problem = Some((Unexecuted, "缺少 curl 或 Node".into()));
-                return;
+                self.unexecuted.push("缺少 curl 或 Node".into());
+                self.final_ = true;
             }
             Some(3) => {
-                self.problem = Some((Failed, "PowerShell 代理环境与受管入口不符".into()));
-                return;
+                self.failed.push("PowerShell 代理环境与受管入口不符".into());
+                self.final_ = true;
             }
-            code => {
-                self.problem = Some((
-                    Unexecuted,
-                    format!("命令失败，退出码 {}", code.unwrap_or(-1)),
-                ));
-                return;
-            }
-        }
-        self.rows = evidence::parse_fetched(&out.stdout, urls);
-        if self.rows.is_none() {
-            self.problem = Some((Unexecuted, "命令输出格式不对".into()));
+            code => self.unexecuted.push(format!(
+                "命令失败，退出码 {}{}",
+                code.unwrap_or(-1),
+                stderr_tail(&out.stderr)
+            )),
         }
         if !shell.active() {
-            self.problem = Some((Failed, "命令运行时档案或内核已变化".into()));
+            self.failed.push("命令运行时档案或内核已变化".into());
+            self.final_ = true;
             return;
         }
         let rows = match out.connections {
             Ok(rows) if !rows.is_empty() => rows,
+            Ok(_) if out.code != Some(0) => return,
             Ok(_) => {
-                self.missing.push("缺少本次进程树的 TCP 样本".into());
+                self.unexecuted.push("缺少本次进程树的 TCP 样本".into());
                 return;
             }
             Err(_) => {
-                self.missing.push("TCP 采样不可用".into());
+                self.unexecuted.push("TCP 采样不可用".into());
                 return;
             }
         };
         let rows = match check_listener(rows, Some(shell.at)) {
             Ok(rows) => rows,
             Err(reason) => {
-                self.problem = Some((Failed, reason));
+                self.failed.push(reason);
                 return;
             }
         };
         let Ok(offset) = offset else {
-            self.missing.push("缺少内核日志起始位置".into());
+            self.unexecuted.push("缺少内核日志起始位置".into());
             return;
         };
+        let mut hosts: Vec<&str> = vec![];
+        for url in urls {
+            if !hosts.contains(&url_host(url)) {
+                hosts.push(url_host(url));
+            }
+        }
         let until = Instant::now() + Duration::from_secs(3);
         loop {
             let log = read_log(shell.log, offset).unwrap_or_default();
             self.routes.clear();
             let mut absent = vec![];
-            for host in hosts {
+            for host in &hosts {
                 match request_route(&log, host, &rows, false) {
-                    Ok(Some(line)) => self.routes.push(line),
-                    Ok(None) => absent.push(host.clone()),
+                    Ok(Some(line)) => self.routes.push((host.to_string(), line)),
+                    Ok(None) => absent.push(host.to_string()),
                     Err(reason) => {
-                        self.problem = Some((Failed, format!("{host}：{reason}")));
+                        self.failed.push(format!("{host}：{reason}"));
                         return;
                     }
                 }
@@ -773,16 +911,32 @@ impl Fetch {
                 return;
             }
             if Instant::now() >= until {
-                self.missing.extend(
-                    absent
-                        .into_iter()
-                        .map(|h| format!("{h} 缺少 profile-proxy 日志")),
-                );
+                // 命令失败时找不到日志是预料之中的，缺证据已经记过了。
+                if out.code == Some(0) {
+                    self.absent = absent;
+                }
                 return;
             }
             thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// 失败原因的最后一段，例如 curl 的错误码，方便事后排查。
+fn stderr_tail(stderr: &str) -> String {
+    let text = stderr.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let tail: String = text
+        .chars()
+        .rev()
+        .take(200)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("（{}）", tail.replace(['\r', '\n'], " "))
 }
 
 #[cfg(test)]
@@ -874,5 +1028,250 @@ mod tests {
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[1]["status"], "unexecuted");
         assert_eq!(rows[2]["status"], "failed");
+    }
+
+    fn row(url: &str, status: u16, error: Option<&str>, body: &str) -> Fetched {
+        Fetched {
+            url: url.into(),
+            attempts: vec![evidence::Attempt {
+                status,
+                ms: 1,
+                error: error.map(String::from),
+            }],
+            body: Some(body.into()),
+        }
+    }
+
+    const TRACE: &str = "ip=203.0.113.7\nloc=TW\n";
+
+    #[test]
+    fn invalid_results_are_retried_once_and_rate_limits_are_not() {
+        let urls: Vec<String> = [
+            "https://a.test/x",
+            "https://b.test/x",
+            "https://c.test/x",
+            "https://d.test/x",
+        ]
+        .map(String::from)
+        .to_vec();
+        let valid = |r: &Fetched| evidence::parse_trace(r.status(), r.body()).is_some();
+        let first = Round {
+            rows: Some(vec![
+                row(&urls[0], 200, None, TRACE),
+                row(&urls[1], 200, Some("curl 18"), TRACE),
+                row(&urls[2], 200, None, "<html>Just a moment...</html>"),
+                row(&urls[3], 429, None, ""),
+            ]),
+            ..Round::default()
+        };
+        let retry = retry_targets(&first, &urls, &valid);
+        assert_eq!(retry, vec![1, 2], "传输中断和人机验证页重试，429 不重试");
+        let second = Round {
+            rows: Some(vec![
+                row(&urls[1], 200, Some("curl 18"), TRACE),
+                row(&urls[2], 200, None, TRACE),
+            ]),
+            routes: vec![("b.test".into(), "b".into())],
+            ..Round::default()
+        };
+        let fetch = merge(first, Some(second), &retry, &urls);
+        let rows = fetch.rows.unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.attempts.len()).collect::<Vec<_>>(),
+            [1, 2, 2, 1]
+        );
+        assert!(!valid(&rows[1]), "两次都中断仍无效");
+        assert!(valid(&rows[2]), "第二次成功就用第二次的正文");
+        assert!(fetch.problems.is_empty());
+
+        // 缺依赖或代理环境不符时不重试。
+        let final_ = Round {
+            final_: true,
+            ..Round::default()
+        };
+        assert!(retry_targets(&final_, &urls, &valid).is_empty());
+    }
+
+    #[test]
+    fn merging_keeps_failures_and_drops_only_resolved_gaps() {
+        let urls = vec![
+            "https://a.test/x".to_string(),
+            "https://b.test/x".to_string(),
+        ];
+        let valid = |r: &Fetched| r.status() == 200;
+        // 第一轮命令失败、日志里已有错误线路；第二轮成功。错误线路仍要判失败。
+        let first = Round {
+            failed: vec!["a.test：本次连接出现了档案之外的线路".into()],
+            unexecuted: vec!["命令失败，退出码 1".into()],
+            ..Round::default()
+        };
+        let retry = retry_targets(&first, &urls, &valid);
+        assert_eq!(retry, vec![0, 1]);
+        let second = Round {
+            rows: Some(vec![
+                row(&urls[0], 200, None, ""),
+                row(&urls[1], 200, None, ""),
+            ]),
+            ..Round::default()
+        };
+        let fetch = merge(first, Some(second), &retry, &urls);
+        assert_eq!(
+            fetch.problems,
+            vec![(Failed, "a.test：本次连接出现了档案之外的线路".to_string())]
+        );
+
+        // 第一轮缺日志的目标，第二轮找到了才去掉。
+        let first = Round {
+            rows: Some(vec![
+                row(&urls[0], 503, None, ""),
+                row(&urls[1], 200, None, ""),
+            ]),
+            absent: vec!["a.test".into(), "b.test".into()],
+            ..Round::default()
+        };
+        let retry = retry_targets(&first, &urls, &valid);
+        let second = Round {
+            rows: Some(vec![row(&urls[0], 200, None, "")]),
+            routes: vec![("a.test".into(), "a".into())],
+            ..Round::default()
+        };
+        let fetch = merge(first, Some(second), &retry, &urls);
+        assert_eq!(fetch.absent, vec!["b.test".to_string()]);
+
+        // 两轮都没有结果时，缺证据保留。
+        let first = Round {
+            unexecuted: vec!["命令输出格式不对".into()],
+            ..Round::default()
+        };
+        let second = Round {
+            unexecuted: vec!["命令输出格式不对".into()],
+            ..Round::default()
+        };
+        let fetch = merge(first, Some(second), &[0, 1], &urls);
+        assert!(fetch.rows.is_none());
+        assert_eq!(
+            fetch.problems,
+            vec![(Unexecuted, "命令输出格式不对".to_string())]
+        );
+    }
+
+    #[test]
+    fn hosts_come_from_urls() {
+        assert_eq!(url_host("https://claude.ai/cdn-cgi/trace"), "claude.ai");
+        assert_eq!(
+            url_host("https://ipleak.net/json/2001:db8::1"),
+            "ipleak.net"
+        );
+        assert_eq!(url_host("http://127.0.0.1:8080/x"), "127.0.0.1");
+    }
+
+    /// 本机回环服务，按路径给出构造的响应。
+    fn loopback() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let seen = hits.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let seen = seen.clone();
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut first = String::new();
+                    let _ = reader.read_line(&mut first);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let path = first.split(' ').nth(1).unwrap_or_default().to_string();
+                    let reply = match path.as_str() {
+                        // 声明 200 字节，只发了一部分就断开。
+                        "/trunc" => format!("HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{TRACE}"),
+                        "/limit" => "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 100\r\nConnection: close\r\n\r\nslow".into(),
+                        "/moved" => "HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                        _ => format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{TRACE}", TRACE.len()),
+                    };
+                    seen.lock().unwrap().push(path);
+                    let mut stream = stream;
+                    let _ = stream.write_all(reply.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    /// 用真实的 client.ps1、curl 和 Node 访问回环服务。回环地址在 no_proxy 里，不经代理。
+    #[test]
+    fn client_script_keeps_status_transport_errors_and_empty_bodies() {
+        let pwsh = ioswitch_desktop_lib::app::powershell().expect("需要 PowerShell 7");
+        let (port, hits) = loopback();
+        let urls: Vec<String> = ["/ok", "/trunc", "/limit", "/moved"]
+            .map(|p| format!("http://127.0.0.1:{port}{p}"))
+            .to_vec();
+        for case in ["get-curl", "get-node"] {
+            hits.lock().unwrap().clear();
+            let dir = std::env::temp_dir()
+                .join(format!("ioswitch-loopback-{:x}", getrandom::u64().unwrap()));
+            fs::create_dir(&dir).unwrap();
+            let listener = "http://127.0.0.1:9";
+            let mut command = Command::new(pwsh);
+            command
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &script(case, &urls.join(" "), &dir, 9),
+                ])
+                .env("http_proxy", listener)
+                .env("https_proxy", listener)
+                .env("no_proxy", "localhost,127.0.0.1")
+                .env("NODE_USE_ENV_PROXY", "1");
+            for name in [
+                "all_proxy",
+                "ftp_proxy",
+                "npm_config_proxy",
+                "npm_config_https_proxy",
+                "npm_config_noproxy",
+            ] {
+                command.env_remove(name);
+            }
+            let out = command.output().unwrap();
+            let _ = fs::remove_dir_all(&dir);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{case}: {stdout} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let rows = evidence::parse_fetched(&stdout, &urls)
+                .unwrap_or_else(|| panic!("{case}: {stdout}"));
+            assert!(
+                rows.iter().all(|r| r.attempts.len() == 1),
+                "{case}: 脚本每个地址只请求一次"
+            );
+            assert!(
+                evidence::parse_trace(rows[0].status(), rows[0].body()).is_some(),
+                "{case}: 正常结果"
+            );
+            assert!(
+                rows[1].attempts[0].error.is_some(),
+                "{case}: 正文不完整要记下传输错误"
+            );
+            assert_eq!(rows[1].status(), 0, "{case}");
+            assert!(rows[2].limited(), "{case}: 429 后正文中断仍算限流");
+            assert_eq!(rows[3].status(), 302, "{case}: 不跟随跳转");
+            assert_eq!(rows[3].body(), "", "{case}: 空正文是空字符串");
+            let hits = hits.lock().unwrap().clone();
+            assert_eq!(
+                hits,
+                ["/ok", "/trunc", "/limit", "/moved"],
+                "{case}: 没有跟随跳转或重复请求"
+            );
+        }
     }
 }
