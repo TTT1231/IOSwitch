@@ -50,6 +50,8 @@ pub fn run() {
             app::delete_proxy,
             app::update_proxy,
             app::test_proxy,
+            app::quit,
+            app::set_confirm_quit,
         ])
         .build(context)
         .expect("启动 Tauri 应用失败");

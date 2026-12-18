@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 use sysinfo::Pid;
-use ui::{ADDRESS, Com, Overflow, Ui, wait};
+use ui::{ADDRESS, Answer, Com, Overflow, Ui, wait};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -320,25 +320,23 @@ pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
     report.step("重复启动", Passed, "第二个进程退出，原窗口恢复");
 
     ui.hide()?;
-    ui.quit(true, false)?;
-    ui.visible(false)?;
+    ui.quit(true, Answer::Cancel)?;
     if app.probe(report, "取消退出后/终端")? != session {
         return Err((Failed, "取消退出后内核或终端已变化"));
     }
-    ui.quit(true, true)?;
+    ui.quit(true, Answer::Quit)?;
     app.exited()?;
     cleaned(session.at, &session.apps)?;
     report.step(
         "确认退出",
         Passed,
-        "退出提示列出 PowerShell，确认后桌面、内核、终端、子进程和监听均已清理",
+        "窗口里的退出确认列出 PowerShell，取消后不变，确认后桌面、内核、终端、子进程和监听均已清理",
     );
 
     let mut second = Desktop::start(&report.work)?;
     let next = Ui::find(second.0.id())?;
     // 不点击激活或重试。此时没有受管应用，提示不应包含上一次的 PowerShell。
-    next.quit(false, false)?;
-    next.visible(true)?;
+    next.quit(false, Answer::Cancel)?;
     next.launch(name, profile.exit)?;
     let restarted = second.probe(report, "桌面重启后/终端")?;
     let restored = current(dir).ok_or((Failed, "重启未恢复当前档案"))?;
@@ -352,7 +350,7 @@ pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
     {
         return Err((Failed, "重启后进程、档案、出口、端口或密钥不符"));
     }
-    next.quit(true, true)?;
+    next.quit(true, Answer::Quiet)?;
     second.exited()?;
     cleaned(restarted.at, &restarted.apps)?;
     report.step(
@@ -360,5 +358,10 @@ pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
         Passed,
         "新进程自动恢复原档案、出口、端口和密钥，空闲退出提示和最终清理正常",
     );
+
+    let mut third = Desktop::start(&report.work)?;
+    Ui::find(third.0.id())?.quit_now()?;
+    third.exited()?;
+    report.step("不再提醒", Passed, "勾选后再次打开，从托盘退出不再确认");
     Ok(())
 }

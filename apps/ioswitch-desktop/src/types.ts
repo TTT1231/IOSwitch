@@ -109,4 +109,5 @@ export interface Snapshot {
     apps: AppEntry[];
     resuming: boolean;
     shells: ShellSettings[];
+    confirm_quit: boolean;
 }

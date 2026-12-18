@@ -1,4 +1,4 @@
-//! 仅操作本轮启动的 PID。窗口、托盘、菜单和退出弹窗走 Win32 消息，网页按钮走 UI Automation。
+//! 仅操作本轮启动的 PID。窗口、托盘和菜单走 Win32 消息，网页里的按钮和弹窗走 UI Automation。
 //! 不移动鼠标，不向前台窗口发全局按键。图标被折叠时临时展开通知区。
 use crate::{Check, verdict::Verdict::*};
 use std::{
@@ -13,11 +13,12 @@ use windows::Win32::{
     },
     UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-        IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationValuePattern,
-        TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_EditControlTypeId,
+        IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
+        IUIAutomationValuePattern, ToggleState_On, TreeScope_Descendants, UIA_ButtonControlTypeId,
+        UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId, UIA_EditControlTypeId,
         UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
         UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId,
-        UIA_TextControlTypeId, UIA_ValuePatternId,
+        UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId,
     },
 };
 use windows::core::BSTR;
@@ -109,6 +110,17 @@ fn select(item: &IUIAutomationElement) -> Check {
     }
     .map_err(|_| (Failed, "无法选中界面上的选项"))
 }
+
+/// 退出确认框里怎么选
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Cancel,
+    Quit,
+    /// 勾上“不再提醒”再退出
+    Quiet,
+}
+
+const QUIT_TITLE: &str = "退出 ioswitch？";
 
 pub struct Com;
 
@@ -507,45 +519,85 @@ impl Ui {
         })
     }
 
-    pub fn quit(&self, running: bool, accept: bool) -> Check {
-        self.menu("退出")?;
-        let dialog = wait(8, "托盘退出没有弹出确认框", || {
-            window(self.pid, "#32770")
-        })?;
-        let text = if running {
-            "退出 ioswitch？\n\nPowerShell 7 等正在运行的内容会全部关闭"
-        } else {
-            "退出 ioswitch？"
-        };
-        wait(5, "退出提示与正在运行的应用不符", || {
-            self.control(dialog, UIA_TextControlTypeId, text)
-        })?;
-        // SAFETY: 系统消息框的默认按钮和两个控件由窗口句柄定位，不依赖系统语言。
-        let mut default = 0;
-        let (ok, cancel) = unsafe {
-            SendMessageTimeoutW(
-                dialog,
-                DM_GETDEFID,
-                0,
-                0,
-                SMTO_ABORTIFHUNG,
-                1500,
-                &mut default,
-            );
-            (GetDlgItem(dialog, IDOK), GetDlgItem(dialog, IDCANCEL))
-        };
-        if default as u16 != IDCANCEL as u16 || !owned(ok, self.pid) || !owned(cancel, self.pid) {
-            return Err((Failed, "退出弹窗缺少按钮或默认项不是取消"));
+    /// 弹窗里的全部文字，去掉空白。弹窗没打开时为 None
+    fn dialog_text(&self, title: &str) -> Option<String> {
+        // SAFETY: 只读取本进程主窗口的可访问性子树，元素可随刷新失效。
+        unsafe {
+            let root = self
+                .automation
+                .ElementFromHandle(AutomationHwnd(self.main))
+                .ok()?;
+            let all = self.automation.CreateTrueCondition().ok()?;
+            let elements = root.FindAll(TreeScope_Descendants, &all).ok()?;
+            (0..elements.Length().ok()?)
+                .filter_map(|i| elements.GetElement(i).ok())
+                // 弹窗用标题作 aria-label，标题本身是文字
+                .filter(|e| {
+                    e.CurrentControlType().ok() != Some(UIA_TextControlTypeId)
+                        && e.CurrentName().is_ok_and(|v| v == title)
+                })
+                .find_map(|dialog| {
+                    let inner = dialog.FindAll(TreeScope_Descendants, &all).ok()?;
+                    let text: String = (0..inner.Length().ok()?)
+                        .filter_map(|i| inner.GetElement(i).ok())
+                        .filter(|e| e.CurrentControlType().ok() == Some(UIA_TextControlTypeId))
+                        .filter_map(|e| e.CurrentName().ok().map(|v| v.to_string()))
+                        .collect::<String>()
+                        .split_whitespace()
+                        .collect();
+                    (!text.is_empty()).then_some(text)
+                })
         }
-        // 弹窗不在前台时 BM_CLICK 可能无效，直接投递按钮点击后产生的命令。
-        let (id, button) = if accept {
-            (IDOK, ok)
-        } else {
-            (IDCANCEL, cancel)
-        };
-        post(self.pid, dialog, WM_COMMAND, id as usize, button as isize)?;
-        wait(6, "点击后退出弹窗没有消失", || {
-            (!owned(dialog, self.pid)).then_some(())
+    }
+
+    /// 勾上网页里的复选框
+    fn check(&self, name: &str) -> Check {
+        let element = wait(5, "没有找到复选框", || {
+            self.control(self.main, UIA_CheckBoxControlTypeId, name)
+        })?;
+        // SAFETY: 复选框提供 Toggle 模式，元素失效时返回错误
+        let toggle = unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+        }
+        .map_err(|_| (Failed, "无法勾选复选框"))?;
+        // SAFETY: 同上
+        unsafe { toggle.Toggle() }.map_err(|_| (Failed, "无法勾选复选框"))?;
+        wait(3, "复选框没有勾上", || {
+            // SAFETY: 只读取状态
+            (unsafe { toggle.CurrentToggleState() }.ok()? == ToggleState_On).then_some(())
         })
+    }
+
+    /// 从托盘退出。窗口会显示出来，在窗口里确认
+    pub fn quit(&self, running: bool, answer: Answer) -> Check {
+        self.menu("退出")?;
+        self.visible(true)?;
+        let text = wait(8, "托盘退出没有弹出确认框", || {
+            self.dialog_text(QUIT_TITLE)
+        })?;
+        let lists = text.contains("PowerShell7等正在运行的内容会全部关闭");
+        let quiet = self.control(self.main, UIA_CheckBoxControlTypeId, "不再提醒");
+        if lists != running || quiet.is_none() {
+            eprintln!("退出确认  {text}");
+            return Err((Failed, "退出提示与正在运行的应用不符"));
+        }
+        match answer {
+            Answer::Cancel => {
+                self.press("取消")?;
+                wait(5, "点击取消后退出确认框没有关闭", || {
+                    self.dialog_text(QUIT_TITLE).is_none().then_some(())
+                })
+            }
+            Answer::Quit => self.press("退出"),
+            Answer::Quiet => {
+                self.check("不再提醒")?;
+                self.press("退出")
+            }
+        }
+    }
+
+    /// 勾过“不再提醒”后从托盘退出，不应再确认
+    pub fn quit_now(&self) -> Check {
+        self.menu("退出")
     }
 }

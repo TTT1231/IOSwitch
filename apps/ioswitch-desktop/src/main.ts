@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 import { accountMenu, accountsSection, bindAccounts, pickAccountMenu } from "./accounts";
 import { bindTips, morph, placeMenu } from "./dom";
@@ -11,6 +12,7 @@ import {
     openImport,
     proxiesPage,
     testButton,
+    testNode,
     testOnce,
 } from "./proxies";
 import { bindSettings, chooseWindow, settingsPage, windowChoices } from "./settings";
@@ -442,16 +444,19 @@ function draw(top = false) {
     if (top) main.scrollTop = 0;
 }
 
-/** 最近一次自动测的代理。失败时不反复重试，打开节点列表可以再测 */
+/** 最近一次自动测的节点。失败时不反复重试，打开节点列表可以再测 */
 let tested = "";
 
-/** 档案运行后自动测一次，节点旁边才有延迟可看 */
+/** 档案运行后只测正在用的节点，节点旁边很快就有延迟可看 */
 function testCurrent(snapshot: Snapshot) {
     if (snapshot.manager.status !== "running" || isMoving(snapshot)) return;
-    const proxy = findProxy(snapshot, findProfile(snapshot, snapshot.current)?.proxy);
-    if (!proxy || proxy.updating || proxy.id === tested) return;
-    tested = proxy.id;
-    testOnce(proxy);
+    const profile = findProfile(snapshot, snapshot.current);
+    const proxy = findProxy(snapshot, profile?.proxy);
+    if (!profile || !proxy || proxy.updating) return;
+    const key = `${proxy.id}/${profile.node}`;
+    if (key === tested) return;
+    tested = key;
+    testNode(proxy, profile.node);
 }
 
 function applySnapshot(next: Snapshot, force: boolean) {
@@ -541,6 +546,27 @@ function confirmPick(snapshot: Snapshot, kind: "profile" | "node", value: string
     );
 }
 
+/** 托盘点了“退出”，和其他弹窗一样在窗口里确认 */
+function askQuit(apps: string[]) {
+    openDialog(
+        "退出 ioswitch？",
+        `<div class="dbody">${apps.length ? closingNote(apps) : ""}<label class="check"><input type="checkbox" id="quit-quiet" />不再提醒</label></div>`,
+        `<button type="button" class="btn" autofocus data-action="close-dialog">取消</button><button type="button" class="btn primary" data-action="quit">退出</button>`,
+    );
+}
+
+async function quit(button: HTMLElement) {
+    const remember = dialog.querySelector<HTMLInputElement>("#quit-quiet")?.checked ?? false;
+    dialog.querySelectorAll("button").forEach(item => (item.disabled = true));
+    button.innerHTML = `${icon("run", "spin")}正在退出`;
+    try {
+        await invoke("quit", { remember });
+    } catch (error) {
+        closeDialog();
+        toast(String(error), true);
+    }
+}
+
 function requestDelete(snapshot: Snapshot, id: string) {
     const profile = findProfile(snapshot, id);
     if (!profile) return;
@@ -623,6 +649,8 @@ function bindEvents() {
             }
             return;
         }
+        // 退出不需要快照，刚打开还没读到时也能退
+        if (action === "quit") return void quit(target);
         const id = target.dataset.id ?? "";
         const snapshot = S.snapshot;
         if (!snapshot) return;
@@ -754,6 +782,7 @@ function bindEvents() {
 
 bindEvents();
 draw();
+void listen<string[]>("ask-quit", event => askQuit(event.payload));
 
 /** 操作进行中读得更勤，状态变化能及时显示 */
 async function poll(first = false) {

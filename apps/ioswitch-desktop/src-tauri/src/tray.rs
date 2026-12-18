@@ -1,12 +1,9 @@
 //! 关闭窗口后留在托盘继续运行。只有从托盘退出才会停止内核和应用。
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
 use tauri::{
-    App, AppHandle, Manager as _, WindowEvent,
+    App, AppHandle, Emitter as _, Manager as _, WindowEvent,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
@@ -16,10 +13,7 @@ use windows_sys::Win32::{
         CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
         WaitForSingleObject,
     },
-    UI::WindowsAndMessaging::{
-        ASFW_ANY, AllowSetForegroundWindow, IDOK, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL,
-        MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
-    },
+    UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow},
 };
 
 use crate::app::Core;
@@ -82,52 +76,15 @@ fn show(app: &AppHandle) {
     }
 }
 
-/// 弹窗会等待用户，放在单独的线程，不挡住界面和托盘
+/// 在窗口里确认，和其他弹窗一样。勾过“不再提醒”就直接退出
 fn ask_quit(app: &AppHandle) {
-    static ASKING: AtomicBool = AtomicBool::new(false);
-    if ASKING.swap(true, Ordering::SeqCst) {
+    let core = app.state::<Arc<Core>>();
+    if !core.confirm_quit() {
+        app.exit(0);
         return;
     }
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let apps = app.state::<Arc<Core>>().running_apps();
-        if confirm(&quit_text(&apps)) {
-            app.exit(0);
-        }
-        ASKING.store(false, Ordering::SeqCst);
-    });
-}
-
-fn quit_text(apps: &[String]) -> String {
-    if apps.is_empty() {
-        "退出 ioswitch？".into()
-    } else {
-        format!(
-            "退出 ioswitch？\n\n{} 等正在运行的内容会全部关闭",
-            apps.join("、")
-        )
-    }
-}
-
-/// 桌面验收会自动点击弹窗，不需要挡在别的窗口前面
-const IN_FRONT: u32 = if cfg!(feature = "desktop-e2e") {
-    0
-} else {
-    MB_TOPMOST | MB_SETFOREGROUND
-};
-
-fn confirm(text: &str) -> bool {
-    let text = wide(text);
-    let caption = wide("ioswitch");
-    // SAFETY: 两个字符串都以 0 结尾，在调用期间有效
-    unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            text.as_ptr(),
-            caption.as_ptr(),
-            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | IN_FRONT,
-        ) == IDOK
-    }
+    show(app);
+    let _ = app.emit_to("main", "ask-quit", core.running_apps());
 }
 
 /// 已经在运行时，让原来的窗口显示出来，并返回 false

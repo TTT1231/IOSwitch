@@ -57,18 +57,23 @@ export function delayTag(proxy: Proxy, node: string): string {
 export const testButton = (proxy: Proxy) =>
     `<button type="button" class="icon" data-key="test" data-action="test-proxy" data-id="${esc(proxy.id)}" data-tip="测试延迟" aria-label="测试延迟" aria-disabled="${proxy.testing}">${icon("sync", proxy.testing ? "spin" : "")}</button>`;
 
-async function testProxy(id: string) {
+async function testProxy(id: string, node?: string) {
     try {
-        await invoke("test_proxy", { id });
+        await invoke("test_proxy", { id, node });
         await host.refresh();
     } catch (error) {
         toast(String(error), true);
     }
 }
 
-/** 第一次打开某个代理的节点列表时自动测一次 */
+/** 第一次打开某个代理的节点列表时自动测一次。之前只测过档案正在用的节点也算没测过 */
 export function testOnce(proxy: Proxy | undefined) {
-    if (proxy && !proxy.testing && proxy.nodes.length && !Object.keys(proxy.delays).length) void testProxy(proxy.id);
+    if (proxy && proxy.nodes.some(node => !(node.name in proxy.delays))) void testProxy(proxy.id);
+}
+
+/** 档案运行后只测正在用的节点，不用等全部测完才看到 */
+export function testNode(proxy: Proxy, node: string) {
+    if (!(node in proxy.delays) && proxy.nodes.some(item => item.name === node)) void testProxy(proxy.id, node);
 }
 
 const gigabytes = (bytes: number) => String(Number((bytes / 1024 ** 3).toFixed(1)));
