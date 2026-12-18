@@ -1723,6 +1723,16 @@ fn proxies_latency_uses_a_separate_core() {
     let at = core.snapshot().manager.endpoint.unwrap();
     let mine = cores();
 
+    // 档案运行后只测正在用的节点
+    core.test_node(&id, "正常").unwrap();
+    assert!(wait(|| !proxy(&core, &id).testing), "测试没有结束");
+    let delays = proxy(&core, &id).delays;
+    assert!(
+        delays.len() == 1 && delays["正常"].unwrap() > 0,
+        "应该只测当前节点：{delays:?}"
+    );
+    // 只测一个的还没完又要测全部，改测全部
+    core.test_node(&id, "不通").unwrap();
     core.test_proxy(&id).unwrap();
     let first = proxy(&core, &id);
     assert!(first.testing && first.delays.len() == 7);
@@ -4449,6 +4459,21 @@ fn killing_ioswitch_stops_core_and_apps() {
         .output();
     assert!(stopped, "ioswitch 被结束后仍有进程存活：{ready}");
     remove(&dir);
+}
+
+/// 退出时勾了“不再提醒”，重开后仍然记得，设置页可以改回来
+#[test]
+fn quit_confirmation_is_remembered() {
+    let world = World::new();
+    let core = world.open();
+    assert!(core.confirm_quit() && core.snapshot().confirm_quit);
+    core.set_confirm_quit(false).unwrap();
+    drop(core);
+    let core = world.open();
+    assert!(!core.confirm_quit() && !core.snapshot().confirm_quit);
+    core.set_confirm_quit(true).unwrap();
+    drop(core);
+    assert!(world.open().confirm_quit());
 }
 
 /// 线路迟迟没有回应时从托盘退出，不必等启动流程超时

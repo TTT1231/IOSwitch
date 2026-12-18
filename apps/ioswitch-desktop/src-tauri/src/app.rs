@@ -64,6 +64,8 @@ pub struct Snapshot {
     pub resuming: bool,
     /// 设置页的终端，顺序和“终端”菜单一致
     pub shells: Vec<ShellSettings>,
+    /// 从托盘退出前先确认
+    pub confirm_quit: bool,
 }
 
 struct AppTarget {
@@ -128,8 +130,14 @@ pub(crate) struct Inner {
     pub updating: HashSet<String>,
     pub delays: HashMap<String, BTreeMap<String, Option<u32>>>,
     /// 正在测延迟的代理
-    pub measuring: HashMap<String, Arc<latency::Run>>,
+    pub measuring: HashMap<String, Measuring>,
     resuming: bool,
+}
+
+/// `all` 为假时只在测档案正在用的那个节点
+pub(crate) struct Measuring {
+    pub run: Arc<latency::Run>,
+    pub all: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -180,6 +188,9 @@ pub(crate) struct Saved {
     pub cmd: ShellChoice,
     #[serde(default, skip_serializing_if = "ShellChoice::is_default")]
     pub git_bash: ShellChoice,
+    /// 退出时勾了“不再提醒”，从托盘退出不再确认
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet_quit: bool,
 }
 
 /// 设置页和“终端”菜单里的终端
@@ -498,7 +509,24 @@ impl Core {
             shells: ShellId::ALL
                 .map(|shell| self.shell_settings(shell, inner.saved.shell(shell)))
                 .to_vec(),
+            confirm_quit: !inner.saved.quiet_quit,
         }
+    }
+
+    pub fn confirm_quit(&self) -> bool {
+        !lock(&self.inner).saved.quiet_quit
+    }
+
+    pub fn set_confirm_quit(&self, on: bool) -> Result<(), String> {
+        let mut inner = lock(&self.inner);
+        if inner.saved.quiet_quit != on {
+            return Ok(());
+        }
+        let mut saved = inner.saved.clone();
+        saved.quiet_quit = !on;
+        saved.save(&self.profiles_file)?;
+        inner.saved = saved;
+        Ok(())
     }
 
     /// 用户选了终端的位置就算可用，找不到等打开时再说
@@ -1232,10 +1260,31 @@ pub async fn update_proxy(core: State<'_, Arc<Core>>, id: String) -> Result<(), 
     blocking(core, move |core| core.update_proxy(&id)).await
 }
 
-/// 只启动测试，结果从快照里逐个读取
+/// 确认框里点了“退出”。勾了“不再提醒”时先记下，记不下也照常退出
 #[tauri::command]
-pub fn test_proxy(core: State<'_, Arc<Core>>, id: String) -> Result<(), String> {
-    core.test_proxy(&id)
+pub fn quit(app: tauri::AppHandle, core: State<'_, Arc<Core>>, remember: bool) {
+    if remember {
+        let _ = core.set_confirm_quit(false);
+    }
+    app.exit(0);
+}
+
+#[tauri::command]
+pub fn set_confirm_quit(core: State<'_, Arc<Core>>, on: bool) -> Result<(), String> {
+    core.set_confirm_quit(on)
+}
+
+/// 只启动测试，结果从快照里逐个读取。给了 `node` 时只测这一个
+#[tauri::command]
+pub fn test_proxy(
+    core: State<'_, Arc<Core>>,
+    id: String,
+    node: Option<String>,
+) -> Result<(), String> {
+    match node {
+        Some(node) => core.test_node(&id, &node),
+        None => core.test_proxy(&id),
+    }
 }
 
 #[tauri::command]

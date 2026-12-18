@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
 use crate::{
-    app::{Core, Inner, lock, new_run_id, now_ms},
+    app::{Core, Inner, Measuring, lock, new_run_id, now_ms},
     network::{
         Error, Failure,
         clash::{self, ClashConfig, Hop, Index, Node},
@@ -756,8 +756,8 @@ impl Core {
         inner.saved = saved;
         inner.loaded.remove(id);
         inner.delays.remove(id);
-        if let Some(run) = inner.measuring.get(id) {
-            run.stop();
+        if let Some(measuring) = inner.measuring.get(id) {
+            measuring.run.stop();
         }
         let _ = fs::remove_dir_all(self.proxy_dir(id));
         Ok(())
@@ -888,22 +888,54 @@ impl Core {
         });
     }
 
-    /// 在后台测全部节点的延迟。同一代理正在测时忽略
+    /// 在后台测全部节点的延迟。同一代理正在测全部时忽略，只测一个的会让给它
     pub fn test_proxy(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        self.measure(id, None)
+    }
+
+    /// 只测一个节点。档案运行后只需要当前节点的延迟，不必等全部测完
+    pub fn test_node(self: &Arc<Self>, id: &str, node: &str) -> Result<(), String> {
+        self.measure(id, Some(node))
+    }
+
+    fn measure(self: &Arc<Self>, id: &str, only: Option<&str>) -> Result<(), String> {
         let run = Arc::new(latency::Run::default());
         let (proxy, names) = {
             let mut inner = lock(&self.inner);
             let proxy = inner.saved.proxy(id)?.clone();
-            if inner.measuring.contains_key(id) {
-                return Ok(());
+            match inner.measuring.get(id) {
+                Some(current) if current.all || only.is_some() => return Ok(()),
+                Some(current) => current.run.stop(),
+                None => {}
             }
-            let names: Vec<String> = inner.loaded.get(id).map_or(vec![], |loaded| {
+            let mut names: Vec<String> = inner.loaded.get(id).map_or(vec![], |loaded| {
                 loaded.nodes.iter().map(|node| node.name.clone()).collect()
             });
-            let pending = names.iter().map(|name| (name.clone(), None)).collect();
-            inner.delays.insert(id.into(), pending);
-            inner.measuring.insert(id.into(), run.clone());
+            if let Some(only) = only {
+                names.retain(|name| name == only);
+                let Some(name) = names.first() else {
+                    return Ok(());
+                };
+                inner
+                    .delays
+                    .entry(id.into())
+                    .or_default()
+                    .insert(name.clone(), None);
+            } else {
+                let pending = names.iter().map(|name| (name.clone(), None)).collect();
+                inner.delays.insert(id.into(), pending);
+            }
+            let measuring = Measuring {
+                run: run.clone(),
+                all: only.is_none(),
+            };
+            inner.measuring.insert(id.into(), measuring);
             (proxy, names)
+        };
+        // 让位的那次可能还在清理，两次不能共用一个目录
+        let dir = match only {
+            Some(_) => format!("{}-one", proxy.id),
+            None => proxy.id.clone(),
         };
         let core = self.clone();
         thread::spawn(move || {
@@ -917,7 +949,7 @@ impl Core {
                 .collect();
             latency::run(
                 core.manager.settings(),
-                &proxy.id,
+                &dir,
                 &lines,
                 &run,
                 |name, delay| {
@@ -926,14 +958,25 @@ impl Core {
                     }
                 },
             );
-            lock(&core.inner).measuring.remove(&proxy.id);
+            let mut inner = lock(&core.inner);
+            if inner
+                .measuring
+                .get(&proxy.id)
+                .is_some_and(|current| Arc::ptr_eq(&current.run, &run))
+            {
+                inner.measuring.remove(&proxy.id);
+            }
         });
         Ok(())
     }
 
     /// 退出软件前停掉所有测试，稍等目录删完
     pub(crate) fn stop_measuring(&self) {
-        let runs: Vec<_> = lock(&self.inner).measuring.values().cloned().collect();
+        let runs: Vec<_> = lock(&self.inner)
+            .measuring
+            .values()
+            .map(|measuring| measuring.run.clone())
+            .collect();
         runs.iter().for_each(|run| run.stop());
         // 内核停掉后，正在发出的请求要约 2 秒才报错，等得太短会留下目录
         for _ in 0..100 {

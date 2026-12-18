@@ -51,6 +51,9 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
             <div class="row group-head" data-key="head">${icon("term")}<h2>终端</h2></div>
             <div class="shells" data-key="shells">${snapshot.shells.map(shell => shellRow(shell, shell.id === menuShell)).join("")}</div>
         </section>
+        <section class="card group" data-key="quit">
+            <label class="row pref" data-key="confirm">退出前确认<input type="checkbox" role="switch" class="switch" id="confirm-quit" ${snapshot.confirm_quit ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
+        </section>
     </div>`;
 }
 
@@ -127,6 +130,22 @@ export function chooseWindow(id: string, value: string) {
     void save(shell.id, { window: item.id }, done);
 }
 
+async function setConfirmQuit(on: boolean) {
+    if (!host) return;
+    saving = true;
+    host.draw();
+    let problem = "";
+    try {
+        await invoke("set_confirm_quit", { on });
+    } catch (error) {
+        problem = String(error);
+    }
+    await host.refresh();
+    saving = false;
+    host.draw();
+    toast(problem || (on ? "退出前会先确认" : "退出时不再确认"), Boolean(problem));
+}
+
 export function bindSettings(next: Host) {
     host = next;
     document.addEventListener("click", event => {
@@ -143,6 +162,7 @@ export function bindSettings(next: Host) {
     // 改完参数，回车或移开焦点时保存
     document.addEventListener("change", event => {
         const input = event.target;
+        if (input instanceof HTMLInputElement && input.id === "confirm-quit") return void setConfirmQuit(input.checked);
         if (!(input instanceof HTMLInputElement) || input.name !== "terminal-args") return;
         const shell = findShell(input.dataset.shell);
         if (shell && input.value.trim() !== shell.terminal_args)

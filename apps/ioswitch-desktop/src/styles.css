@@ -595,6 +595,10 @@ button.chip:is(.warn, .bad):hover:enabled {
 .shell {
     padding: 16px 0;
 }
+.pref {
+    justify-content: space-between;
+    padding: 0 0 12px;
+}
 .shell + .shell {
     border-top: 1px solid var(--line);
 }
@@ -1543,6 +1547,24 @@ dialog[open]::backdrop {
 }
 .dbody strong {
     color: var(--text);
+}
+.check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: fit-content;
+    margin-top: 12px;
+    cursor: pointer;
+}
+.dbody > .check:first-child {
+    margin-top: 0;
+}
+.check input {
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    accent-color: var(--text);
+    cursor: pointer;
 }
 .dfoot {
     display: flex;
