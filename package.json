@@ -17,7 +17,6 @@
         "test:e2e:smoke": "pnpm -C apps/ioswitch-desktop test:e2e:smoke",
         "test:e2e": "pnpm -C apps/ioswitch-desktop test:e2e",
         "test:e2e:desktop": "pnpm -C apps/ioswitch-desktop test:e2e:desktop",
-        "test:e2e:installer": "pnpm -C apps/ioswitch-desktop test:e2e:installer",
         "test:e2e:doh": "pnpm -C apps/ioswitch-desktop test:e2e:doh",
         "test:e2e:subscription": "pnpm -C apps/ioswitch-desktop test:e2e:subscription",
         "test:e2e:failure": "pnpm -C apps/ioswitch-desktop test:e2e:failure",

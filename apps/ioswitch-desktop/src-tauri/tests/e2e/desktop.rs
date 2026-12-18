@@ -1,6 +1,4 @@
 //! 真正启动、退出并重启 ioswitch-desktop.exe。驱动不持有应用的 Core。
-#[path = "installer.rs"]
-pub mod installer;
 #[path = "ui.rs"]
 mod ui;
 

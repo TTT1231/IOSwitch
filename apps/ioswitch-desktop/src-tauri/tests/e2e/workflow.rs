@@ -294,11 +294,8 @@ fn stop(core: &Core) -> Check {
 
 pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
     #[cfg(not(feature = "desktop-e2e"))]
-    if matches!(mode, "--desktop" | "--installer") {
-        return Err((
-            Unexecuted,
-            "请使用 pnpm test:e2e:desktop 或 test:e2e:installer",
-        ));
+    if mode == "--desktop" {
+        return Err((Unexecuted, "请使用 pnpm test:e2e:desktop"));
     }
     let chosen = input(data, var)?;
     let exe = env::var_os("IOSWITCH_MIHOMO")
@@ -349,10 +346,6 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
     #[cfg(feature = "desktop-e2e")]
     if mode == "--desktop" {
         return desktop::run(&dir, &input, report);
-    }
-    #[cfg(feature = "desktop-e2e")]
-    if mode == "--installer" {
-        return desktop::installer::run(&input, &settings, report);
     }
     let full = mode == "--full";
     let core = open(&dir, &settings)?;
@@ -493,7 +486,7 @@ mod tests {
 
     #[test]
     fn only_three_commands_are_simulated() {
-        for mode in ["--failure", "--desktop", "--installer"] {
+        for mode in ["--failure", "--desktop", "--ip"] {
             let dir = temp();
             let mut report = report(&dir.0);
             let result = run(&dir.0, mode, &vars(&[]), &mut report);

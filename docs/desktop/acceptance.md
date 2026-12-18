@@ -1,41 +1,12 @@
 # 桌面端网络验收
 
-行为说明见[桌面端内核行为](behavior-core.md)。
+每条测试命令验什么、真实线路怎么准备、结果怎么判定。什么时候跑哪条见[测试策略](../testing.md)，要验的行为见[内核行为](behavior-core.md)。
 
-## 改了什么，跑什么
+## 本机自动化测试
 
-改了桌面端的 Rust 代码，提 PR 前在本机跑一次 `pnpm test:rust:fast`，提 PR 后由 CI 跑全部 Rust 测试，分工见[什么时候跑](../testing.md#什么时候跑)。下表的命令需要真实线路或桌面，只能在本机跑。按改动选择，涉及多行就都跑，写完代码后跑一次即可。
+`pnpm test:rust` 使用真实的 Mihomo，其余服务都在本机模拟，不访问外网。需要 Node、Python、PowerShell 7 和 Git Bash，以及一个内网 IPv4 地址。内核文件的获取方式见 [binaries](../../apps/ioswitch-desktop/src-tauri/binaries/README.md)。
 
-| 改了什么                                                     | 在 Rust 测试之外再跑                                |
-| ------------------------------------------------------------ | --------------------------------------------------- |
-| 内核启停、进程管理、档案、节点切换、代理环境                 | `pnpm test:e2e`                                     |
-| 终端的启动脚本、窗口设置、接管终端进程                       | `pnpm test:rust windows_terminal -- --ignored`      |
-| 配置生成、线路规则                                           | `pnpm test:e2e`、`pnpm test:e2e:doh`                |
-| DNS                                                          | `pnpm test:e2e:smoke`、`pnpm test:e2e:doh`          |
-| 订阅下载和更新                                               | `pnpm test:e2e:smoke`、`pnpm test:e2e:subscription` |
-| 中转、断线和恢复                                             | `pnpm test:e2e:smoke`、`pnpm test:e2e:failure`      |
-| 窗口、托盘、退出、单实例，界面上的导入、新建、激活和启动应用 | `pnpm test:e2e:desktop`                             |
-| 打包配置、安装包                                             | `pnpm test:e2e:installer`                           |
-| 验收脚本本身                                                 | 用到它的命令                                        |
-| 发布前                                                       | 完整、桌面界面、安装包、DoH、订阅、故障各一遍       |
-
-业务请求只依赖终端留给子进程的环境，完整验收只在 PowerShell 里跑。PowerShell、Cmd 和 Git Bash 不同的只有启动脚本，由 Rust 测试 `startup_scripts_give_children_the_proxy` 各跑一次真实脚本，用同一个子程序核对代理变量、起始目录和版本行。`windows_terminal` 会弹出 Windows Terminal 和控制台窗口，核对三种终端都能被接管、停止档案时一起关闭。
-
-只改前端样式或文字时不用跑这些，按[测试与 CI](../testing.md)检查。界面验收按按钮和输入框的文字查找控件，改了界面文字要同步改 [desktop.rs](../../apps/ioswitch-desktop/src-tauri/tests/e2e/desktop.rs) 和 [ui.rs](../../apps/ioswitch-desktop/src-tauri/tests/e2e/ui.rs)。
-
-写进 PR 的真实验收结果要在提交后运行。报告会记下提交编号，有未提交的改动时无法说明测的是哪一版。Rust 测试以 CI 的结果为准，不用为了写 PR 在本机重跑。
-
-## 自动化测试
-
-使用真实的 Mihomo，其余服务都在本机模拟，不访问外网。需要 Node、Python、PowerShell 7 和 Git Bash，以及一个内网 IPv4 地址。内核文件的获取方式见 [binaries](../../apps/ioswitch-desktop/src-tauri/binaries/README.md)。
-
-在仓库根目录执行：
-
-```powershell
-pnpm test:rust
-```
-
-编译后约 2 分半，其中连续运行和模拟睡眠两个用例各约 2 分钟。`pnpm test:rust:fast` 跳过这两个，约 1 分钟。平时可以只跑名字里带某个词的测试，例如 `pnpm test:rust subscription`。
+编译后约 2 分半，其中连续运行和模拟睡眠两个用例各约 2 分钟。`pnpm test:rust:fast` 跳过这两个，约 1 分钟。
 
 | 验收内容                                                   | 测试                                                                                     |
 | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
@@ -74,23 +45,22 @@ pnpm test:rust
 | 激活前、运行中、停止后的系统代理、用户代理变量和网卡名一致 | `activation_preserves_host_network_settings`                                             |
 | 按子进程 TCP 源端口核对线路，拒绝误用后台探测记录          | `shell_child_connection_is_observed`、`background_exit_probe_is_not_a_client_request`    |
 
+业务请求只依赖终端留给子进程的环境，所以完整的业务请求只在 PowerShell 里跑。PowerShell、Cmd 和 Git Bash 不同的只有启动脚本，由 `startup_scripts_give_children_the_proxy` 各跑一次真实脚本，用同一个子程序核对代理变量、起始目录和版本行。`windows_terminal` 默认不跑，会弹出 Windows Terminal 和控制台窗口，核对三种终端都能被接管、停止档案时一起关闭。
+
 ## 真实验收
 
-用例在 [tests/e2e](../../apps/ioswitch-desktop/src-tauri/tests/e2e)，由 [terminal](../../apps/ioswitch-desktop/src-tauri/examples/terminal.rs) 和 [doh-check](../../apps/ioswitch-desktop/src-tauri/examples/doh-check.rs) 两个程序启动。放在 `examples` 是为了编译成独立程序，又不进入正式版。
-
-在仓库根目录显式运行。命令使用 [桌面后端](../../apps/ioswitch-desktop/src-tauri/tests/e2e/workflow.rs) 打开独立的临时档案，启动真实 Mihomo 和受管 PowerShell。驱动命令可以从普通终端执行，业务请求由 ioswitch 启动的 PowerShell 发出。全程无需手动点击，也不会切换桌面上正在用的档案。
+用例在 [tests/e2e](../../apps/ioswitch-desktop/src-tauri/tests/e2e)，由 [terminal](../../apps/ioswitch-desktop/src-tauri/examples/terminal.rs) 和 [doh-check](../../apps/ioswitch-desktop/src-tauri/examples/doh-check.rs) 两个程序启动。命令用[桌面后端](../../apps/ioswitch-desktop/src-tauri/tests/e2e/workflow.rs)打开独立的临时档案，启动真实 Mihomo 和受管 PowerShell。驱动命令可以从普通终端执行，业务请求由 ioswitch 启动的 PowerShell 发出。全程无需手动点击，也不会切换桌面上正在用的档案。
 
 | 命令                         | 运行场景                                                                                                                                                                       | 需要的线路                             |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------- |
 | `pnpm test:e2e:smoke`        | 激活、代理环境、指定入口和继承环境的 curl、子进程、Git 浅克隆、npm 安装、[IP 和 DNS 检测](#ip-和-dns-检测)、下载后复查和清理                                                   | 一个可用节点                           |
 | `pnpm test:e2e`              | 包含冒烟，再验证 Git 和 npm 查询、Python、Node fetch 和 https.get、PowerShell、cmd、Start-Job、pnpm、pip、多终端、主节点测速、切档、换节点并切回、重新打开后端，全程不打开窗口 | 同一 YAML 的两个不同节点               |
 | `pnpm test:e2e:desktop`      | 只做[桌面界面验收](#桌面界面)：导入代理、新建档案、关闭窗口、托盘、退出弹窗、退出后重新启动                                                                                    | 一个可用节点                           |
-| `pnpm test:e2e:installer`    | 构建正式版安装包，[安装、使用、退出和卸载](#安装包)                                                                                                                            | 一个可用节点                           |
 | `pnpm test:e2e:doh`          | 核对 Mihomo 的诊断查询和实际解析器线路                                                                                                                                         | 指定 YAML 和节点                       |
 | `pnpm test:e2e:subscription` | 缩短临时内核的订阅周期，检查自动刷新前后的业务连续性                                                                                                                           | 在用线路依赖有更新周期的 HTTP provider |
 | `pnpm test:e2e:failure`      | 断开本次测试到中转的 TCP 连接，核对请求失败、恢复及进程状态                                                                                                                    | 已解析、有 SNI 的 AnyTLS 中转          |
 
-冒烟、完整和订阅验收没有线路时会自动[模拟](#模拟线路)。桌面目录也提供同名命令，如 `pnpm -C apps/ioswitch-desktop test:e2e:smoke`。本机验收入口为 `pnpm -C apps/ioswitch-desktop test:acceptance`，与 `pnpm test:rust` 相同。选择完整验收时无需再单跑冒烟。普通 `pnpm test`、`pnpm test:rust` 和 CI 都不会触发真实线路验收。
+冒烟、完整和订阅验收没有线路时会自动[模拟](#模拟线路)。普通 `pnpm test`、`pnpm test:rust` 和 CI 都不会触发真实验收。
 
 ### 本机配置
 
@@ -114,11 +84,11 @@ pnpm test:e2e
 - 设置了环境变量但缺少配置或主节点，或者档案文件损坏、缺少出口记录，都报未执行，不会改用模拟。提供 YAML 时，激活核对到的出口作为本次后续请求的基准。第二个节点只用于换节点检查，完成后切回主节点。
 - 订阅缓存相对路径默认从 YAML 所在目录算起。订阅和故障专项可以用 `IOSWITCH_E2E_PROVIDER_DIR` 指定缓存相对路径的起点。来源文件和缓存保持只读。
 - 需要 Git、curl、npm，完整验收还需要 Node、Python、pip 和 pnpm。实际执行的[业务命令](../../apps/ioswitch-desktop/src-tauri/tests/e2e/client.ps1)在新建的临时目录里克隆或下载，验证提交和检出文件、包名和版本、wheel 内容，禁用依赖安装脚本。每条命令单独检查进程树和线路。
-- 只想检查已打开的真实桌面终端时，可用 `cargo build --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --example terminal` 构建，再在 ioswitch 打开的 PowerShell 里直接运行 `apps\ioswitch-desktop\src-tauri\target\debug\examples\terminal.exe`。它会核对父进程链和代理监听者，与完整验收共用客户端检查。
+- 只想检查已打开的真实桌面终端时，可用 `cargo build --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --example terminal` 构建，再在 ioswitch 打开的 PowerShell 7 里直接运行 `apps\ioswitch-desktop\src-tauri\target\debug\examples\terminal.exe`。这个 PowerShell 必须是 ioswitch 的子进程：先在「设置」里把 PowerShell 的窗口选成「控制台窗口」再打开，在 Windows Terminal 里打开的会报未执行。它会核对父进程链和代理监听者，与完整验收共用客户端检查。
 
 ### 模拟线路
 
-[simulate.mjs](../../apps/ioswitch-desktop/src-tauri/tests/e2e/simulate.mjs) 在 `127.0.0.1` 上启动两个 HTTP 节点、一个中转和一份 HTTP 订阅。终端和报告的每条结果都标明“模拟”，写进 PR 时也要注明。
+[simulate.mjs](../../apps/ioswitch-desktop/src-tauri/tests/e2e/simulate.mjs) 在 `127.0.0.1` 上启动两个 HTTP 节点、一个中转和一份 HTTP 订阅。终端和报告的每条结果都标明“模拟”。
 
 - 覆盖：Mihomo、受管终端、代理环境、换节点和订阅定时更新都是真的，业务请求访问真实的 GitHub、npm、PyPI 和出口查询服务。换节点时还会核对请求只到达所选的节点。
 - 不覆盖：服务商的真实节点和加密协议、真实订阅的格式和网络状况、出口 IP 的变化。两个模拟节点的出口 IP 相同。
@@ -142,19 +112,9 @@ pnpm test:e2e
 | 确认退出 | 桌面程序正常退出，内核、终端、子进程和监听端口都已清理                         |
 | 重新启动 | 不点激活，自动恢复原档案、出口、端口和密钥。没有运行应用时，退出弹窗不提应用   |
 
-跑的时候可以继续工作。主窗口放在屏幕外，不进任务栏，退出弹窗不置顶。文件选择器会出现约 1 秒，托盘菜单和退出弹窗各闪约 0.1 秒，一次验收约 40 秒，其间会短暂切换焦点，正在打字可能漏掉个别按键。
-
-不要为了省事临时去掉退出弹窗再加回来。那样验收的不是要发布的行为，漏加回来还会让误点“退出”直接关掉所有终端。减少干扰的改动只放在 `desktop-e2e` 特性里，正式版不受影响。
+跑的时候可以继续工作。主窗口放在屏幕外，不进任务栏，退出弹窗不置顶。文件选择器会出现约 1 秒，托盘菜单和退出弹窗各闪约 0.1 秒，一次验收约 40 秒，其间会短暂切换焦点，正在打字可能漏掉个别按键。这些减少干扰的改动只在 `desktop-e2e` 特性里，正式版不受影响。
 
 脚本不移动鼠标，也不模拟键盘。窗口、托盘、菜单和退出弹窗用 Windows 消息操作，网页控件和文件选择器用 UI Automation 填写和点击。需要已登录且未锁屏的 Windows 10 桌面，托盘图标被折叠时会临时展开通知区，结束后恢复。Windows 11 的任务栏结构不同，找不到展开按钮时报未执行。
-
-### 安装包
-
-`test:e2e:installer` 构建正式版安装包并静默安装，不含任何验收开关。构建时只用 [installer.json](../../apps/ioswitch-desktop/src-tauri/tests/e2e/installer.json) 换了名称和标识，所以安装目录、数据目录和卸载项都与正式安装的 ioswitch 分开。首次构建约 4 分钟，之后的安装和检查约 20 秒。
-
-[脚本](../../apps/ioswitch-desktop/src-tauri/tests/e2e/installer.rs)依次检查安装的文件和快捷方式、窗口和托盘、激活和真实请求、关闭窗口后继续运行、再次打开、确认退出、卸载后没有残留。中途失败也会卸载并删除自己的数据。
-
-窗口、终端和退出弹窗会正常显示在桌面上并抢焦点，跑的时候不要操作。正式版只能运行一个，已经打开 ioswitch 时报未执行。
 
 ### 订阅和线路故障
 
@@ -196,13 +156,11 @@ pnpm test:e2e
 
 报告最后一行是同样内容的 JSON（`simulated`、`business_regression`、`real_ip_check`、`real_dns_check`、`real_network_acceptance`），供程序读取，不计入通过、失败、未执行的数量。
 
-开发检测本身时可以用 `terminal.exe --ip`：准备和收尾与冒烟相同，中间只跑这四项，供稳定性测试连续调用。需要指定配置和节点，没有真实线路时报未执行。不加 pnpm 命令，日常验收不用它。
+开发检测本身时可以用 `terminal.exe --ip`：准备和收尾与冒烟相同，中间只跑这四项，供稳定性测试连续调用。需要指定配置和节点，没有真实线路时报未执行。日常验收不用它。
 
-查不到的情况：程序不经 Windows DNS Client、自己发 DNS 请求时缓存里没有记录；内核自己解析时不一定经过缓存，由 `pnpm test:e2e:doh` 验证；比第二次请求还晚到的 DNS 查询统计不到。
+查不到的情况：程序不经 Windows DNS Client、自己发 DNS 请求时缓存里没有记录；内核自己解析时不一定经过缓存，由 `pnpm test:e2e:doh` 验证；比第二次请求还晚到的 DNS 查询统计不到。暂不做的检测见[明确不做](not-do.md#下期再做)。
 
-下期再做：IP 信誉和住宅、机房属性（IPAPI.is 免 Key 每个 IP 每天 30 次，Agent 反复运行很快用完）；ECS（还没确认哪个检测网站经档案线路拿得到，能分清“没带 ECS”和“没查到”）；第二个 DNS 来源（候选 DNSCheck.tools）；Python、PowerShell 和更多检测网站；单独的 pnpm 命令和桌面端按钮；没有真实线路时返回非零。
-
-### 真实 E2E 专项（DoH）
+### DoH
 
 用 [doh-check](../../apps/ioswitch-desktop/src-tauri/examples/doh-check.rs) 验证 Mihomo 的 `/dns/query`。它单独启动临时内核，只读取指定的 Clash YAML 和节点，订阅缓存的相对路径以 YAML 所在目录为准。无需打开桌面应用或安装 Clash Verge。日常业务通常把域名交给上游解析，仍需做上面的终端验收。
 
@@ -217,34 +175,17 @@ cargo run --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --example d
 
 ## 怎么判定
 
-终端和专项命令返回 0 表示通过、1 表示失败、2 表示未执行。有失败时优先报告失败。报告保存在 `%LOCALAPPDATA%\com.ioswitch.desktop\logs`，每次新建 `ioswitch-e2e-*.jsonl` 或 `ioswitch-doh-*.json`。报告记录运行时的 Git 提交和工作区是否有改动。报告及个人配置、订阅地址、出口记录和节点凭据均不提交。
+返回值和通过、失败、未执行的通用规则见[结果怎么算](../testing.md#结果怎么算)。报告保存在 `%LOCALAPPDATA%\com.ioswitch.desktop\logs`，每次新建 `ioswitch-e2e-*.jsonl` 或 `ioswitch-doh-*.json`，记下运行时的 Git 提交和工作区有没有改动。报告不提交。
 
-- 只有通过、失败、未执行三种。跳过、缺环境、没有证据都算未执行。
-- 没有档案不是未执行的理由，直接运行会自动模拟。只有模拟不了的才算未执行，例如缺少 Node、PowerShell 7 或内核文件。
-- 失败后重跑成功，两次都要写明。
 - 出口 IP 正确不代表线路正确，两个节点的出口可能相同。以内核日志里的 `profile-proxy` 和请求的源端口为准。
 - Windows DNS 缓存里没有本次的随机域名，只说明没观察到，不等于证明没有泄露。
 - 超时、连接被拒绝不等于直连。
 
-## 明确不做
+## 覆盖不到的地方
 
-以下由用户确认，不要自行加回验收或开发。
-
-- 用户主动给命令指定别的代理。
-- 程序刻意忽略代理设置或绕过代理。日常命令意外直连仍要处理，先修正该工具的代理配置。
-- 为此引入全局 TUN、WFP 拦截或透明代理。
-- 修改 Windows 的系统代理、DNS、路由或 IPv6。
-- 隔离本机其他程序，或测试与其他代理软件的兼容。
-- 用本机公网直连做对照。
-- 线路暂时不通时停掉应用。只要求请求失败。
-- 保证所有桌面应用、浏览器内置 DoH、UDP/QUIC、SSH、WSL、Docker 都走代理。
-
-ChatGPT、Codex、Claude 桌面应用放到下期。agent 不操作已登录的客户端，也不读取其账号和配置。
-
-## 仍需区分的覆盖范围
-
-- 桌面界面验收使用 debug 构建，窗口位置、焦点和弹窗置顶与正式版不同。安装包验收使用正式版，其中的档案由脚本预先建立。
+- 桌面界面验收用 debug 构建，窗口位置、焦点和弹窗置顶与正式版不同。
 - 睡眠由冻结 ioswitch、内核和终端进程并断开旧连接来模拟，没有让电脑真正睡眠。
 - 托盘点击由脚本发给图标所属的窗口，没有经过真实鼠标。
-- 订阅刷新不保证服务商恰好更换节点参数。节点消失、出口变化、更新失败等可控场景见本机测试。
+- 订阅刷新不保证服务商恰好更换节点参数。节点消失、出口变化、更新失败等可控场景见本机自动化测试。
 - 目前没有用抓包或系统 DNS 日志证明没有泄露，DoH 返回错误证书或错误结果也尚未覆盖。
+- 安装包只构建，不在测试里安装和卸载。
