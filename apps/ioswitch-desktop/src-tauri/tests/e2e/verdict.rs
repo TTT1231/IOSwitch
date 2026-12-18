@@ -36,6 +36,20 @@ impl Verdict {
             Self::Unexecuted => "未执行",
         }
     }
+
+    /// 失败优先，其次未执行。
+    pub fn worse(self, other: Self) -> Self {
+        let rank = |v| match v {
+            Self::Passed => 0,
+            Self::Unexecuted => 1,
+            Self::Failed => 2,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
 }
 
 impl From<Verdict> for ExitCode {

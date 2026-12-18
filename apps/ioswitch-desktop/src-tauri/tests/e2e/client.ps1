@@ -14,6 +14,57 @@ function Test-DownloadedPackage {
         (Get-Item -LiteralPath 'node_modules/is-number/index.js').Length -le 0) { exit 1 }
 }
 
+# IP 和 DNS 检测：依次访问 $extra 里用空格分开的地址，间隔 1 秒，不跟随跳转。
+# 每次最多等 15 秒，失败重试 1 次，限流（429）不重试。只输出 JSON。
+function Get-Urls {
+    $PSNativeCommandUseErrorActionPreference = $false
+    $results = @()
+    $first = $true
+    foreach ($url in $extra -split ' ') {
+        if (-not $first) { Start-Sleep -Seconds 1 }
+        $first = $false
+        $attempts = @()
+        $body = ''
+        foreach ($n in 1..2) {
+            $file = Join-Path $work ([guid]::NewGuid().ToString('n'))
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            $code = curl.exe -sS --max-time 15 -o $file -w '%{http_code}' $url 2>$null
+            $attempt = [ordered]@{ status = [int]($code -as [int]); ms = $watch.ElapsedMilliseconds }
+            if ($LASTEXITCODE) { $attempt.error = "curl $LASTEXITCODE" }
+            $attempts += $attempt
+            $body = if (Test-Path -LiteralPath $file) { [string](Get-Content -LiteralPath $file -Raw) } else { '' }
+            Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
+            if ($attempt.status -in 200, 429) { break }
+        }
+        if ($body.Length -gt 4096) { $body = $body.Substring(0, 4096) }
+        $results += [ordered]@{ url = $url; attempts = $attempts; body = $body }
+    }
+    ConvertTo-Json -InputObject @($results) -Depth 5 -Compress
+}
+
+$nodeGet = @'
+const out = [];
+for (const [i, url] of process.argv.slice(2).entries()) {
+    if (i) await new Promise((r) => setTimeout(r, 1000));
+    const attempts = [];
+    let body = '';
+    for (let n = 0; n < 2; n++) {
+        const start = Date.now();
+        try {
+            const res = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(15000) });
+            body = (await res.text()).slice(0, 4096);
+            attempts.push({ status: res.status, ms: Date.now() - start });
+            if (res.status === 200 || res.status === 429) break;
+        } catch (e) {
+            body = '';
+            attempts.push({ status: 0, ms: Date.now() - start, error: String(e.cause?.code ?? e.name) });
+        }
+    }
+    out.push({ url, attempts, body });
+}
+console.log(JSON.stringify(out));
+'@
+
 Set-Location -LiteralPath $work
 # 即使入口在两次命令间发生了变化，也先核对本次 PowerShell 实际继承的环境。
 if ($env:http_proxy -ne $listener -or $env:https_proxy -ne $listener -or
@@ -114,6 +165,32 @@ switch ($case) {
         python -c "import sys; from zipfile import ZipFile; z=ZipFile('idna-3.10-py3-none-any.whl'); sys.exit(0 if z.testzip() is None and z.read('idna/__init__.py') else 1)"
         if ($LASTEXITCODE) { exit 1 }
         'ok'
+    }
+    'get-curl' {
+        Require-Tool curl.exe
+        Get-Urls
+        exit 0
+    }
+    'get-node' {
+        Require-Tool node
+        Set-Content -LiteralPath get.mjs -Value $nodeGet
+        node get.mjs @($extra -split ' ')
+    }
+    'dns-cache' {
+        # 只读：不清空缓存，不改系统设置。Get-DnsClientCache -Entry 查不到时会抛异常，所以用 CIM 定向查询。
+        $result = [ordered]@{}
+        try { $result.service = [string](Get-Service -Name Dnscache).Status } catch { $result.service_error = "$_" }
+        try {
+            $key = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters'
+            $result.max_ttl = $key.PSObject.Properties['MaxCacheTtl']?.Value
+        } catch { $result.ttl_error = "$_" }
+        $result.entries = @(foreach ($domain in $extra -split ' ') {
+                try {
+                    $rows = @(Get-CimInstance -Namespace ROOT/StandardCimv2 -ClassName MSFT_DNSClientCache -Filter "Entry = '$domain'")
+                    [ordered]@{ domain = $domain; count = $rows.Count }
+                } catch { [ordered]@{ domain = $domain; error = "$_" } }
+            })
+        ConvertTo-Json -InputObject $result -Depth 4 -Compress
     }
     default { exit 1 }
 }

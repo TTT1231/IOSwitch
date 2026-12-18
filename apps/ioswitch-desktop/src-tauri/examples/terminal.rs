@@ -1,4 +1,5 @@
 //! terminal.exe [节点名] 附着到桌面打开的 PowerShell，--smoke / --full 从普通终端独立运行。
+//! --ip 只给开发测试用：准备和收尾与冒烟相同，中间只跑 IP 和 DNS 检测，供稳定性测试连续调用。
 #[path = "../tests/e2e/clients.rs"]
 mod clients;
 #[path = "../tests/e2e/evidence.rs"]
@@ -220,7 +221,13 @@ fn execute(data: &Path, mode: Option<&str>) -> std::io::Result<Verdict> {
     let suite = mode.filter(|s| {
         matches!(
             *s,
-            "--smoke" | "--full" | "--desktop" | "--installer" | "--subscription" | "--failure"
+            "--smoke"
+                | "--full"
+                | "--ip"
+                | "--desktop"
+                | "--installer"
+                | "--subscription"
+                | "--failure"
         )
     });
     let header = serde_json::json!({
@@ -252,6 +259,9 @@ fn execute(data: &Path, mode: Option<&str>) -> std::io::Result<Verdict> {
     } else if result.is_ok() {
         report.step("清理", Passed, "已清理本次临时文件");
     }
+    if matches!(suite, Some("--smoke" | "--full" | "--ip")) {
+        report.summary(suite != Some("--ip"));
+    }
     Ok(report.result())
 }
 
@@ -264,7 +274,7 @@ fn main() -> ExitCode {
     }
     if args.next().is_some() || matches!(mode.as_deref(), Some("-h" | "--help")) {
         println!(
-            "terminal [节点名] | --smoke | --full | --desktop | --installer | --subscription | --failure"
+            "terminal [节点名] | --smoke | --full | --ip | --desktop | --installer | --subscription | --failure"
         );
         return if matches!(mode.as_deref(), Some("-h" | "--help")) {
             ExitCode::SUCCESS
