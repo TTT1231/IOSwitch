@@ -2258,9 +2258,13 @@ mod tests {
             for key in ["all_proxy", "npm_config_proxy"] {
                 assert_eq!(value(key), None, "{name} 没有清掉 {key}");
             }
-            let place = dir.to_string_lossy().to_lowercase();
+            // 临时目录可能是 RUNNER~1 这样的短名，cd 打印长名，按实际文件夹比较
+            let place = std::fs::canonicalize(&dir).unwrap();
             assert!(
-                lines.iter().any(|line| line.to_lowercase() == place),
+                lines
+                    .iter()
+                    .any(|line| std::path::Path::new(line).is_absolute()
+                        && std::fs::canonicalize(line).is_ok_and(|path| path == place)),
                 "{name} 没有在指定目录打开"
             );
             let first = lines.iter().find(|line| !line.is_empty()).copied();
