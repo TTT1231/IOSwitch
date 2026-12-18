@@ -166,7 +166,7 @@ fn workflow(
     core: &Core,
     input: &Input,
     proxy: &str,
-    full: bool,
+    mode: &str,
     mut simulation: Option<&mut Simulation>,
     report: &mut Report,
 ) -> Check {
@@ -180,10 +180,19 @@ fn workflow(
         return Err((Failed, "出口与已保存的档案不符"));
     }
     report.step("激活", Passed, "内核已启动，出口核对完成");
+    // IP 和 DNS 检测只对主节点跑一次。模拟节点没有自己的出口，还会替程序在本机解析域名，所以不跑。
+    if mode == "--ip" {
+        report.ip_checks(&session);
+        return Ok(());
+    }
+    let full = mode == "--full";
     for case in SMOKE {
         if report.check(&session, "冒烟", case) != Passed && *case == "env" {
             return Ok(());
         }
+    }
+    if !report.simulated {
+        report.ip_checks(&session);
     }
     if full {
         for case in EXTRA {
@@ -357,7 +366,7 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
         .into_iter()
         .next()
         .ok_or((Unexecuted, "配置里没有可用代理"))?;
-    let result = workflow(&core, &input, &proxy, full, simulation.as_mut(), report);
+    let result = workflow(&core, &input, &proxy, mode, simulation.as_mut(), report);
     let before = core.snapshot();
     stop(&core)?;
     drop(core);
