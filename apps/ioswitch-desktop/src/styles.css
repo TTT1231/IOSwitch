@@ -573,6 +573,119 @@ button.chip:is(.warn, .bad):hover:enabled {
 .tabs [aria-pressed="false"]:not(:hover) svg {
     opacity: 0.8;
 }
+/* 设置：白底卡片里一种终端一行，行之间一条细线 */
+.card.group {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+    padding: 18px 20px 6px;
+}
+.group-head {
+    gap: 10px;
+}
+/* 标题旁的图标不加底块，和文字一样颜色 */
+.group-head > svg {
+    width: 20px;
+    height: 20px;
+    flex: none;
+}
+.group-head h2 {
+    margin: 0;
+}
+.shell {
+    padding: 16px 0;
+}
+.shell + .shell {
+    border-top: 1px solid var(--line);
+}
+.shell-main {
+    display: flex;
+    align-items: center;
+    gap: 24px;
+}
+.shell-text {
+    flex: 1;
+    min-width: 0;
+}
+.shell-name {
+    font-weight: 600;
+}
+.shell-path {
+    min-width: 0;
+    margin-top: 2px;
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    font-size: 13px;
+    color: var(--muted);
+}
+.shell-path > .cut {
+    min-width: 0;
+    max-width: 360px;
+}
+/* 路径旁的“更改”，看着是文字，点得到 */
+.link {
+    flex: none;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+}
+.link:hover:enabled {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+}
+.link:disabled {
+    color: var(--muted);
+    cursor: default;
+}
+.chip.select {
+    width: 168px;
+    flex: none;
+    padding: 0 10px 0 14px;
+}
+.chip.select > span {
+    text-align: left;
+}
+.chip.select > svg {
+    color: var(--muted);
+}
+.shell-extra {
+    margin-top: 12px;
+    padding-left: 14px;
+    border-left: 2px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.extra-row {
+    min-height: 32px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+.extra-row .label {
+    width: 56px;
+    flex: none;
+    font-size: 13px;
+    color: var(--muted);
+}
+.extra-row .shell-path {
+    flex: 1;
+    margin: 0;
+    color: var(--text);
+}
+.extra-row .field {
+    flex: 0 1 360px;
+    width: auto;
+    height: 32px;
+    padding: 0 10px;
+    font-size: 13px;
+}
+
 /* 列表从所选标签的方向滑入 */
 .slide {
     transition:
@@ -1242,6 +1355,9 @@ dialog.edit {
 }
 #menu:is([data-kind="terminal"], [data-kind="account"]) {
     width: 190px;
+}
+#menu[data-kind="window"] {
+    width: 220px;
 }
 .menu-head {
     flex: none;

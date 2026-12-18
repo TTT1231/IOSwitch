@@ -42,6 +42,8 @@ pub fn run() {
             app::set_line,
             app::refresh_subscription,
             app::launch_app,
+            app::set_shell,
+            app::pick_program,
             app::import_proxies,
             app::pick_file,
             app::save_proxy,

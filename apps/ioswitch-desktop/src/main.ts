@@ -13,15 +13,16 @@ import {
     testButton,
     testOnce,
 } from "./proxies";
+import { bindSettings, chooseWindow, settingsPage, windowChoices } from "./settings";
 import type { Profile, Snapshot, Subscription } from "./types";
 import { closeDialog, dialog, esc, icon, iconButton, openDialog, toast } from "./ui";
 
-const PAGES = ["profiles", "proxies"] as const;
+const PAGES = ["profiles", "proxies", "settings"] as const;
 
 type Page = (typeof PAGES)[number];
 
-/** 就地展开的列表：档案、代理、某个代理的节点、新建档案时选代理、终端，以及账号的更多操作 */
-type MenuKind = "profile" | "proxy" | "node" | "setup-proxy" | "terminal" | "account";
+/** 就地展开的列表：档案、代理、某个代理的节点、新建档案时选代理、终端、账号的更多操作，以及设置里终端的窗口 */
+type MenuKind = "profile" | "proxy" | "node" | "setup-proxy" | "terminal" | "account" | "window";
 
 interface UiState {
     snapshot: Snapshot | null;
@@ -249,10 +250,9 @@ interface MenuItem {
 /** 选代理列表里的“导入代理”，不会和编号重复 */
 const IMPORT = "import";
 
-/** 后端目前只能启动 PowerShell */
 const TERMINALS = [
     { value: "powershell", name: "PowerShell" },
-    { value: "cmd", name: "命令提示符" },
+    { value: "cmd", name: "Cmd" },
     { value: "git-bash", name: "Git Bash" },
 ];
 
@@ -281,6 +281,7 @@ function menuItems(snapshot: Snapshot, menu: NonNullable<UiState["menu"]>): Menu
     }
     if (menu.kind === "terminal") return TERMINALS.map(item => ({ ...item, icon: "term", used: false }));
     if (menu.kind === "account") return current ? accountMenu(current.id, menu.owner) : [];
+    if (menu.kind === "window") return windowChoices(snapshot, menu.owner);
     const chosen = menu.kind === "proxy" ? current?.proxy : S.setup?.proxy;
     const items: MenuItem[] = snapshot.proxies.map(item => ({
         value: item.id,
@@ -362,7 +363,8 @@ function pick(snapshot: Snapshot, value: string) {
     const used = menuItems(snapshot, menu).some(item => item.used && item.value === value);
     closeMenu();
     if (kind === "setup-proxy") return value === IMPORT ? openImport(chooseSetupProxy) : chooseSetupProxy(value);
-    if (kind === "terminal") return value === "powershell" ? void openTerminal(value) : toast("暂未支持");
+    if (kind === "terminal") return void openTerminal(value);
+    if (kind === "window") return chooseWindow(owner, value);
     if (kind === "account") {
         pickAccountMenu(snapshot.current ?? "", owner, value);
         return draw();
@@ -431,7 +433,11 @@ function draw(top = false) {
     const { snapshot } = S;
     if (!snapshot) return morph(main, `<div class="loading" data-key="loading">${icon("run", "spin")}</div>`);
     drawRail();
-    const pages = { profiles: profilesPage, proxies: proxiesPage };
+    const pages = {
+        profiles: profilesPage,
+        proxies: proxiesPage,
+        settings: (shot: Snapshot) => settingsPage(shot, S.menu?.kind === "window" ? S.menu.owner : null),
+    };
     morph(main, pages[S.page](snapshot));
     if (top) main.scrollTop = 0;
 }
@@ -598,10 +604,11 @@ let menuClosedAt = -Infinity;
 
 function bindEvents() {
     bindTips(tipEl);
-    const icons: Record<Page, string> = { profiles: "layers", proxies: "route" };
+    const icons: Record<Page, string> = { profiles: "layers", proxies: "route", settings: "gear" };
     PAGES.forEach((page, index) => (navs[index]!.innerHTML = icon(icons[page])));
     bindAccounts(() => S.snapshot?.current, draw);
     bindProxies({ snapshot: () => S.snapshot, refresh: () => refresh(true) });
+    bindSettings({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
 
     document.addEventListener("click", event => {
         const target = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-action]");
@@ -628,6 +635,7 @@ function bindEvents() {
             else if (action === "pick-proxy") openMenu("proxy", target);
             else if (action === "pick-setup-proxy") openMenu("setup-proxy", target);
             else if (action === "pick-terminal") openMenu("terminal", target);
+            else if (action === "pick-window") openMenu("window", target, target.dataset.shell);
             else if (action === "pick-account") openMenu("account", target, id);
             else openNodes(findProfile(snapshot, snapshot.current)?.proxy ?? "");
         } else if (action === "pick") pick(snapshot, id);

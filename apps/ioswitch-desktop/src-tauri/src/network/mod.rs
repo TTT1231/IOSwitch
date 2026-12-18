@@ -62,6 +62,40 @@ pub struct App {
     pub console: bool,
 }
 
+/// 终端里运行的 shell。各自用自己的语法设代理变量、显示版本
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shell {
+    PowerShell,
+    Cmd,
+    /// Git Bash 这类基于 MSYS 的 bash
+    Bash,
+}
+
+/// 显示终端的程序，例如 Windows Terminal。`args` 里的 [`Host::COMMAND`]
+/// 换成要运行的终端命令，没写就加在最后
+#[derive(Clone, Debug)]
+pub struct Host {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+impl Host {
+    pub const COMMAND: &str = "{command}";
+
+    fn args(&self, command: Vec<OsString>) -> Vec<OsString> {
+        let mut command = Some(command);
+        let mut args = vec![];
+        for arg in &self.args {
+            match command.take_if(|_| arg == Self::COMMAND) {
+                Some(command) => args.extend(command),
+                None => args.push(arg.into()),
+            }
+        }
+        args.extend(command.into_iter().flatten());
+        args
+    }
+}
+
 #[derive(Clone)]
 pub struct Settings {
     pub core: PathBuf,
@@ -458,6 +492,24 @@ impl Manager {
     pub fn launch(&self, app: &App) -> Result<u32, Error> {
         let _flow = lock(&self.0.flow);
         self.0.launch(app)
+    }
+
+    /// 打开终端。给了 `host` 就在用户选的终端程序里打开，否则用系统的控制台窗口。
+    /// 隐藏窗口的测试总是用控制台窗口
+    pub fn launch_terminal(
+        &self,
+        app: &App,
+        shell: Shell,
+        host: Option<&Host>,
+    ) -> Result<u32, Error> {
+        let _flow = lock(&self.0.flow);
+        match host.filter(|_| !self.0.settings.hide_console) {
+            Some(host) => self.0.launch_in_host(app, shell, host),
+            None => {
+                let app = self.0.console_shell(app, shell)?;
+                self.0.launch(&app)
+            }
+        }
     }
 
     pub fn stop(&self) -> Result<(), Error> {
@@ -1175,6 +1227,276 @@ impl Shared {
     }
 }
 
+impl Shared {
+    /// Windows Terminal 这类程序通常只开一个实例，终端由已经开着的那个创建，
+    /// 不是 ioswitch 的子进程，也拿不到 ioswitch 给的环境变量。所以由 PowerShell
+    /// 启动后自己设好代理变量，再把 PID 写进档案目录，ioswitch 核对后接管，
+    /// 停止档案时照样一起结束。
+    fn launch_in_host(&self, app: &App, shell: Shell, host: &Host) -> Result<u32, Error> {
+        let (endpoint, dir) = self.session_place()?;
+        let failed = |message: String| Error::App(format!("{}：{message}", app.name));
+        let token = random_secret();
+        if token.is_empty() {
+            return Err(failed("无法生成随机数".into()));
+        }
+        let token = &token[..16];
+        let report = dir.join(format!("terminal-{token}.pid"));
+        let cancel = report.with_extension("cancel");
+        let cwd = app.cwd.as_deref();
+        let mut command_line = vec![app.program.as_os_str().to_owned()];
+        command_line.extend(app.args.iter().map(OsString::from));
+        // cmd 不能报告自己的进程号，改为在命令行里留个记号，再按记号找它
+        let marker = format!("ioswitch-{token}");
+        match shell {
+            Shell::PowerShell => {
+                let script = powershell_script(endpoint, cwd, Some((&report, &cancel)));
+                command_line.extend(["-EncodedCommand".into(), encode_command(&script).into()]);
+            }
+            Shell::Cmd => {
+                command_line.extend(["/k".into(), cmd_script(endpoint, cwd, &marker).into()]);
+            }
+            Shell::Bash => {
+                let rc = dir.join(format!("terminal-{token}.sh"));
+                let script = bash_script(endpoint, cwd, &rc, Some((&report, &cancel)));
+                fs::write(&rc, script).map_err(|error| failed(error.to_string()))?;
+                command_line.extend(["--rcfile".into(), unix_path(&rc).into(), "-i".into()]);
+            }
+        }
+        let mut command = Command::new(&host.program);
+        command
+            .args(host.args(command_line))
+            .env_clear()
+            .envs(profile_env(endpoint))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let mut launcher = command.spawn().map_err(|error| {
+            failed(format!(
+                "打不开终端程序 {}（{error}）",
+                host.program.display()
+            ))
+        })?;
+        let since = process::created(&launcher).unwrap_or(0);
+        let reported = || match shell {
+            Shell::Cmd => process::find_by_marker(&marker, &app.program, since)
+                .ok()
+                .flatten(),
+            _ => fs::read_to_string(&report)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok()),
+        };
+        // 终端程序第一次打开要初始化，慢的机器上需要十几秒
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let pid = loop {
+            if let Some(pid) = reported() {
+                break pid;
+            }
+            if Instant::now() > deadline {
+                let _ = fs::write(&cancel, "");
+                let _ = launcher.kill();
+                return Err(failed("没有等到终端打开".into()));
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        // 有的终端程序本身就是窗口，会一直运行，不等它退出
+        drop(launcher);
+        let _ = fs::remove_file(&report);
+        let mut inner = lock(&self.inner);
+        let session = inner
+            .session
+            .as_mut()
+            .ok_or_else(|| Error::App("当前没有激活的档案".into()))?;
+        let child = session
+            .apps
+            .launch(|job| job.adopt(pid, &app.program, since))
+            .map_err(|error| failed(error.to_string()))?;
+        session.children.push(RunningApp {
+            name: app.name.clone(),
+            child: ManagedChild::Console(child),
+        });
+        inner.refresh_apps();
+        Ok(pid)
+    }
+
+    /// 正在运行的档案的代理入口和文件夹
+    fn session_place(&self) -> Result<(Endpoint, PathBuf), Error> {
+        let inner = lock(&self.inner);
+        let session = inner
+            .session
+            .as_ref()
+            .ok_or_else(|| Error::App("当前没有激活的档案".into()))?;
+        Ok((session.endpoint, session.dir.clone()))
+    }
+
+    /// 在控制台窗口里打开时，代理变量由 ioswitch 直接给，只需补上显示版本。
+    /// 验收自带命令，不再加
+    fn console_shell(&self, app: &App, shell: Shell) -> Result<App, Error> {
+        let mut app = app.clone();
+        let scripted = |flags: &[&str]| {
+            app.args
+                .iter()
+                .any(|arg| flags.contains(&arg.to_lowercase().as_str()))
+        };
+        match shell {
+            Shell::PowerShell
+                if !scripted(&["-command", "-c", "-encodedcommand", "-file", "-f"]) =>
+            {
+                app.args
+                    .extend(["-EncodedCommand".into(), encode_command(POWERSHELL_BANNER)]);
+            }
+            Shell::Bash if !scripted(&["-c"]) => {
+                let (endpoint, dir) = self.session_place()?;
+                let token = random_secret();
+                let rc = dir.join(format!("terminal-{}.sh", token.get(..16).unwrap_or("rc")));
+                fs::write(&rc, bash_script(endpoint, app.cwd.as_deref(), &rc, None))
+                    .map_err(|error| Error::App(format!("{}：{error}", app.name)))?;
+                app.args
+                    .extend(["--rcfile".into(), unix_path(&rc), "-i".into()]);
+            }
+            // cmd 在控制台窗口里自己会显示版本
+            _ => {}
+        }
+        Ok(app)
+    }
+}
+
+/// 打开终端时先显示版本，例如“PowerShell 7.7.1”。带了启动命令的 PowerShell
+/// 不会自己显示
+pub const POWERSHELL_BANNER: &str = "Write-Host \"$(if ($PSVersionTable.PSEdition -eq 'Core') { 'PowerShell' } else { 'Windows PowerShell' }) $($PSVersionTable.PSVersion)\"\n";
+
+/// 终端打开后先执行的脚本：设好代理变量，再报告自己的 PID。
+/// 等待超时后 ioswitch 会留下 `cancel`，这时终端直接退出，不留下不受管的进程
+fn powershell_script(at: Endpoint, cwd: Option<&Path>, report: Option<(&Path, &Path)>) -> String {
+    let quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
+    let path = |path: &Path| quote(&path.to_string_lossy());
+    let names = CONFLICTING_ENV.map(quote).join(",");
+    let mut script = format!(
+        "{names} | ForEach-Object {{ Remove-Item -LiteralPath \"Env:\\$_\" -ErrorAction Ignore }}\n"
+    );
+    for (key, value) in proxy_vars(at) {
+        script.push_str(&format!("$env:{key} = {}\n", quote(&value)));
+    }
+    if let Some(cwd) = cwd {
+        script.push_str(&format!("Set-Location -LiteralPath {}\n", path(cwd)));
+    }
+    if let Some((report, cancel)) = report {
+        let temp = report.with_extension("tmp");
+        script.push_str(&format!(
+            "if (Test-Path -LiteralPath {cancel}) {{ exit }}\n\
+             [IO.File]::WriteAllText({temp}, \"$PID\")\n\
+             [IO.File]::Move({temp}, {report})\n",
+            cancel = path(cancel),
+            temp = path(&temp),
+            report = path(report),
+        ));
+    }
+    script.push_str(POWERSHELL_BANNER);
+    script
+}
+
+/// 代理变量的全部写法。PowerShell 和 cmd 的变量名不分大小写，bash 要分别清掉
+fn proxy_names() -> Vec<String> {
+    let names = proxy_vars(Endpoint {
+        proxy_port: 0,
+        controller_port: 0,
+        core_pid: 0,
+    })
+    .map(|(key, _)| key);
+    CONFLICTING_ENV
+        .iter()
+        .chain(names.iter())
+        .flat_map(|name| [name.to_string(), name.to_uppercase()])
+        .fold(vec![], |mut all, name| {
+            if !all.contains(&name) {
+                all.push(name);
+            }
+            all
+        })
+}
+
+/// cmd 的 `/k` 命令：清掉冲突的变量，设好代理，再显示版本。`marker` 只用来找到这个进程。
+/// 不用引号，终端程序转交命令行时可能改写引号
+fn cmd_script(at: Endpoint, cwd: Option<&Path>, marker: &str) -> String {
+    let mut parts: Vec<String> = CONFLICTING_ENV
+        .iter()
+        .map(|name| format!("set {name}="))
+        .collect();
+    parts.extend(
+        proxy_vars(at)
+            .into_iter()
+            .map(|(key, value)| format!("set {key}={value}")),
+    );
+    if let Some(cwd) = cwd {
+        parts.push(format!("cd /d {}", cwd.display()));
+    }
+    parts.extend(["ver".into(), format!("rem {marker}")]);
+    parts.join("& ")
+}
+
+/// bash 的启动文件。先照常读入 Git Bash 的登录设置和用户自己的设置，再设代理。
+/// 读完就删掉自己
+fn bash_script(
+    at: Endpoint,
+    cwd: Option<&Path>,
+    rc: &Path,
+    report: Option<(&Path, &Path)>,
+) -> String {
+    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+    let path = |path: &Path| quote(&unix_path(path));
+    let mut script = String::from(
+        "[ -f /etc/profile ] && . /etc/profile\n\
+         if [ -f ~/.bash_profile ]; then . ~/.bash_profile; elif [ -f ~/.bashrc ]; then . ~/.bashrc; fi\n",
+    );
+    script.push_str(&format!("unset {}\n", proxy_names().join(" ")));
+    for (key, value) in proxy_vars(at) {
+        script.push_str(&format!("export {key}={}\n", quote(&value)));
+    }
+    if let Some(cwd) = cwd {
+        script.push_str(&format!("cd {}\n", path(cwd)));
+    }
+    if let Some((report, cancel)) = report {
+        let temp = report.with_extension("tmp");
+        script.push_str(&format!(
+            "[ -e {cancel} ] && exit\n\
+             cat /proc/$$/winpid > {temp} && mv {temp} {report}\n",
+            cancel = path(cancel),
+            temp = path(&temp),
+            report = path(report),
+        ));
+    }
+    script.push_str(&format!("rm -f {}\n", path(rc)));
+    script.push_str("echo \"GNU bash ${BASH_VERSION%%(*}\"\n");
+    script
+}
+
+/// bash 认得 `C:/Users` 这种写法
+fn unix_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// PowerShell 的 -EncodedCommand：UTF-16LE 再 Base64。
+/// 不用明文是因为 wt.exe 会把分号当成自己的命令分隔符
+pub fn encode_command(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, byte)| n | u32::from(*byte) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(TABLE[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 fn core_command(core: &Path) -> Command {
     let mut command = Command::new(core);
     // 这些变量会覆盖配置文件中的管理接口设置
@@ -1298,16 +1620,27 @@ fn apply_proxy_env(command: &mut Command, at: Endpoint) {
 }
 
 fn profile_env(at: Endpoint) -> Vec<(OsString, OsString)> {
-    let proxy = format!("http://127.0.0.1:{}", at.proxy_port);
     let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
         .filter(|(key, _)| !proxy_env_overridden(key))
         .collect();
-    env.push(("http_proxy".into(), proxy.clone().into()));
-    env.push(("https_proxy".into(), proxy.into()));
-    env.push(("no_proxy".into(), "localhost,127.0.0.1".into()));
-    // Node.js 的内置 fetch 和默认 HTTP(S) Agent 需要显式启用环境代理。
-    env.push(("NODE_USE_ENV_PROXY".into(), "1".into()));
+    env.extend(
+        proxy_vars(at)
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into())),
+    );
     env
+}
+
+/// 终端和应用都要带上的代理变量
+fn proxy_vars(at: Endpoint) -> [(&'static str, String); 4] {
+    let proxy = format!("http://127.0.0.1:{}", at.proxy_port);
+    [
+        ("http_proxy", proxy.clone()),
+        ("https_proxy", proxy),
+        ("no_proxy", "localhost,127.0.0.1".into()),
+        // Node.js 的内置 fetch 和默认 HTTP(S) Agent 需要显式启用环境代理。
+        ("NODE_USE_ENV_PROXY", "1".into()),
+    ]
 }
 
 fn proxy_env_overridden(key: &OsStr) -> bool {
@@ -1805,7 +2138,199 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_proxy_type, percent_encode, write_provider_log};
+    use super::{
+        Endpoint, Host, bash_script, canonical_proxy_type, cmd_script, encode_command,
+        percent_encode, powershell_script, unix_path, write_provider_log,
+    };
+
+    #[test]
+    fn cmd_script_sets_proxy_without_quotes() {
+        let at = Endpoint {
+            proxy_port: 7890,
+            controller_port: 0,
+            core_pid: 0,
+        };
+        let script = cmd_script(
+            at,
+            Some(std::path::Path::new(r"C:\Users\A B")),
+            "ioswitch-x",
+        );
+        assert!(script.starts_with("set all_proxy=& "));
+        assert!(script.contains("& set http_proxy=http://127.0.0.1:7890& "));
+        assert!(script.ends_with(r"& cd /d C:\Users\A B& ver& rem ioswitch-x"));
+        assert!(!script.contains('"'));
+    }
+
+    /// 三种 shell 各跑一次自己真实的启动脚本，再用同一个子程序（cmd 的 `set` 和 `cd`）
+    /// 看它们留给子进程的环境：代理变量对、冲突的变量清掉、在指定目录、先显示版本。
+    /// 业务请求只依赖这份环境，完整验收在 PowerShell 里跑一次就够了
+    #[test]
+    fn startup_scripts_give_children_the_proxy() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let at = Endpoint {
+            proxy_port: 7890,
+            controller_port: 0,
+            core_pid: 0,
+        };
+        let proxy = "http://127.0.0.1:7890";
+        let dir = std::env::temp_dir().join(format!("ioswitch-shells-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rc = dir.join("startup.sh");
+        std::fs::write(&rc, bash_script(at, Some(&dir), &rc, None)).unwrap();
+        let comspec = std::env::var_os("ComSpec").unwrap();
+        let pwsh = crate::app::powershell()
+            .expect("需要 PowerShell 7")
+            .to_owned();
+        let bash = crate::app::git_bash().expect("需要 Git Bash");
+        // 每种 shell 怎么启动、怎么调用子程序。Git Bash 会把 /c 当成路径改写，所以写成 //c
+        let shells: [(&str, Command, &str, &str); 3] = [
+            (
+                "PowerShell",
+                {
+                    let mut command = Command::new(&pwsh);
+                    let mut script = powershell_script(at, Some(&dir), None);
+                    script.push_str("cmd.exe /d /c cd\ncmd.exe /d /c set\n");
+                    command.args(["-NoProfile", "-NonInteractive", "-EncodedCommand"]);
+                    command.arg(encode_command(&script));
+                    command
+                },
+                "",
+                "PowerShell 7",
+            ),
+            (
+                "Cmd",
+                {
+                    let mut command = Command::new(&comspec);
+                    command
+                        .args(["/d", "/k"])
+                        .arg(cmd_script(at, Some(&dir), "ioswitch-test"));
+                    command
+                },
+                "cmd.exe /d /c cd\r\ncmd.exe /d /c set\r\nexit\r\n",
+                "Microsoft Windows",
+            ),
+            (
+                "Git Bash",
+                {
+                    let mut command = Command::new(&bash);
+                    command.arg("--rcfile").arg(unix_path(&rc)).arg("-i");
+                    command
+                },
+                "cmd.exe //d //c cd\ncmd.exe //d //c set\nexit\n",
+                "GNU bash",
+            ),
+        ];
+        for (name, mut command, input, banner) in shells {
+            let mut child = command
+                .env("HTTP_PROXY", "http://wrong.invalid:1")
+                .env("ALL_PROXY", "socks5://wrong.invalid:2")
+                .env("npm_config_proxy", "http://wrong.invalid:3")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap_or_else(|error| panic!("{name} 打不开：{error}"));
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            let value = |key: &str| {
+                lines.iter().find_map(|line| {
+                    let (name, value) = line.split_once('=')?;
+                    name.eq_ignore_ascii_case(key).then_some(value)
+                })
+            };
+            for (key, expected) in [
+                ("http_proxy", proxy),
+                ("https_proxy", proxy),
+                ("no_proxy", "localhost,127.0.0.1"),
+                ("NODE_USE_ENV_PROXY", "1"),
+            ] {
+                assert_eq!(value(key), Some(expected), "{name} 的子进程里 {key} 不对");
+            }
+            for key in ["all_proxy", "npm_config_proxy"] {
+                assert_eq!(value(key), None, "{name} 没有清掉 {key}");
+            }
+            let place = dir.to_string_lossy().to_lowercase();
+            assert!(
+                lines.iter().any(|line| line.to_lowercase() == place),
+                "{name} 没有在指定目录打开"
+            );
+            let first = lines.iter().find(|line| !line.is_empty()).copied();
+            assert!(
+                first.is_some_and(|line| line.starts_with(banner)),
+                "{name} 第一行应是版本，实际是 {first:?}"
+            );
+        }
+        assert!(!rc.exists(), "bash 的启动文件没有删掉");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bash_script_clears_both_cases_and_reports_pid() {
+        let at = Endpoint {
+            proxy_port: 7890,
+            controller_port: 0,
+            core_pid: 0,
+        };
+        let dir = std::path::Path::new(r"C:\it's");
+        let (rc, report, cancel) = (dir.join("t.sh"), dir.join("t.pid"), dir.join("t.cancel"));
+        let script = bash_script(at, Some(dir), &rc, Some((&report, &cancel)));
+        assert!(script.contains(" all_proxy ALL_PROXY "));
+        assert!(script.contains(" http_proxy HTTP_PROXY "));
+        assert!(script.contains("export http_proxy='http://127.0.0.1:7890'"));
+        assert!(script.contains(r"cd 'C:/it'\''s'"));
+        assert!(script.contains(r"cat /proc/$$/winpid > 'C:/it'\''s/t.tmp' && mv"));
+        assert!(script.contains(r"rm -f 'C:/it'\''s/t.sh'"));
+    }
+
+    #[test]
+    fn terminal_command_is_utf16_base64() {
+        assert_eq!(encode_command("ab"), "YQBiAA==");
+        assert_eq!(encode_command("a"), "YQA=");
+        assert_eq!(encode_command("终"), "yH4=");
+    }
+
+    #[test]
+    fn terminal_script_sets_proxy_and_reports_pid() {
+        let at = Endpoint {
+            proxy_port: 7890,
+            controller_port: 0,
+            core_pid: 0,
+        };
+        let dir = std::path::Path::new(r"C:\a'b");
+        let (report, cancel) = (dir.join("t.pid"), dir.join("t.cancel"));
+        let script = powershell_script(at, Some(dir), Some((&report, &cancel)));
+        assert!(script.contains("$env:http_proxy = 'http://127.0.0.1:7890'"));
+        assert!(script.contains("$env:NODE_USE_ENV_PROXY = '1'"));
+        assert!(script.contains("'all_proxy'"));
+        assert!(script.contains(r"[IO.File]::Move('C:\a''b\t.tmp', 'C:\a''b\t.pid')"));
+        assert!(script.contains(r"Set-Location -LiteralPath 'C:\a''b'"));
+        assert!(script.ends_with(super::POWERSHELL_BANNER));
+        assert!(!script.contains(';'), "wt.exe 会把分号当成命令分隔符");
+    }
+
+    #[test]
+    fn host_puts_command_where_asked() {
+        let host = |args: &[&str]| Host {
+            program: "t.exe".into(),
+            args: args.iter().map(|arg| (*arg).into()).collect(),
+        };
+        let command = || vec!["pwsh".into(), "-NoExit".into()];
+        assert_eq!(
+            host(&["start", "--", "{command}", "--x"]).args(command()),
+            ["start", "--", "pwsh", "-NoExit", "--x"]
+        );
+        assert_eq!(host(&["-e"]).args(command()), ["-e", "pwsh", "-NoExit"]);
+        assert_eq!(host(&[]).args(command()), ["pwsh", "-NoExit"]);
+    }
 
     #[test]
     fn download_diagnostics_keep_only_the_failure_class() {
