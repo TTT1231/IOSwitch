@@ -879,6 +879,11 @@ impl Core {
             .map_err(|error| error.to_string())
     }
 
+    /// 重新检查当前出口和 DNS 的地区，不影响正在运行的应用
+    pub fn recheck(&self) -> Result<(), String> {
+        self.manager.recheck().map_err(|error| error.to_string())
+    }
+
     pub fn stop(&self) -> Result<(), String> {
         self.record_exit();
         let result = self.manager.stop().map_err(|error| error.to_string());
@@ -1285,6 +1290,12 @@ pub fn test_proxy(
         Some(node) => core.test_node(&id, &node),
         None => core.test_proxy(&id),
     }
+}
+
+/// 只开始检查，结果从快照里读取
+#[tauri::command]
+pub fn recheck(core: State<'_, Arc<Core>>) -> Result<(), String> {
+    core.recheck()
 }
 
 #[tauri::command]

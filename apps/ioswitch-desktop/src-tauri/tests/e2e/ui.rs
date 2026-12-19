@@ -407,23 +407,30 @@ impl Ui {
         self.click(self.main, UIA_ButtonControlTypeId, "激活", 25)
     }
 
+    /// 激活后自动检查出口和 DNS，查完胶囊才能点开。检查结果取决于线路，这里只核对显示的出口
     pub fn launch(&self, profile: &str, exit: std::net::Ipv4Addr) -> Check {
-        wait(
-            65,
+        let chip = wait(
+            150,
             "界面未显示已核对的档案和检查结果",
             || {
-                for label in [profile, "检查通过"] {
-                    self.control(self.main, UIA_ButtonControlTypeId, label)?;
-                }
-                Some(())
+                self.control(self.main, UIA_ButtonControlTypeId, profile)?;
+                self.search(self.main, UIA_ButtonControlTypeId, |v| {
+                    ["检查通过", "检查未完成"].contains(&v) || v.ends_with("地区不支持")
+                })
             },
         )?;
-        self.press("检查通过")?;
+        // SAFETY: 按控件实际提供的 Invoke 模式执行
+        unsafe {
+            chip.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .and_then(|invoke| invoke.Invoke())
+        }
+        .map_err(|_| (Failed, "无法打开检查结果"))?;
         let exit = exit.to_string();
         wait(5, "检查结果里没有已核对的出口", || {
             self.search(self.main, UIA_ListItemControlTypeId, |v| {
-                v.strip_prefix("出口 IP")
-                    .is_some_and(|ip| ip.trim() == exit)
+                v.strip_prefix("出口")
+                    .and_then(|rest| rest.trim().split([' ', '，']).next())
+                    .is_some_and(|ip| ip == exit)
             })
         })?;
         self.press("关闭")?;

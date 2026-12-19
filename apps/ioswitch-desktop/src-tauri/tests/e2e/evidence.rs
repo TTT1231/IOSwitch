@@ -1,7 +1,11 @@
 //! 受管终端的请求证据，以及 IP 和 DNS 检测的解析和判定。UDP 端点只作辅助观测。
 
 use crate::verdict::Verdict::{self, *};
-use ioswitch_desktop_lib::network::{Connection, Endpoint, UdpEndpoint};
+pub use ioswitch_desktop_lib::network::ipcheck::{
+    DnsReply, Geo, REGIONS_EFFECTIVE, Region, Trace, parse_dns_reply, parse_geo, parse_trace,
+    region,
+};
+use ioswitch_desktop_lib::network::{Connection, Endpoint, UdpEndpoint, ipcheck};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -63,110 +67,8 @@ pub fn check_listener(
 // ---------- IP 和 DNS 检测 ----------
 //
 // 出口地区来自 Cloudflare 的 `/cdn-cgi/trace`，DNS 服务器和它们的地区来自 IPLeak。
-// 这里只解析和判定，所有请求都由受管 PowerShell 经档案线路发出。
-
-/// 照 Anthropic 支持地区（https://www.anthropic.com/legal/supported-regions）抄写，
-/// 官网更新后手动改。乌克兰只支持部分地区，`loc` 分不出来，单独处理。
-pub const REGIONS_EFFECTIVE: &str = "2026-11-12";
-const SUPPORTED: &[&str] = &[
-    "AL", "DZ", "AD", "AO", "AG", "AR", "AM", "AU", "AT", "AZ", "BS", "BH", "BD", "BB", "BE", "BZ",
-    "BJ", "BT", "BO", "BA", "BW", "BR", "BN", "BG", "BF", "BI", "CV", "KH", "CM", "CA", "CF", "TD",
-    "CL", "CO", "KM", "CG", "CD", "CR", "CI", "HR", "CY", "CZ", "DK", "DJ", "DM", "DO", "EC", "EG",
-    "SV", "GQ", "ER", "EE", "SZ", "ET", "FJ", "FI", "FR", "GA", "GM", "GE", "DE", "GH", "GR", "GD",
-    "GT", "GN", "GW", "GY", "HT", "HN", "HU", "IS", "IN", "ID", "IQ", "IE", "IL", "IT", "JM", "JP",
-    "JO", "KZ", "KE", "KI", "KW", "KG", "LA", "LV", "LB", "LS", "LR", "LY", "LI", "LT", "LU", "MG",
-    "MW", "MY", "MV", "ML", "MT", "MH", "MR", "MU", "MX", "FM", "MD", "MC", "MN", "ME", "MA", "MZ",
-    "NA", "NR", "NP", "NL", "NZ", "NI", "NE", "NG", "MK", "NO", "OM", "PK", "PW", "PS", "PA", "PG",
-    "PY", "PE", "PH", "PL", "PT", "QA", "RO", "RW", "KN", "LC", "VC", "WS", "SM", "ST", "SA", "SN",
-    "RS", "SC", "SL", "SG", "SK", "SI", "SO", "SB", "ZA", "KR", "SS", "ES", "LK", "SD", "SR", "SE",
-    "CH", "TW", "TJ", "TZ", "TH", "TL", "TG", "TO", "TT", "TN", "TR", "TM", "TV", "UG", "AE", "GB",
-    "US", "UY", "UZ", "VU", "VA", "VN", "ZM", "ZW",
-];
-/// 已列国家的属地和附属地也算支持，按所属国家算。
-const TERRITORIES: &[(&str, &str)] = &[
-    ("PR", "US"),
-    ("GU", "US"),
-    ("VI", "US"),
-    ("AS", "US"),
-    ("MP", "US"),
-    ("UM", "US"),
-    ("GI", "GB"),
-    ("BM", "GB"),
-    ("KY", "GB"),
-    ("VG", "GB"),
-    ("AI", "GB"),
-    ("MS", "GB"),
-    ("TC", "GB"),
-    ("FK", "GB"),
-    ("SH", "GB"),
-    ("IO", "GB"),
-    ("GS", "GB"),
-    ("PN", "GB"),
-    ("GG", "GB"),
-    ("JE", "GB"),
-    ("IM", "GB"),
-    ("GF", "FR"),
-    ("GP", "FR"),
-    ("MQ", "FR"),
-    ("RE", "FR"),
-    ("YT", "FR"),
-    ("PM", "FR"),
-    ("BL", "FR"),
-    ("MF", "FR"),
-    ("WF", "FR"),
-    ("PF", "FR"),
-    ("NC", "FR"),
-    ("TF", "FR"),
-    ("AW", "NL"),
-    ("CW", "NL"),
-    ("SX", "NL"),
-    ("BQ", "NL"),
-    ("GL", "DK"),
-    ("FO", "DK"),
-    ("SJ", "NO"),
-    ("BV", "NO"),
-    ("AX", "FI"),
-    ("CX", "AU"),
-    ("CC", "AU"),
-    ("NF", "AU"),
-    ("HM", "AU"),
-    ("CK", "NZ"),
-    ("NU", "NZ"),
-    ("TK", "NZ"),
-];
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Region {
-    /// 支持，值为所属国家。
-    Supported(String),
-    Unsupported(String),
-    /// 查不到，或分不出是否支持。
-    Unknown,
-}
-
-fn country_code(code: &str) -> Option<String> {
-    let code = code.trim().to_ascii_uppercase();
-    (code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase()) && code != "XX")
-        .then_some(code)
-}
-
-pub fn region(code: &str) -> Region {
-    let Some(code) = country_code(code) else {
-        return Region::Unknown;
-    };
-    if code == "UA" {
-        return Region::Unknown;
-    }
-    let home = TERRITORIES
-        .iter()
-        .find(|(t, _)| *t == code)
-        .map_or(code.as_str(), |(_, home)| home);
-    if SUPPORTED.contains(&home) {
-        Region::Supported(home.into())
-    } else {
-        Region::Unsupported(code)
-    }
-}
+// 支持名单和返回内容的解析与桌面端共用，见 `network::ipcheck`。这里只解析受管 PowerShell
+// 的输出并判定，所有请求都由受管 PowerShell 经档案线路发出。
 
 /// 受管 PowerShell 里 curl 或 Node 的一次访问。收到响应头就记下状态码，
 /// 之后传输中断再记下错误，所以 429 后正文中断仍算限流。
@@ -176,16 +78,23 @@ pub struct Attempt {
     pub ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// 这次的正文，不写进报告。每次各留一份，重试后仍能用第一次看到的内容
+    #[serde(skip)]
+    pub body: String,
+}
+
+impl Attempt {
+    /// 传输没有完成时算 0，正文不能用。
+    pub fn status(&self) -> u16 {
+        if self.error.is_none() { self.status } else { 0 }
+    }
 }
 
 /// 一个地址的全部尝试。PowerShell 每个地址只请求一次，要不要重试由 Rust 按返回内容决定。
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Fetched {
     pub url: String,
     pub attempts: Vec<Attempt>,
-    /// 最后一次尝试的正文。空正文可能被序列化成 null。
-    #[serde(default, skip_serializing)]
-    pub body: Option<String>,
 }
 
 impl Fetched {
@@ -193,22 +102,28 @@ impl Fetched {
         Self {
             url: url.into(),
             attempts: vec![],
-            body: None,
         }
     }
     /// 最后一次尝试的状态码。传输没有完成时算 0，正文不能用。
     pub fn status(&self) -> u16 {
-        self.attempts
-            .last()
-            .filter(|a| a.error.is_none())
-            .map_or(0, |a| a.status)
+        self.attempts.last().map_or(0, Attempt::status)
     }
+    /// 最后一次尝试的正文。
     pub fn body(&self) -> &str {
-        self.body.as_deref().unwrap_or_default()
+        self.attempts.last().map_or("", |a| a.body.as_str())
     }
     pub fn limited(&self) -> bool {
         self.attempts.iter().any(|a| a.status == 429)
     }
+}
+
+/// 受管 PowerShell 输出的一条。正文在尝试外面，空正文可能被序列化成 null。
+#[derive(Deserialize)]
+struct Row {
+    url: String,
+    attempts: Vec<Attempt>,
+    #[serde(default)]
+    body: Option<String>,
 }
 
 /// 逐条解析，一条坏了不影响其他地址。条数或顺序对不上才算整批没有结果。
@@ -224,110 +139,29 @@ pub fn parse_fetched(stdout: &str, urls: &[String]) -> Option<Vec<Fetched>> {
             if row["url"].as_str() != Some(url.as_str()) {
                 return None;
             }
-            Some(serde_json::from_value(row).unwrap_or_else(|_| Fetched::missing(url)))
+            let Ok(row) = serde_json::from_value::<Row>(row) else {
+                return Some(Fetched::missing(url));
+            };
+            let mut fetched = Fetched {
+                url: row.url,
+                attempts: row.attempts,
+            };
+            if let Some(last) = fetched.attempts.last_mut() {
+                last.body = row.body.unwrap_or_default();
+            }
+            Some(fetched)
         })
         .collect()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Trace {
-    pub ip: IpAddr,
-    pub loc: String,
-}
-
-/// 只认 HTTP 200 且同时有有效 `ip` 和 `loc` 的结果。人机验证页、错误页、`loc=XX` 都算没返回。
-pub fn parse_trace(status: u16, body: &str) -> Option<Trace> {
-    if status != 200 {
-        return None;
-    }
-    let field = |key: &str| {
-        body.lines()
-            .find_map(|line| line.trim().strip_prefix(key)?.strip_prefix('='))
-            .map(str::trim)
-    };
-    Some(Trace {
-        ip: field("ip")?.parse().ok()?,
-        loc: country_code(field("loc")?)?,
-    })
-}
-
-/// 一次 `dnsdetection` 请求看到的服务器。有问题时仍保留能判定的地址。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct DnsReply {
-    pub servers: Vec<IpAddr>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub problem: Option<String>,
-}
-
-impl DnsReply {
-    fn failed(problem: impl Into<String>) -> Self {
-        Self {
-            servers: vec![],
-            problem: Some(problem.into()),
-        }
-    }
-}
-
-/// IPLeak `dnsdetection` 的返回。会话必须和本次一致，否则一个地址都不用。
-/// 列表里有无效条目时，其余地址照常判定，无效条目算缺证据。
-pub fn parse_dns_reply(status: u16, body: &str, session: &str) -> DnsReply {
-    if status != 200 {
-        return DnsReply::failed(if status == 0 {
-            "传输没有完成".into()
-        } else {
-            format!("HTTP {status}")
-        });
-    }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return DnsReply::failed("返回内容不是 JSON");
-    };
-    if value["session"].as_str() != Some(session) {
-        return DnsReply::failed("返回的会话与本次不符");
-    }
-    let keys: Vec<Option<&str>> = match &value["ip"] {
-        serde_json::Value::Object(map) => map.keys().map(|k| Some(k.as_str())).collect(),
-        serde_json::Value::Array(items) => items.iter().map(|v| v.as_str()).collect(),
-        serde_json::Value::Null => vec![],
-        _ => return DnsReply::failed("服务器列表格式不对"),
-    };
-    let mut reply = DnsReply::default();
-    let mut bad = 0;
-    for key in keys {
-        match key.and_then(|k| k.parse::<IpAddr>().ok()) {
-            Some(ip) if !reply.servers.contains(&ip) => reply.servers.push(ip),
-            Some(_) => {}
-            None => bad += 1,
-        }
-    }
-    if bad > 0 {
-        reply.problem = Some(format!("有 {bad} 个服务器地址无效"));
-    }
-    reply
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Geo {
-    pub country: String,
-    pub isp: Option<String>,
-}
-
-/// IPLeak `json/<IP>` 的返回。地址必须和查询的一致，且有有效的国家代码。
-pub fn parse_geo(status: u16, body: &str, ip: IpAddr) -> Option<Geo> {
-    if status != 200 {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    if value["ip"].as_str()?.parse::<IpAddr>().ok()? != ip {
-        return None;
-    }
-    Some(Geo {
-        country: country_code(value["country_code"].as_str()?)?,
-        isp: ["isp_name", "isp", "org"]
+/// 一个地址的全部尝试合在一起：每次传输完整、会话一致的返回里的服务器都算，问题只看最后一次。
+/// 重试不能丢掉第一次已经看到的服务器。
+pub fn dns_reply(row: &Fetched, session: &str) -> DnsReply {
+    DnsReply::merge(
+        row.attempts
             .iter()
-            .find_map(|key| value[*key].as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned),
-    })
+            .map(|a| parse_dns_reply(a.status(), &a.body, session)),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -435,13 +269,7 @@ pub fn judge_sites(sites: &[Site]) -> Judged {
 
 /// 看到档案基准出口的网站给的 `loc` 都一致时直接用，否则要查 IPLeak。
 pub fn baseline_loc(exit: IpAddr, sites: &[Site]) -> Option<String> {
-    let mut locs = sites
-        .iter()
-        .filter_map(|s| s.trace.as_ref())
-        .filter(|t| t.ip == exit)
-        .map(|t| t.loc.clone());
-    let first = locs.next()?;
-    locs.all(|loc| loc == first).then_some(first)
+    ipcheck::baseline_loc(exit, sites.iter().filter_map(|s| s.trace.as_ref()))
 }
 
 pub fn judge_profile(code: Option<&str>, source: &str) -> Judged {
@@ -755,63 +583,6 @@ mod ip_dns {
     }
 
     #[test]
-    fn regions_follow_the_published_list() {
-        assert_eq!(SUPPORTED.len(), 184, "官网 185 项，乌克兰单独处理");
-        let mut unique = SUPPORTED.to_vec();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), SUPPORTED.len());
-        assert_eq!(region("TW"), Region::Supported("TW".into()));
-        assert_eq!(region("jp"), Region::Supported("JP".into()));
-        assert_eq!(
-            region("PR"),
-            Region::Supported("US".into()),
-            "属地按所属国家算"
-        );
-        assert_eq!(region("GL"), Region::Supported("DK".into()));
-        assert_eq!(region("HK"), Region::Unsupported("HK".into()));
-        assert_eq!(region("CN"), Region::Unsupported("CN".into()));
-        assert_eq!(region("UA"), Region::Unknown, "分不出克里米亚等地区");
-        for bad in ["XX", "", "T", "TWN", "1A"] {
-            assert_eq!(region(bad), Region::Unknown, "{bad}");
-        }
-        assert!(
-            TERRITORIES
-                .iter()
-                .all(|(t, home)| !SUPPORTED.contains(t) && SUPPORTED.contains(home))
-        );
-    }
-
-    #[test]
-    fn trace_needs_status_ip_and_loc() {
-        let body = "fl=1\nh=claude.ai\nip=203.0.113.7\nts=1\nloc=TW\ncolo=TPE\n";
-        assert_eq!(
-            parse_trace(200, body),
-            Some(Trace {
-                ip: "203.0.113.7".parse().unwrap(),
-                loc: "TW".into()
-            })
-        );
-        let v6 = parse_trace(200, &body.replace("203.0.113.7", "2001:db8::7")).unwrap();
-        assert!(v6.ip.is_ipv6());
-        assert_eq!(parse_trace(403, body), None);
-        assert_eq!(
-            parse_trace(200, &body.replace("ip=203.0.113.7\n", "")),
-            None
-        );
-        assert_eq!(parse_trace(200, &body.replace("loc=TW\n", "")), None);
-        assert_eq!(parse_trace(200, &body.replace("loc=TW", "loc=XX")), None);
-        assert_eq!(
-            parse_trace(200, &body.replace("203.0.113.7", "not-an-ip")),
-            None
-        );
-        assert_eq!(
-            parse_trace(200, "<html><title>Just a moment...</title></html>"),
-            None
-        );
-    }
-
-    #[test]
     fn profile_region_uses_sites_only_when_they_agree() {
         let exit: IpAddr = "203.0.113.7".parse().unwrap();
         let same = [
@@ -828,56 +599,10 @@ mod ip_dns {
         let unseen = [site("curl", "claude.ai", Some(("2001:db8::7", "TW")))];
         assert_eq!(baseline_loc(exit, &unseen), None);
 
-        let body = r#"{"ip":"203.0.113.7","country_code":"TW","isp_name":"Example"}"#;
-        assert_eq!(parse_geo(200, body, exit), geo("TW"));
-        assert_eq!(
-            parse_geo(200, body, "203.0.113.8".parse().unwrap()),
-            None,
-            "地址不符"
-        );
-        assert_eq!(parse_geo(200, &body.replace("TW", "XX"), exit), None);
-        assert_eq!(parse_geo(429, body, exit), None);
         assert_eq!(judge_profile(Some("TW"), "IPLeak").0, Passed);
         assert_eq!(judge_profile(Some("HK"), "IPLeak").0, Failed);
         assert_eq!(judge_profile(Some("UA"), "IPLeak").0, Unexecuted);
         assert_eq!(judge_profile(None, "IPLeak").0, Unexecuted);
-    }
-
-    #[test]
-    fn ipleak_replies_must_match_the_session() {
-        let reply = |ips: &str| format!(r#"{{"ip":{{{ips}}},"session":"{SESSION}"}}"#);
-        let parse = |body: &str| parse_dns_reply(200, body, SESSION);
-        let v4 = reply(r#""172.70.32.18":1"#);
-        assert_eq!(parse(&v4).servers.len(), 1);
-        let mixed = reply(r#""172.70.32.18":1,"2001:db8::53":2"#);
-        assert_eq!(
-            parse(&mixed),
-            ok(&[
-                "172.70.32.18".parse().unwrap(),
-                "2001:db8::53".parse().unwrap()
-            ])
-        );
-        assert!(parse(&reply(r#""2001:db8::53":1"#)).servers[0].is_ipv6());
-        assert_eq!(parse(&reply("")), ok(&[]));
-        assert!(
-            parse_dns_reply(200, &v4, "other").servers.is_empty(),
-            "会话不符时一个地址都不用"
-        );
-        assert!(parse_dns_reply(200, &v4, "other").problem.is_some());
-        assert!(parse_dns_reply(503, &v4, SESSION).problem.is_some());
-        assert!(
-            parse_dns_reply(0, &v4, SESSION).problem.is_some(),
-            "传输没有完成"
-        );
-        assert!(parse("<html>").problem.is_some());
-        // 有无效条目时保留能判定的地址，无效条目算缺证据。
-        let partly = parse(&reply(r#""172.70.32.18":1,"bad":1"#));
-        assert_eq!(partly.servers.len(), 1);
-        assert!(partly.problem.is_some());
-        let array = format!(r#"{{"ip":["172.70.32.18",{{"x":1}},7],"session":"{SESSION}"}}"#);
-        let partly = parse(&array);
-        assert_eq!(partly.servers.len(), 1, "数组里的非字符串不能被静默丢掉");
-        assert_eq!(partly.problem.as_deref(), Some("有 2 个服务器地址无效"));
     }
 
     #[test]

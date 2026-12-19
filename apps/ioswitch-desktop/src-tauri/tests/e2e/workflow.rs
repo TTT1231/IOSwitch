@@ -183,6 +183,7 @@ fn workflow(
     // IP 和 DNS 检测只对主节点跑一次。模拟节点没有自己的出口，还会替程序在本机解析域名，所以不跑。
     if mode == "--ip" {
         report.ip_checks(&session);
+        report.desktop_check(core.network());
         return Ok(());
     }
     let full = mode == "--full";
@@ -193,6 +194,7 @@ fn workflow(
     }
     if !report.simulated {
         report.ip_checks(&session);
+        report.desktop_check(core.network());
     }
     if full {
         for case in EXTRA {
@@ -340,6 +342,11 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
     let mut settings = Settings::new(exe, dir.join("mihomo"), dir.join("mihomo.log"));
     settings.hide_console = true;
     settings.timeout = Duration::from_secs(15);
+    // 桌面端激活后的检查只在真实线路的冒烟、完整验收和 --ip 里跑，结果和上面的检测一起记下。
+    // 模拟节点没有自己的出口，订阅和故障专项也用不上它的请求。
+    if report.simulated || !matches!(mode, "--smoke" | "--full" | "--ip") {
+        settings.ip_check = None;
+    }
     if matches!(mode, "--subscription" | "--failure") {
         return line::run(&input, settings, mode == "--failure", report);
     }

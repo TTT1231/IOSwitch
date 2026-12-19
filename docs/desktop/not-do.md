@@ -33,5 +33,5 @@
     - ECS。还没确认哪个检测网站经档案线路拿得到，能分清“没带 ECS”和“没查到”。
     - 第二个 DNS 来源，候选 DNSCheck.tools。
     - Python、PowerShell 和更多检测网站。
-    - 单独的 pnpm 命令和桌面端按钮。
+    - 单独的 pnpm 命令。
     - 没有真实线路时返回非零。

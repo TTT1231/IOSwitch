@@ -45,6 +45,7 @@
 | 勾了「不再提醒」后重开仍然记得，设置页可以改回             | `quit_confirmation_is_remembered`                                                        |
 | 激活前、运行中、停止后的系统代理、用户代理变量和网卡名一致 | `activation_preserves_host_network_settings`                                             |
 | 按子进程 TCP 源端口核对线路，拒绝误用后台探测记录          | `shell_child_connection_is_observed`、`background_exit_probe_is_not_a_client_request`    |
+| 激活后在后台检查出口和 DNS 地区，不挡激活，旧结果不写回    | `ip_check_*`、`subscription_exit_may_change_with_its_parameters`、`network::ipcheck`     |
 
 业务请求只依赖终端留给子进程的环境，所以完整的业务请求只在 PowerShell 里跑。PowerShell、Cmd 和 Git Bash 不同的只有启动脚本，由 `startup_scripts_give_children_the_proxy` 各跑一次真实脚本，用同一个子程序核对代理变量、起始目录和版本行。`windows_terminal` 默认不跑，会弹出 Windows Terminal 和控制台窗口，核对三种终端都能被接管、停止档案时一起关闭。
 
@@ -105,7 +106,7 @@ pnpm test:e2e
 | 导入文件 | 点「选择文件」，在系统的文件选择器里选中 YAML 并导入                           |
 | 导入订阅 | 填入本机模拟的订阅地址并导入，订阅内容更换后点「更新」，节点跟着变             |
 | 新建档案 | 填写名称、选择节点并创建                                                       |
-| 启动     | 点「激活」，在「检查通过」里核对出口，从「终端」菜单打开 PowerShell 并发出请求 |
+| 启动     | 点「激活」，查完在检查结果里核对出口，从「终端」菜单打开 PowerShell 并发出请求 |
 | 关闭窗口 | 窗口隐藏，内核、端口和终端不变，请求仍走档案线路                               |
 | 托盘     | 左键和右键菜单「打开」都恢复原窗口                                             |
 | 重复启动 | 第二个进程自行退出，原窗口恢复                                                 |
@@ -142,7 +143,9 @@ pnpm test:e2e
 - **DNS**：每个客户端用自己的 40 位会话，先后请求两个 `https://<会话>-<标签>.ipleak.net/dnsdetection/`，间隔 1 秒，两次返回的服务器合并判定。服务器地址去重后经档案线路查 IPLeak 的地区。不在支持地区时叫“DNS 地区不受支持”，不叫“DNS 泄露”：业务域名交给节点解析，外部看到的服务器多半来自节点或 DNS 服务商。
 - **本机 DNS**：两个随机域名都要在内核日志里按源端口找到并经过 `profile-proxy`。之后只读查询 Windows DNS 缓存，用 CIM 定向查这两个域名（`Get-DnsClientCache -Entry` 查不到时会抛异常），并确认 `Dnscache` 在运行、`MaxCacheTtl` 没设置或不小于 60 秒。不清空缓存，不改系统设置。缓存里有任一个就判失败，不论是哪个程序解析的。通过时只写“未观察到本机解析记录”。
 - **请求**：每个外部请求最多等 15 秒。传输中断、非 200、人机验证页、`loc=XX`、会话不符等无效结果重试 1 次，报告记下实际次数。收到 429 响应头就算限流，不重试，直接算未执行。一个请求的空正文或坏数据不影响同批其他请求。命令失败时照样核对已采到的连接和内核日志，有错误线路就判失败。这些异常由回环服务测试 `client.ps1` 的 curl 和 Node，随 Rust 测试在 CI 里跑。
-- **支持名单**照 [Anthropic 支持地区](https://www.anthropic.com/legal/supported-regions)（2026-11-12 生效版）抄成国家代码，写在 [evidence.rs](../../apps/ioswitch-desktop/src-tauri/tests/e2e/evidence.rs)，官网更新后手动改。已列国家的属地按所属国家算，例如 `PR` 算美国。乌克兰有几个地区不支持，`loc` 分不出来，`UA` 算地区查不到。
+- **重试**：每次尝试的正文都留着。DNS 合并每次传输完整、会话一致的返回里的服务器，重试成功或超时都不会丢掉第一次看到的不支持地区。重试的地址只认重试那一轮的线路日志，第一轮的连接替它作不了证，缺日志就算未执行。
+- **支持名单**照 [Anthropic 支持地区](https://www.anthropic.com/legal/supported-regions)（2026-11-12 生效版）抄成国家代码，写在 [ipcheck.rs](../../apps/ioswitch-desktop/src-tauri/src/network/ipcheck.rs)，桌面端和验收共用，官网更新后手动改。已列国家的属地按所属国家算，例如 `PR` 算美国。乌克兰有几个地区不支持，`loc` 分不出来，`UA` 算地区查不到。
+- **桌面端检查**：桌面端激活后也会自己检查一次，见[内核设计](design-core.md#出口和-dns-检查)。冒烟、完整验收和 `--ip` 在上面四项之后等它查完，记成「桌面端检查/出口」和「桌面端检查/DNS」，分别计入真实出口检测和真实 DNS 检测。它由 ioswitch 经档案入口发请求，和 curl、Node 互不依赖。模拟线路、订阅和故障专项不开这个检查。
 - 跨地区、出口地址不一致、网站看到 IPv6 只提醒，不影响结果。每次都提醒 ECS 未检测、DNS 只有 IPLeak 一个来源、只代表 curl 和 Node 这一次的结果。报告写明出口地区来自 Cloudflare，DNS 服务器和地区来自 IPLeak，不写“Claude 风控通过”。
 - 报告最后的“统计”记下每个外部请求的状态和耗时、第三方请求总数、限流次数、DNS 服务器的 IPv4 和 IPv6 数量、第二次请求多出的服务器。
 
@@ -158,7 +161,7 @@ pnpm test:e2e
 
 报告最后一行是同样内容的 JSON（`simulated`、`business_regression`、`real_ip_check`、`real_dns_check`、`real_network_acceptance`），供程序读取，不计入通过、失败、未执行的数量。
 
-开发检测本身时可以用 `terminal.exe --ip`：准备和收尾与冒烟相同，中间只跑这四项，供稳定性测试连续调用。需要指定配置和节点，没有真实线路时报未执行。日常验收不用它。
+开发检测本身时可以用 `terminal.exe --ip`：准备和收尾与冒烟相同，中间只跑这四项和桌面端检查，供稳定性测试连续调用。没有真实线路时报未执行。日常验收不用它。
 
 查不到的情况：程序不经 Windows DNS Client、自己发 DNS 请求时缓存里没有记录；内核自己解析时不一定经过缓存，由 `pnpm test:e2e:doh` 验证；比第二次请求还晚到的 DNS 查询统计不到。暂不做的检测见[明确不做](not-do.md#下期再做)。
 

@@ -3,6 +3,8 @@
 // 控制接口：GET /?key=value 修改 mode 并返回目前收到的事件：
 //   airport=<订阅正文>|down|hang、airport_fail=<状态码>|cut（正文照发，cut 在发完声明的长度前断开）、
 //   socks=on|off、doh=on|off、doh_off=cf|google|both、exit=<IP>|none、exit_failures=<次数>。
+// 出口和 DNS 检查：check_loc=<网站看到的地区>、check_trace=ok|limit、check_delay=<毫秒>、
+//   check_dns=<逗号分开的 DNS 服务器>、check_geo=<IP>=<地区>,…（没列的按 check_loc）。
 import dgram from "node:dgram";
 import { readFileSync } from "node:fs";
 import http from "node:http";
@@ -23,6 +25,7 @@ const events = {
     airport: [],
     airport_requests: [],
     exit_failures: 0,
+    check: [],
 };
 const mode = {
     socks: "on",
@@ -31,6 +34,11 @@ const mode = {
     exit: "203.0.113.24",
     exit_failures: "0",
     subscription: "a",
+    check_loc: "JP",
+    check_trace: "ok",
+    check_delay: "0",
+    check_dns: "198.51.100.53",
+    check_geo: "",
 };
 const sockets = new Set();
 const tlsOptions = {
@@ -85,9 +93,30 @@ const dohHandler = resolver => async (req, res) => {
     res.end(reply);
 };
 
+/** 出口和 DNS 检查：/trace/<网站>、/dnsdetection/<会话>-<标签>、/json/<IP> */
+async function ipCheck(url, res) {
+    const [, kind, name = ""] = url.pathname.split("/");
+    events.check.push(kind === "dnsdetection" ? "/dnsdetection/" : url.pathname);
+    if (kind === "trace") {
+        await new Promise(ok => setTimeout(ok, Number(mode.check_delay)));
+        if (mode.check_trace === "limit") {
+            res.statusCode = 429;
+            return res.end();
+        }
+        return res.end(`fl=1\nip=${mode.exit}\nloc=${mode.check_loc}\n`);
+    }
+    if (kind === "dnsdetection") {
+        const ip = Object.fromEntries(mode.check_dns.split(",").map(server => [server, 1]));
+        return res.end(JSON.stringify({ session: name.split("-")[0], ip }));
+    }
+    const geo = Object.fromEntries(mode.check_geo.split(",").map(pair => pair.split("=")));
+    res.end(JSON.stringify({ ip: name, country_code: geo[name] ?? mode.check_loc }));
+}
+
 // 默认 TLS 服务处理出口探测；两台解析器各有独立入口，便于按解析器核对 DoH 走向。
 const tls = https.createServer(tlsOptions, async (req, res) => {
     const url = new URL(req.url, "https://mock");
+    if (/^\/(trace|dnsdetection|json)\//.test(url.pathname)) return ipCheck(url, res);
     if (url.pathname === "/ip") {
         const remaining = Number(mode.exit_failures || 0);
         if (remaining > 0) {

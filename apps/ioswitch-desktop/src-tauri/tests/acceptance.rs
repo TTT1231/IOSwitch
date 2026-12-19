@@ -22,7 +22,7 @@ use ioswitch_desktop_lib::{
     app::Core,
     network::{
         App, ControllerProbe, Endpoint, Error, Host, LanRule, Manager, Profile, Settings, Shell,
-        Status, clash::ClashConfig, render,
+        Status, clash::ClashConfig, ipcheck, render,
     },
     proxies::ProxyInfo,
 };
@@ -131,6 +131,8 @@ impl World {
             .to_vec();
         settings.system_dns = vec![format!("udp://127.0.0.1:{}", ports["dns"])];
         settings.timeout = Duration::from_secs(3);
+        // 出口检查会经节点发请求，只在专门的用例里打开，免得干扰其他用例核对的请求
+        settings.ip_check = None;
         Self {
             mock,
             ports,
@@ -406,6 +408,39 @@ fn activate(manager: &Manager, profile: &Profile, apps: &[App]) -> Endpoint {
     manager
         .activate(profile, apps)
         .unwrap_or_else(|e| panic!("激活失败：{e}"))
+}
+
+/// 出口检查访问模拟服务。四个网站、IPLeak 都换成 exit.test 上的路径
+fn check_plan() -> ipcheck::Plan {
+    let trace = |site: &str| format!("https://exit.test/trace/{site}");
+    ipcheck::Plan {
+        claude: vec![trace("claude.ai"), trace("api.anthropic.com")],
+        chatgpt: vec![trace("chatgpt.com"), trace("api.openai.com")],
+        dns: "https://exit.test/dnsdetection/{name}".into(),
+        geo: "https://exit.test/json/{ip}".into(),
+        gap: Duration::ZERO,
+    }
+}
+
+/// 等检查结束，返回结果
+fn settled(manager: &Manager) -> ipcheck::IpCheck {
+    let mut found = None;
+    wait(|| {
+        found = manager
+            .state()
+            .ip_check
+            .filter(|check| check.status != ipcheck::Status::Checking);
+        found.is_some()
+    });
+    found.expect("出口检查没有结束")
+}
+
+fn check_item<'a>(check: &'a ipcheck::IpCheck, name: &str) -> &'a ipcheck::Item {
+    check
+        .items
+        .iter()
+        .find(|item| item.name == name)
+        .unwrap_or_else(|| panic!("检查结果里没有{name}：{check:?}"))
 }
 
 fn sub_rules(config: &Yaml) -> Vec<String> {
@@ -1622,17 +1657,139 @@ fn subscription_exit_may_change_with_its_parameters() {
     fs::write(world.dir.join("original.yaml"), cache).unwrap();
     let config = ClashConfig::load(&world.dir.join("source.yaml"), world.dir.clone()).unwrap();
     profile.chain = config.chain("中转 04").unwrap();
+    world.settings.ip_check = Some(check_plan());
     let manager = Manager::new(world.settings.clone());
     let at = activate(&manager, &profile, &[]);
     let old = manager.exit().unwrap();
+    assert_eq!(settled(&manager).exit, old.ip);
     manager.refresh_subscriptions().unwrap();
     world.control("exit=198.51.100.7");
     let next = Some("198.51.100.7".parse().unwrap());
     assert!(wait(|| manager.state().exit_ip == next), "没有接受新出口");
     assert_eq!(manager.state().endpoint, Some(at));
     assert_ne!(manager.exit().unwrap().print, old.print);
+    assert!(
+        wait(|| manager.state().ip_check.is_some_and(|check| {
+            Some(check.exit) == next && check.status == ipcheck::Status::Passed
+        })),
+        "出口换了要重新检查"
+    );
     world.control("exit=198.51.100.8");
     assert!(wait(|| manager.state().status == Status::Failed));
+}
+
+/// 激活后在后台检查出口和 DNS 地区，不挡激活和应用，请求都经档案线路
+#[test]
+fn ip_check_runs_after_activation_without_blocking_it() {
+    let mut world = World::new();
+    world.settings.ip_check = Some(check_plan());
+    world.control("check_delay=1500");
+    let manager = Manager::new(world.settings.clone());
+    activate(&manager, &world.profile("A"), &[world.app("app")]);
+    let state = manager.state();
+    assert_eq!(state.status, Status::Running);
+    assert_eq!(
+        state.ip_check.as_ref().map(|check| check.status),
+        Some(ipcheck::Status::Checking),
+        "激活不等检查"
+    );
+    world.app_dumps("app");
+
+    let check = settled(&manager);
+    assert_eq!(check.status, ipcheck::Status::Passed, "{check:?}");
+    assert_eq!(check.exit, EXIT.parse::<Ipv4Addr>().unwrap());
+    let names: Vec<_> = check.items.iter().map(|item| item.name).collect();
+    assert_eq!(names, ["出口", "Claude", "ChatGPT", "DNS"]);
+    assert!(check.items.iter().all(|item| item.regions == ["JP"]));
+    assert_eq!(
+        check_item(&check, "出口").ips,
+        [EXIT.parse::<std::net::IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        check_item(&check, "DNS").ips,
+        ["198.51.100.53".parse::<std::net::IpAddr>().unwrap()]
+    );
+    let events = world.control("");
+    let paths: Vec<_> = events["check"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    assert_eq!(paths.iter().filter(|p| p.starts_with("/trace/")).count(), 4);
+    assert_eq!(paths.iter().filter(|p| **p == "/dnsdetection/").count(), 2);
+    assert_eq!(
+        paths.iter().filter(|p| p.starts_with("/json/")).count(),
+        1,
+        "网站看到的出口地区一致时不再查出口"
+    );
+    assert!(world.saw("socks", "exit.test:443"), "检查请求要经档案线路");
+
+    // 界面拿到的快照里只有检查结果，没有原来的核对项
+    let json = serde_json::to_value(manager.state()).unwrap();
+    assert_eq!(json["ip_check"]["status"], "passed");
+    assert!(json.get("checks").is_none());
+    manager.stop().unwrap();
+}
+
+/// 不在支持地区的判失败；限流不重试，算没查完；重新检查不影响运行
+#[test]
+fn ip_check_reports_unsupported_dns_and_rate_limits() {
+    let mut world = World::new();
+    world.settings.ip_check = Some(check_plan());
+    world.control("check_geo=198.51.100.53=HK");
+    let manager = Manager::new(world.settings.clone());
+    let at = activate(&manager, &world.profile("A"), &[]);
+    let check = settled(&manager);
+    assert_eq!(check.status, ipcheck::Status::Failed, "{check:?}");
+    let dns = check_item(&check, "DNS");
+    assert_eq!(dns.status, ipcheck::Status::Failed);
+    assert_eq!(dns.regions, ["HK"]);
+    assert_eq!(check_item(&check, "出口").status, ipcheck::Status::Passed);
+    assert_eq!(manager.state().status, Status::Running, "没通过也不停档案");
+
+    world.control("check_geo=&check_trace=limit");
+    let before = world.control("")["check"].as_array().unwrap().len();
+    manager.recheck().unwrap();
+    let check = settled(&manager);
+    assert_eq!(check.status, ipcheck::Status::Unexecuted, "{check:?}");
+    assert_eq!(
+        check_item(&check, "Claude").problem.as_deref(),
+        Some("检测网站限流了")
+    );
+    assert_eq!(check_item(&check, "DNS").status, ipcheck::Status::Passed);
+    let events = world.control("");
+    let traces = events["check"].as_array().unwrap()[before..]
+        .iter()
+        .filter(|x| x.as_str().unwrap().starts_with("/trace/"))
+        .count();
+    assert_eq!(traces, 4, "限流不重试");
+    assert_eq!(manager.state().endpoint, Some(at), "重新检查不重启内核");
+    manager.stop().unwrap();
+    assert!(manager.recheck().is_err(), "没有运行时不能检查");
+}
+
+/// 换了会话，旧检查的结果不写回
+#[test]
+fn ip_check_result_is_dropped_when_the_line_changes() {
+    let mut world = World::new();
+    world.settings.ip_check = Some(check_plan());
+    world.control("check_delay=1500");
+    let manager = Manager::new(world.settings.clone());
+    activate(&manager, &world.profile("A"), &[]);
+    assert_eq!(
+        manager.state().ip_check.map(|check| check.status),
+        Some(ipcheck::Status::Checking)
+    );
+    manager.stop().unwrap();
+    assert!(manager.state().ip_check.is_none());
+    thread::sleep(Duration::from_secs(3));
+    assert!(manager.state().ip_check.is_none(), "旧检查的结果不能写回");
+
+    world.control("check_delay=0");
+    activate(&manager, &world.profile("A"), &[]);
+    assert_eq!(settled(&manager).status, ipcheck::Status::Passed);
+    manager.stop().unwrap();
 }
 
 /// 转发到 `target` 的节点。每个连接先交给 `accept`，返回 false 就断开

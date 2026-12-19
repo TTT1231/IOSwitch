@@ -29,6 +29,7 @@
 | 终端的启动脚本、窗口设置、接管终端进程                       | `pnpm test:rust windows_terminal -- --ignored`                  |
 | 配置生成、线路规则                                           | `pnpm test:e2e`、`pnpm test:e2e:doh`                            |
 | DNS                                                          | `pnpm test:e2e:smoke`、`pnpm test:e2e:doh`                      |
+| 激活后的出口和 DNS 检查                                      | `pnpm test:rust ip_check`，有线路时加 `pnpm test:e2e:smoke`     |
 | 订阅下载和更新                                               | `pnpm test:e2e:smoke`、`pnpm test:e2e:subscription`             |
 | 订阅定时更新、睡眠恢复、运行中的检查                         | `pnpm test:rust line_`，两个各约 2 分钟的长用例                 |
 | 中转、断线和恢复                                             | `pnpm test:e2e:smoke`、`pnpm test:e2e:failure`                  |

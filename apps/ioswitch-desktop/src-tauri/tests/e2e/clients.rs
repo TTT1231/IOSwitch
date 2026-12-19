@@ -5,7 +5,7 @@ use crate::{
     verdict::Verdict::{self, *},
 };
 use ioswitch_desktop_lib::network::{
-    CommandOutput, Connection, Endpoint, Manager, observe::profile_request, run_observed,
+    CommandOutput, Connection, Endpoint, Manager, ipcheck, observe::profile_request, run_observed,
 };
 use serde_json::json;
 use std::{
@@ -488,6 +488,8 @@ fn retry_targets(first: &Round, urls: &[String], valid: &dyn Fn(&Fetched) -> boo
 }
 
 /// 合并两轮。明确的问题都保留；第一轮缺的证据，第二轮补上了才去掉。
+/// 每次尝试都留着自己的正文，DNS 能合并两次看到的服务器。重试的地址以第二轮的响应为准，
+/// 线路也只认第二轮的日志：第一轮的连接替第二轮作不了证。
 fn merge(first: Round, second: Option<Round>, retry: &[usize], urls: &[String]) -> Fetch {
     let mut problems: Vec<(Verdict, String)> =
         first.failed.iter().map(|r| (Failed, r.clone())).collect();
@@ -503,21 +505,25 @@ fn merge(first: Round, second: Option<Round>, retry: &[usize], urls: &[String]) 
                 .unwrap_or_else(|| urls.iter().map(|u| Fetched::missing(u)).collect());
             for (k, &i) in retry.iter().enumerate() {
                 merged[i].attempts.extend(again[k].attempts.iter().cloned());
-                merged[i].body = again[k].body.clone();
             }
             rows = Some(merged);
             // 整批重试成功后，第一轮“命令失败”之类的问题不再适用。
             if first.rows.is_none() && second.unexecuted.is_empty() {
                 unexecuted.clear();
             }
-        }
-        unexecuted.extend(second.unexecuted);
-        absent.retain(|h| !second.routes.iter().any(|(host, _)| host == h));
-        for host in second.absent {
-            if !absent.contains(&host) && !routes.iter().any(|(h, _)| *h == host) {
-                absent.push(host);
+            // 第一轮缺日志的目标，只有还在用第一轮响应的才算数；重试的目标看第二轮。
+            let kept: Vec<&str> = (0..urls.len())
+                .filter(|i| !retry.contains(i))
+                .map(|i| url_host(&urls[i]))
+                .collect();
+            absent.retain(|h| kept.contains(&h.as_str()));
+            for host in second.absent {
+                if !absent.contains(&host) {
+                    absent.push(host);
+                }
             }
         }
+        unexecuted.extend(second.unexecuted);
         routes.extend(second.routes);
     }
     unexecuted.dedup();
@@ -547,6 +553,22 @@ fn settle((verdict, reason): evidence::Judged, problems: &[(Verdict, String)]) -
         parts.push(reason);
     }
     (worst, parts.join("；"))
+}
+
+/// 一个客户端两次 `dnsdetection` 请求看到的服务器，含重试。
+fn dns_seen(client: &'static str, session: String, fetch: &Fetch) -> DnsSeen {
+    let replies = match &fetch.rows {
+        Some(rows) => rows
+            .iter()
+            .map(|r| evidence::dns_reply(r, &session))
+            .collect(),
+        None => vec![DnsReply::failed("没有返回")],
+    };
+    DnsSeen {
+        client,
+        session,
+        replies,
+    }
 }
 
 fn labeled(client: &str, problems: &[(Verdict, String)]) -> Vec<(Verdict, String)> {
@@ -655,11 +677,7 @@ impl Report {
             let urls = domains
                 .clone()
                 .map(|d| format!("https://{d}/dnsdetection/"));
-            let dns_ok = |r: &Fetched| {
-                evidence::parse_dns_reply(r.status(), r.body(), &session)
-                    .problem
-                    .is_none()
-            };
+            let dns_ok = |r: &Fetched| evidence::dns_reply(r, &session).problem.is_none();
             let fetch = self.fetch(shell, case, &urls, &dns_ok);
             caches.push((client, self.cache(shell, &domains)));
             let problems = labeled(client, &fetch.problems);
@@ -671,21 +689,7 @@ impl Report {
                     .iter()
                     .map(|h| (Unexecuted, format!("{client}：{h} 缺少 profile-proxy 日志"))),
             );
-            let replies = match &fetch.rows {
-                Some(rows) => rows
-                    .iter()
-                    .map(|r| evidence::parse_dns_reply(r.status(), r.body(), &session))
-                    .collect(),
-                None => vec![DnsReply {
-                    servers: vec![],
-                    problem: Some("没有返回".into()),
-                }],
-            };
-            let seen_now = DnsSeen {
-                client,
-                session,
-                replies,
-            };
+            let seen_now = dns_seen(client, session, &fetch);
             if let [first, second] = seen_now.replies.as_slice() {
                 late += second
                     .servers
@@ -812,6 +816,75 @@ impl Report {
             ),
             json!({ "requests": requests }),
         );
+    }
+}
+
+impl Report {
+    /// 桌面端激活后自己跑的检查。等它查完，按出口和 DNS 分别记下，只对主节点记一次。
+    /// 它由 ioswitch 经档案入口发请求，和上面 curl、Node 的检测互不依赖。
+    pub fn desktop_check(&mut self, manager: &Manager) {
+        let until = Instant::now() + Duration::from_secs(120);
+        let check = loop {
+            match manager.state().ip_check {
+                Some(check) if check.status != ipcheck::Status::Checking => break Some(check),
+                Some(_) if Instant::now() < until => thread::sleep(Duration::from_millis(500)),
+                _ => break None,
+            }
+        };
+        let parts = [
+            (Part::Ip, "桌面端检查/出口", false),
+            (Part::Dns, "桌面端检查/DNS", true),
+        ];
+        for (part, name, dns) in parts {
+            let Some(check) = &check else {
+                self.record_in(
+                    part,
+                    name,
+                    Unexecuted,
+                    "检查没有开始或没有按时结束",
+                    serde_json::Value::Null,
+                );
+                continue;
+            };
+            let items: Vec<_> = check
+                .items
+                .iter()
+                .filter(|i| (i.name == "DNS") == dns)
+                .collect();
+            let verdict = if items.is_empty() {
+                Unexecuted
+            } else {
+                items
+                    .iter()
+                    .map(|i| match i.status {
+                        ipcheck::Status::Passed => Passed,
+                        ipcheck::Status::Failed => Failed,
+                        _ => Unexecuted,
+                    })
+                    .fold(Passed, Verdict::worse)
+            };
+            let reason = items
+                .iter()
+                .map(|i| {
+                    let mut text = format!("{} {}", i.name, i.regions.join("、"));
+                    if dns {
+                        text.push_str(&format!("（{} 个服务器）", i.ips.len()));
+                    }
+                    if let Some(problem) = &i.problem {
+                        text.push_str(&format!("，{problem}"));
+                    }
+                    text
+                })
+                .collect::<Vec<_>>()
+                .join("；");
+            self.record_in(
+                part,
+                name,
+                verdict,
+                &reason,
+                json!({ "exit": check.exit, "items": items }),
+            );
+        }
     }
 }
 
@@ -1037,8 +1110,8 @@ mod tests {
                 status,
                 ms: 1,
                 error: error.map(String::from),
+                body: body.into(),
             }],
-            body: Some(body.into()),
         }
     }
 
@@ -1153,6 +1226,127 @@ mod tests {
             fetch.problems,
             vec![(Unexecuted, "命令输出格式不对".to_string())]
         );
+    }
+
+    #[test]
+    fn retry_keeps_dns_servers_seen_in_the_first_reply() {
+        // 第一次返回香港和一条坏数据，所以要重试；重试只返回日本，或者超时。
+        // 两种情况香港都要去查地区并判失败，不能因为重试被丢掉。
+        const S: &str = "abcdefghijklmnopqrstuvwxyz0123456789abcd";
+        let urls: Vec<String> = ["https://s-a.test/", "https://s-b.test/"]
+            .map(String::from)
+            .to_vec();
+        let body = |ips: &str| format!(r#"{{"session":"{S}","ip":[{ips}]}}"#);
+        let hk: IpAddr = "203.0.113.99".parse().unwrap();
+        let jp: IpAddr = "203.0.113.20".parse().unwrap();
+        let geo = |country: &str| {
+            Some(evidence::Geo {
+                country: country.into(),
+                isp: None,
+            })
+        };
+        let valid = |r: &Fetched| evidence::dns_reply(r, S).problem.is_none();
+        for (name, retried) in [
+            (
+                "重试成功",
+                row(&urls[0], 200, None, &body(r#""203.0.113.20""#)),
+            ),
+            ("重试超时", row(&urls[0], 200, Some("curl 28"), "")),
+        ] {
+            let first = Round {
+                rows: Some(vec![
+                    row(&urls[0], 200, None, &body(r#""203.0.113.99",{}"#)),
+                    row(&urls[1], 200, None, &body(r#""203.0.113.20""#)),
+                ]),
+                ..Round::default()
+            };
+            let retry = retry_targets(&first, &urls, &valid);
+            assert_eq!(retry, vec![0], "{name}：有坏数据的那次要重试");
+            let second = Round {
+                rows: Some(vec![retried]),
+                ..Round::default()
+            };
+            let fetch = merge(first, Some(second), &retry, &urls);
+            let seen = [dns_seen("curl", S.into(), &fetch)];
+            assert!(
+                evidence::dns_servers(&seen).contains(&hk),
+                "{name}：第一次看到的香港要去查地区"
+            );
+            let judged = evidence::judge_dns(&seen, &[(hk, geo("HK")), (jp, geo("JP"))]);
+            assert_eq!(judged.0, Failed, "{name}：{}", judged.1);
+        }
+
+        // 对照：第一次会话不符时，它的地址一个都不算。
+        let first = Round {
+            rows: Some(vec![
+                row(
+                    &urls[0],
+                    200,
+                    None,
+                    r#"{"session":"other","ip":["203.0.113.99"]}"#,
+                ),
+                row(&urls[1], 200, None, &body(r#""203.0.113.20""#)),
+            ]),
+            ..Round::default()
+        };
+        let retry = retry_targets(&first, &urls, &valid);
+        let second = Round {
+            rows: Some(vec![row(&urls[0], 200, None, &body(r#""203.0.113.20""#))]),
+            ..Round::default()
+        };
+        let fetch = merge(first, Some(second), &retry, &urls);
+        let seen = [dns_seen("curl", S.into(), &fetch)];
+        assert_eq!(evidence::dns_servers(&seen), vec![jp]);
+        assert_eq!(evidence::judge_dns(&seen, &[(jp, geo("JP"))]).0, Passed);
+    }
+
+    #[test]
+    fn retried_targets_need_route_evidence_from_their_own_round() {
+        let urls: Vec<String> = ["https://a.test/x", "https://b.test/x"]
+            .map(String::from)
+            .to_vec();
+        let valid = |r: &Fetched| r.status() == 200;
+        // 第一次 503 但日志齐全；重试 200，这次的源端口没有日志。
+        // 采用的是重试的响应，第一次的日志替它作不了证，算缺证据。
+        let first = Round {
+            rows: Some(vec![
+                row(&urls[0], 503, None, ""),
+                row(&urls[1], 200, None, ""),
+            ]),
+            routes: vec![
+                ("a.test".into(), "第一轮的 a".into()),
+                ("b.test".into(), "b".into()),
+            ],
+            ..Round::default()
+        };
+        let retry = retry_targets(&first, &urls, &valid);
+        assert_eq!(retry, vec![0]);
+        let second = Round {
+            rows: Some(vec![row(&urls[0], 200, None, "")]),
+            absent: vec!["a.test".into()],
+            ..Round::default()
+        };
+        let fetch = merge(first, Some(second), &retry, &urls);
+        assert_eq!(fetch.absent, vec!["a.test".to_string()]);
+        assert!(fetch.problems.is_empty());
+
+        // 对照：重试的日志齐全就不缺证据；没重试的目标仍看第一轮。
+        let first = Round {
+            rows: Some(vec![
+                row(&urls[0], 503, None, ""),
+                row(&urls[1], 200, None, ""),
+            ]),
+            routes: vec![("a.test".into(), "第一轮的 a".into())],
+            absent: vec!["b.test".into()],
+            ..Round::default()
+        };
+        let second = Round {
+            rows: Some(vec![row(&urls[0], 200, None, "")]),
+            routes: vec![("a.test".into(), "第二轮的 a".into())],
+            ..Round::default()
+        };
+        let fetch = merge(first, Some(second), &[0], &urls);
+        assert_eq!(fetch.absent, vec!["b.test".to_string()]);
     }
 
     #[test]
