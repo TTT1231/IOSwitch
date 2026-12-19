@@ -16,7 +16,7 @@ import {
     testOnce,
 } from "./proxies";
 import { bindSettings, chooseWindow, settingsPage, windowChoices } from "./settings";
-import type { Profile, Snapshot, Subscription } from "./types";
+import type { CheckItem, IpCheck, Profile, Snapshot, Subscription } from "./types";
 import { closeDialog, dialog, esc, icon, iconButton, openDialog, toast } from "./ui";
 
 const PAGES = ["profiles", "proxies", "settings"] as const;
@@ -105,10 +105,7 @@ function chipsRow(snapshot: Snapshot, profile: Profile): string {
             chips.push(
                 `<span class="chip enter" data-key="moving" role="status">${icon("run", "spin")}${S.action ? "正在切换" : "正在启动"}</span>`,
             );
-        else if (!sub?.missing)
-            chips.push(
-                `<button class="chip enter" data-key="checks" data-action="checks"><span class="s-pass">${icon("shield")}</span>检查通过</button>`,
-            );
+        else if (!sub?.missing) chips.push(checkChip(snapshot.manager.ip_check));
         chips.push(
             `<button class="chip enter" data-key="terminal" data-action="pick-terminal" aria-haspopup="listbox" aria-expanded="${open("terminal")}" ${off || (S.opening ? "disabled" : "")}>${S.opening ? icon("run", "spin") : icon("term")}终端${icon("down")}</button>`,
         );
@@ -414,21 +411,70 @@ async function finishRename(value: string | null) {
 
 const cancelButton = '<button type="button" class="btn" data-action="close-dialog">取消</button>';
 
+const regionNames = new Intl.DisplayNames(["zh-CN"], { type: "region", style: "short" });
+
+/** 国家或地区代码换成中文名，认不出的照原样 */
+function regionName(code: string): string {
+    try {
+        return regionNames.of(code) ?? code;
+    } catch {
+        return code;
+    }
+}
+
+/** 英文名后面接中文时空一格 */
+const spaced = (name: string) => (/[A-Za-z]$/.test(name) ? `${name} ` : name);
+
+/** 激活后自动检查。没通过时胶囊上直接写是哪一项，点开看全部 */
+function checkChip(check: IpCheck | null): string {
+    if (!check) return "";
+    if (check.status === "checking")
+        return `<span class="chip enter" data-key="checks" role="status">${icon("run", "spin")}正在检查</span>`;
+    if (check.status === "passed")
+        return `<button class="chip enter" data-key="checks" data-action="checks"><span class="s-pass">${icon("shield")}</span>检查通过</button>`;
+    const failed = check.items.find(item => item.status === "failed");
+    if (failed)
+        return `<button class="chip enter bad" data-key="checks" data-action="checks">${icon("fail")}${esc(spaced(failed.name))}地区不支持</button>`;
+    const problem = check.items.find(item => item.problem)?.problem ?? "";
+    return `<button class="chip enter warn" data-key="checks" data-action="checks" data-tip="${esc(problem)}">${icon("alert")}检查未完成</button>`;
+}
+
+/** 例如“203.0.113.7 · 日本”“香港、日本 · 5 个”“日本，检测网站限流了” */
+function checkValue(item: CheckItem): string {
+    const regions = item.regions.map(regionName).join("、");
+    const count = item.name === "DNS" && item.ips.length ? `${item.ips.length} 个` : "";
+    const head = item.name === "出口" ? item.ips[0] : "";
+    const text = [head, regions, count].filter(Boolean).join(" · ");
+    if (item.status !== "unexecuted" || !item.problem) return text;
+    return text ? `${text}，${item.problem}` : item.problem;
+}
+
+const MARKS: Record<string, string> = { passed: "check", failed: "fail", unexecuted: "alert" };
+
 function openChecks(snapshot: Snapshot) {
-    const { checks, endpoint } = snapshot.manager;
-    const rows = [
-        ...checks,
-        ...(endpoint
-            ? [
-                  { name: "代理入口", value: `127.0.0.1:${endpoint.proxy_port}` },
-                  { name: "内核进程", value: `PID ${endpoint.core_pid}` },
-              ]
-            : []),
-    ];
+    const check = snapshot.manager.ip_check;
+    if (!check || check.status === "checking") return;
+    const rows = check.items.map(item => {
+        // 出口已经写在值里，其余的地址放在悬停提示里
+        const tip = item.name === "出口" ? "" : item.ips.join("、");
+        return `<li data-status="${item.status}"><span class="name">${esc(item.name)}</span><span class="value" ${tip ? `data-tip="${esc(tip)}"` : ""}>${esc(checkValue(item))}</span><span class="mark">${icon(MARKS[item.status] ?? "")}</span></li>`;
+    });
     openDialog(
         "检查结果",
-        `<div class="dbody"><ul class="checks">${rows.map(item => `<li><span class="name">${esc(item.name)}</span><span class="value">${esc(item.value)}</span></li>`).join("")}</ul></div>`,
+        `<div class="dbody"><ul class="checks">${rows.join("")}</ul></div>`,
+        `<button type="button" class="btn" data-action="recheck">${icon("sync")}重新检查</button>`,
     );
+}
+
+/** 重新检查不影响应用。胶囊马上变成“正在检查”，查完自己换成结果 */
+async function recheck() {
+    closeDialog();
+    try {
+        await invoke("recheck");
+    } catch (error) {
+        toast(String(error), true);
+    }
+    await refresh(true);
 }
 
 function draw(top = false) {
@@ -682,6 +728,7 @@ function bindEvents() {
         else if (action === "delete") requestDelete(snapshot, id);
         else if (action === "confirm-delete") void deleteProfile(id);
         else if (action === "checks") openChecks(snapshot);
+        else if (action === "recheck") void recheck();
         else if (action === "refresh-subscription") void refreshSubscription();
         else if (action === "change-node") {
             // 再点一次是收起

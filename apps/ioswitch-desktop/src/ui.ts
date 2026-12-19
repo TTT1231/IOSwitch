@@ -13,6 +13,7 @@ const ICONS: Record<string, string> = {
     check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
     x: '<path d="m6 6 12 12M18 6 6 18"/>',
     fail: '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6M15 9l-6 6"/>',
+    alert: '<path d="M12 4 2.8 19.5h18.4zM12 10v4.5M12 17.2h.01"/>',
     run: '<path d="M12 3a9 9 0 1 0 9 9"/>',
     globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18"/>',
     down: '<path d="m7 10 5 5 5-5"/>',

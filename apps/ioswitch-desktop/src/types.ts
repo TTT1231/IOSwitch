@@ -1,9 +1,25 @@
 /** 后端快照的结构，与 src-tauri 里的同名类型对应 */
 export type Status = "stopped" | "starting" | "running" | "failed";
 
-export interface Check {
+/** 激活后检查 Claude、ChatGPT 看到的出口和 DNS 在不在支持地区。`checking` 是还在查 */
+export type CheckStatus = "checking" | "passed" | "failed" | "unexecuted";
+
+export interface CheckItem {
+    /** 出口、Claude、ChatGPT、DNS */
     name: string;
-    value: string;
+    status: CheckStatus;
+    /** 国家或地区代码，不在支持地区的排在前面 */
+    regions: string[];
+    /** 出口 IP、网站看到的地址、DNS 服务器 */
+    ips: string[];
+    /** 没查完的原因 */
+    problem: string | null;
+}
+
+export interface IpCheck {
+    status: CheckStatus;
+    exit: string;
+    items: CheckItem[];
 }
 
 export interface Endpoint {
@@ -29,7 +45,7 @@ export interface ManagerState {
     profile: string | null;
     endpoint: Endpoint | null;
     exit_ip: string | null;
-    checks: Check[];
+    ip_check: IpCheck | null;
     apps: string[];
     subscriptions: Subscription[];
     error: string | null;

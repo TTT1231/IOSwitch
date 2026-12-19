@@ -406,6 +406,27 @@ h3 {
     min-width: 0;
     word-break: break-word;
 }
+.checks li[data-status="failed"] .value {
+    color: var(--bad);
+}
+.checks li[data-status="unexecuted"] .value {
+    color: var(--warn);
+}
+.checks .mark {
+    display: flex;
+    flex: none;
+    color: var(--ok);
+}
+.checks .mark svg {
+    width: 16px;
+    height: 16px;
+}
+.checks li[data-status="failed"] .mark {
+    color: var(--bad);
+}
+.checks li[data-status="unexecuted"] .mark {
+    color: var(--warn);
+}
 .empty {
     padding: 26px 16px;
     text-align: center;

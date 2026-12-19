@@ -4,6 +4,7 @@ pub mod clash;
 mod config;
 mod controller;
 pub mod download;
+pub mod ipcheck;
 pub mod latency;
 pub mod observe;
 mod process;
@@ -127,6 +128,8 @@ pub struct Settings {
     /// 测延迟访问的地址和每次测试的上限
     pub latency_url: String,
     pub latency_timeout: Duration,
+    /// 激活后检查出口和 DNS 地区访问的地址。为空时不检查
+    pub ip_check: Option<ipcheck::Plan>,
 }
 
 impl Settings {
@@ -153,6 +156,7 @@ impl Settings {
             download_timeout: Duration::from_secs(60),
             latency_url: "http://cp.cloudflare.com/generate_204".into(),
             latency_timeout: Duration::from_secs(5),
+            ip_check: Some(ipcheck::Plan::default()),
         }
     }
 }
@@ -199,7 +203,11 @@ pub struct State {
     pub profile: Option<String>,
     pub endpoint: Option<Endpoint>,
     pub exit_ip: Option<Ipv4Addr>,
+    /// 激活时核对过的内核版本、节点类型和订阅。界面显示的是 `ip_check`，这些只留在后端
+    #[serde(skip)]
     pub checks: Vec<Check>,
+    /// 激活后在后台检查出口和 DNS 地区，没开检查时为空
+    pub ip_check: Option<ipcheck::IpCheck>,
     pub apps: Vec<String>,
     /// 当前线路依赖的订阅。没有自动更新时为空
     pub subscriptions: Vec<SubscriptionStatus>,
@@ -288,6 +296,8 @@ struct Inner {
     session: Option<Session>,
     last_ports: Vec<u16>,
     state: State,
+    /// 第几次出口检查。重新检查或换了会话后，旧的检查结果不再写入
+    check_run: u64,
 }
 
 /// 一次激活的全部资源。丢弃时结束内核和应用，磁盘上的配置留给下次启动。
@@ -392,6 +402,7 @@ impl Manager {
             session: None,
             last_ports: vec![],
             state: State::empty(Status::Stopped),
+            check_run: 0,
         };
         Self(Arc::new(Shared {
             settings,
@@ -469,10 +480,28 @@ impl Manager {
             }
         };
         watch(Arc::downgrade(shared), endpoint);
+        // 先放开锁：`if let` 里的临时锁会一直持有到分支结束，`check` 还要再锁一次
+        let exit = lock(&shared.inner).state.exit_ip;
+        if let Some(exit) = exit {
+            shared.check(endpoint, exit);
+        }
         for app in apps {
             shared.launch(app)?;
         }
         Ok(endpoint)
+    }
+
+    /// 重新检查当前出口和 DNS 的地区，不影响正在运行的应用
+    pub fn recheck(&self) -> Result<(), Error> {
+        let (endpoint, exit) = {
+            let inner = lock(&self.0.inner);
+            match (&inner.session, inner.state.status, inner.state.exit_ip) {
+                (Some(session), Status::Running, Some(exit)) => (session.endpoint, exit),
+                _ => return Err(Error::Command("当前没有激活的档案".into())),
+            }
+        };
+        self.0.check(endpoint, exit);
+        Ok(())
     }
 
     /// 还没启动内核就已确定无法使用，例如节点不在配置里。已有会话时不覆盖它的状态
@@ -908,6 +937,7 @@ impl State {
             endpoint: None,
             exit_ip: None,
             checks: vec![],
+            ip_check: None,
             apps: vec![],
             subscriptions: vec![],
             error: None,
@@ -974,6 +1004,59 @@ impl Shared {
             error: Some(message),
             ..State::empty(Status::Failed)
         };
+    }
+
+    /// 在后台检查出口和 DNS 的地区，不挡激活和应用。上一次还没查完就作废，
+    /// 结果只写回同一个会话
+    fn check(self: &Arc<Self>, endpoint: Endpoint, exit: Ipv4Addr) {
+        let Some(plan) = self.settings.ip_check.clone() else {
+            return;
+        };
+        let run = {
+            let mut inner = lock(&self.inner);
+            // 重新检查和停止同时发生时，会话可能已经换了
+            if !inner
+                .session
+                .as_ref()
+                .is_some_and(|session| session.endpoint == endpoint)
+            {
+                return;
+            }
+            inner.check_run += 1;
+            inner.state.ip_check = Some(ipcheck::IpCheck::checking(exit));
+            inner.check_run
+        };
+        let shared = Arc::downgrade(self);
+        thread::spawn(move || {
+            let current = |inner: &Inner| {
+                inner.check_run == run
+                    && inner
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.endpoint == endpoint)
+            };
+            let agent = match shared.upgrade() {
+                Some(shared) => agent(&shared.settings, endpoint.proxy_port, true).ok(),
+                None => return,
+            };
+            let get = |url: &str| {
+                agent
+                    .as_ref()
+                    .map_or_else(ipcheck::Reply::default, |agent| check_reply(agent, url))
+            };
+            let stop = || {
+                shared
+                    .upgrade()
+                    .is_none_or(|shared| !current(&lock(&shared.inner)))
+            };
+            let result = ipcheck::run(&plan, exit, &get, &stop);
+            if let Some(shared) = shared.upgrade() {
+                let mut inner = lock(&shared.inner);
+                if current(&inner) {
+                    inner.state.ip_check = Some(result);
+                }
+            }
+        });
     }
 
     fn start(&self, profile: &Profile) -> Result<Endpoint, Error> {
@@ -1768,6 +1851,7 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint) {
                 }
                 _ => return,
             };
+            let mut moved = None;
             if let Some((exit, _)) = accepted {
                 inner.state.exit_ip = Some(exit);
                 for check in &mut inner.state.checks {
@@ -1775,8 +1859,20 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint) {
                         check.value = exit.to_string();
                     }
                 }
+                // 出口换了，原来的检查结果不再成立
+                if inner
+                    .state
+                    .ip_check
+                    .as_ref()
+                    .is_some_and(|check| check.exit != exit)
+                {
+                    moved = Some(exit);
+                }
             }
             drop(inner);
+            if let Some(exit) = moved.filter(|_| problem.is_none()) {
+                shared.check(endpoint, exit);
+            }
             if let Some(problem) = problem {
                 shared.fail(match shared.clean() {
                     Ok(()) => format!("{problem}，已停止受管应用"),
@@ -2041,25 +2137,55 @@ fn record_probe(settings: &Settings, stage: &str, attempt: &str, message: &str) 
     }
 }
 
-/// 经 Listener 访问 HTTPS 服务，返回对方看到的 IPv4 地址。
-/// 首次失败即使被重试成功也会记录，避免丢失间歇性激活失败的诊断信息。
-fn probe_exit(settings: &Settings, proxy_port: u16, stage: &str) -> Result<Ipv4Addr, Error> {
+/// 经档案入口发请求的客户端，不跟随跳转。`any_status` 为 true 时非 2xx 也照常返回响应
+fn agent(
+    settings: &Settings,
+    proxy_port: u16,
+    any_status: bool,
+) -> Result<ureq::Agent, ureq::Error> {
     use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
-    let fail = |e: ureq::Error| Error::Exit(format!("无法通过档案线路访问检测服务：{e}"));
     let roots = match &settings.exit_ca {
         Some(der) => RootCerts::new_with_certs(&[Certificate::from_der(der).to_owned()]),
         None => RootCerts::WebPki,
     };
-    let agent = ureq::Agent::config_builder()
-        .proxy(Some(
-            ureq::Proxy::new(&format!("http://127.0.0.1:{proxy_port}")).map_err(fail)?,
-        ))
+    Ok(ureq::Agent::config_builder()
+        .proxy(Some(ureq::Proxy::new(&format!(
+            "http://127.0.0.1:{proxy_port}"
+        ))?))
         .timeout_global(Some(settings.timeout))
         .max_redirects(0)
+        .http_status_as_error(!any_status)
         .tls_config(TlsConfig::builder().root_certs(roots).build())
         .build()
-        .new_agent();
+        .new_agent())
+}
+
+/// 出口检查的一次请求。正文没读完就不能用，只保留限流：收到 429 响应头就算限流
+fn check_reply(agent: &ureq::Agent, url: &str) -> ipcheck::Reply {
+    let Ok(mut response) = agent.get(url).call() else {
+        return ipcheck::Reply::default();
+    };
+    let status = response.status().as_u16();
+    match response
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_to_string()
+    {
+        Ok(body) => ipcheck::Reply { status, body },
+        Err(_) => ipcheck::Reply {
+            status: if status == 429 { 429 } else { 0 },
+            body: String::new(),
+        },
+    }
+}
+
+/// 经 Listener 访问 HTTPS 服务，返回对方看到的 IPv4 地址。
+/// 首次失败即使被重试成功也会记录，避免丢失间歇性激活失败的诊断信息。
+fn probe_exit(settings: &Settings, proxy_port: u16, stage: &str) -> Result<Ipv4Addr, Error> {
+    let fail = |e: ureq::Error| Error::Exit(format!("无法通过档案线路访问检测服务：{e}"));
+    let agent = agent(settings, proxy_port, false).map_err(fail)?;
     let request = || {
         agent
             .get(&settings.exit_url)

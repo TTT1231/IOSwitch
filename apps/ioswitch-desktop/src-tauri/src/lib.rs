@@ -41,6 +41,7 @@ pub fn run() {
             app::delete_profile,
             app::set_line,
             app::refresh_subscription,
+            app::recheck,
             app::launch_app,
             app::set_shell,
             app::pick_program,
