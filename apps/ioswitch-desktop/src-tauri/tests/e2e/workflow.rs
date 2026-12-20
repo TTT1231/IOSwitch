@@ -13,7 +13,7 @@ use crate::{
     verdict::Verdict::*,
 };
 use ioswitch_desktop_lib::{
-    app::{Core, powershell},
+    app::{Core, Snapshot, powershell},
     network::{Endpoint, Settings, Status, latency, listeners},
 };
 use simulate::Simulation;
@@ -183,6 +183,7 @@ fn verify_switch(
     Ok(())
 }
 
+/// 只有走到完整验收末尾才返回重开后端要核对的快照。
 fn workflow(
     core: &Core,
     input: &Input,
@@ -190,7 +191,7 @@ fn workflow(
     mode: &str,
     mut simulation: Option<&mut Simulation>,
     report: &mut Report,
-) -> Check {
+) -> Check<Option<Snapshot>> {
     let id = core
         .create_profile("工作", proxy, &input.node)
         .map_err(|_| (Unexecuted, "未找到指定节点"))?;
@@ -203,12 +204,12 @@ fn workflow(
     report.step("激活", Passed, "内核已启动，出口核对完成");
     if mode == "--ip" {
         report.ip_checks(&session, "主节点");
-        return Ok(());
+        return Ok(None);
     }
     let full = mode == "--full";
     for case in SMOKE {
         if report.check(&session, "冒烟", case) != Passed && *case == "env" {
-            return Ok(());
+            return Ok(None);
         }
     }
     report.ip_checks(&session, "主节点");
@@ -219,7 +220,7 @@ fn workflow(
     }
     report.check(&session, "下载后", "curl");
     if !full {
-        return Ok(());
+        return Ok(None);
     }
 
     // 商店版 PowerShell 不能作为受管终端，多终端用 Cmd 验，各机器都一样
@@ -282,7 +283,8 @@ fn workflow(
             // 记下桌面端的报错原文，报错里不含订阅地址和节点凭据
             if let Err(error) = core.set_line(&second, proxy, target) {
                 report.step(phase, Failed, &error);
-                return Err((Failed, "换节点失败"));
+                // 已按阶段计入失败，只做清理。不要再报一次「验收失败」或重开未激活的档案。
+                return Ok(None);
             }
             let snapshot = core.snapshot();
             if snapshot.current.as_deref() != Some(&second)
@@ -304,7 +306,7 @@ fn workflow(
     } else {
         report.step("换节点", Unexecuted, "未指定 IOSWITCH_E2E_NODE_2");
     }
-    Ok(())
+    Ok(Some(core.snapshot()))
 }
 
 fn stop(core: &Core) -> Check {
@@ -381,7 +383,6 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
     if mode == "--desktop" {
         return desktop::run(&dir, &input, report);
     }
-    let full = mode == "--full";
     let core = open(&dir, &settings)?;
     let file = input
         .file
@@ -394,11 +395,9 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
         .next()
         .ok_or((Unexecuted, "配置里没有可用代理"))?;
     let result = workflow(&core, &input, &proxy, mode, simulation.as_mut(), report);
-    let before = core.snapshot();
     stop(&core)?;
     drop(core);
-    result?;
-    if full {
+    if let Some(before) = result? {
         let previous = before
             .manager
             .endpoint

@@ -158,18 +158,23 @@ impl Report {
         } else {
             &["主节点"]
         };
-        let complete = self.checked_phases == expected;
-        if !complete && !self.simulated && self.failed == 0 && self.missing == 0 {
-            self.step("验收", Unexecuted, "没有完成全部节点的出口和 DNS 检查");
-        }
-        let real = |v: Option<Verdict>| {
-            let result = v.unwrap_or(Unexecuted);
-            if complete {
-                result
-            } else {
-                result.worse(Unexecuted)
+        // 即使前一轮已失败，也要明确哪些节点根本没测。缺轮只影响对应的网络分项。
+        if !self.simulated {
+            for &phase in expected {
+                if self.checked_phases.iter().any(|p| p == phase) {
+                    continue;
+                }
+                for (part, label) in [(Part::Ip, "出口检测"), (Part::Dns, "DNS 检测")] {
+                    self.record_in(
+                        part,
+                        &format!("{phase}/{label}"),
+                        Unexecuted,
+                        "流程没有到达本轮检测",
+                        serde_json::Value::Null,
+                    );
+                }
             }
-        };
+        }
         let business = if suite != "--ip" {
             self.parts[Part::Business as usize].unwrap_or(Unexecuted)
         } else {
@@ -179,8 +184,8 @@ impl Report {
             (Unexecuted, Unexecuted)
         } else {
             (
-                real(self.parts[Part::Ip as usize]),
-                real(self.parts[Part::Dns as usize]),
+                self.parts[Part::Ip as usize].unwrap_or(Unexecuted),
+                self.parts[Part::Dns as usize].unwrap_or(Unexecuted),
             )
         };
         let network = if self.simulated {
@@ -693,6 +698,7 @@ impl Report {
                     client,
                     host: (*host).into(),
                     trace: row.and_then(|r| evidence::parse_trace(r.status(), r.body())),
+                    route_verified: fetch.problems.is_empty() && !fetch.absent.contains(&urls[i]),
                     limited: row.is_some_and(Fetched::limited),
                     attempts: row.map_or(0, |r| r.attempts.len()),
                 });
@@ -807,7 +813,7 @@ impl Report {
 
         let sites_json: Vec<_> = sites
             .iter()
-            .map(|s| json!({ "client": s.client, "host": s.host, "trace": s.trace, "limited": s.limited, "attempts": s.attempts }))
+            .map(|s| json!({ "client": s.client, "host": s.host, "trace": s.trace, "route_verified": s.route_verified, "limited": s.limited, "attempts": s.attempts }))
             .collect();
         self.record_in(
             Part::Ip,
@@ -1084,11 +1090,12 @@ mod tests {
 
     #[test]
     fn full_summary_does_not_credit_checks_to_unvisited_nodes() {
-        for (suite, phases, expected) in [
-            ("--smoke", vec!["主节点"], "passed"),
-            ("--full", vec!["主节点"], "unexecuted"),
-            ("--full", vec!["主节点", "换节点"], "unexecuted"),
-            ("--full", vec!["主节点", "换节点", "切回原节点"], "passed"),
+        for (suite, phases, missing, dns) in [
+            ("--smoke", vec!["主节点"], 0, Passed),
+            ("--full", vec!["主节点"], 4, Passed),
+            ("--full", vec!["主节点"], 4, Failed),
+            ("--full", vec!["主节点", "换节点"], 2, Passed),
+            ("--full", vec!["主节点", "换节点", "切回原节点"], 0, Passed),
         ] {
             let file = std::env::temp_dir().join(format!(
                 "ioswitch-summary-{:x}.jsonl",
@@ -1097,27 +1104,36 @@ mod tests {
             let mut report =
                 Report::new(std::env::temp_dir(), fs::File::create_new(&file).unwrap());
             report.step("激活", Passed, "");
-            for phase in phases {
+            for &phase in &phases {
                 report.checked_phases.push(phase.into());
-                for part in [Part::Ip, Part::Dns] {
-                    report.record_in(part, phase, Passed, "", serde_json::Value::Null);
-                }
+                report.record_in(Part::Ip, phase, Passed, "", serde_json::Value::Null);
+                report.record_in(Part::Dns, phase, dns, "", serde_json::Value::Null);
             }
             report.summary(suite);
-            report.record_in(Part::Dns, "DNS", Failed, "", serde_json::Value::Null);
-            report.summary(suite);
+            assert_eq!(report.missing, missing);
+            let expected = if missing > 0 { Unexecuted } else { Passed };
+            assert_eq!(report.result(), expected.worse(dns));
             drop(report);
             let rows = fs::read_to_string(&file).unwrap();
             fs::remove_file(file).unwrap();
-            let summaries: Vec<serde_json::Value> = rows
+            let entries: Vec<serde_json::Value> = rows
                 .lines()
                 .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-                .filter(|row| row.get("real_dns_check").is_some())
                 .collect();
-            assert_eq!(summaries[0]["real_ip_check"], expected);
-            assert_eq!(summaries[0]["real_dns_check"], expected);
-            assert_eq!(summaries[0]["real_network_acceptance"], expected);
-            assert_eq!(summaries[1]["real_dns_check"], "failed");
+            let summary = entries.last().unwrap();
+            assert_eq!(summary["checked_phases"], json!(phases));
+            assert_eq!(summary["business_regression"], "passed");
+            assert_eq!(summary["real_ip_check"], json!(expected));
+            assert_eq!(summary["real_dns_check"], json!(expected.worse(dns)));
+            assert_eq!(
+                summary["real_network_acceptance"],
+                json!(expected.worse(dns))
+            );
+            if missing > 0 {
+                assert!(entries.iter().any(
+                    |row| row["case"] == "切回原节点/DNS 检测" && row["status"] == "unexecuted"
+                ));
+            }
         }
     }
 

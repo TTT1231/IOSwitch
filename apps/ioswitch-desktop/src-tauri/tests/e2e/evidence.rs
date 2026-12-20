@@ -218,6 +218,7 @@ pub struct Site {
     pub client: &'static str,
     pub host: String,
     pub trace: Option<Trace>,
+    pub route_verified: bool,
     pub limited: bool,
     /// 实际请求了几次。
     pub attempts: usize,
@@ -270,8 +271,14 @@ pub fn judge_sites(sites: &[Site]) -> Judged {
     }
 }
 
-/// 看到档案基准出口的网站给的 `loc` 都一致时直接用，否则要查 IPLeak。
+/// 看到基准出口的网站要有线路证据，且地区一致，否则单独经档案查询 IPLeak。
 pub fn baseline_loc(exit: IpAddr, sites: &[Site]) -> Option<String> {
+    if sites
+        .iter()
+        .any(|s| !s.route_verified && s.trace.as_ref().is_some_and(|t| t.ip == exit))
+    {
+        return None;
+    }
     ipcheck::baseline_loc(exit, sites.iter().filter_map(|s| s.trace.as_ref()))
 }
 
@@ -558,6 +565,7 @@ mod ip_dns {
         Site {
             client,
             host: host.into(),
+            route_verified: true,
             trace: trace.map(|(ip, loc)| Trace {
                 ip: ip.parse().unwrap(),
                 loc: loc.into(),
@@ -588,12 +596,24 @@ mod ip_dns {
     #[test]
     fn profile_region_uses_sites_only_when_they_agree() {
         let exit: IpAddr = "203.0.113.7".parse().unwrap();
-        let same = [
+        let mut same = [
             site("curl", "claude.ai", Some(("203.0.113.7", "TW"))),
             site("Node", "claude.ai", Some(("203.0.113.7", "TW"))),
             site("Node", "chatgpt.com", Some(("2001:db8::7", "JP"))),
         ];
         assert_eq!(baseline_loc(exit, &same), Some("TW".into()));
+        same[2].route_verified = false;
+        assert_eq!(
+            baseline_loc(exit, &same),
+            Some("TW".into()),
+            "不同出口不参与判断"
+        );
+        same[0].route_verified = false;
+        assert_eq!(
+            baseline_loc(exit, &same),
+            None,
+            "缺日志时不能直接认定出口地区"
+        );
         let differ = [
             site("curl", "claude.ai", Some(("203.0.113.7", "TW"))),
             site("Node", "claude.ai", Some(("203.0.113.7", "JP"))),
