@@ -653,11 +653,34 @@ mod tests {
             LocalFree(descriptor);
             sddl
         };
-        let sid = process::user_sid().unwrap();
+        // Windows 输出时会把常见账户简写，例如本地 Administrator 写成 LA，
+        // 所以把当前用户的授权也交给 Windows 规范一遍再比
+        let expected = {
+            let security = Security::current_user().unwrap();
+            let mut text = ptr::null_mut();
+            // SAFETY: 输出由系统分配，用完 LocalFree
+            unsafe {
+                assert!(
+                    ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                        security.0,
+                        SDDL_REVISION_1,
+                        DACL_SECURITY_INFORMATION,
+                        &mut text,
+                        ptr::null_mut(),
+                    ) != 0
+                );
+                let len = (0..).take_while(|i| *text.add(*i) != 0).count();
+                let value = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+                LocalFree(text.cast());
+                value
+            }
+        };
+        let trustee = |sddl: &str| sddl.rsplit(";;;").next().unwrap_or_default().to_string();
         assert!(sddl.starts_with("D:P"), "访问控制会继承上层：{sddl}");
         assert_eq!(sddl.matches("(A;").count(), 1, "不止当前用户能访问：{sddl}");
-        assert!(
-            sddl.contains(&format!(";;;{sid})")),
+        assert_eq!(
+            trustee(&sddl),
+            trustee(&expected),
             "授权的不是当前用户：{sddl}"
         );
     }
