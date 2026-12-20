@@ -178,7 +178,7 @@ function profilesPage(snapshot: Snapshot): string {
     </div>`;
     const problems = snapshot.core_available
         ? ""
-        : `<div class="error">${icon("fail")}<span data-tip="${esc(snapshot.core_file)}">缺少运行文件，请重新安装 ioswitch</span></div>`;
+        : `<div class="error">${icon("fail")}<span data-tip="${esc(snapshot.core_file)}">缺少运行文件，请重新安装 IOSwitch</span></div>`;
     if (!profile) {
         const any = snapshot.profiles.length > 0;
         return `<div class="wrap enter" data-key="profiles">${head}${problems}<div class="empty blank" data-key="blank"><div class="logo">${icon("layers")}</div><h2>${any ? "没有使用中的档案" : "还没有档案"}</h2><button class="btn primary" data-action="${any ? "pick-profile" : "new-profile"}">${any ? "选择档案" : `${icon("plus")}新建档案`}</button></div></div>`;
@@ -595,7 +595,7 @@ function confirmPick(snapshot: Snapshot, kind: "profile" | "node", value: string
 /** 托盘点了“退出”，和其他弹窗一样在窗口里确认 */
 function askQuit(apps: string[]) {
     openDialog(
-        "退出 ioswitch？",
+        "退出 IOSwitch？",
         `<div class="dbody">${apps.length ? closingNote(apps) : ""}<label class="check"><input type="checkbox" id="quit-quiet" />不再提醒</label></div>`,
         `<button type="button" class="btn" autofocus data-action="close-dialog">取消</button><button type="button" class="btn primary" data-action="quit">退出</button>`,
     );

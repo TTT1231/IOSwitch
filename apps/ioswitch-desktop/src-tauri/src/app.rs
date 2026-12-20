@@ -132,7 +132,7 @@ pub(crate) struct Inner {
     pub delays: HashMap<String, BTreeMap<String, Option<u32>>>,
     /// 正在测延迟的代理
     pub measuring: HashMap<String, Measuring>,
-    resuming: bool,
+    pub resuming: bool,
 }
 
 /// `all` 为假时只在测档案正在用的那个节点
@@ -225,6 +225,14 @@ impl ShellId {
             Self::Powershell => "PowerShell",
             Self::Cmd => "Cmd",
             Self::GitBash => "Git Bash",
+        }
+    }
+
+    pub fn from_kind(kind: network::Shell) -> Self {
+        match kind {
+            network::Shell::PowerShell => Self::Powershell,
+            network::Shell::Cmd => Self::Cmd,
+            network::Shell::Bash => Self::GitBash,
         }
     }
 
@@ -401,6 +409,7 @@ impl Core {
         }
         let core_file = find_core();
         let mut settings = Settings::new(core_file, runtime_dir, log_file);
+        settings.cli = find_cli();
         settings.timeout = Duration::from_secs(15);
         settings.hide_console = cfg!(feature = "desktop-e2e");
         let core = Self::open(data_dir, default, clash_dir, settings)?;
@@ -414,6 +423,8 @@ impl Core {
                 .find(|app| app.id == "powershell")
                 .and_then(|target| target.app.as_mut())
             {
+                // 商店版 PowerShell 不能作为受管终端，验收客户端用系统自带的 Windows PowerShell
+                app.program = crate::fixture::shell_program();
                 app.args = crate::fixture::shell_args()?;
             }
             core
@@ -599,8 +610,22 @@ impl Core {
         Ok(())
     }
 
-    /// 按设置打开终端
-    fn launch_shell(&self, shell: ShellId, target: &AppTarget) -> Result<u32, String> {
+    /// 按设置打开受管终端。`cwd` 是 CLI 发起命令时的目录，桌面菜单打开时用用户目录
+    pub fn launch_shell(&self, shell: ShellId, cwd: Option<PathBuf>) -> Result<u32, String> {
+        let target = self
+            .apps
+            .iter()
+            .find(|target| target.id == shell.id())
+            .ok_or_else(|| format!("未知应用 {}", shell.id()))?;
+        self.launch_shell_with(shell, target, cwd)
+    }
+
+    fn launch_shell_with(
+        &self,
+        shell: ShellId,
+        target: &AppTarget,
+        cwd: Option<PathBuf>,
+    ) -> Result<u32, String> {
         let (choice, node) = {
             let inner = lock(&self.inner);
             let node = inner.active.as_ref().map(|line| line.node.clone());
@@ -636,7 +661,10 @@ impl Core {
                 })
             }
         };
-        // 默认在用户目录打开，以后改成可以设置
+        if let Some(cwd) = cwd {
+            app.cwd = Some(cwd);
+        }
+        // 桌面菜单打开时在用户目录
         if app.cwd.is_none() {
             app.cwd = std::env::var_os("USERPROFILE").map(PathBuf::from);
         }
@@ -657,7 +685,7 @@ impl Core {
             let mut inner = lock(&self.inner);
             let source = inner.find_node(proxy, node)?;
             let mut saved = inner.saved.clone();
-            let id = new_run_id();
+            let id = new_record_id();
             let name = saved.check_name(name, None)?;
             saved.profiles.push(SavedProfile {
                 id: id.clone(),
@@ -914,7 +942,7 @@ impl Core {
             .find(|target| target.id == id)
             .ok_or_else(|| format!("未知应用 {id}"))?;
         if let Some(shell) = ShellId::of(id) {
-            return self.launch_shell(shell, target);
+            return self.launch_shell_with(shell, target, None);
         }
         let app = target
             .app
@@ -933,7 +961,8 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn new_run_id() -> String {
+/// 档案和代理的固定编号。和档案每次运行的编号无关，已保存的编号不变
+pub(crate) fn new_record_id() -> String {
     format!("{}-{}", now_ms(), RUN_SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
@@ -970,13 +999,34 @@ fn find_core() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("mihomo.exe"))
 }
 
-/// 桌面和命令行验收共用同一个 PowerShell 安装。
+/// 桌面和命令行验收共用同一个 PowerShell 安装。独立安装或解压的 pwsh.exe 优先：
+/// 商店版启动的程序会离开作业，不能用作受管终端
 pub fn powershell() -> Option<&'static Path> {
     static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     PATH.get_or_init(|| {
-        find_store_app("Microsoft.PowerShell", &["pwsh.exe"]).or_else(|| find_on_path("pwsh"))
+        standalone_powershell().or_else(|| find_store_app("Microsoft.PowerShell", &["pwsh.exe"]))
     })
     .as_deref()
+}
+
+fn standalone_powershell() -> Option<PathBuf> {
+    let installed = ["ProgramFiles", "ProgramW6432"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|dir| PathBuf::from(dir).join(r"PowerShell\7\pwsh.exe"));
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+        .map(|dir| dir.join("pwsh.exe"))
+        .chain(installed)
+        .find(|path| path.is_file() && !ioswitch_terminal::process::packaged(path))
+}
+
+/// 同版的 ioswitch.exe，在桌面程序旁边的 cli 目录里
+fn find_cli() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let cli = exe.parent()?.join("cli").join("ioswitch.exe");
+    cli.is_file().then_some(cli)
 }
 
 fn app_targets() -> Vec<AppTarget> {

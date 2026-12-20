@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
 use crate::{
-    app::{Core, Inner, Measuring, lock, new_run_id, now_ms},
+    app::{Core, Inner, Measuring, lock, new_record_id, now_ms},
     network::{
         Error, Failure,
         clash::{self, ClashConfig, Hop, Index, Node},
@@ -265,7 +265,7 @@ impl Draft {
     fn new(name: &str, source: Source, text: String) -> Self {
         Self {
             proxy: Proxy {
-                id: new_run_id(),
+                id: new_record_id(),
                 name: name.into(),
                 source,
                 auto_update: true,

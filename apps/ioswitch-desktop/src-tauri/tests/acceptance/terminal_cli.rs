@@ -1,0 +1,1508 @@
+//! 受管终端和 `ioswitch` 命令的本机集成用例。真实 Mihomo、真实 ioswitch.exe、
+//! 隐藏控制台里的真实 Cmd、Git Bash 和 Windows PowerShell。
+//! 往终端里输入命令走控制台的真实输入路径（WriteConsoleInput），结果由命令写进临时文件。
+//! 需要 IOSWITCH_CLI 指向本轮构建的 ioswitch.exe，`pnpm test:rust` 会先构建它。
+
+use std::{
+    ffi::c_void,
+    os::windows::{io::AsRawHandle, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use ioswitch_desktop_lib::{
+    app::Core,
+    ipc,
+    network::{App, Host, Settings, Shell},
+};
+use windows_sys::Win32::System::Console::{
+    AttachConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent,
+    INPUT_RECORD, KEY_EVENT, LEFT_CTRL_PRESSED, SetConsoleCtrlHandler, WriteConsoleInputW,
+};
+
+use super::*;
+
+/// 本轮构建的 ioswitch.exe，复制到用例自己的目录，按桌面端的布局放在 cli 子目录
+fn cli(world: &World) -> PathBuf {
+    let built = PathBuf::from(
+        std::env::var("IOSWITCH_CLI").expect("未设置 IOSWITCH_CLI，请用 pnpm test:rust 运行"),
+    );
+    assert!(built.is_file(), "找不到 ioswitch.exe：{}", built.display());
+    let dir = world.dir.join("cli");
+    fs::create_dir_all(&dir).unwrap();
+    let copy = dir.join("ioswitch.exe");
+    fs::copy(&built, &copy).unwrap();
+    copy
+}
+
+/// 桌面端的管道。终端里的 ioswitch 从环境变量找到它：测试构建才认这两个变量
+struct Desktop {
+    core: Arc<Core>,
+    server: Option<ipc::Server>,
+    cli: PathBuf,
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.stop();
+        }
+        self.core.shutdown();
+    }
+}
+
+fn pipe_name() -> String {
+    format!(
+        "{}-test-desktop-{}",
+        ioswitch_terminal::pipe::default_name().unwrap(),
+        ioswitch_terminal::protocol::ticket()
+    )
+}
+
+/// 两个档案 A、B 共用一个模拟节点，激活 A，打开本地管道
+fn desktop(world: &mut World) -> (Desktop, String, String) {
+    let cli = cli(world);
+    world.settings.cli = Some(cli.clone());
+    let source = world.dir.join("nodes.yaml");
+    fs::write(
+        &source,
+        format!(
+            "proxies:\n  - {{name: 🇺🇸 美国01, type: socks5, server: 127.0.0.1, port: {}}}\n",
+            world.port("socks")
+        ),
+    )
+    .unwrap();
+    let core = Core::open(
+        world.dir.clone(),
+        Some(source),
+        Some(world.dir.clone()),
+        world.settings.clone(),
+    )
+    .unwrap();
+    let proxy = core.snapshot().proxies[0].id.clone();
+    let a = core.create_profile("档案 A", &proxy, "🇺🇸 美国01").unwrap();
+    let b = core.create_profile("档案 B", &proxy, "🇺🇸 美国01").unwrap();
+    core.activate(&a).unwrap();
+    let name = pipe_name();
+    // SAFETY: nextest 每个用例一个进程，设置时还没有别的线程读环境
+    unsafe {
+        std::env::set_var("IOSWITCH_PIPE", &name);
+        std::env::set_var("IOSWITCH_DESKTOP", std::env::current_exe().unwrap());
+    }
+    let server = ipc::start(
+        core.clone(),
+        ipc::Options {
+            name,
+            cli: cli.clone(),
+        },
+    )
+    .unwrap();
+    (
+        Desktop {
+            core,
+            server: Some(server),
+            cli,
+        },
+        a,
+        b,
+    )
+}
+
+/// 控制台程序不开窗口
+const NO_WINDOW: u32 = windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+/// 去掉测试进程自己带的各种代理变量，Windows 上按名字不分大小写去掉。
+/// 也让控制台程序不开窗口
+fn without_proxies(command: &mut Command) -> &mut Command {
+    command.creation_flags(NO_WINDOW);
+    for name in ioswitch_terminal::env::SET
+        .iter()
+        .chain(ioswitch_terminal::env::CLEARED.iter())
+        .chain(["IOSWITCH_CONNECTION"].iter())
+    {
+        command.env_remove(name);
+    }
+    command
+}
+
+fn run_cli(cli: &Path, args: &[&str], cwd: &Path) -> Output {
+    without_proxies(Command::new(cli).args(args).current_dir(cwd))
+        .creation_flags(NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn read_when_ready(path: &Path, done: impl Fn(&str) -> bool) -> String {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let shown = fs::read(path).map(|bytes| text(&bytes)).unwrap_or_default();
+        if done(&shown) {
+            return shown;
+        }
+        assert!(Instant::now() < end, "{} 没有写完：{shown}", path.display());
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+unsafe extern "system" fn ignore(_kind: u32) -> i32 {
+    1
+}
+
+/// 回到测试进程原来的控制台。不回去的话，之后启动的控制台程序（例如模拟服务的 node）
+/// 会被系统分配一个新的可见窗口
+fn detach() {
+    use windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS;
+    // SAFETY: 只切换本测试进程所在的控制台
+    unsafe {
+        FreeConsole();
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+/// 连上终端所在的控制台。测试进程自己的输出是管道，离开原控制台不影响
+fn attach(pid: u32) {
+    // SAFETY: 只切换本测试进程所在的控制台
+    unsafe {
+        FreeConsole();
+        assert!(
+            AttachConsole(pid) != 0,
+            "连不上终端的控制台：{}",
+            std::io::Error::last_os_error()
+        );
+        SetConsoleCtrlHandler(Some(ignore), 1);
+    }
+}
+
+/// 按真实输入路径往终端里打字，最后按回车
+fn type_into(pid: u32, line: &str) {
+    attach(pid);
+    let input = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("CONIN$")
+        .unwrap();
+    let mut records = vec![];
+    for unit in line.encode_utf16().chain(Some(u16::from(b'\r'))) {
+        for down in [1, 0] {
+            // SAFETY: INPUT_RECORD 全零是有效值，再按键盘事件填写
+            let mut record: INPUT_RECORD = unsafe { std::mem::zeroed() };
+            record.EventType = KEY_EVENT as u16;
+            // SAFETY: 写入联合体里的键盘事件
+            unsafe {
+                let key = &mut record.Event.KeyEvent;
+                key.bKeyDown = down;
+                key.wRepeatCount = 1;
+                key.uChar.UnicodeChar = unit;
+                if unit == u16::from(b'\r') {
+                    key.wVirtualKeyCode = 0x0D;
+                }
+            }
+            records.push(record);
+        }
+    }
+    let mut written = 0;
+    // SAFETY: 句柄是控制台输入，记录数组在调用期间有效
+    let ok = unsafe {
+        WriteConsoleInputW(
+            input.as_raw_handle() as *mut c_void,
+            records.as_ptr(),
+            records.len() as u32,
+            &mut written,
+        )
+    };
+    assert!(ok != 0, "输入失败：{}", std::io::Error::last_os_error());
+    detach();
+}
+
+/// 怎么打断终端
+#[derive(Clone, Copy, Debug)]
+enum Interrupt {
+    /// 往控制台输入里写一个 Ctrl+C 按键。注意：这样写进去的按键只有在有程序读控制台输入时
+    /// 才会变成中断（Git Bash 跑启动脚本时会读）；用户真按键由控制台直接转成中断，
+    /// 在真实窗口的用例里用 SendInput 验
+    Key,
+    /// 控制台事件，绕过输入模式，验证事件回调
+    CtrlC,
+    CtrlBreak,
+}
+
+fn interrupt(pid: u32, how: Interrupt) {
+    match how {
+        Interrupt::Key => press_ctrl_c(pid),
+        Interrupt::CtrlC => signal(pid, CTRL_C_EVENT),
+        Interrupt::CtrlBreak => signal(pid, CTRL_BREAK_EVENT),
+    }
+}
+
+fn press_ctrl_c(pid: u32) {
+    attach(pid);
+    let input = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("CONIN$")
+        .unwrap();
+    let records: Vec<INPUT_RECORD> = [1, 0]
+        .into_iter()
+        .map(|down| {
+            // SAFETY: INPUT_RECORD 全零是有效值，再按键盘事件填写
+            let mut record: INPUT_RECORD = unsafe { std::mem::zeroed() };
+            record.EventType = KEY_EVENT as u16;
+            // SAFETY: 写入联合体里的键盘事件
+            unsafe {
+                let key = &mut record.Event.KeyEvent;
+                key.bKeyDown = down;
+                key.wRepeatCount = 1;
+                key.wVirtualKeyCode = 0x43;
+                key.wVirtualScanCode = 0x2E;
+                key.uChar.UnicodeChar = 0x03;
+                key.dwControlKeyState = LEFT_CTRL_PRESSED;
+            }
+            record
+        })
+        .collect();
+    let mut written = 0;
+    // SAFETY: 句柄是控制台输入，记录数组在调用期间有效
+    let ok = unsafe {
+        WriteConsoleInputW(
+            input.as_raw_handle() as *mut c_void,
+            records.as_ptr(),
+            records.len() as u32,
+            &mut written,
+        )
+    };
+    assert!(ok != 0, "输入失败：{}", std::io::Error::last_os_error());
+    thread::sleep(Duration::from_millis(300));
+    detach();
+}
+
+/// 在终端的控制台里产生 Ctrl+C 或 Ctrl+Break 事件
+fn signal(pid: u32, event: u32) {
+    attach(pid);
+    // SAFETY: 发给共用这个控制台的全部进程，本测试进程已忽略
+    unsafe { GenerateConsoleCtrlEvent(event, 0) };
+    thread::sleep(Duration::from_millis(300));
+    detach();
+}
+
+/// 在隐藏的新控制台里启动程序，标准输入输出就是这个控制台。返回进程句柄
+fn spawn_hidden_console(line: &str, cwd: &Path) -> std::os::windows::io::OwnedHandle {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{
+            CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
+            STARTUPINFOW,
+        },
+        UI::WindowsAndMessaging::SW_HIDE,
+    };
+    let mut command: Vec<u16> = line.encode_utf16().chain(Some(0)).collect();
+    let dir: Vec<u16> = cwd.as_os_str().encode_wide().chain(Some(0)).collect();
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_USESHOWWINDOW,
+        wShowWindow: SW_HIDE as u16,
+        ..Default::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: 缓冲区都以 0 结尾，在调用期间有效
+    let ok = unsafe {
+        CreateProcessW(
+            std::ptr::null(),
+            command.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NEW_CONSOLE,
+            std::ptr::null(),
+            dir.as_ptr(),
+            &startup,
+            &mut info,
+        )
+    };
+    assert!(ok != 0, "启动失败：{}", std::io::Error::last_os_error());
+    // SAFETY: 句柄由 CreateProcessW 创建，线程句柄不再需要
+    unsafe {
+        CloseHandle(info.hThread);
+        std::os::windows::io::OwnedHandle::from_raw_handle(info.hProcess)
+    }
+}
+
+fn shell_app(name: &str, program: PathBuf, cwd: &Path) -> App {
+    App {
+        name: name.into(),
+        program,
+        args: vec![],
+        cwd: Some(cwd.to_owned()),
+        console: true,
+    }
+}
+
+fn cmd() -> PathBuf {
+    PathBuf::from(std::env::var_os("ComSpec").unwrap())
+}
+
+fn windows_powershell() -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
+fn bash() -> PathBuf {
+    ioswitch_desktop_lib::app::git_bash().expect("需要 Git Bash")
+}
+
+/// Git Bash 用临时 HOME 放用户配置，日常的配置不受影响
+fn bash_home(world: &World, profile: &str) -> PathBuf {
+    let home = world.dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join(".bash_profile"), profile).unwrap();
+    // SAFETY: 同上，桌面端把自己的环境交给窗口助手
+    unsafe { std::env::set_var("HOME", &home) };
+    home
+}
+
+fn env_value<'a>(dump: &'a str, key: &str) -> Option<&'a str> {
+    dump.lines().find_map(|line| {
+        let (name, value) = line.split_once('=')?;
+        name.eq_ignore_ascii_case(key).then_some(value.trim_end())
+    })
+}
+
+fn assert_proxy_env(dump: &str, port: u16, who: &str) {
+    let proxy = format!("http://127.0.0.1:{port}");
+    assert_eq!(
+        env_value(dump, "http_proxy"),
+        Some(proxy.as_str()),
+        "{who}：{dump}"
+    );
+    assert_eq!(
+        env_value(dump, "https_proxy"),
+        Some(proxy.as_str()),
+        "{who}"
+    );
+    assert_eq!(
+        env_value(dump, "no_proxy"),
+        Some("localhost,127.0.0.1"),
+        "{who}"
+    );
+    assert_eq!(env_value(dump, "NODE_USE_ENV_PROXY"), Some("1"), "{who}");
+    for gone in ["all_proxy", "npm_config_proxy"] {
+        assert_eq!(env_value(dump, gone), None, "{who} 残留了 {gone}");
+    }
+}
+
+/// 进入交互后：代理正确，启动用的内部变量都已删掉
+fn assert_profile_env(dump: &str, port: u16, who: &str) {
+    assert_proxy_env(dump, port, who);
+    for gone in [
+        "IOSWITCH_TICKET",
+        "IOSWITCH_REPORT",
+        "IOSWITCH_CHECK",
+        "IOSWITCH_CONNECTION",
+    ] {
+        assert_eq!(env_value(dump, gone), None, "{who} 残留了 {gone}");
+    }
+}
+
+fn running_port(core: &Core) -> u16 {
+    core.network().run().expect("档案没有运行").proxy_port
+}
+
+fn helper_of(shell: u32) -> u32 {
+    let system = processes();
+    system
+        .process(Pid::from_u32(shell))
+        .and_then(|process| process.parent())
+        .map(|parent| parent.as_u32())
+        .expect("找不到窗口助手")
+}
+
+/// 三种 Shell 在隐藏控制台里打开：启动前设好代理、清掉冲突变量和内部变量，
+/// 终端里的 ioswitch -s 显示已受管、断线保护已启用；切档后终端和助手一起退出
+#[test]
+fn terminal_cli_managed_terminals_are_protected_and_close_on_switch() {
+    let mut world = World::new();
+    let (desktop, _a, b) = desktop(&mut world);
+    let core = &desktop.core;
+    let port = running_port(core);
+    bash_home(&world, "PS1='mine$ '\n");
+    // SAFETY: 同上
+    unsafe {
+        std::env::set_var("ALL_PROXY", "socks5://wrong.invalid:1");
+        std::env::set_var("HTTP_PROXY", "http://wrong.invalid:2");
+    }
+    let work = world.dir.join("工作 目录");
+    fs::create_dir_all(&work).unwrap();
+    // Cmd 按控制台代码页输出中文路径，改用目录里的标记文件确认工作目录
+    fs::write(work.join("here.txt"), "in-work-dir\n").unwrap();
+    let cli = desktop.cli.display().to_string();
+    let cases: [(Shell, App, Box<dyn Fn(&Path, &Path) -> String>); 3] = [
+        (
+            Shell::Cmd,
+            shell_app("Cmd", cmd(), &work),
+            Box::new(|env: &Path, status: &Path| {
+                format!(
+                    "set > \"{}\" & type here.txt >> \"{}\" & \"{cli}\" -s > \"{}\" 2>&1",
+                    env.display(),
+                    env.display(),
+                    status.display()
+                )
+            }),
+        ),
+        (
+            Shell::Bash,
+            shell_app("Git Bash", bash(), &work),
+            Box::new(|env: &Path, status: &Path| {
+                let unix = |path: &Path| path.display().to_string().replace('\\', "/");
+                format!(
+                    "env > '{}'; printf 'PS1=%s\\n' \"$PS1\" >> '{}'; cat here.txt >> '{}'; '{}' -s > '{}' 2>&1",
+                    unix(env),
+                    unix(env),
+                    unix(env),
+                    cli.replace('\\', "/"),
+                    unix(status)
+                )
+            }),
+        ),
+        (
+            Shell::PowerShell,
+            shell_app("Windows PowerShell", windows_powershell(), &work),
+            Box::new(|env: &Path, status: &Path| {
+                format!(
+                    "Get-ChildItem Env: | ForEach-Object {{ \"$($_.Name)=$($_.Value)\" }} | Set-Content -Encoding UTF8 -LiteralPath '{}'; Get-Content here.txt | Add-Content -Encoding UTF8 -LiteralPath '{}'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; & '{cli}' -s 2>&1 | Out-File -Encoding utf8 -LiteralPath '{}'",
+                    env.display(),
+                    env.display(),
+                    status.display()
+                )
+            }),
+        ),
+    ];
+    let mut pids = vec![];
+    for (kind, app, command) in cases {
+        let name = app.name.clone();
+        let shell = core
+            .network()
+            .launch_terminal(&app, kind, None, Some("US01"))
+            .unwrap_or_else(|error| panic!("{name} 没有打开：{error}"));
+        let helper = helper_of(shell);
+        assert!(alive(shell) && alive(helper), "{name} 已退出");
+        let env = world.dir.join(format!("{name}-env.txt"));
+        let status = world.dir.join(format!("{name}-status.txt"));
+        type_into(shell, &command(&env, &status));
+        let status_text = read_when_ready(&status, |shown| shown.contains("断线保护"));
+        let dump = read_when_ready(&env, |shown| shown.contains("in-work-dir"));
+        assert_profile_env(&dump, port, &name);
+        assert!(
+            status_text.contains("受管状态    已受管"),
+            "{name}：{status_text}"
+        );
+        assert!(
+            status_text.contains("断线保护    已启用"),
+            "{name}：{status_text}"
+        );
+        assert!(
+            status_text.contains("代理配置    已匹配"),
+            "{name}：{status_text}"
+        );
+        if kind == Shell::Bash {
+            assert!(
+                dump.contains("PS1=mine$ ") || dump.contains("PS1=US01 mine$ "),
+                "{dump}"
+            );
+            assert!(dump.contains("PS1=US01 mine$ "), "提示符没有标识：{dump}");
+        }
+        pids.extend([shell, helper]);
+    }
+    let running = core.network().state().apps;
+    assert_eq!(running, ["Cmd", "Git Bash", "Windows PowerShell"]);
+    let leftovers: Vec<_> = fs::read_dir(world.run_dir())
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".sh"))
+        .collect();
+    assert!(leftovers.is_empty(), "启动文件没有清理：{leftovers:?}");
+    let unrelated = world.mock.id();
+    core.activate(&b).unwrap();
+    assert!(
+        wait(|| pids.iter().all(|pid| !alive(*pid))),
+        "切档后终端仍在运行：{pids:?}"
+    );
+    assert!(alive(unrelated), "切档误杀了无关进程");
+    assert!(core.network().state().apps.is_empty());
+}
+
+/// 启动脚本的第一行就已经拿到档案代理；脚本改了代理会被提醒并在本终端修正；
+/// 用户的函数和别名保留
+#[test]
+fn terminal_cli_startup_scripts_see_the_proxy_first_and_changes_are_fixed() {
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let core = &desktop.core;
+    let port = running_port(core);
+    let first = world.dir.join("first.txt");
+    let unix = |path: &Path| path.display().to_string().replace('\\', "/");
+    bash_home(
+        &world,
+        &format!(
+            "env > '{}'\nexport http_proxy=http://10.0.0.1:1\nexport NO_PROXY='*'\nhello() {{ echo hi-from-profile; }}\nalias ll='echo ll-alias'\n",
+            unix(&first)
+        ),
+    );
+    let shell = core
+        .network()
+        .launch_terminal(
+            &shell_app("Git Bash", bash(), &world.dir),
+            Shell::Bash,
+            None,
+            Some("US01"),
+        )
+        .unwrap();
+    let dump = read_when_ready(&first, |shown| shown.contains("PATH"));
+    // 脚本执行期间还能看到本次启动用的内部变量，放行后删掉
+    assert_proxy_env(&dump, port, "脚本首行");
+    let after = world.dir.join("after.txt");
+    type_into(
+        shell,
+        &format!("env > '{0}'; hello >> '{0}'; ll >> '{0}'", unix(&after)),
+    );
+    let dump = read_when_ready(&after, |shown| shown.contains("ll-alias"));
+    assert_profile_env(&dump, port, "脚本执行后");
+    // Git Bash 区分大小写：用户导出的 NO_PROXY 要清掉，只留档案的 no_proxy
+    assert!(
+        !dump.lines().any(|line| line.starts_with("NO_PROXY=")),
+        "额外的绕过范围没有清掉：{dump}"
+    );
+    assert!(dump.contains("hi-from-profile"));
+}
+
+/// 启动脚本提前退出、或修不好的冲突：终端没有打开，实例不登记，没有残留进程
+#[test]
+fn terminal_cli_failed_startup_leaves_nothing_behind() {
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let core = &desktop.core;
+    let marker = world.dir.join("ran.txt");
+    bash_home(&world, "exit 0\n");
+    let error = core
+        .network()
+        .launch_terminal(
+            &shell_app("Git Bash", bash(), &world.dir),
+            Shell::Bash,
+            None,
+            None,
+        )
+        .err()
+        .expect("启动脚本提前退出时不能算打开");
+    assert!(
+        error.to_string().contains("启动脚本执行完之前退出"),
+        "{error}"
+    );
+    assert!(core.network().state().apps.is_empty());
+    assert!(!marker.exists());
+    let launched: Vec<_> = processes()
+        .processes()
+        .values()
+        .filter(|p| {
+            p.parent() == Some(Pid::from_u32(std::process::id()))
+                && p.name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("ioswitch.exe")
+        })
+        .map(|p| p.pid().as_u32())
+        .filter(|pid| alive(*pid))
+        .collect();
+    assert!(launched.is_empty(), "窗口助手没有退出：{launched:?}");
+}
+
+/// 商店版 PowerShell 启动的程序会离开作业，受管终端在执行用户配置前拒绝，提示换独立版
+#[test]
+fn terminal_cli_store_powershell_is_refused_before_any_script() {
+    let alias = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+        .join(r"Microsoft\WindowsApps\pwsh.exe");
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let error = desktop
+        .core
+        .network()
+        .launch_terminal(
+            &shell_app("PowerShell 7", alias, &world.dir),
+            Shell::PowerShell,
+            None,
+            None,
+        )
+        .err()
+        .expect("商店版 PowerShell 不能作为受管终端");
+    assert!(
+        error
+            .to_string()
+            .contains("请在设置里选择独立安装或解压的 PowerShell 7"),
+        "{error}"
+    );
+    assert!(desktop.core.network().state().apps.is_empty());
+}
+
+/// 启动期间停档：等待立即取消，不等 20 秒窗口期限，本次启动的进程全部退出
+#[test]
+fn terminal_cli_stopping_while_scripts_run_cancels_the_launch() {
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let core = desktop.core.clone();
+    let started = world.dir.join("started.txt");
+    bash_home(
+        &world,
+        &format!(
+            "cat /proc/$$/winpid > '{}'\nsleep 60\n",
+            started.display().to_string().replace('\\', "/")
+        ),
+    );
+    let app = shell_app("Git Bash", bash(), &world.dir);
+    let launching = {
+        let core = core.clone();
+        thread::spawn(move || {
+            core.network()
+                .launch_terminal(&app, Shell::Bash, None, None)
+        })
+    };
+    let pid: u32 = read_when_ready(&started, |shown| shown.trim().parse::<u32>().is_ok())
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(alive(pid));
+    let begun = Instant::now();
+    core.stop().unwrap();
+    let result = launching.join().unwrap();
+    assert!(result.is_err(), "停档后不能报告打开成功");
+    assert!(
+        begun.elapsed() < Duration::from_secs(10),
+        "停档等了窗口期限：{:?}",
+        begun.elapsed()
+    );
+    assert!(wait(|| !alive(pid)), "启动中的 Shell 没有退出");
+}
+
+/// 放行前按 Ctrl+C（真实按键和控制台事件）或 Ctrl+Break：结束本次启动，之后输入的命令不会执行
+#[test]
+fn terminal_cli_interrupting_before_release_closes_the_terminal() {
+    for event in [Interrupt::Key, Interrupt::CtrlC, Interrupt::CtrlBreak] {
+        let mut world = World::new();
+        let (desktop, _, _) = desktop(&mut world);
+        let core = desktop.core.clone();
+        let started = world.dir.join("started.txt");
+        let marker = world.dir.join("ran.txt");
+        let unix = |path: &Path| path.display().to_string().replace('\\', "/");
+        bash_home(
+            &world,
+            &format!("cat /proc/$$/winpid > '{}'\nsleep 30\n", unix(&started)),
+        );
+        let app = shell_app("Git Bash", bash(), &world.dir);
+        let launching = {
+            let core = core.clone();
+            thread::spawn(move || {
+                core.network()
+                    .launch_terminal(&app, Shell::Bash, None, None)
+            })
+        };
+        let pid: u32 = read_when_ready(&started, |shown| shown.trim().parse::<u32>().is_ok())
+            .trim()
+            .parse()
+            .unwrap();
+        interrupt(pid, event);
+        // 中断后立刻试着输入，标记文件不能出现
+        let _ =
+            std::panic::catch_unwind(|| type_into(pid, &format!("echo x > '{}'", unix(&marker))));
+        let result = launching.join().unwrap();
+        assert!(result.is_err(), "中断后不能报告打开成功（{event:?}）");
+        assert!(wait(|| !alive(pid)), "中断后 Shell 仍在运行（{event:?}）");
+        thread::sleep(Duration::from_millis(500));
+        assert!(!marker.exists(), "放行前执行了输入的命令（{event:?}）");
+        assert!(core.network().state().apps.is_empty());
+    }
+}
+
+/// ioswitch -c --managed：按发起命令的 Shell 和目录另开受管终端，原窗口不变；
+/// 只有桌面端最终确认才报告成功
+#[test]
+fn terminal_cli_managed_connection_opens_a_terminal_in_the_callers_directory() {
+    let mut world = World::new();
+    let (desktop, _, b) = desktop(&mut world);
+    let core = &desktop.core;
+    let work = world.dir.join("项目");
+    fs::create_dir_all(&work).unwrap();
+    let output = run_cli(&desktop.cli, &["-c", "--managed"], &work);
+    let err = text(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    assert!(
+        err.contains("已打开受管终端 · 档案 A · 节点 🇺🇸 美国01"),
+        "{err}"
+    );
+    assert_eq!(
+        core.network().state().apps,
+        ["Cmd"],
+        "测试进程不是 Shell，按 Cmd 打开"
+    );
+    core.activate(&b).unwrap();
+    assert!(wait(|| core.network().state().apps.is_empty()));
+
+    core.stop().unwrap();
+    let refused = run_cli(&desktop.cli, &["-c", "--managed"], &work);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(text(&refused.stderr).contains("请先在 IOSwitch 里激活档案"));
+}
+
+/// 状态查询：普通窗口里手动配置相同代理也不算受管；没有运行的档案、桌面端未开分别能辨认
+#[test]
+fn terminal_cli_status_tells_profile_config_and_identity_apart() {
+    let mut world = World::new();
+    let (mut desktop, _, _) = desktop(&mut world);
+    let port = running_port(&desktop.core);
+    let proxy = format!("http://127.0.0.1:{port}");
+    let output = without_proxies(Command::new(&desktop.cli).arg("-s"))
+        .env("http_proxy", &proxy)
+        .env("https_proxy", &proxy)
+        .env("no_proxy", "localhost,127.0.0.1")
+        .env("NODE_USE_ENV_PROXY", "1")
+        .output()
+        .unwrap();
+    let shown = text(&output.stdout);
+    assert!(output.status.success());
+    for line in [
+        "桌面端      运行中",
+        "当前档案    档案 A",
+        "当前节点    🇺🇸 美国01",
+        &format!("代理入口    127.0.0.1:{port}"),
+        "内核状态    正常",
+        "代理配置    已匹配",
+        "受管状态    未受管",
+        "断线保护    未启用",
+    ] {
+        assert!(shown.contains(line), "缺少「{line}」：{shown}");
+    }
+    let secret = world.secret();
+    assert!(!shown.contains(&secret) && !text(&output.stderr).contains(&secret));
+    // 复制来的连接标记只说明连的是哪次运行，不会让普通窗口变成受管
+    let run = desktop.core.network().run().unwrap();
+    let copied = without_proxies(Command::new(&desktop.cli).arg("-s"))
+        .env(
+            "IOSWITCH_CONNECTION",
+            ioswitch_terminal::protocol::marker(&run.profile, &run.run),
+        )
+        .output()
+        .unwrap();
+    let shown = text(&copied.stdout);
+    assert!(shown.contains("连接状态    有效"), "{shown}");
+    assert!(shown.contains("受管状态    未受管"), "{shown}");
+    // 本地管道不开 TCP 端口：测试进程自己没有任何监听
+    let me = std::process::id();
+    assert!(
+        listeners().iter().all(|(_, pid)| *pid != me),
+        "桌面端的管道开了 TCP 监听"
+    );
+    desktop.core.stop().unwrap();
+    let stopped = run_cli(&desktop.cli, &["-s"], &world.dir);
+    assert!(stopped.status.success());
+    assert!(text(&stopped.stdout).contains("内核状态    已停止"));
+    assert!(text(&stopped.stderr).contains("请先在 IOSwitch 里激活档案"));
+    desktop.server.take().unwrap().stop();
+    let gone = run_cli(&desktop.cli, &["-s"], &world.dir);
+    assert_eq!(gone.status.code(), Some(1));
+    assert!(text(&gone.stderr).contains("请先打开 IOSwitch"));
+}
+
+/// 普通连接：进入同一窗口的子 Shell，切档不跟随，原连接显示为不匹配或已失效，
+/// 不能嵌套；退出码交回原 Shell
+#[test]
+fn terminal_cli_plain_connection_survives_switch_and_reports_staleness() {
+    use std::io::Write as _;
+    let mut world = World::new();
+    let (desktop, a, b) = desktop(&mut world);
+    let core = desktop.core.clone();
+    let port = running_port(&core);
+    let file = |name: &str| world.dir.join(name);
+    let mut child = without_proxies(Command::new(&desktop.cli).arg("-c").current_dir(&world.dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let cli = desktop.cli.display().to_string();
+    let status = |name: &str| format!("\"{cli}\" -s > \"{}\" 2>&1\r\n", file(name).display());
+    input
+        .write_all(format!("set > \"{}\"\r\n", file("env.txt").display()).as_bytes())
+        .unwrap();
+    input.write_all(status("s1.txt").as_bytes()).unwrap();
+    input
+        .write_all(format!("\"{cli}\" -c > \"{}\" 2>&1\r\n", file("c1.txt").display()).as_bytes())
+        .unwrap();
+    let s1 = read_when_ready(&file("s1.txt"), |shown| shown.contains("连接状态"));
+    assert!(
+        s1.contains("当前档案    档案 A") && s1.contains("代理配置    已匹配"),
+        "{s1}"
+    );
+    assert!(
+        s1.contains("受管状态    未受管") && s1.contains("断线保护    未启用"),
+        "{s1}"
+    );
+    assert!(
+        s1.contains("原连接档案  档案 A") && s1.contains("连接状态    有效"),
+        "{s1}"
+    );
+    let c1 = read_when_ready(&file("c1.txt"), |shown| !shown.is_empty());
+    assert!(c1.contains("当前终端已连接 IOSwitch"), "不嵌套：{c1}");
+    let env = read_when_ready(&file("env.txt"), |shown| {
+        shown.contains("IOSWITCH_CONNECTION")
+    });
+    assert_eq!(
+        env_value(&env, "http_proxy"),
+        Some(format!("http://127.0.0.1:{port}").as_str())
+    );
+
+    core.activate(&b).unwrap();
+    input.write_all(status("s2.txt").as_bytes()).unwrap();
+    input
+        .write_all(format!("\"{cli}\" -c > \"{}\" 2>&1\r\n", file("c2.txt").display()).as_bytes())
+        .unwrap();
+    let s2 = read_when_ready(&file("s2.txt"), |shown| shown.contains("连接状态"));
+    assert!(
+        s2.contains("当前档案    档案 B") && s2.contains("原连接档案  档案 A"),
+        "{s2}"
+    );
+    assert!(s2.contains("连接状态    与当前档案不匹配"), "{s2}");
+    let c2 = read_when_ready(&file("c2.txt"), |shown| !shown.is_empty());
+    assert!(c2.contains("请先输入 exit"), "{c2}");
+
+    core.activate(&a).unwrap();
+    input.write_all(status("s3.txt").as_bytes()).unwrap();
+    let s3 = read_when_ready(&file("s3.txt"), |shown| shown.contains("连接状态"));
+    assert!(
+        s3.contains("连接状态    原连接已失效"),
+        "切回 A 后运行编号已变：{s3}"
+    );
+    input.write_all(b"exit 7\r\n").unwrap();
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    let err = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(7), "{err}");
+    assert_eq!(err.matches("警告  请勿手动").count(), 1, "{err}");
+    assert!(
+        core.network().state().apps.is_empty(),
+        "普通连接不进运行列表"
+    );
+}
+
+/// 放行后的 Ctrl+C 只中断前台命令：受管终端和窗口助手都还在，之后输入的命令照常执行
+#[test]
+fn terminal_cli_ctrl_c_after_release_only_stops_the_running_command() {
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let core = &desktop.core;
+    let shell = core
+        .network()
+        .launch_terminal(&shell_app("Cmd", cmd(), &world.dir), Shell::Cmd, None, None)
+        .unwrap();
+    let helper = helper_of(shell);
+    let started = world.dir.join("started.txt");
+    let alive_file = world.dir.join("alive.txt");
+    type_into(
+        shell,
+        &format!(
+            "echo x > \"{}\" & ping -n 60 127.0.0.1 > nul",
+            started.display()
+        ),
+    );
+    read_when_ready(&started, |shown| !shown.is_empty());
+    thread::sleep(Duration::from_millis(500));
+    let begun = Instant::now();
+    signal(shell, CTRL_C_EVENT);
+    type_into(shell, &format!("echo alive > \"{}\"", alive_file.display()));
+    read_when_ready(&alive_file, |shown| shown.contains("alive"));
+    assert!(
+        begun.elapsed() < Duration::from_secs(20),
+        "Ctrl+C 没有中断前台命令"
+    );
+    assert!(alive(shell) && alive(helper), "Ctrl+C 关掉了受管终端");
+    assert_eq!(core.network().state().apps, ["Cmd"]);
+}
+
+/// ioswitch -c 进入后：Ctrl+C 交给子 Shell 和前台命令，等待的 CLI 不退出，原 Shell 不抢读；
+/// exit 3 回到原 Shell，它拿到的退出码是 3
+#[test]
+fn terminal_cli_plain_connection_keeps_ctrl_c_inside_and_returns_the_exit_code() {
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let file = |name: &str| world.dir.join(name);
+    let cli = desktop.cli.display().to_string();
+    // 原 Shell 是一个隐藏控制台里的 Cmd，ioswitch -c 在它里面进入子 Shell
+    let parent = spawn_hidden_console(&format!("\"{}\" /d /k", cmd().display()), &world.dir);
+    // SAFETY: 句柄是进程句柄
+    let parent_pid =
+        unsafe { windows_sys::Win32::System::Threading::GetProcessId(parent.as_raw_handle()) };
+    thread::sleep(Duration::from_millis(500));
+    type_into(parent_pid, &format!("\"{cli}\" -c"));
+    type_into(
+        parent_pid,
+        &format!("\"{cli}\" -s > \"{}\" 2>&1", file("inside.txt").display()),
+    );
+    let inside = read_when_ready(&file("inside.txt"), |shown| shown.contains("连接状态"));
+    assert!(
+        inside.contains("连接状态    有效"),
+        "没有进入子 Shell：{inside}"
+    );
+    type_into(
+        parent_pid,
+        &format!(
+            "echo x > \"{}\" & ping -n 60 127.0.0.1 > nul",
+            file("started.txt").display()
+        ),
+    );
+    read_when_ready(&file("started.txt"), |shown| !shown.is_empty());
+    thread::sleep(Duration::from_millis(500));
+    let begun = Instant::now();
+    signal(parent_pid, CTRL_C_EVENT);
+    // 还在子 Shell 里：来源标记还在
+    type_into(
+        parent_pid,
+        &format!(
+            "echo [%IOSWITCH_CONNECTION%] > \"{}\"",
+            file("after.txt").display()
+        ),
+    );
+    let after = read_when_ready(&file("after.txt"), |shown| shown.contains('['));
+    assert!(
+        begun.elapsed() < Duration::from_secs(20),
+        "Ctrl+C 没有中断前台命令"
+    );
+    assert!(after.contains("[v1:"), "Ctrl+C 后离开了子 Shell：{after}");
+    type_into(parent_pid, "exit 3");
+    type_into(
+        parent_pid,
+        &format!(
+            "echo [%ERRORLEVEL%][%IOSWITCH_CONNECTION%] > \"{}\"",
+            file("code.txt").display()
+        ),
+    );
+    let code = read_when_ready(&file("code.txt"), |shown| shown.contains(']'));
+    assert!(
+        code.contains("[3][%IOSWITCH_CONNECTION%]"),
+        "原 Shell 拿到的退出码不对：{code}"
+    );
+    // SAFETY: 结束测试自己启动的原 Shell
+    unsafe { windows_sys::Win32::System::Threading::TerminateProcess(parent.as_raw_handle(), 0) };
+}
+
+/// 用过的启动请求再来一次（复制标签页、重新启动、恢复旧会话都是重跑原来的命令）：
+/// 窗口助手说明请求已失效后退出，不创建 Shell，不影响已经打开的终端。
+/// 启动完成后重放、正在启动时重放各试一次
+#[test]
+fn terminal_cli_replayed_launch_request_is_refused() {
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let core = desktop.core.clone();
+    let helper_args = |helper: u32| -> Vec<String> {
+        let system = processes();
+        let process = system.process(Pid::from_u32(helper)).expect("助手已退出");
+        process
+            .cmd()
+            .iter()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    };
+    let replay = |args: &[String]| {
+        let child = Command::new(&desktop.cli)
+            .creation_flags(NO_WINDOW)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let output = child.wait_with_output().unwrap();
+        // 它没有创建任何子进程
+        let spawned = processes()
+            .processes()
+            .values()
+            .filter(|p| p.parent() == Some(Pid::from_u32(pid)))
+            .count();
+        (output, spawned)
+    };
+
+    let shell = core
+        .network()
+        .launch_terminal(&shell_app("Cmd", cmd(), &world.dir), Shell::Cmd, None, None)
+        .unwrap();
+    let args = helper_args(helper_of(shell));
+    assert_eq!(args[0], "__helper", "{args:?}");
+    let (output, spawned) = replay(&args);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("这次终端启动请求已失效"));
+    assert_eq!(spawned, 0, "重放的请求创建了进程");
+    assert_eq!(core.network().state().apps, ["Cmd"]);
+    assert!(alive(shell));
+
+    // 正在启动时：原来的启动不受影响，重放的请求同样被拒
+    let started = world.dir.join("started.txt");
+    bash_home(
+        &world,
+        &format!(
+            "cat /proc/$$/winpid > '{}'\nsleep 5\n",
+            started.display().to_string().replace('\\', "/")
+        ),
+    );
+    let launching = {
+        let core = core.clone();
+        let app = shell_app("Git Bash", bash(), &world.dir);
+        thread::spawn(move || {
+            core.network()
+                .launch_terminal(&app, Shell::Bash, None, None)
+        })
+    };
+    read_when_ready(&started, |shown| shown.trim().parse::<u32>().is_ok());
+    let system = processes();
+    let helper = system
+        .processes()
+        .values()
+        .find(|p| {
+            p.name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("ioswitch.exe")
+                && p.cmd().iter().any(|arg| arg == "__helper")
+                && p.pid().as_u32() != helper_of(shell)
+        })
+        .map(|p| p.pid().as_u32())
+        .expect("找不到正在启动的终端的助手");
+    let (output, spawned) = replay(&helper_args(helper));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("这次终端启动请求已失效"));
+    assert_eq!(spawned, 0);
+    launching.join().unwrap().expect("原来的启动应当照常完成");
+    assert_eq!(core.network().state().apps, ["Cmd", "Git Bash"]);
+}
+
+/// 两个同名终端：在其中一个里 exit，只有它和它的助手退出，另一个和内核、运行编号都不变
+#[test]
+fn terminal_cli_closing_one_of_two_same_name_terminals_keeps_the_other() {
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let core = &desktop.core;
+    let run = core.network().run().unwrap();
+    let open = || {
+        core.network()
+            .launch_terminal(&shell_app("Cmd", cmd(), &world.dir), Shell::Cmd, None, None)
+            .unwrap()
+    };
+    let (first, second) = (open(), open());
+    let (first_helper, second_helper) = (helper_of(first), helper_of(second));
+    assert_eq!(core.network().state().apps, ["Cmd", "Cmd"]);
+    type_into(first, "exit");
+    assert!(
+        wait(|| !alive(first) && !alive(first_helper)),
+        "exit 后终端没有关"
+    );
+    assert!(wait(|| core.network().state().apps == ["Cmd"]));
+    assert!(
+        alive(second) && alive(second_helper),
+        "另一个同名终端被关了"
+    );
+    assert_eq!(core.network().run(), Some(run), "内核或运行编号变了");
+    let marker = world.dir.join("second.txt");
+    type_into(second, &format!("echo ok > \"{}\"", marker.display()));
+    read_when_ready(&marker, |shown| shown.contains("ok"));
+}
+
+/// 有节点标识时加在原提示符前面；取不到节点、没有标识时提示符原样保留，
+/// 不露出 `%IOSWITCH_BADGE%`，也不多出空格
+#[test]
+fn terminal_cli_prompt_badge_is_added_only_when_there_is_one() {
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let core = &desktop.core;
+    bash_home(&world, "PS1='mine$ '\n");
+    // 测试进程可能继承了别的提示符，清掉后终端用 Cmd 的默认值
+    // SAFETY: 同上，nextest 每个用例一个进程
+    unsafe { std::env::remove_var("PROMPT") };
+    for badge in [Some("US01"), None] {
+        let file = world
+            .dir
+            .join(format!("cmd-{}.txt", badge.unwrap_or("none")));
+        let shell = core
+            .network()
+            .launch_terminal(
+                &shell_app("Cmd", cmd(), &world.dir),
+                Shell::Cmd,
+                None,
+                badge,
+            )
+            .unwrap();
+        type_into(shell, &format!("echo [%PROMPT%] > \"{}\"", file.display()));
+        let shown = read_when_ready(&file, |shown| shown.contains(']'));
+        match badge {
+            Some(badge) => assert!(shown.contains(&format!("[{badge} $P$G]")), "{shown}"),
+            None => assert!(
+                shown.contains("[$P$G]"),
+                "没有标识时 Cmd 的提示符被改了：{shown}"
+            ),
+        }
+        let file = world
+            .dir
+            .join(format!("bash-{}.txt", badge.unwrap_or("none")));
+        let shell = core
+            .network()
+            .launch_terminal(
+                &shell_app("Git Bash", bash(), &world.dir),
+                Shell::Bash,
+                None,
+                badge,
+            )
+            .unwrap();
+        type_into(
+            shell,
+            &format!(
+                "printf '[%s]' \"$PS1\" > '{}'",
+                file.display().to_string().replace('\\', "/")
+            ),
+        );
+        let shown = read_when_ready(&file, |shown| shown.contains(']'));
+        match badge {
+            Some(badge) => assert_eq!(shown, format!("[{badge} mine$ ]")),
+            None => assert_eq!(shown, "[mine$ ]", "没有标识时 Git Bash 的提示符被改了"),
+        }
+    }
+}
+
+/// 以管理员身份运行程序，会弹出 UAC，要人点「是」。`wait` 时等程序结束。
+/// 用户拒绝时返回 false
+fn run_elevated(program: &Path, arguments: &str, wait: bool) -> bool {
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "''"));
+    let script = format!(
+        "Start-Process -Verb RunAs -WindowStyle Hidden {} -FilePath {} -ArgumentList {}",
+        if wait { "-Wait" } else { "" },
+        quote(&program.display().to_string()),
+        quote(arguments)
+    );
+    Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", &script])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// 普通权限的 IOSwitch，管理员权限的终端里执行 ioswitch -s 和 ioswitch -c：
+/// 都提示双方权限不同，返回非 0，不连接
+#[test]
+#[ignore = "会弹出 UAC，需要手动同意"]
+fn elevation_admin_terminal_is_refused_by_a_normal_desktop() {
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let pipe = std::env::var("IOSWITCH_PIPE").unwrap();
+    let file = |name: &str| world.dir.join(name).display().to_string();
+    let cli = desktop.cli.display().to_string();
+    let script = world.dir.join("elevated.cmd");
+    let lines = [
+        "@echo off".to_string(),
+        format!("set \"IOSWITCH_PIPE={pipe}\""),
+        format!(
+            "set \"IOSWITCH_DESKTOP={}\"",
+            std::env::current_exe().unwrap().display()
+        ),
+        // 确认确实以管理员身份运行：高完整性级别
+        format!(
+            "whoami /groups | find \"S-1-16-12288\" > \"{}\"",
+            file("high.txt")
+        ),
+        format!("\"{cli}\" -s > \"{}\" 2>&1", file("status.txt")),
+        // 不能写成 echo %ERRORLEVEL%> 文件：echo 1> 会被当成重定向句柄 1
+        format!("(echo %ERRORLEVEL%)> \"{}\"", file("status.code")),
+        format!("\"{cli}\" -c < nul > \"{}\" 2>&1", file("connect.txt")),
+        format!("(echo %ERRORLEVEL%)> \"{}\"", file("connect.code")),
+    ];
+    fs::write(&script, lines.join("\r\n") + "\r\n").unwrap();
+    println!("请在弹出的 UAC 窗口里点「是」");
+    assert!(
+        run_elevated(&cmd(), &format!("/d /c \"{}\"", script.display()), true),
+        "UAC 被拒绝"
+    );
+    // whoami 按控制台代码页输出，不一定是 UTF-8
+    let read = |name: &str| {
+        let bytes = fs::read(world.dir.join(name)).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    assert!(
+        read("high.txt").contains("S-1-16-12288"),
+        "终端不是以管理员身份运行的"
+    );
+    for (output, code) in [
+        ("status.txt", "status.code"),
+        ("connect.txt", "connect.code"),
+    ] {
+        assert_eq!(read(code).trim(), "1", "{output}：{}", read(output));
+        assert!(
+            read(output).contains("IOSwitch 和当前终端的权限不同，请都用普通权限打开后重试"),
+            "{output}：{}",
+            read(output)
+        );
+    }
+    assert!(desktop.core.network().state().apps.is_empty());
+}
+
+/// 窗口以管理员身份运行助手（例如 Windows Terminal 里这个 Shell 设成了以管理员身份运行）：
+/// 桌面端拒绝接管，不创建 Shell。要在 20 秒的窗口报到期限内点 UAC 的「是」
+#[test]
+#[ignore = "会弹出 UAC，需要手动同意"]
+fn elevation_admin_window_is_refused() {
+    let mut world = World::new();
+    world.settings.hide_console = false;
+    let (desktop, _, _) = desktop(&mut world);
+    let launcher = world.dir.join("elevate.ps1");
+    fs::write(
+        &launcher,
+        "param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest)\r\n\
+         $line = ($Rest | Select-Object -Skip 1 | ForEach-Object { '\"' + $_ + '\"' }) -join ' '\r\n\
+         Start-Process -Verb RunAs -WindowStyle Hidden -FilePath $Rest[0] -ArgumentList $line\r\n",
+    )
+    .unwrap();
+    let host = Host {
+        program: windows_powershell(),
+        args: vec![
+            "-NoProfile".into(),
+            "-ExecutionPolicy".into(),
+            "Bypass".into(),
+            "-File".into(),
+            launcher.display().to_string(),
+            Host::COMMAND.into(),
+        ],
+    };
+    let before = processes();
+    let had_cmd: std::collections::HashSet<u32> = before
+        .processes()
+        .values()
+        .filter(|p| p.name().to_string_lossy().eq_ignore_ascii_case("cmd.exe"))
+        .map(|p| p.pid().as_u32())
+        .collect();
+    println!("请在 20 秒内点 UAC 窗口里的「是」");
+    let error = desktop
+        .core
+        .network()
+        .launch_terminal(
+            &shell_app("Cmd", cmd(), &world.dir),
+            Shell::Cmd,
+            Some(&host),
+            None,
+        )
+        .err()
+        .expect("管理员权限的窗口不能接管");
+    assert!(error.to_string().contains("权限不同"), "{error}");
+    assert!(desktop.core.network().state().apps.is_empty());
+    let new_cmd: Vec<u32> = processes()
+        .processes()
+        .values()
+        .filter(|p| p.name().to_string_lossy().eq_ignore_ascii_case("cmd.exe"))
+        .map(|p| p.pid().as_u32())
+        .filter(|pid| !had_cmd.contains(pid) && alive(*pid))
+        .collect();
+    assert!(new_cmd.is_empty(), "创建了 Shell：{new_cmd:?}");
+}
+
+const ELEVATED_DESKTOP: &str = "ioswitch-elevated-desktop.txt";
+
+/// 由下一个用例以管理员身份启动，扮演以管理员身份运行的 IOSwitch。
+/// 参数经临时文件传：以管理员身份启动的进程拿不到父进程的环境变量
+#[test]
+#[ignore = "由 elevation_normal_terminal_is_refused_by_an_admin_desktop 以管理员身份启动"]
+fn uac_child_admin_desktop() {
+    // 只在被下一个用例以管理员身份启动时做事，普通权限下直接返回
+    if !ioswitch_terminal::process::current_elevated() {
+        return;
+    }
+    let text = fs::read_to_string(std::env::temp_dir().join(ELEVATED_DESKTOP)).expect("缺少参数");
+    let lines: Vec<&str> = text.lines().collect();
+    let [pipe, cli, ready, done, data] = lines[..] else {
+        panic!("参数不对");
+    };
+    let data = PathBuf::from(data);
+    fs::create_dir_all(&data).unwrap();
+    let settings = Settings::new(
+        data.join("mihomo.exe"),
+        data.join("run"),
+        data.join("core.log"),
+    );
+    let core = Core::open(data.clone(), None, None, settings).unwrap();
+    let server = ipc::start(
+        core.clone(),
+        ipc::Options {
+            name: pipe.into(),
+            cli: cli.into(),
+        },
+    )
+    .unwrap();
+    fs::write(ready, "ok").unwrap();
+    let end = Instant::now() + Duration::from_secs(120);
+    while !Path::new(done).exists() && Instant::now() < end {
+        thread::sleep(Duration::from_millis(100));
+    }
+    server.stop();
+    drop(core);
+    let _ = fs::remove_dir_all(&data);
+}
+
+/// 管理员权限的 IOSwitch，普通终端执行 ioswitch -s 和 ioswitch -c：都提示双方权限不同
+#[test]
+#[ignore = "会弹出 UAC，需要手动同意"]
+fn elevation_normal_terminal_is_refused_by_an_admin_desktop() {
+    let world = World::new();
+    let cli = cli(&world);
+    let name = pipe_name();
+    let ready = world.dir.join("ready.txt");
+    let done = world.dir.join("done.txt");
+    let data = std::env::temp_dir().join(format!("ioswitch-elevated-{}", std::process::id()));
+    let params = std::env::temp_dir().join(ELEVATED_DESKTOP);
+    fs::write(
+        &params,
+        [
+            name.clone(),
+            cli.display().to_string(),
+            ready.display().to_string(),
+            done.display().to_string(),
+            data.display().to_string(),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    println!("请在弹出的 UAC 窗口里点「是」");
+    assert!(
+        run_elevated(
+            &std::env::current_exe().unwrap(),
+            "--exact terminal_cli::uac_child_admin_desktop --ignored --nocapture",
+            false
+        ),
+        "UAC 被拒绝"
+    );
+    let end = Instant::now() + Duration::from_secs(180);
+    while !ready.exists() {
+        assert!(Instant::now() < end, "管理员权限的桌面端没有启动");
+        thread::sleep(Duration::from_millis(200));
+    }
+    for args in [&["-s"][..], &["-c"]] {
+        let output = without_proxies(Command::new(&cli).args(args))
+            .env("IOSWITCH_PIPE", &name)
+            .env("IOSWITCH_DESKTOP", std::env::current_exe().unwrap())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let err = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}：{err}");
+        assert!(
+            err.contains("IOSwitch 和当前终端的权限不同，请都用普通权限打开后重试"),
+            "{args:?}：{err}"
+        );
+    }
+    fs::write(&done, "ok").unwrap();
+    let _ = fs::remove_file(params);
+    thread::sleep(Duration::from_secs(1));
+}
+
+/// 交给 AutoRun 用例的注册表值：只在 IOSwitch 启动的 Cmd 里生效（这时才有 IOSWITCH_TICKET），
+/// 平时打开的 Cmd 不受影响
+const AUTORUN_TEST: &str = r#"if defined IOSWITCH_TICKET (set "http_proxy=http://10.0.0.1:1" & set "PROMPT=[autorun] $P$G" & echo IOSWITCH_AUTORUN_TEST>>"%IOSWITCH_CWD%\autorun.txt")"#;
+
+/// Cmd 的 AutoRun 在启动脚本复核之前执行：它改的代理被修正，它设的提示符保留并加上标识，
+/// 只执行一次。受管终端和 ioswitch -c 各验一次。改到 Cmd 的启动脚本时跑。
+/// 先在 PowerShell 里临时设置当前用户的 AutoRun，跑完删掉（原来有值就改回原值）：
+///
+/// ```powershell
+/// $key = 'HKCU:\Software\Microsoft\Command Processor'
+/// Get-ItemProperty $key -Name AutoRun -ErrorAction SilentlyContinue   # 原来有值就先记下来
+/// if (-not (Test-Path $key)) { New-Item $key | Out-Null }
+/// Set-ItemProperty $key -Name AutoRun -Value '<AUTORUN_TEST 的值>'
+/// pnpm test:rust autorun -- --ignored
+/// Remove-ItemProperty $key -Name AutoRun
+/// ```
+#[test]
+#[ignore = "需要先临时设置当前用户的 Cmd AutoRun"]
+fn autorun_cmd_runs_once_before_the_check() {
+    let configured = Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Command Processor",
+            "/v",
+            "AutoRun",
+        ])
+        .creation_flags(NO_WINDOW)
+        .output()
+        .unwrap();
+    assert!(
+        text(&configured.stdout).contains(AUTORUN_TEST),
+        "当前用户的 AutoRun 还没设成测试用的值。在 PowerShell 里执行：\nSet-ItemProperty 'HKCU:\\Software\\Microsoft\\Command Processor' -Name AutoRun -Value '{AUTORUN_TEST}'\n跑完用 Remove-ItemProperty 删掉"
+    );
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let core = &desktop.core;
+    let port = running_port(core);
+    // SAFETY: nextest 每个用例一个进程
+    unsafe { std::env::remove_var("PROMPT") };
+
+    // 受管终端
+    let managed = world.dir.join("managed");
+    fs::create_dir_all(&managed).unwrap();
+    let shell = core
+        .network()
+        .launch_terminal(
+            &shell_app("Cmd", cmd(), &managed),
+            Shell::Cmd,
+            None,
+            Some("US01"),
+        )
+        .expect("受管 Cmd 没有打开");
+    let dump = managed.join("env.txt");
+    type_into(
+        shell,
+        &format!("set > \"{0}\" & echo [%PROMPT%] >> \"{0}\"", dump.display()),
+    );
+    let shown = read_when_ready(&dump, |shown| shown.contains("[US01"));
+    assert_profile_env(&shown, port, "AutoRun 之后");
+    assert!(
+        shown.contains("[US01 [autorun] $P$G]"),
+        "AutoRun 的提示符没保留：{shown}"
+    );
+    let runs = fs::read_to_string(managed.join("autorun.txt")).unwrap_or_default();
+    assert_eq!(runs.lines().count(), 1, "AutoRun 执行次数不对：{runs}");
+
+    // ioswitch -c
+    use std::io::Write as _;
+    let plain = world.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    let mut child = without_proxies(Command::new(&desktop.cli).arg("-c").current_dir(&plain))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"echo [%PROMPT%][%http_proxy%]\r\nexit 0\r\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let out = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("http_proxy 指向其他代理"),
+        "没有提醒 AutoRun 改了代理"
+    );
+    assert!(
+        out.contains(&format!(
+            "[(IOSwitch) [autorun] $P$G][http://127.0.0.1:{port}]"
+        )),
+        "{out}"
+    );
+    let runs = fs::read_to_string(plain.join("autorun.txt")).unwrap_or_default();
+    assert_eq!(runs.lines().count(), 1, "AutoRun 执行次数不对：{runs}");
+}

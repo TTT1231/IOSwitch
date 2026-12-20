@@ -31,7 +31,7 @@ pub fn setup(app: &App) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "打开", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let mut tray = TrayIconBuilder::with_id("main")
-        .tooltip("ioswitch")
+        .tooltip("IOSwitch")
         .menu(&Menu::with_items(app, &[&open, &quit])?)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {

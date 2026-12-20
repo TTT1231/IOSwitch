@@ -34,7 +34,7 @@ jobs:
               with: { fetch-depth: 2, persist-credentials: false }
             - id: diff
               run: |
-                  files=$(git diff --name-only HEAD^1 HEAD -- apps/ioswitch-desktop/src-tauri scripts/test-rust.ts .github/workflows/ci.yml)
+                  files=$(git diff --name-only HEAD^1 HEAD -- apps/ioswitch-desktop/src-tauri apps/ioswitch-cli crates/ioswitch-terminal scripts/test-rust.ts scripts/build-cli.ts apps/ioswitch-desktop/package.json package.json pnpm-lock.yaml .github/workflows/ci.yml)
                   echo "$files"
                   echo "rust=$([ -n "$files" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
@@ -51,7 +51,11 @@ jobs:
             - uses: actions/setup-node@v7
               with: { node-version: 24, package-manager-cache: false }
             - uses: Swatinem/rust-cache@v2
-              with: { workspaces: apps/ioswitch-desktop/src-tauri }
+              with:
+                  workspaces: |
+                      apps/ioswitch-desktop/src-tauri
+                      apps/ioswitch-cli
+                      crates/ioswitch-terminal
             - uses: taiki-e/install-action@v2
               with: { tool: cargo-nextest }
             - name: Download Mihomo
@@ -64,5 +68,11 @@ jobs:
                   if ((Get-FileHash mihomo.zip).Hash -ne $env:SHA256) { throw 'Mihomo 校验失败' }
                   Expand-Archive mihomo.zip .
                   Move-Item mihomo-windows-amd64-v1.exe mihomo-x86_64-pc-windows-msvc.exe
-            - name: Rust tests
+            # 共享模块和命令行各出一个结果；桌面端的测试由 test-rust.ts 先构建本轮的 ioswitch.exe
+            - name: Shared terminal tests
+              run: cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml
+            - name: CLI tests
+              run: cargo test --manifest-path apps/ioswitch-cli/Cargo.toml
+            - name: Desktop Rust tests
+              env: { IOSWITCH_SKIP_CRATES: "1" }
               run: node scripts/test-rust.ts --profile ci

@@ -1,0 +1,906 @@
+//! 真实的 ioswitch.exe 子进程：分别捕获两条输出流和退出码。
+//! 需要桌面端的用例由测试进程在隔离的管道名上扮演桌面端，回复固定的档案信息；
+//! 子 Shell 都是真实的 Cmd、PowerShell 和 Git Bash。
+#![cfg(windows)]
+
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+use ioswitch_terminal::{
+    pipe::{self, Listener, Wait},
+    protocol::{
+        self, Code, Connected, ConnectionStatus, CoreState, Failure, LineState, Mode, Prepared,
+        ProfileStatus, Reply, Request, Shell, Status, Validity,
+    },
+};
+
+const PORT: u16 = 47890;
+
+/// 控制台程序不开窗口，测试时不打扰正在用电脑的人
+fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = Command::new(program);
+    command.creation_flags(0x0800_0000);
+    command
+}
+
+fn cli() -> &'static str {
+    env!("CARGO_BIN_EXE_ioswitch")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// 运行 ioswitch，`pipe` 是扮演桌面端的管道。输入写进标准输入
+fn run(args: &[&str], pipe: Option<&str>, input: &str, env: &[(&str, &str)]) -> Output {
+    run_in(quiet(cli()), args, pipe, input, env)
+}
+
+fn run_in(
+    mut command: Command,
+    args: &[&str],
+    pipe: Option<&str>,
+    input: &str,
+    env: &[(&str, &str)],
+) -> Output {
+    command.args(args);
+    // 不受开发机上真实桌面端和代理设置的影响
+    command.env(
+        "IOSWITCH_PIPE",
+        pipe.map_or_else(
+            || format!(r"\\.\pipe\ioswitch-test-none-{}", protocol::ticket()),
+            String::from,
+        ),
+    );
+    command.env("IOSWITCH_DESKTOP", std::env::current_exe().unwrap());
+    for name in [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "IOSWITCH_CONNECTION",
+        "NODE_USE_ENV_PROXY",
+    ] {
+        command.env_remove(name);
+    }
+    command.envs(env.iter().copied());
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    wait_output(child, Duration::from_secs(60))
+}
+
+fn wait_output(child: std::process::Child, limit: Duration) -> Output {
+    let pid = child.id();
+    let done = Arc::new(Mutex::new(false));
+    let flag = done.clone();
+    let killer = thread::spawn(move || {
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            if *flag.lock().unwrap() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let _ = quiet("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .output();
+    });
+    let output = child.wait_with_output().unwrap();
+    *done.lock().unwrap() = true;
+    killer.join().unwrap();
+    output
+}
+
+fn profile() -> ProfileStatus {
+    ProfileStatus {
+        name: "档案 A".into(),
+        node: "US01".into(),
+        core: CoreState::Running,
+        line: LineState::Normal,
+        proxy_port: Some(PORT),
+        error: None,
+    }
+}
+
+fn status() -> Status {
+    Status {
+        version: "0.1.0".into(),
+        resuming: false,
+        profile: Some(profile()),
+        caller_managed: false,
+        connection: None,
+    }
+}
+
+/// 扮演桌面端：按顺序回复每条请求，记下收到的请求
+struct Desktop {
+    name: String,
+    seen: Arc<Mutex<Vec<Request>>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Desktop {
+    fn new(answer: impl Fn(&Request) -> Option<Reply> + Send + 'static) -> Self {
+        let name = format!(
+            "{}-test-cli-{}",
+            pipe::default_name().unwrap(),
+            protocol::ticket()
+        );
+        let listener = Listener::bind(&name).unwrap();
+        let seen = Arc::new(Mutex::new(vec![]));
+        let record = seen.clone();
+        let thread = thread::spawn(move || {
+            while let Ok(pipe) = listener.accept(Wait::up_to(Duration::from_secs(60))) {
+                while let Ok(request) =
+                    pipe.receive::<Request>(Wait::up_to(Duration::from_secs(60)))
+                {
+                    record.lock().unwrap().push(request.clone());
+                    match answer(&request) {
+                        Some(reply) => {
+                            if pipe.send(&reply).is_err() {
+                                break;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        });
+        Self {
+            name,
+            seen,
+            thread: Some(thread),
+        }
+    }
+
+    fn seen(&self) -> Vec<Request> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        // 监听线程最多等 60 秒，测试结束不等它
+        drop(self.thread.take());
+    }
+}
+
+fn prepared() -> Reply {
+    Reply::Prepared(Prepared {
+        profile: "档案 A".into(),
+        node: "US01".into(),
+        proxy_port: PORT,
+        marker: protocol::marker("p1", "r1"),
+    })
+}
+
+fn plain_desktop() -> Desktop {
+    Desktop::new(|request| match request {
+        Request::Connect {
+            mode: Mode::Plain, ..
+        } => Some(prepared()),
+        Request::Commit => Some(Reply::Connected(Connected {
+            profile: "档案 A".into(),
+            node: "US01".into(),
+        })),
+        _ => None,
+    })
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ioswitch-cli-{tag}-{}", protocol::ticket()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn help_and_version_work_without_desktop() {
+    let help = run(&["-h"], None, "", &[]);
+    assert!(help.status.success());
+    let shown = text(&help.stdout);
+    for command in [
+        "ioswitch -c",
+        "ioswitch -c --managed",
+        "ioswitch -s",
+        "ioswitch -v",
+        "ioswitch -h",
+    ] {
+        assert!(shown.contains(command), "帮助缺少 {command}：{shown}");
+    }
+    assert!(help.stderr.is_empty());
+    let version = run(&["-v"], None, "", &[]);
+    assert!(version.status.success());
+    assert_eq!(
+        text(&version.stdout).trim(),
+        format!("ioswitch {}", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(version.stderr.is_empty());
+    assert_eq!(
+        text(&run(&["--version"], None, "", &[]).stdout),
+        text(&version.stdout)
+    );
+}
+
+#[test]
+fn wrong_usage_fails_on_stderr_without_handshake() {
+    let desktop = Desktop::new(|_| Some(Reply::Status(status())));
+    for args in [
+        &["--managed"][..],
+        &["-c", "-s"],
+        &["--bogus"],
+        &["run"],
+        &["-s", "--managed"],
+    ] {
+        let output = run(args, Some(&desktop.name), "", &[]);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(text(&output.stderr).contains("ioswitch -h"), "{args:?}");
+    }
+    assert!(
+        desktop.seen().is_empty(),
+        "参数错误不应握手：{:?}",
+        desktop.seen()
+    );
+}
+
+#[test]
+fn status_without_desktop_says_so_and_fails() {
+    for args in [&["-s"][..], &["--status"], &[]] {
+        let output = run(args, None, "", &[]);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            text(&output.stdout).contains("桌面端      未连接"),
+            "{args:?}"
+        );
+        assert!(
+            text(&output.stderr).contains("请先打开 IOSwitch"),
+            "{args:?}"
+        );
+    }
+    assert!(
+        text(&run(&[], None, "", &[]).stdout).contains("ioswitch -h"),
+        "无参数时带简要帮助"
+    );
+}
+
+#[test]
+fn status_entries_agree_and_send_the_connection_marker() {
+    let desktop = Desktop::new(|request| match request {
+        Request::Status {
+            connection: Some(_),
+        } => Some(Reply::Status(Status {
+            profile: Some(ProfileStatus {
+                name: "档案 B".into(),
+                ..profile()
+            }),
+            connection: Some(ConnectionStatus {
+                profile: Some("档案 A".into()),
+                validity: Validity::OtherProfile,
+            }),
+            ..status()
+        })),
+        Request::Status { connection: None } => Some(Reply::Status(status())),
+        _ => None,
+    });
+    let short = run(&["-s"], Some(&desktop.name), "", &[]);
+    let long = run(&["--status"], Some(&desktop.name), "", &[]);
+    assert!(short.status.success());
+    assert_eq!(text(&short.stdout), text(&long.stdout));
+    assert!(text(&short.stdout).contains("代理配置    未配置"));
+    let proxy = format!("http://127.0.0.1:{PORT}");
+    let matched = run(
+        &["-s"],
+        Some(&desktop.name),
+        "",
+        &[
+            ("http_proxy", &proxy),
+            ("https_proxy", &proxy),
+            ("no_proxy", "localhost,127.0.0.1"),
+            ("NODE_USE_ENV_PROXY", "1"),
+        ],
+    );
+    let shown = text(&matched.stdout);
+    assert!(shown.contains("代理配置    已匹配"), "{shown}");
+    assert!(
+        shown.contains("受管状态    未受管"),
+        "手动配置相同代理也不算受管"
+    );
+    assert!(shown.contains("断线保护    未启用"));
+    let stale = run(
+        &["-s"],
+        Some(&desktop.name),
+        "",
+        &[("IOSWITCH_CONNECTION", &protocol::marker("p1", "r1"))],
+    );
+    assert!(text(&stale.stdout).contains("连接状态    与当前档案不匹配"));
+    assert!(text(&stale.stderr).contains("exit"));
+    assert!(desktop.seen().contains(&Request::Status {
+        connection: Some(protocol::marker("p1", "r1"))
+    }));
+}
+
+#[test]
+fn plain_connection_enters_cmd_and_returns_its_exit_code() {
+    let desktop = plain_desktop();
+    let dir = temp_dir("cmd");
+    let output = run(
+        &["-c"],
+        Some(&desktop.name),
+        "echo [%http_proxy%][%https_proxy%][%NODE_USE_ENV_PROXY%][%all_proxy%][%IOSWITCH_CONNECTION%][%IOSWITCH_TICKET%]\r\ncd\r\nexit 3\r\n",
+        &[
+            ("ALL_PROXY", "socks5://wrong.invalid:1"),
+            ("HTTPS_PROXY", "http://wrong.invalid:2"),
+        ],
+    );
+    let (out, err) = (text(&output.stdout), text(&output.stderr));
+    assert_eq!(output.status.code(), Some(3), "{out}\n{err}");
+    let proxy = format!("http://127.0.0.1:{PORT}");
+    assert!(
+        out.contains(&format!(
+            "[{proxy}][{proxy}][1][%all_proxy%][v1:p1:r1][%IOSWITCH_TICKET%]"
+        )),
+        "子 Shell 的代理不对：{out}"
+    );
+    assert!(out.contains("(IOSwitch) "), "提示符没有标识：{out}");
+    assert!(err.contains("没有认出当前的 Shell，改用 Cmd"));
+    // Windows 的变量名不分大小写，提示里用环境里实际的写法
+    let lower = err.to_lowercase();
+    assert!(lower.contains("all_proxy 可能盖过档案代理"), "{err}");
+    assert!(lower.contains("https_proxy 指向其他代理"), "{err}");
+    assert_eq!(
+        err.matches("已连接 IOSwitch · 档案 A · 节点 US01").count(),
+        1,
+        "{err}"
+    );
+    assert_eq!(err.matches("警告  请勿手动").count(), 1);
+    assert!(err.trim_end().ends_with("已退出代理环境"), "{err}");
+    assert!(!out.contains("已连接"), "提醒不能写进标准输出");
+    let seen = desktop.seen();
+    assert!(matches!(
+        seen[0],
+        Request::Connect {
+            mode: Mode::Plain,
+            shell: Shell::Cmd,
+            ..
+        }
+    ));
+    assert_eq!(seen[1], Request::Commit);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn plain_connection_fails_cleanly_when_profile_changes_before_commit() {
+    let desktop = Desktop::new(|request| match request {
+        Request::Connect { .. } => Some(prepared()),
+        Request::Commit => Some(Reply::Failed(Failure::new(
+            Code::Changed,
+            "档案已切换，没有连接，请重试",
+        ))),
+        _ => None,
+    });
+    let dir = temp_dir("changed");
+    let marker = dir.join("ran.txt");
+    let output = run(
+        &["-c"],
+        Some(&desktop.name),
+        &format!("echo x > \"{}\"\r\nexit 0\r\n", marker.display()),
+        &[],
+    );
+    let err = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("档案已切换，没有连接，请重试"));
+    assert!(!err.contains("已连接 IOSwitch"));
+    thread::sleep(Duration::from_millis(500));
+    assert!(!marker.exists(), "放行前不能执行输入的命令");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn stale_connection_and_managed_terminal_do_not_nest() {
+    let stale = Desktop::new(|_| {
+        Some(Reply::Failed(Failure::new(
+            Code::Stale,
+            "原连接已失效，请先输入 exit 返回原终端，再执行 ioswitch -c",
+        )))
+    });
+    let output = run(
+        &["-c"],
+        Some(&stale.name),
+        "",
+        &[("IOSWITCH_CONNECTION", "v1:p1:old")],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("请先输入 exit"));
+    assert!(matches!(
+        &stale.seen()[0],
+        Request::Connect { connection: Some(marker), .. } if marker == "v1:p1:old"
+    ));
+
+    let managed = Desktop::new(|_| {
+        Some(Reply::Already(Status {
+            caller_managed: true,
+            ..status()
+        }))
+    });
+    let output = run(&["-c"], Some(&managed.name), "", &[]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(text(&output.stderr).contains("当前终端已受管"));
+    assert_eq!(managed.seen().len(), 1, "不应提交连接");
+}
+
+#[test]
+fn managed_connection_relays_the_desktop_decision() {
+    let desktop = Desktop::new(|request| match request {
+        Request::Connect {
+            mode: Mode::Managed,
+            ..
+        } => Some(Reply::Connected(Connected {
+            profile: "档案 A".into(),
+            node: "US01".into(),
+        })),
+        _ => None,
+    });
+    let output = run(&["-c", "--managed"], Some(&desktop.name), "", &[]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("已打开受管终端 · 档案 A · 节点 US01"));
+    assert!(output.stdout.is_empty());
+    let cwd = std::env::current_dir().unwrap();
+    assert!(
+        matches!(&desktop.seen()[0], Request::Connect { mode: Mode::Managed, cwd: sent, .. } if *sent == cwd)
+    );
+
+    let refused = Desktop::new(|_| {
+        Some(Reply::Failed(Failure::new(
+            Code::NoProfile,
+            "请先在 IOSwitch 里激活档案",
+        )))
+    });
+    let output = run(&["--connect", "--managed"], Some(&refused.name), "", &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("请先在 IOSwitch 里激活档案"));
+}
+
+fn pwsh() -> PathBuf {
+    let alias = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+        .join(r"Microsoft\WindowsApps\pwsh.exe");
+    if std::fs::symlink_metadata(&alias).is_ok() {
+        return alias;
+    }
+    PathBuf::from("pwsh.exe")
+}
+
+/// 从 PATH 里的 git.exe 往上找 Git for Windows 的 bin\bash.exe
+fn git_bash() -> PathBuf {
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join("git.exe"))
+        .filter(|git| git.is_file())
+        .flat_map(|git| {
+            git.ancestors()
+                .skip(1)
+                .take(3)
+                .map(Path::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .chain([PathBuf::from(r"C:\Program Files\Git")])
+        .map(|root| root.join(r"bin\bash.exe"))
+        .find(|bash| bash.is_file())
+        .expect("需要 Git Bash")
+}
+
+#[test]
+fn plain_connection_follows_powershell() {
+    let desktop = plain_desktop();
+    let mut command = quiet(pwsh());
+    command
+        .args(["-NoLogo", "-NoProfile", "-Command"])
+        .arg(format!("& '{}' -c; exit $LASTEXITCODE", cli()));
+    let output = run_in(
+        command,
+        &[],
+        Some(&desktop.name),
+        "Write-Output \"[$env:http_proxy][$env:IOSWITCH_CONNECTION][$env:IOSWITCH_TICKET]\"\nexit 4\n",
+        &[],
+    );
+    let (out, err) = (text(&output.stdout), text(&output.stderr));
+    assert_eq!(output.status.code(), Some(4), "{out}\n{err}");
+    assert!(
+        out.contains(&format!("[http://127.0.0.1:{PORT}][v1:p1:r1][]")),
+        "{out}"
+    );
+    assert!(matches!(
+        desktop.seen()[0],
+        Request::Connect {
+            shell: Shell::PowerShell,
+            ..
+        }
+    ));
+    assert!(err.contains("已连接 IOSwitch"), "{err}");
+}
+
+#[test]
+fn plain_connection_follows_git_bash() {
+    let desktop = plain_desktop();
+    let mut command = quiet(git_bash());
+    let cli = cli().replace('\\', "/");
+    command.args(["-c", &format!("'{cli}' -c")]);
+    let output = run_in(
+        command,
+        &[],
+        Some(&desktop.name),
+        "echo \"[$http_proxy][$HTTPS_PROXY][$IOSWITCH_CONNECTION][$IOSWITCH_TICKET]\"\nexit 5\n",
+        &[("HTTPS_PROXY", "http://wrong.invalid:9")],
+    );
+    let (out, err) = (text(&output.stdout), text(&output.stderr));
+    assert_eq!(output.status.code(), Some(5), "{out}\n{err}");
+    assert!(
+        out.contains(&format!("[http://127.0.0.1:{PORT}][][v1:p1:r1][]")),
+        "{out}"
+    );
+    assert!(matches!(
+        desktop.seen()[0],
+        Request::Connect {
+            shell: Shell::Bash,
+            ..
+        }
+    ));
+    let leftovers: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("ioswitch-")
+                && name.ends_with(".sh")
+                && entry.metadata().is_ok_and(|meta| {
+                    meta.modified().is_ok_and(|time| {
+                        time.elapsed().unwrap_or_default() < Duration::from_secs(30)
+                    })
+                })
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "启动文件没有清理：{leftovers:?}");
+}
+
+#[test]
+fn internal_entries_refuse_foreign_pipes() {
+    let output = quiet(cli())
+        .args(["__helper", r"\\.\pipe\someone-else", "t"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("已失效"));
+    let output = quiet(cli())
+        .args(["__check", "final"])
+        .env("IOSWITCH_REPORT", r"\\.\pipe\someone-else")
+        .env("IOSWITCH_TICKET", "t")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+}
+
+/// Git Bash 用临时 HOME 放用户配置
+fn bash_with_home(desktop: &Desktop, profile: &str, input: &str) -> Output {
+    let home = temp_dir("home");
+    std::fs::write(home.join(".bash_profile"), profile).unwrap();
+    let mut command = quiet(git_bash());
+    let cli = cli().replace('\\', "/");
+    command.args(["-c", &format!("'{cli}' -c")]);
+    let output = run_in(
+        command,
+        &[],
+        Some(&desktop.name),
+        input,
+        &[("HOME", home.to_str().unwrap())],
+    );
+    let _ = std::fs::remove_dir_all(home);
+    output
+}
+
+#[test]
+fn startup_script_exiting_early_is_a_failed_connection() {
+    let desktop = plain_desktop();
+    let output = bash_with_home(&desktop, "exit 0\n", "echo should-not-run\nexit 0\n");
+    let (out, err) = (text(&output.stdout), text(&output.stderr));
+    assert_eq!(output.status.code(), Some(1), "{out}\n{err}");
+    assert!(err.contains("子 Shell 在完成检查前退出，没有连接"), "{err}");
+    assert!(!err.contains("已连接 IOSwitch"));
+    assert!(!out.contains("should-not-run"));
+    assert_eq!(
+        desktop.seen().len(),
+        2,
+        "只有握手和取消：{:?}",
+        desktop.seen()
+    );
+    assert_eq!(desktop.seen()[1], Request::Cancel);
+}
+
+#[test]
+fn startup_script_changes_are_reported_fixed_and_user_setup_kept() {
+    let desktop = plain_desktop();
+    let profile = "export http_proxy=http://10.0.0.1:1\nexport NO_PROXY='*'\nPS1='mine$ '\nhello() { echo hi-from-profile; }\nalias ll='echo ll-alias'\n";
+    let output = bash_with_home(
+        &desktop,
+        profile,
+        "echo \"[$http_proxy][$NO_PROXY][$no_proxy]\"\nhello\nll\nprintf '[%s]' \"$PS1\"\nexit 0\n",
+    );
+    let (out, err) = (text(&output.stdout), text(&output.stderr));
+    assert_eq!(output.status.code(), Some(0), "{out}\n{err}");
+    assert!(
+        err.contains("启动脚本改动了代理设置，已在本终端恢复为档案代理"),
+        "{err}"
+    );
+    assert!(err.contains("http_proxy 指向其他代理"), "{err}");
+    assert!(err.contains("NO_PROXY 有额外的绕过范围"), "{err}");
+    assert!(
+        out.contains(&format!("[http://127.0.0.1:{PORT}][][localhost,127.0.0.1]")),
+        "{out}"
+    );
+    assert!(out.contains("hi-from-profile"), "{out}");
+    assert!(out.contains("ll-alias"), "{out}");
+    assert!(out.contains("[(IOSwitch) mine$ ]"), "{out}");
+}
+
+/// 更新前查询旧 CLI 是否还在用：只看这个文件，按确切路径查
+#[test]
+fn maintenance_copy_reports_whether_the_old_cli_is_in_use() {
+    let dir = temp_dir("inuse");
+    let held = dir.join("held.exe");
+    std::fs::copy(std::env::var_os("ComSpec").unwrap(), &held).unwrap();
+    let idle = dir.join("idle.exe");
+    std::fs::copy(std::env::var_os("ComSpec").unwrap(), &idle).unwrap();
+    let mut running = quiet(&held)
+        .args(["/d", "/c", "pause"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let busy = quiet(cli()).arg("__inuse").arg(&held).output().unwrap();
+    assert_eq!(busy.status.code(), Some(3), "{}", text(&busy.stderr));
+    assert!(text(&busy.stderr).contains("输入 exit"));
+    let free = quiet(cli()).arg("__inuse").arg(&idle).output().unwrap();
+    assert_eq!(free.status.code(), Some(0), "{}", text(&free.stderr));
+    running.kill().unwrap();
+    running.wait().unwrap();
+    let released = quiet(cli()).arg("__inuse").arg(&held).output().unwrap();
+    assert_eq!(released.status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 扮演等待方：收检查程序的两次报告，按共用规则回复。返回收到的阶段和提醒
+fn serve_checks(
+    listener: Listener,
+    ticket: String,
+) -> thread::JoinHandle<Vec<(protocol::Stage, Vec<ioswitch_terminal::env::Issue>)>> {
+    use ioswitch_terminal::{check, process::Process, protocol::Launch};
+    thread::spawn(move || {
+        let mut seen = vec![];
+        while let Ok(pipe) = listener.accept(Wait::up_to(Duration::from_secs(60))) {
+            let from_cli = pipe
+                .client_pid()
+                .and_then(Process::open_query)
+                .and_then(|peer| peer.image())
+                .is_ok_and(|image| ioswitch_terminal::process::same_file(&image, Path::new(cli())));
+            assert!(from_cli, "报告不是 ioswitch.exe 发来的");
+            let Ok(Launch::Check {
+                ticket: reported,
+                stage,
+                env,
+                ..
+            }) = pipe.receive::<Launch>(Wait::up_to(Duration::from_secs(10)))
+            else {
+                continue;
+            };
+            assert_eq!(reported, ticket);
+            let reply = check::review(stage, &env, PORT);
+            if let protocol::LaunchReply::Continue { notes } = &reply {
+                seen.push((stage, notes.clone()));
+            }
+            pipe.send(&reply).unwrap();
+            if stage == protocol::Stage::Final {
+                break;
+            }
+        }
+        seen
+    })
+}
+
+fn windows_powershell() -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
+/// PowerShell 的启动脚本按原生顺序加载四个 Profile，只加载一次，加载在全局作用域；
+/// 一个 Profile 报错不影响其他的；第一个 Profile 的第一行就拿到档案代理，加载前不改
+/// $ErrorActionPreference；Profile 改的代理被提醒并修正，提示符标识包住 Profile 设的提示符。
+/// 用临时目录里的四个文件代替真实路径，不改用户自己的配置
+#[test]
+fn powershell_profiles_load_in_native_order_before_the_prompt() {
+    use ioswitch_terminal::{env as proxy_env, protocol::Stage, shell};
+    for program in [windows_powershell(), pwsh()] {
+        let dir = temp_dir("profiles");
+        let file = |name: &str| dir.join(name);
+        let quoted = |path: PathBuf| format!("'{}'", path.display());
+        let names = ["all-all", "all-host", "user-all", "user-host"];
+        let order = file("order.txt");
+        let first = file("first.txt");
+        let out = file("out.txt");
+        let bodies = [
+            format!(
+                "$env:http_proxy | Set-Content -LiteralPath {first}\n$ErrorActionPreference | Add-Content -LiteralPath {first}\n'all-all' | Add-Content -LiteralPath {order}\n$env:http_proxy = 'http://10.0.0.1:1'\n",
+                first = quoted(first.clone()),
+                order = quoted(order.clone())
+            ),
+            format!(
+                "'all-host' | Add-Content -LiteralPath {}\nthrow 'broken profile'\n",
+                quoted(order.clone())
+            ),
+            format!(
+                "'user-all' | Add-Content -LiteralPath {}\nfunction hello {{ 'hi-from-profile' }}\nSet-Alias ll hello\n",
+                quoted(order.clone())
+            ),
+            format!(
+                "'user-host' | Add-Content -LiteralPath {}\nfunction prompt {{ 'mine> ' }}\n",
+                quoted(order.clone())
+            ),
+        ];
+        let paths: Vec<String> = names
+            .iter()
+            .zip(&bodies)
+            .map(|(name, body)| {
+                let path = file(&format!("{name}.ps1"));
+                std::fs::write(&path, body).unwrap();
+                quoted(path)
+            })
+            .collect();
+        let expressions: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let script = shell::powershell_script(PORT, &expressions);
+        let ticket = protocol::ticket();
+        let report = pipe::launch_name(&ticket).unwrap();
+        let waiter = serve_checks(Listener::bind(&report).unwrap(), ticket.clone());
+        let mut environment = proxy_env::build(std::env::vars_os(), PORT);
+        shell::finish_env(
+            Shell::PowerShell,
+            &mut environment,
+            &shell::extra(
+                Shell::PowerShell,
+                Path::new(cli()),
+                &report,
+                &ticket,
+                "US01",
+                Some(&dir),
+                None,
+            ),
+        );
+        let lines = [
+            "hello",
+            "ll",
+            "(prompt)",
+            "$env:http_proxy",
+            "[string](Test-Path Env:IOSWITCH_TICKET)",
+        ]
+        .map(|line| {
+            format!(
+                "{line} | Out-File -Append -Encoding utf8 -LiteralPath {}\n",
+                quoted(out.clone())
+            )
+        })
+        .concat()
+            + "exit 0\n";
+        let mut command = quiet(&program);
+        command
+            .args(["-NoLogo", "-NoProfile", "-NoExit", "-EncodedCommand"])
+            .arg(shell::encode_command(&script))
+            .env_clear()
+            .envs(environment);
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(lines.as_bytes())
+            .unwrap();
+        let output = wait_output(child, Duration::from_secs(60));
+        let who = program.display();
+        let all = format!("{}\n{}", text(&output.stdout), text(&output.stderr));
+        assert_eq!(output.status.code(), Some(0), "{who}：{all}");
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
+        let loaded: Vec<String> = read(&order)
+            .lines()
+            .map(|l| l.trim_start_matches('\u{feff}').trim().to_string())
+            .collect();
+        assert_eq!(loaded, names, "{who} 的加载顺序或次数不对");
+        let first_seen = read(&first);
+        assert!(
+            first_seen.contains(&proxy_env::proxy_url(PORT)),
+            "{who} 的 Profile 第一行没拿到档案代理：{first_seen}"
+        );
+        assert!(
+            first_seen.contains("Continue"),
+            "{who} 加载前改了 $ErrorActionPreference"
+        );
+        assert!(
+            all.contains("broken profile"),
+            "{who} 没有报告出错的 Profile：{all}"
+        );
+        let stages = waiter.join().unwrap();
+        assert_eq!(stages.len(), 2, "{who} 没有两次复核");
+        assert_eq!(stages[0].0, Stage::Profile);
+        assert!(
+            stages[0].1.iter().any(|note| note.name == "http_proxy"),
+            "{who} 没有提醒 Profile 改了代理"
+        );
+        let shown = read(&out);
+        assert_eq!(
+            shown.matches("hi-from-profile").count(),
+            2,
+            "{who} 的函数或别名丢了：{shown}"
+        );
+        assert!(shown.contains("US01 mine> "), "{who} 的提示符：{shown}");
+        assert!(
+            shown.contains(&proxy_env::proxy_url(PORT)),
+            "{who} 的代理没修正：{shown}"
+        );
+        assert!(
+            shown.contains("False"),
+            "{who} 放行后还留着内部变量：{shown}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// 正式启动用的四个 `$PROFILE` 表达式在两种 PowerShell 里都能解析成路径。只读，不建文件
+#[test]
+fn real_powershell_profile_paths_resolve() {
+    use ioswitch_terminal::shell::POWERSHELL_PROFILES;
+    for program in [windows_powershell(), pwsh()] {
+        let output = quiet(&program)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+            .arg(POWERSHELL_PROFILES.join("; "))
+            .output()
+            .unwrap();
+        let shown = text(&output.stdout);
+        let paths: Vec<&str> = shown
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        assert_eq!(paths.len(), 4, "{}：{shown}", program.display());
+        assert!(paths.iter().all(|path| path.ends_with(".ps1")), "{shown}");
+    }
+}
+
+/// Git Bash 默认的提示符用 `\n` 转义分成几行：标识加在输入命令的那一行，标题和用户名那行不动
+#[test]
+fn git_bash_badge_goes_on_the_input_line_of_a_multi_line_prompt() {
+    let desktop = plain_desktop();
+    let profile = r"PS1='\[\033]0;title\007\]\n\u@\h \w\n$ '".to_string() + "\n";
+    let output = bash_with_home(&desktop, &profile, "printf '[%s]' \"$PS1\"\nexit 0\n");
+    let out = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        out.contains(r"[\[\033]0;title\007\]\n\u@\h \w\n(IOSwitch) $ ]"),
+        "标识没有加在输入行：{out}"
+    );
+}

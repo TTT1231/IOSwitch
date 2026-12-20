@@ -1,0 +1,10 @@
+{
+    "$schema": "https://schema.tauri.app/config/2",
+    "build": {
+        "beforeBuildCommand": "pnpm build && pnpm build:cli release"
+    },
+    "bundle": {
+        "resources": { "target/release/cli/ioswitch.exe": "cli/ioswitch.exe" },
+        "windows": { "nsis": { "installerHooks": "windows/hooks.nsh" } }
+    }
+}

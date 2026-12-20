@@ -1,6 +1,6 @@
 # ioswitch
 
-Windows 桌面端。每个档案起一个 Mihomo 内核，给从 ioswitch 打开的终端设好代理，里面的程序按代理设置联网时走档案选定的节点。不改系统网络，其他程序照常联网。
+Windows 桌面端 IOSwitch 和命令行 `ioswitch`。每个档案起一个 Mihomo 内核，给从 IOSwitch 打开的受管终端设好代理，里面的程序按代理设置联网时走档案选定的节点。不改系统网络，其他程序照常联网。
 
 ## 项目目录
 
@@ -18,8 +18,10 @@ apps/ioswitch-desktop/               桌面端，Tauri
     │   ├── app.rs                   档案、代理和出口记录，前端调用的命令
     │   ├── proxies.rs               代理的导入、改名、更新、定时和测延迟
     │   ├── tray.rs                  托盘、单实例和退出确认
+    │   ├── ipc.rs                   给 ioswitch 命令的本地管道：状态、连接、打开受管终端
     │   └── network/                 内核和受管应用
-    │       ├── mod.rs               激活、监视、清理、启动应用
+    │       ├── mod.rs               激活、监视、清理、启动应用，运行编号和实例登记
+    │       ├── terminal.rs          受管终端的启动保护：助手报到、作业、脚本复核、最终确认
     │       ├── config.rs            生成运行配置和线路
     │       ├── base.yaml            规则和 DNS 模板
     │       ├── clash.rs             读取 Clash 配置、合并覆写
@@ -33,10 +35,24 @@ apps/ioswitch-desktop/               桌面端，Tauri
     │       ├── system.rs            本机已有的代理设置和代理程序
     │       └── observe.rs           DNS 缓存和线路日志，验收用
     ├── tests/acceptance.rs          本机自动化测试
+    ├── tests/acceptance/            本机自动化测试的子模块，terminal_cli_ 开头的是受管终端和命令行
     ├── tests/support/               自动化测试用的模拟服务
     ├── tests/e2e/                   真实验收和桌面界面验收
     ├── examples/                    真实验收的入口：terminal、doh-check
+    ├── windows/hooks.nsh            安装包钩子：维护用户 PATH、检查旧命令行是否占用
+    ├── tauri.bundle.json            打安装包时合并的配置：带上 cli/ioswitch.exe
     └── binaries/                    内置的 Mihomo，不提交
+apps/ioswitch-cli/                   命令行 ioswitch.exe，和桌面端同版安装
+├── src/
+│   ├── main.rs                      公开命令和内部入口
+│   ├── connect.rs                   ioswitch -c：普通子 Shell 和受管连接
+│   ├── status.rs                    ioswitch -s 的输出
+│   ├── helper.rs                    受管终端的窗口助手
+│   ├── check.rs                     启动脚本执行完后的检查程序
+│   ├── path.rs                      安装时维护用户 PATH
+│   └── inuse.rs                     更新和卸载前查询旧命令行是否占用
+└── tests/cli.rs                     真实 ioswitch.exe 的输出、退出码和子 Shell
+crates/ioswitch-terminal/            桌面端和命令行共用：代理环境、协议、命名管道、Shell 启动脚本
 docs/
 ├── testing.md                       测试策略：改了什么跑什么，结果怎么算
 └── desktop/
@@ -44,7 +60,7 @@ docs/
     ├── design-core.md               设计：内核怎么实现，为什么这样做
     ├── acceptance.md                网络验收：每条测试验什么，真实线路怎么准备
     └── not-do.md                    明确不做的事
-scripts/                             提交规范检查、Rust 测试入口、清理
+scripts/                             提交规范检查、Rust 测试入口、构建 ioswitch.exe、清理
 .github/workflows/                   CI 和 PR 标题检查
 ```
 

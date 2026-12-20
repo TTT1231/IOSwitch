@@ -55,3 +55,24 @@ test("保留端口、节点名这些有用的信息，看得懂的报错不改",
     assert.equal(plainError("档案“工作”已存在，换个名字"), "档案“工作”已存在，换个名字");
     assert.doesNotMatch(plainError("TypeError: x is undefined"), /TypeError/);
 });
+
+test("受管终端打不开时说清楚原因和下一步", () => {
+    const cases: [string, RegExp][] = [
+        [
+            "应用启动失败：无法安全启动这个 PowerShell。请在设置里选择独立安装或解压的 PowerShell 7（pwsh.exe），或改用 Cmd、Git Bash。",
+            /^无法安全启动这个 PowerShell。请在设置里选择独立安装或解压的 PowerShell 7/,
+        ],
+        ["应用启动失败：PowerShell 7：缺少 ioswitch.exe，请重新安装 IOSwitch", /重新安装 IOSwitch/],
+        ["应用启动失败：档案已停止或切换，终端没有打开，请重试", /档案已停止或切换/],
+        ["应用启动失败：Git Bash：启动脚本执行太久，终端没有打开", /启动脚本执行太久/],
+        ["应用启动失败：Git Bash：终端在启动脚本执行完之前退出了", /启动脚本执行完之前退出/],
+        ["应用启动失败：代理设置冲突，未能连接。请检查启动脚本和代理设置后重试", /代理设置冲突/],
+        ["应用启动失败：Cmd：无法接管终端窗口：进程没有进入作业", /换一种窗口/],
+        ["应用启动失败：Cmd：没有等到终端打开", /换一种窗口/],
+    ];
+    for (const [error, expected] of cases) {
+        const shown = plainError(error);
+        assert.match(shown, expected, error);
+        assert.doesNotMatch(shown, /作业|接管|受管/, error);
+    }
+});

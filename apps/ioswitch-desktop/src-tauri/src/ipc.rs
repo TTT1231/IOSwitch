@@ -1,0 +1,369 @@
+//! 给 `ioswitch` 命令用的本地管道。只有本机当前用户、当前登录会话、同一权限级别的
+//! 同版 ioswitch.exe 能连上；不开 TCP 端口。只回答状态、准备和提交连接、打开受管终端，
+//! 不接受启动命令、程序路径或代理入口。
+
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+use ioswitch_terminal::{
+    pipe::{Listener, Pipe, Wait},
+    process::{self, Process},
+    protocol::{
+        self, Code, Connected, ConnectionStatus, CoreState, DecodeError, Failure, LineState, Mode,
+        Prepared, ProfileStatus, Reply, Request, Status, Validity,
+    },
+};
+
+use crate::{
+    app::{Core, ShellId, lock},
+    network::{Run, Status as NetworkStatus},
+};
+
+/// 同时处理的连接数
+const MAX_CLIENTS: usize = 16;
+/// 普通连接从握手到提交的最长时间，包括用户启动脚本
+const COMMIT_WAIT: Duration = Duration::from_secs(150);
+const IDLE: Duration = Duration::from_secs(30);
+
+pub struct Options {
+    /// 管道名，正式版是 [`ioswitch_terminal::pipe::default_name`]
+    pub name: String,
+    /// 只接受这个 ioswitch.exe 连接
+    pub cli: PathBuf,
+}
+
+pub struct Server {
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Server {
+    /// 先停止接单，再等监听线程退出。已经在处理的请求随档案停止失效
+    pub fn stop(mut self) {
+        self.halt();
+    }
+
+    fn halt(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.halt();
+    }
+}
+
+pub fn start(core: Arc<Core>, options: Options) -> io::Result<Server> {
+    let listener = Listener::bind(&options.name)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let cli = Arc::new(options.cli);
+    let busy = Arc::new(AtomicUsize::new(0));
+    let thread = thread::Builder::new()
+        .name("ioswitch-ipc".into())
+        .spawn(move || {
+            let stopped = || flag.load(Ordering::SeqCst);
+            while !stopped() {
+                let pipe = match listener.accept(Wait::FOREVER.or_cancel(&stopped)) {
+                    Ok(pipe) => pipe,
+                    Err(_) if stopped() => return,
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                };
+                if busy.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
+                    busy.fetch_sub(1, Ordering::SeqCst);
+                    let _ = pipe.send(&Reply::Failed(Failure::new(
+                        Code::Busy,
+                        "IOSwitch 正忙，请稍后重试",
+                    )));
+                    continue;
+                }
+                let (core, cli, busy, flag) =
+                    (core.clone(), cli.clone(), busy.clone(), flag.clone());
+                let _ = thread::Builder::new()
+                    .name("ioswitch-ipc-client".into())
+                    .spawn(move || {
+                        handle(&core, &pipe, &cli, &flag);
+                        busy.fetch_sub(1, Ordering::SeqCst);
+                    });
+            }
+        })?;
+    Ok(Server {
+        stop,
+        thread: Some(thread),
+    })
+}
+
+fn failed(code: Code, message: &str) -> Reply {
+    Reply::Failed(Failure::new(code, message))
+}
+
+fn handle(core: &Core, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
+    let Some(caller) = pipe
+        .client_pid()
+        .ok()
+        .and_then(|pid| Process::open_query(pid).ok())
+    else {
+        return;
+    };
+    if caller.session().ok() != Some(process::current_session()) {
+        return;
+    }
+    if caller.elevated().unwrap_or(true) != process::current_elevated() {
+        let _ = pipe.send(&failed(
+            Code::Elevation,
+            "IOSwitch 和当前终端的权限不同，请都用普通权限打开后重试",
+        ));
+        return;
+    }
+    if !caller
+        .image()
+        .is_ok_and(|image| process::same_file(&image, cli))
+    {
+        return;
+    }
+    let stopped = || stop.load(Ordering::SeqCst);
+    loop {
+        let request = match receive(pipe, Wait::up_to(IDLE).or_cancel(&stopped)) {
+            Ok(request) => request,
+            Err(Some(reply)) => {
+                let _ = pipe.send(&reply);
+                return;
+            }
+            Err(None) => return,
+        };
+        let reply = match request {
+            Request::Status { connection } => {
+                Reply::Status(status(core, Some(&caller), connection.as_deref()))
+            }
+            Request::Connect {
+                mode: Mode::Plain,
+                connection,
+                ..
+            } => match prepare(core, &caller, connection.as_deref()) {
+                Ok((prepared, run)) => {
+                    if pipe.send(&Reply::Prepared(prepared)).is_err() {
+                        return;
+                    }
+                    match receive(pipe, Wait::up_to(COMMIT_WAIT).or_cancel(&stopped)) {
+                        Ok(Request::Commit) => commit(core, &run),
+                        _ => return,
+                    }
+                }
+                Err(reply) => reply,
+            },
+            Request::Connect {
+                mode: Mode::Managed,
+                shell,
+                cwd,
+                ..
+            } => managed(core, shell, cwd),
+            Request::Commit | Request::Cancel => failed(Code::Invalid, "请求无效"),
+        };
+        if pipe.send(&reply).is_err() {
+            return;
+        }
+    }
+}
+
+/// 读一条请求。版本不同时回一条失败，其他错误直接断开
+fn receive(pipe: &Pipe, wait: Wait) -> Result<Request, Option<Reply>> {
+    let body = pipe.receive_raw(wait).map_err(|_| None)?;
+    match protocol::decode::<Request>(&body) {
+        Ok(request) => Ok(request),
+        Err(DecodeError::Version(_)) => Err(Some(failed(
+            Code::Version,
+            "IOSwitch 和 ioswitch 命令的版本不一致，请更新 IOSwitch",
+        ))),
+        Err(DecodeError::Invalid(_)) => Err(Some(failed(Code::Invalid, "请求无效"))),
+    }
+}
+
+/// 从实际运行记录取最少的状态。不含控制端口、密钥、订阅地址和节点凭据
+pub fn status(core: &Core, caller: Option<&Process>, connection: Option<&str>) -> Status {
+    let state = core.manager.state();
+    let run = core.manager.run();
+    let inner = lock(&core.inner);
+    let current = inner
+        .saved
+        .current
+        .as_deref()
+        .and_then(|id| inner.saved.profiles.iter().find(|profile| profile.id == id));
+    let core_state = match state.status {
+        NetworkStatus::Running => CoreState::Running,
+        NetworkStatus::Starting => CoreState::Starting,
+        NetworkStatus::Stopped => CoreState::Stopped,
+        NetworkStatus::Failed => CoreState::Failed,
+    };
+    let node = inner
+        .active
+        .as_ref()
+        .map(|line| line.node.clone())
+        .or_else(|| current.map(|profile| profile.node.clone()))
+        .unwrap_or_default();
+    let name = state
+        .profile
+        .clone()
+        .or_else(|| current.map(|profile| profile.name.clone()));
+    let profile = name
+        .filter(|_| core_state != CoreState::Stopped || current.is_some())
+        .map(|name| ProfileStatus {
+            name,
+            node,
+            core: core_state,
+            line: if state.subscriptions.iter().any(|sub| sub.missing) {
+                LineState::Disconnected
+            } else {
+                LineState::Normal
+            },
+            proxy_port: run.as_ref().map(|run| run.proxy_port),
+            error: state.error.clone(),
+        });
+    let connection = connection
+        .and_then(protocol::parse_marker)
+        .map(|(id, run_id)| {
+            let validity = match &run {
+                Some(run) if run.profile == id && run.run == run_id => Validity::Current,
+                Some(run) if run.profile != id => Validity::OtherProfile,
+                None if current.is_some_and(|profile| profile.id != id) => Validity::OtherProfile,
+                _ => Validity::Expired,
+            };
+            ConnectionStatus {
+                profile: inner
+                    .saved
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id == id)
+                    .map(|profile| profile.name.clone()),
+                validity,
+            }
+        });
+    let resuming = inner.resuming;
+    drop(inner);
+    Status {
+        version: env!("CARGO_PKG_VERSION").into(),
+        resuming,
+        profile,
+        caller_managed: caller.is_some_and(|caller| core.manager.owns(caller)),
+        connection,
+    }
+}
+
+/// 没有运行中的档案时的回复
+fn not_running(status: &Status) -> Reply {
+    match &status.profile {
+        _ if status.resuming => failed(Code::Starting, "IOSwitch 正在启动档案，请稍后重试"),
+        Some(profile) if profile.core == CoreState::Starting => {
+            failed(Code::Starting, "档案正在启动，请稍后重试")
+        }
+        _ => failed(Code::NoProfile, "请先在 IOSwitch 里激活档案"),
+    }
+}
+
+fn prepare(
+    core: &Core,
+    caller: &Process,
+    connection: Option<&str>,
+) -> Result<(Prepared, Run), Reply> {
+    let status = status(core, Some(caller), connection);
+    if status.caller_managed {
+        return Err(Reply::Already(status));
+    }
+    if let Some(connection) = &status.connection {
+        return Err(match connection.validity {
+            Validity::Current => Reply::Already(status),
+            _ => failed(
+                Code::Stale,
+                "原连接已失效，请先输入 exit 返回原终端，再执行 ioswitch -c",
+            ),
+        });
+    }
+    let (Some(run), Some(profile)) = (core.manager.run(), status.profile.as_ref()) else {
+        return Err(not_running(&status));
+    };
+    Ok((
+        Prepared {
+            profile: profile.name.clone(),
+            node: profile.node.clone(),
+            proxy_port: run.proxy_port,
+            marker: protocol::marker(&run.profile, &run.run),
+        },
+        run,
+    ))
+}
+
+/// 普通连接的最终确认：档案和运行编号都没变
+fn commit(core: &Core, run: &Run) -> Reply {
+    if core.manager.run().as_ref() != Some(run) {
+        return failed(Code::Changed, "档案已停止或切换，没有连接，请重试");
+    }
+    let status = status(core, None, None);
+    let profile = status.profile.unwrap_or(ProfileStatus {
+        name: String::new(),
+        node: String::new(),
+        core: CoreState::Running,
+        line: LineState::Normal,
+        proxy_port: None,
+        error: None,
+    });
+    Reply::Connected(Connected {
+        profile: profile.name,
+        node: profile.node,
+    })
+}
+
+fn managed(core: &Core, shell: protocol::Shell, cwd: PathBuf) -> Reply {
+    let status = status(core, None, None);
+    if core.manager.run().is_none() {
+        return not_running(&status);
+    }
+    if !cwd.is_dir() {
+        return failed(Code::Invalid, &format!("目录 {} 已不存在", cwd.display()));
+    }
+    match core.launch_shell(ShellId::from_kind(shell), Some(cwd)) {
+        Ok(_) => {
+            let profile = status.profile.unwrap_or(ProfileStatus {
+                name: String::new(),
+                node: String::new(),
+                core: CoreState::Running,
+                line: LineState::Normal,
+                proxy_port: None,
+                error: None,
+            });
+            Reply::Connected(Connected {
+                profile: profile.name,
+                node: profile.node,
+            })
+        }
+        Err(error) => failed(Code::Launch, &readable(&error)),
+    }
+}
+
+/// 后端报错里给命令行看的部分，和界面上的说法一致
+fn readable(error: &str) -> String {
+    if error.contains("没有等到终端打开") {
+        return "终端没有打开，检查 IOSwitch 设置里的终端程序和参数，或换一种窗口".into();
+    }
+    if let Some((_, program)) = error.split_once("打不开终端程序 ") {
+        let program = program.split('（').next().unwrap_or(program);
+        return format!("打不开 {program}，检查 IOSwitch 设置里的终端程序");
+    }
+    error
+        .strip_prefix("应用启动失败：")
+        .unwrap_or(error)
+        .to_string()
+}

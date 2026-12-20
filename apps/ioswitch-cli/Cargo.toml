@@ -1,0 +1,37 @@
+[package]
+name = "ioswitch-cli"
+# 和桌面端同版发布，ioswitch -v 显示这个版本
+version = "0.1.0"
+edition = "2024"
+description = "IOSwitch 的命令行：查询状态，在终端里连接档案代理"
+
+[[bin]]
+name = "ioswitch"
+path = "src/main.rs"
+
+[dependencies]
+ioswitch-terminal = { path = "../../crates/ioswitch-terminal" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Environment",
+    "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_RestartManager",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

@@ -63,10 +63,15 @@ fn is_core_exe(core: &Path, app: &Path) -> bool {
 }
 
 fn terminal() -> Result<Inspection, String> {
-    let fail = "请从 ioswitch 的「启动应用」打开 PowerShell 7，再直接运行 terminal.exe";
+    let fail = "请把 PowerShell 的窗口设成「控制台窗口」，从 IOSwitch 的「终端」菜单打开，再直接运行 terminal.exe";
+    // terminal.exe → PowerShell → ioswitch 窗口助手 → 桌面程序
     let (shell, _) = identity(Pid::from_u32(std::process::id()))?;
-    let (app, pwsh) = identity(shell)?;
-    if !pwsh.ends_with("pwsh.exe") {
+    let (helper, pwsh) = identity(shell)?;
+    if !(pwsh.ends_with("pwsh.exe") || pwsh.ends_with("powershell.exe")) {
+        return Err(fail.into());
+    }
+    let (app, helper_exe) = identity(helper)?;
+    if !helper_exe.ends_with("ioswitch.exe") {
         return Err(fail.into());
     }
     let (_, exe) = identity(app)?;
@@ -99,7 +104,7 @@ fn terminal() -> Result<Inspection, String> {
         controller_port,
     };
     let chain = format!(
-        "ioswitch PID {app} → PowerShell 7 PID {shell} → terminal PID {} | 127.0.0.1:{proxy_port} → Mihomo PID {} | NODE_USE_ENV_PROXY=1 {}",
+        "IOSwitch PID {app} → 助手 PID {helper} → PowerShell PID {shell} → terminal PID {} | 127.0.0.1:{proxy_port} → Mihomo PID {} | NODE_USE_ENV_PROXY=1 {}",
         std::process::id(),
         at.core_pid,
         env::var("NODE_USE_ENV_PROXY").as_deref() == Ok("1")

@@ -1,0 +1,451 @@
+//! 档案代理的环境变量：新环境怎么构造，已有环境和档案代理比有什么出入。
+//! 受管终端和普通连接按同一套规则准备环境，脚本执行完后也按它复核。
+//! Windows 的环境变量名不分大小写，Git Bash 里可以同时导出 `http_proxy` 和 `HTTP_PROXY`，
+//! 所以比较时不分大小写，每种写法分别检查。提示只写变量名，不写值，值里可能有代理密码。
+
+use std::ffi::OsString;
+
+use serde::{Deserialize, Serialize};
+
+/// 新环境里由 IOSwitch 设定的变量
+pub const SET: [&str; 4] = [
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "NODE_USE_ENV_PROXY",
+];
+/// 可能抢先生效或扩大绕过范围的变量，只在新环境里清除
+pub const CLEARED: [&str; 5] = [
+    "all_proxy",
+    "ftp_proxy",
+    "npm_config_proxy",
+    "npm_config_https_proxy",
+    "npm_config_noproxy",
+];
+/// 只放行本机，访问本机服务不经过内核
+pub const NO_PROXY: &str = "localhost,127.0.0.1";
+/// 普通连接留在子 Shell 里的来源标记，只用于显示和避免重复嵌套，不代表受管
+pub const CONNECTION: &str = "IOSWITCH_CONNECTION";
+/// 启动脚本用的内部变量。脚本用完就删，新环境构造时也清掉，不让子进程继承
+pub const INTERNAL: [&str; 6] = [
+    "IOSWITCH_CHECK",
+    "IOSWITCH_REPORT",
+    "IOSWITCH_TICKET",
+    "IOSWITCH_BADGE",
+    "IOSWITCH_CWD",
+    "IOSWITCH_RC",
+];
+
+pub fn proxy_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
+/// 档案代理的目标值
+pub fn targets(port: u16) -> [(&'static str, String); 4] {
+    let proxy = proxy_url(port);
+    [
+        ("http_proxy", proxy.clone()),
+        ("https_proxy", proxy),
+        ("no_proxy", NO_PROXY.into()),
+        // Node.js 的内置 fetch 和默认 HTTP(S) Agent 需要显式启用环境代理
+        ("NODE_USE_ENV_PROXY", "1".into()),
+    ]
+}
+
+/// 代理变量的全部写法。PowerShell 和 Cmd 不分大小写，Git Bash 要小写和大写分别清
+pub fn all_names() -> Vec<String> {
+    let mut names = vec![];
+    for name in CLEARED.iter().chain(SET.iter()) {
+        for variant in [name.to_string(), name.to_uppercase(), name.to_lowercase()] {
+            if !names.contains(&variant) {
+                names.push(variant);
+            }
+        }
+    }
+    names
+}
+
+fn is_proxy_name(key: &str) -> bool {
+    SET.iter()
+        .chain(CLEARED.iter())
+        .any(|name| key.eq_ignore_ascii_case(name))
+}
+
+fn is_internal(key: &str) -> bool {
+    key.eq_ignore_ascii_case(CONNECTION)
+        || INTERNAL.iter().any(|name| key.eq_ignore_ascii_case(name))
+}
+
+/// 以 `base` 为底构造新环境：去掉各种写法的代理项和内部变量，再加上档案代理。
+/// PATH、开发工具变量和其他初始化结果原样保留
+pub fn build<I, K, V>(base: I, port: u16) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: Into<OsString>,
+    V: Into<OsString>,
+{
+    let mut env: Vec<(OsString, OsString)> = base
+        .into_iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .filter(|(key, _)| {
+            let key = key.to_string_lossy();
+            !is_proxy_name(&key) && !is_internal(&key)
+        })
+        .collect();
+    env.extend(
+        targets(port)
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into())),
+    );
+    env
+}
+
+/// 已有的代理设置和档案代理比较的结果
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fit {
+    /// 没有代理设置
+    Unset,
+    /// 和档案代理完全一致
+    Matched,
+    /// 没有冲突，但缺了几项
+    Partial,
+    /// 有指向别处或扩大绕过范围的设置
+    Conflict,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Problem {
+    /// 指向其他代理
+    OtherProxy,
+    /// 缺这一项
+    Missing,
+    /// 额外的绕过范围或通配符
+    Bypass,
+    /// 关闭了 Node 的环境代理
+    NodeOff,
+    /// 可能抢先生效的变量
+    Overriding,
+    /// 同名不同大小写的写法值不一样
+    Inconsistent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Issue {
+    /// 环境里实际的变量名，保留原来的大小写
+    pub name: String,
+    pub problem: Problem,
+}
+
+impl Issue {
+    /// 给用户看的一句话：哪个变量、有什么影响。不含变量的值
+    pub fn describe(&self) -> String {
+        let name = &self.name;
+        match self.problem {
+            Problem::OtherProxy => format!("{name} 指向其他代理，请求可能改走其他代理"),
+            Problem::Missing => format!("{name} 没有设置，部分程序可能直接联网"),
+            Problem::Bypass => format!("{name} 有额外的绕过范围，相关请求可能直接联网"),
+            Problem::NodeOff => format!("{name} 关闭了环境代理，Node 可能不走代理"),
+            Problem::Overriding => format!("{name} 可能盖过档案代理"),
+            Problem::Inconsistent => format!("{name} 有几种大小写写法，值不一致"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Assessment {
+    pub fit: Fit,
+    pub issues: Vec<Issue>,
+}
+
+fn same_proxy(value: &str, target: &str) -> bool {
+    value
+        .trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(target)
+}
+
+fn bypass_items(value: &str) -> Vec<String> {
+    value
+        .split([',', ';'])
+        .map(|item| item.trim().to_ascii_lowercase())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+/// 比较 `env` 和档案代理。`env` 是环境的全部或只含代理相关的几项都可以
+pub fn assess<K: AsRef<str>, V: AsRef<str>>(env: &[(K, V)], port: u16) -> Assessment {
+    let mut issues = vec![];
+    let mut missing = vec![];
+    let mut seen_any = false;
+    let entries = |name: &str| -> Vec<(&str, &str)> {
+        env.iter()
+            .filter(|(key, _)| key.as_ref().eq_ignore_ascii_case(name))
+            .map(|(key, value)| (key.as_ref(), value.as_ref()))
+            .collect()
+    };
+    let allowed = bypass_items(NO_PROXY);
+    for (name, target) in targets(port) {
+        let found = entries(name);
+        if found.is_empty() {
+            missing.push(name);
+            continue;
+        }
+        let values: Vec<&str> = found.iter().map(|(_, value)| value.trim()).collect();
+        if values.windows(2).any(|pair| pair[0] != pair[1]) {
+            issues.push(Issue {
+                name: found[0].0.into(),
+                problem: Problem::Inconsistent,
+            });
+        }
+        for (key, value) in found {
+            match name {
+                "http_proxy" | "https_proxy" => {
+                    if value.trim().is_empty() {
+                        missing.push(name);
+                    } else {
+                        seen_any = true;
+                        if !same_proxy(value, &target) {
+                            issues.push(Issue {
+                                name: key.into(),
+                                problem: Problem::OtherProxy,
+                            });
+                        }
+                    }
+                }
+                "no_proxy" => {
+                    let items = bypass_items(value);
+                    if items.iter().any(|item| !allowed.contains(item)) {
+                        seen_any = true;
+                        issues.push(Issue {
+                            name: key.into(),
+                            problem: Problem::Bypass,
+                        });
+                    } else if items.len() < allowed.len() {
+                        missing.push(name);
+                    }
+                }
+                _ => {
+                    if value.trim() != "1" {
+                        issues.push(Issue {
+                            name: key.into(),
+                            problem: Problem::NodeOff,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for name in CLEARED {
+        for (key, value) in entries(name) {
+            if !value.trim().is_empty() {
+                seen_any = true;
+                issues.push(Issue {
+                    name: key.into(),
+                    problem: Problem::Overriding,
+                });
+            }
+        }
+    }
+    missing.dedup();
+    let fit = if !issues.is_empty() {
+        Fit::Conflict
+    } else if missing.is_empty() {
+        Fit::Matched
+    } else if !seen_any && missing.contains(&"http_proxy") && missing.contains(&"https_proxy") {
+        Fit::Unset
+    } else {
+        Fit::Partial
+    };
+    if fit == Fit::Partial {
+        issues.extend(missing.into_iter().map(|name| Issue {
+            name: name.into(),
+            problem: Problem::Missing,
+        }));
+    }
+    Assessment { fit, issues }
+}
+
+/// 只取代理相关的变量，用于报告给桌面端或普通连接核对。其他变量不出本机进程
+pub fn proxy_entries<I, K, V>(env: I) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: Into<OsString>,
+    V: Into<OsString>,
+{
+    env.into_iter()
+        .map(|(key, value)| {
+            (
+                key.into().to_string_lossy().into_owned(),
+                value.into().to_string_lossy().into_owned(),
+            )
+        })
+        .filter(|(key, _)| is_proxy_name(key))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    }
+
+    fn full(port: u16) -> Vec<(String, String)> {
+        targets(port)
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect()
+    }
+
+    #[test]
+    fn empty_environment_is_unset() {
+        let env = pairs(&[("PATH", "C:\\bin")]);
+        assert_eq!(assess(&env, 7890).fit, Fit::Unset);
+    }
+
+    #[test]
+    fn same_proxy_matches_regardless_of_case_and_trailing_slash() {
+        let env = pairs(&[
+            ("HTTP_PROXY", "HTTP://127.0.0.1:7890/"),
+            ("https_proxy", "http://127.0.0.1:7890"),
+            ("NO_PROXY", "127.0.0.1, localhost"),
+            ("node_use_env_proxy", "1"),
+        ]);
+        let result = assess(&env, 7890);
+        assert_eq!(result.fit, Fit::Matched, "{result:?}");
+        assert_eq!(assess(&full(7890), 7890).fit, Fit::Matched);
+    }
+
+    #[test]
+    fn other_proxy_and_bypass_are_conflicts_named_without_values() {
+        let env = pairs(&[
+            ("http_proxy", "http://user:pass@10.0.0.1:8080"),
+            ("https_proxy", "http://127.0.0.1:7890"),
+            ("NO_PROXY", "*"),
+            ("ALL_PROXY", "socks5://10.0.0.1:1080"),
+            ("npm_config_proxy", "http://10.0.0.1:3128"),
+            ("NODE_USE_ENV_PROXY", "0"),
+        ]);
+        let result = assess(&env, 7890);
+        assert_eq!(result.fit, Fit::Conflict);
+        let found: Vec<(&str, Problem)> = result
+            .issues
+            .iter()
+            .map(|issue| (issue.name.as_str(), issue.problem))
+            .collect();
+        for expected in [
+            ("http_proxy", Problem::OtherProxy),
+            ("NO_PROXY", Problem::Bypass),
+            ("ALL_PROXY", Problem::Overriding),
+            ("npm_config_proxy", Problem::Overriding),
+            ("NODE_USE_ENV_PROXY", Problem::NodeOff),
+        ] {
+            assert!(found.contains(&expected), "缺少 {expected:?}：{found:?}");
+        }
+        let text: String = result.issues.iter().map(Issue::describe).collect();
+        assert!(
+            !text.contains("pass") && !text.contains("10.0.0.1"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn bash_case_variants_are_checked_separately() {
+        let mut env = full(7890);
+        env.push(("HTTP_PROXY".into(), "http://127.0.0.1:1".into()));
+        let result = assess(&env, 7890);
+        assert_eq!(result.fit, Fit::Conflict);
+        assert!(
+            result
+                .issues
+                .iter()
+                .any(|issue| issue.name == "HTTP_PROXY" && issue.problem == Problem::OtherProxy)
+        );
+        assert!(
+            result
+                .issues
+                .iter()
+                .any(|issue| issue.problem == Problem::Inconsistent)
+        );
+    }
+
+    #[test]
+    fn missing_items_are_partial() {
+        let env = pairs(&[("http_proxy", "http://127.0.0.1:7890")]);
+        let result = assess(&env, 7890);
+        assert_eq!(result.fit, Fit::Partial);
+        let missing: Vec<&str> = result
+            .issues
+            .iter()
+            .filter(|issue| issue.problem == Problem::Missing)
+            .map(|issue| issue.name.as_str())
+            .collect();
+        assert_eq!(missing, ["https_proxy", "no_proxy", "NODE_USE_ENV_PROXY"]);
+    }
+
+    #[test]
+    fn build_replaces_every_spelling_and_keeps_the_rest() {
+        let base = pairs(&[
+            ("Path", "C:\\bin"),
+            ("HTTP_PROXY", "http://wrong:1"),
+            ("All_Proxy", "socks5://wrong:2"),
+            ("npm_config_noproxy", "*"),
+            ("IOSWITCH_CONNECTION", "v1:a:b"),
+            ("ioswitch_ticket", "x"),
+            ("JAVA_HOME", "C:\\jdk"),
+        ]);
+        let env = build(base, 7890);
+        let keys: Vec<String> = env
+            .iter()
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "Path",
+                "JAVA_HOME",
+                "http_proxy",
+                "https_proxy",
+                "no_proxy",
+                "NODE_USE_ENV_PROXY"
+            ]
+        );
+        let text: Vec<(String, String)> = env
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(assess(&text, 7890).fit, Fit::Matched);
+    }
+
+    #[test]
+    fn proxy_entries_drop_unrelated_variables() {
+        let env = pairs(&[("PATH", "x"), ("Https_Proxy", "y"), ("SECRET_TOKEN", "z")]);
+        assert_eq!(proxy_entries(env), [("Https_Proxy".into(), "y".into())]);
+    }
+
+    #[test]
+    fn every_name_has_upper_and_lower_case() {
+        let names = all_names();
+        for name in [
+            "all_proxy",
+            "ALL_PROXY",
+            "http_proxy",
+            "HTTP_PROXY",
+            "NODE_USE_ENV_PROXY",
+            "node_use_env_proxy",
+        ] {
+            assert!(names.contains(&name.to_string()), "{name}");
+        }
+    }
+}

@@ -1,18 +1,65 @@
 # 桌面端内核设计
 
-2026-12-19，Windows，Mihomo v1.19.33。用户看到的表现见[内核行为](behavior-core.md)，这里写怎么实现、为什么这样做。改内核前先读，改了实现同步更新本文和对应测试。
+2026-12-20，Windows，Mihomo v1.19.33。用户看到的表现见[内核行为](behavior-core.md)，这里写怎么实现、为什么这样做。改内核前先读，改了实现同步更新本文和对应测试。
 
 ## 怎么管住应用
 
-不改系统网络。每个档案起一个 Mihomo 内核，只让从 ioswitch 打开的终端连到它：
+不改系统网络。每个档案起一个 Mihomo 内核，只让受管终端和直接启动的受管应用连到它：
 
-- 启动终端时写入 `http_proxy`、`https_proxy`、`no_proxy` 和 `NODE_USE_ENV_PROXY=1`，清除 `all_proxy`、`ftp_proxy` 和 npm 的代理变量，其他环境变量照常继承。子进程继承同一份环境。
-- 终端和它派生的进程放进 Windows 作业对象，停止档案时一起结束；ioswitch 被强制结束时，由 Windows 结束作业里的进程。
-- Windows Terminal 这类程序打开的终端不是 ioswitch 的子进程，拿不到它给的环境变量。终端启动后自己设好代理变量，PowerShell 和 Git Bash 把进程号写进档案目录，Cmd 在命令行里留下记号，ioswitch 据此接管。
-- 受管终端的标识只在启动参数和启动脚本里加，不改 Windows Terminal 和各 shell 的全局配置。Windows Terminal 用 `--title` 设标签页标题，并禁止 shell 改写。PowerShell 读完用户配置后把原来的 `prompt` 函数包一层，主题设的提示符照样显示；Cmd 用 `prompt` 命令；Git Bash 改 `PS1` 中输入命令的那一行。
-- 代理入口只监听本机，没有密码，本机其他程序知道端口也能用。
+- 新环境以启动方自己的环境为底，写入 `http_proxy`、`https_proxy`、`no_proxy` 和 `NODE_USE_ENV_PROXY=1`，清除 `all_proxy`、`ftp_proxy` 和 npm 的代理变量，各种大小写写法都清。其他环境变量照常继承，子进程继承同一份环境。规则在 `crates/ioswitch-terminal` 的 `env`，桌面端、窗口助手和普通连接共用。
+- 每个受管实例（终端或应用）一个 Windows 作业对象，设了关闭句柄时结束全部进程。停止档案时结束作业；IOSwitch 被强制结束时句柄随进程关闭，由 Windows 结束作业里的进程。
+- 受管的认定只看进程在不在当前运行登记的某个终端作业里（`IsProcessInJob` 指定作业）。代理变量、进程名、提示符、标题和 `IOSWITCH_CONNECTION` 都不算。
+- 受管终端的标识只在启动参数和启动脚本里加，不改 Windows Terminal 和各 shell 的全局配置。Windows Terminal 用 `--title` 设标签页标题，并禁止 shell 改写。PowerShell 读完用户配置后把原来的 `prompt` 函数包一层，主题设的提示符照样显示；Cmd 在原 `PROMPT` 前加前缀；Git Bash 改 `PS1` 中输入命令的那一行。
+- 代理入口只监听本机，没有密码，本机其他程序知道端口也能用，但不会因此受管。
 - `no_proxy` 放行 `localhost` 和 `127.0.0.1`，命令行工具访问时通常不经过内核，所以规则里对本机端口的拒绝只管经过内核的请求。
 - 不读代理环境变量的程序会自行联网。工具自己的代理配置（如 Git 的 `http.proxy`）可能盖过环境变量，ioswitch 不修改它。
+
+## 运行编号和实例
+
+- 每次启动档案都生成新的随机运行编号，存在会话里：自动恢复、重试、切回、换线路都换号；改名、开终端、原地更新订阅不换号。档案和代理的固定编号由 `new_record_id` 生成，和运行编号无关。
+- 运行中的监视、出口检查和清理都比对运行编号，迟到的结果不影响新的运行。
+- 会话里登记每个受管实例：编号、名称、类型（应用或终端）、阶段（启动中、运行中）、根进程和作业。启动中的终端不进运行列表，也不算受管；根进程退出后实例从列表去掉，作业里还有进程时作业留到它们都结束。停止档案时会话连同全部作业一起丢弃。
+
+## 受管终端的启动
+
+桌面端「终端」菜单和 `ioswitch -c --managed` 走同一条路径，代码在 `network/terminal.rs`：
+
+1. 先在会话里登记实例和它的作业，建一条只给这次启动用的命名管道（名字含 128 位随机请求编号），再打开窗口。等待期间不持有流程锁，停档、切档丢掉会话和作业，等待随即取消。
+2. 窗口运行同版 `ioswitch.exe __helper <管道> <请求编号>`，不执行任何用户配置。控制台窗口由桌面端直接创建（挂起、放进作业、再恢复）；Windows Terminal 和用户选的终端程序只拿到这一条命令，不拿到档案代理。
+3. 助手报到：桌面端用 `GetNamedPipeClientProcessId` 取实际进程，核对程序文件、登录会话、权限级别、创建时间和请求编号，把它放进作业并用 `IsProcessInJob` 复核。核不过就结束本次作业。
+4. 助手以自己的环境为底构造档案环境，创建挂起的 Shell。桌面端核对 Shell 是选的程序、父进程是助手、也在作业里，才让助手 `ResumeThread`。
+5. Shell 执行引导脚本（`shell.rs`）：先挡住 Ctrl+C，按原生顺序读用户配置；第一次运行检查程序 `ioswitch __check profile` 报告代理设置，桌面端列出冲突；脚本在当前 Shell 修正代理、回到目标目录、加提示符标识；第二次 `__check final` 必须和档案代理完全一致。检查程序只认本实例作业里的同版 `ioswitch.exe`。
+6. 最终确认：在同一把锁里核对运行编号和实例还在，实例转为运行中，再回复检查程序和助手。之后的 Ctrl+C 交给 Shell。
+
+| Shell      | 引导方式                                                                                                                                               |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| PowerShell | `-NoProfile -NoExit -EncodedCommand`，设 `TreatControlCAsInput`，按 `$PROFILE` 四个路径的原生顺序逐个点加载，每个单独 `try/catch`，失败用 `exit` 结束 |
+| Cmd        | 不用 `/d`，AutoRun 照常执行；`/k` 后是只含 ASCII 的一行指令，路径和标识经环境变量展开                                                                  |
+| Git Bash   | 临时 `--rcfile`，先 `trap '' INT`，读 `/etc/profile` 后只读第一个可读的登录文件，都没有才读 `.bashrc`；放行时恢复原来的 INT 处理，文件读完自删        |
+
+- 路径、节点标识和请求编号经 `IOSWITCH_CHECK`、`IOSWITCH_REPORT`、`IOSWITCH_TICKET`、`IOSWITCH_BADGE`、`IOSWITCH_CWD`、`IOSWITCH_RC` 传给脚本，脚本里只有固定指令和端口号。放行后这些变量从 Shell 里删掉。
+- 助手和普通连接的 CLI 在恢复 Shell 前注册控制台事件回调，放行前收到 Ctrl+C、Ctrl+Break 或关闭窗口就结束本次进程；回调前先撤销从父进程继承的“忽略 Ctrl+C”。助手放行前和桌面端断开也结束 Shell。
+- 带 `-Command`、`/c`、`-c` 的 Shell 只执行一条命令，不加引导脚本，Shell 恢复后就做最终确认。
+- **商店版 PowerShell 不用作受管终端**：实测它本身能进作业，但它启动的程序不在作业里，强制结束 IOSwitch 时关不掉。程序是执行别名或在 WindowsApps 包目录里时，在执行用户配置前拒绝。默认优先找独立安装的 pwsh.exe。
+- Windows Terminal 1.25 实测：复制标签页按原配置的命令新开普通页，不重放助手；进程退出后按 Enter 重启、恢复旧会话会重跑原来的命令，请求编号已用过，助手提示「这次终端启动请求已失效」后退出，不创建 Shell。正在启动时重放也一样被拒，不影响原来的启动。
+- 提示符标识只在有节点标识时加：Cmd 用带引号的 `set "PROMPT=..."`，`prompt` 命令会把 `&` 前的空格也算进去；Git Bash 加在 PS1 最后一个 `\n` 转义之后。
+
+## 命令行和本地管道
+
+- 桌面端在 `\\.\pipe\ioswitch-<用户 SID>-<会话号>` 上提供本地管道（`ipc.rs`），和桌面进程同生共死，退出时先停止接单再停档。管道的访问控制只允许当前用户，拒绝远程客户端，第一个实例独占名字，不开 TCP 端口。最多同时处理 16 个连接。
+- 每条消息是 4 字节长度加带协议版本的 JSON，单条不超过 64 KB。版本不同只回一条固定格式的失败。CLI 只能传模式、Shell 类型、工作目录和连接标记，桌面端不接受启动命令、程序路径或代理入口。
+- 两端都核对对方：同一登录会话、同一权限级别；桌面端只接受桌面程序旁边 `cli\ioswitch.exe` 的连接，CLI 只连桌面程序 `..\ioswitch-desktop.exe`。测试构建可以用 `IOSWITCH_PIPE`、`IOSWITCH_DESKTOP` 指定，正式版不认。
+- 状态只含档案名、节点名、回环代理入口、内核和线路状态、调用者是否受管。不含控制端口、密钥、订阅地址和节点凭据。线路断开复用 `subscriptions[].missing`。
+- 普通连接 `ioswitch -c`：CLI 握手拿到端口和来源标记，用临时作业创建子 Shell，引导脚本同上，检查程序向 CLI 自己的一次性管道报告（只核对程序文件和请求编号：商店版 PowerShell 的子进程不在作业里，普通连接不要求受管）。复核通过后 CLI 向桌面端提交，桌面端核对运行编号没变才确认。确认后清掉作业的关闭即结束、设 `SILENT_BREAKAWAY_OK`，桌面端从不持有这个作业，停档不会关掉子 Shell。
+- 来源标记 `IOSWITCH_CONNECTION=v1:<档案编号>:<运行编号>` 只用来显示原连接和避免嵌套。
+- 输出用 UTF-8。直接显示在控制台时正常；Windows PowerShell 捕获或管道传递时，要把 `[Console]::OutputEncoding` 设成 UTF-8 才不乱码。
+
+## 安装包
+
+- `pnpm -C apps/ioswitch-desktop bundle` 合并 `tauri.bundle.json`：先构建发布版 `ioswitch.exe` 到 `target/release/cli`，作为资源装到 `<安装目录>\cli\ioswitch.exe`。普通构建不带这项，免得调试构建找不到发布版文件。
+- 桌面程序名固定为 `ioswitch-desktop.exe`，和小写的 `ioswitch.exe` 分在两个目录。
+- NSIS 钩子（`windows/hooks.nsh`）只按绝对路径调用 `ioswitch.exe`：安装后 `__path add`，卸载后用临时副本 `__path remove`；覆盖和删除前用临时副本 `__inuse` 按确切路径查 Restart Manager，旧 CLI 被占用时提示重试或取消，静默模式以 3 退出。
+- PATH 的读写在 `apps/ioswitch-cli/src/path.rs`：只在实际新增时把加的那一项记在 `HKCU\Software\IOSwitch\CliPathEntry`，卸载只删和记录完全相同的条目；等价判断不分大小写、忽略引号和结尾的斜杠、展开 `%VAR%`；保留其他条目原文、顺序和值类型。
 
 ## 每个档案的内核文件
 
@@ -85,7 +132,7 @@
 - 管理接口连续 3 次没响应才停，每次最多等约 3 秒；失败 1–2 次后恢复，计数清零。
 - 每 60 秒经档案线路查一次出口 IP。超时、连不上只写日志，不算出口变化，下个周期再查，所以网络不稳时发现变化会晚于 60 秒。
 - 出口节点的“参数”指地址、端口、密码等，不含节点名和中转。参数变了但 IP 暂时没变时，连续两次核对都一致才以新参数为准。
-- “停”是强制结束作业里的全部进程，并停掉内核。
+- “停”是先作废本次运行，强制结束作业里的全部进程，再停掉内核。不先请求管理接口：它可能正卡着，端口也可能已被别的程序接替。
 
 ## 订阅更新
 
@@ -180,6 +227,7 @@
 | `logs/subscription.log`                                 | 订阅更新的成功和失败记录，不含订阅地址                                                                               | 不清理，持续追加                                         |
 | `logs/exit-probe.log`                                   | 出口核对的失败和重试                                                                                                 | 不清理，持续追加                                         |
 | `logs/ioswitch-e2e-*.jsonl`、`logs/ioswitch-doh-*.json` | 显式运行验收命令时生成的本机报告                                                                                     | 每次新建，按需清理                                       |
+| `mihomo/<档案编号>/ioswitch-<请求编号>.sh`              | 受管 Git Bash 的临时启动文件，只含端口号                                                                             | 读完自删，打开失败时由桌面端删除                         |
 
 `proxies/`、`latency/` 和 `mihomo/` 里的目录只有当前 Windows 用户能读。订阅地址和节点凭据不进日志、报错和界面数据，界面只显示主机名。
 
@@ -197,4 +245,8 @@
 | 订阅到期检查           | 约每 60 秒，提前 5 秒算到期  | `schedule`                               |
 | 下载失败后重试         | 30 分钟                      | `proxies.rs` 中的 `RETRY`                |
 | 测延迟                 | 每次 5 秒，同时 8 个         | `Settings.latency_timeout`、`PARALLEL`   |
+| 受管终端窗口报到       | 20 秒                        | `terminal.rs` 中的 `HELLO`               |
+| 用户启动脚本           | 最多 120 秒                  | `terminal.rs` 中的 `SCRIPTS`、CLI 的 `SCRIPT_TIMEOUT` |
+| 普通连接从握手到提交   | 150 秒                       | `ipc.rs` 中的 `COMMIT_WAIT`              |
+| 本地管道同时处理的连接 | 16 个                        | `ipc.rs` 中的 `MAX_CLIENTS`              |
 | 出口和 DNS 检查        | 单次 15 秒，IPLeak 间隔 1 秒 | `settings.timeout`、`Plan.gap`           |

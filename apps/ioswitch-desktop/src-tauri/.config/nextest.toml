@@ -1,6 +1,14 @@
 [profile.default]
 test-threads = 8
 
+# 真实窗口和 UAC 的用例要抢前台、发按键，一次只跑一个
+[test-groups]
+real-desktop = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "test(windows_terminal) | test(elevation)"
+test-group = "real-desktop"
+
 # 运行两分钟左右，最先启动才不会拖长总时间
 [[profile.default.overrides]]
 filter = "test(line_stays_up_for_two_minutes) | test(line_recovers_after_simulated_sleep)"

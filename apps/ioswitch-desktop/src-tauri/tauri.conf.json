@@ -1,10 +1,11 @@
 {
     "$schema": "https://schema.tauri.app/config/2",
-    "productName": "ioswitch",
+    "productName": "IOSwitch",
+    "mainBinaryName": "ioswitch-desktop",
     "version": "0.1.0",
     "identifier": "com.ioswitch.desktop",
     "build": {
-        "beforeDevCommand": "pnpm dev",
+        "beforeDevCommand": "pnpm build:cli && pnpm dev",
         "devUrl": "http://localhost:1420",
         "beforeBuildCommand": "pnpm build",
         "frontendDist": "../dist"
@@ -12,7 +13,7 @@
     "app": {
         "windows": [
             {
-                "title": "ioswitch",
+                "title": "IOSwitch",
                 "width": 1000,
                 "height": 700
             }
