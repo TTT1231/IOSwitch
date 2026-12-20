@@ -19,6 +19,7 @@ const events = {
     doh_cf: [],
     doh_google: [],
     dns: [],
+    airport_dns: [],
     direct: [],
     subscription: [],
     relay: [],
@@ -141,12 +142,17 @@ const direct6 = http.createServer((_, res) => res.end("direct6"));
 const lanA = http.createServer((_, res) => res.end("lan"));
 const lanB = http.createServer((_, res) => res.end("lan"));
 
-const dns = dgram.createSocket("udp4");
-dns.on("message", (message, from) => {
-    const { name, reply } = answer(message, "127.0.0.1");
-    events.dns.push(name);
-    dns.send(reply, from.port, from.address);
-});
+// 系统和机场都能解析出同一地址，分开记录才能发现请求走错了解析器。
+async function listenDns(queries) {
+    const dns = dgram.createSocket("udp4");
+    dns.on("message", (message, from) => {
+        const { name, reply } = answer(message, "127.0.0.1");
+        queries.push(name);
+        dns.send(reply, from.port, from.address);
+    });
+    await new Promise(ok => dns.bind(0, "127.0.0.1", ok));
+    return dns.address().port;
+}
 
 // 用中转发往 ISP 的源端口关联两端的同一条连接，区分业务、出口探测和绕过中转的请求。
 const relayByPort = new Map();
@@ -338,8 +344,8 @@ const control = http.createServer((req, res) => {
     res.end(JSON.stringify(events));
 });
 
-await new Promise(ok => dns.bind(0, "127.0.0.1", ok));
-ports.dns = dns.address().port;
+ports.dns = await listenDns(events.dns);
+ports.airport_dns = await listenDns(events.airport_dns);
 ports.site = await listen(site);
 ports.tls = await listen(tls);
 ports.tls_cf = await listen(tlsCf);

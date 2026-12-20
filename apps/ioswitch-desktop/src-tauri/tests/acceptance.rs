@@ -5121,6 +5121,9 @@ fn node_change_rebuilds_core() {
     assert!(second.saw("socks", "exit.test:443"));
 }
 
+#[path = "acceptance/dual_core.rs"]
+mod dual_core;
+
 #[path = "acceptance/terminal_cli.rs"]
 mod terminal_cli;
 
