@@ -634,7 +634,10 @@ impl Report {
     }
 
     /// 档案出口地区、网站出口地区、DNS 地区、本机 DNS 四项。模拟线路下不跑。
-    pub fn ip_checks(&mut self, shell: &Shell<'_>) {
+    pub fn ip_checks(&mut self, shell: &Shell<'_>, phase: &str) {
+        if self.simulated {
+            return;
+        }
         let exit = IpAddr::V4(shell.exit);
         let mut requests = vec![];
 
@@ -766,31 +769,31 @@ impl Report {
             .collect();
         self.record_in(
             Part::Ip,
-            "IP 检测/档案出口地区",
+            &format!("{phase}/IP 检测/档案出口地区"),
             profile.0,
             &profile.1,
             json!({ "exit": exit, "loc": code, "source": source }),
         );
         self.record_in(
             Part::Ip,
-            "IP 检测/网站出口地区",
+            &format!("{phase}/IP 检测/网站出口地区"),
             site.0,
             &site.1,
             json!({ "sites": sites_json, "regions_effective": evidence::REGIONS_EFFECTIVE }),
         );
-        self.record_in(Part::Dns, "DNS 检测/DNS 地区", dns.0, &dns.1, json!({
+        self.record_in(Part::Dns, &format!("{phase}/DNS 检测/DNS 地区"), dns.0, &dns.1, json!({
                 "servers": servers, "geo": geo,
                 "seen": seen.iter().map(|s| json!({ "client": s.client, "session": s.session, "servers": s.servers() })).collect::<Vec<_>>()
             }));
         self.record_in(
             Part::Dns,
-            "DNS 检测/本机 DNS",
+            &format!("{phase}/DNS 检测/本机 DNS"),
             local.0,
             &local.1,
             json!({ "caches": caches.iter().map(|(c, cache)| json!({ "client": c, "cache": format!("{cache:?}") })).collect::<Vec<_>>() }),
         );
         for text in evidence::ip_notes(exit, code.as_deref(), &sites, &geo, &servers) {
-            self.note("IP 检测", &text, serde_json::Value::Null);
+            self.note(&format!("{phase}/IP 检测"), &text, serde_json::Value::Null);
         }
         let attempts: Vec<&serde_json::Value> = requests
             .iter()
@@ -808,7 +811,7 @@ impl Report {
             .count();
         let v4 = servers.iter().filter(|ip| ip.is_ipv4()).count();
         self.note(
-            "IP 检测/统计",
+            &format!("{phase}/IP 检测/统计"),
             &format!(
                 "第三方请求 {} 次，重试 {retried} 个地址，限流 {limited} 次；DNS 服务器 IPv4 {v4} 个、IPv6 {} 个，第二次请求多出 {late} 个",
                 attempts.len(),
@@ -816,16 +819,21 @@ impl Report {
             ),
             json!({ "requests": requests }),
         );
+        self.desktop_check(shell, phase);
     }
 }
 
 impl Report {
-    /// 桌面端激活后自己跑的检查。等它查完，按出口和 DNS 分别记下，只对主节点记一次。
+    /// 桌面端激活后自己跑的检查。等它查完，按出口和 DNS 分别记下，与当前内核和出口核对。
     /// 它由 ioswitch 经档案入口发请求，和上面 curl、Node 的检测互不依赖。
-    pub fn desktop_check(&mut self, manager: &Manager) {
+    fn desktop_check(&mut self, shell: &Shell<'_>, phase: &str) {
         let until = Instant::now() + Duration::from_secs(120);
         let check = loop {
-            match manager.state().ip_check {
+            match shell.manager.map(Manager::state).and_then(|state| {
+                state
+                    .ip_check
+                    .filter(|check| state.endpoint == Some(shell.at) && check.exit == shell.exit)
+            }) {
                 Some(check) if check.status != ipcheck::Status::Checking => break Some(check),
                 Some(_) if Instant::now() < until => thread::sleep(Duration::from_millis(500)),
                 _ => break None,
@@ -836,6 +844,7 @@ impl Report {
             (Part::Dns, "桌面端检查/DNS", true),
         ];
         for (part, name, dns) in parts {
+            let name = &format!("{phase}/{name}");
             let Some(check) = &check else {
                 self.record_in(
                     part,

@@ -180,10 +180,8 @@ fn workflow(
         return Err((Failed, "出口与已保存的档案不符"));
     }
     report.step("激活", Passed, "内核已启动，出口核对完成");
-    // IP 和 DNS 检测只对主节点跑一次。模拟节点没有自己的出口，还会替程序在本机解析域名，所以不跑。
     if mode == "--ip" {
-        report.ip_checks(&session);
-        report.desktop_check(core.network());
+        report.ip_checks(&session, "主节点");
         return Ok(());
     }
     let full = mode == "--full";
@@ -192,10 +190,7 @@ fn workflow(
             return Ok(());
         }
     }
-    if !report.simulated {
-        report.ip_checks(&session);
-        report.desktop_check(core.network());
-    }
+    report.ip_checks(&session, "主节点");
     if full {
         for case in EXTRA {
             report.check(&session, "开发工具", case);
@@ -278,6 +273,9 @@ fn workflow(
                     return Err((Failed, "请求没有到达所选的模拟节点"));
                 }
                 report.step(phase, Passed, &format!("请求只到达{target}"));
+            } else {
+                let current = shell(core)?;
+                report.ip_checks(&current, phase);
             }
         }
     } else {
