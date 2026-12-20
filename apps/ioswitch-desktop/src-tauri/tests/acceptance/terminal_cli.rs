@@ -1027,10 +1027,15 @@ fn terminal_cli_replayed_launch_request_is_refused() {
         let pid = child.id();
         let output = child.wait_with_output().unwrap();
         // 它没有创建任何子进程
+        // 只数 Shell：没有控制台时系统会给它配一个 conhost.exe，不算它创建的
         let spawned = processes()
             .processes()
             .values()
             .filter(|p| p.parent() == Some(Pid::from_u32(pid)))
+            .filter(|p| {
+                let name = p.name().to_string_lossy().to_lowercase();
+                ["cmd.exe", "bash.exe", "pwsh.exe", "powershell.exe"].contains(&name.as_str())
+            })
             .count();
         (output, spawned)
     };

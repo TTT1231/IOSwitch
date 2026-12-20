@@ -4887,12 +4887,15 @@ fn runtime_port_change_stops_profile() {
             &format!("http://127.0.0.1:{}/configs", at.controller_port),
         ]);
         assert_eq!(code, "204");
-        // 发现变化后内核很快会被停掉，所以监听和停止都算改动已生效
+        // 发现变化后内核很快会被停掉，所以监听和停止都算改动已生效。
+        // 内核换端口要一点时间，慢的机器上不能只看一眼
         let suffix = format!(":{extra}");
-        listeners()
-            .iter()
-            .any(|(address, pid)| *pid == at.core_pid && address.ends_with(&suffix))
-            || !alive(at.core_pid)
+        wait(|| {
+            listeners()
+                .iter()
+                .any(|(address, pid)| *pid == at.core_pid && address.ends_with(&suffix))
+                || !alive(at.core_pid)
+        })
     });
     assert!(changed, "内核没有监听新端口");
     assert!(
