@@ -14,6 +14,7 @@
 | 配置完整，只有一个入口，没有备用线路                       | `generated_config_is_complete`、`running_config_matches_profile`                         |
 | 只监听本机的两个端口，不开 UDP                             | `listeners_belong_to_core`                                                               |
 | 端口被占用时换端口和密钥，不给占用者发数据                 | `port_conflict_uses_new_ports`                                                           |
+| [相同订阅来源下的双内核独立运行测试](#相同订阅来源下的双内核独立运行测试) | `dual_core::system_proxy_in_rule_mode`、`dual_core::system_proxy_in_global_mode` |
 | 出口核对不通过就不启动应用                                 | `exit_mismatch_blocks_launch`、`exit_probe_*`                                            |
 | 节点类型不对或是直连节点，不能激活                         | `unsupported_node_types_block_activation`、`http_node_type_matches_running_profile`      |
 | 应用、终端和子进程都带上代理环境                           | `app_env_points_to_listener`、`node_env_off_*`、`ordinary_node_requests_obey_lan_policy` |
@@ -57,6 +58,17 @@
 | 激活后在后台检查出口和 DNS 地区，不挡激活，旧结果不写回    | `ip_check_*`、`subscription_exit_may_change_with_its_parameters`、`network::ipcheck`     |
 
 业务请求只依赖终端留给子进程的环境，所以完整的业务请求只在 PowerShell 里跑。受管终端和命令行的用例在 `terminal_cli_` 和 `apps/ioswitch-cli/tests/cli.rs`，要真窗口或授权的标了 `#[ignore]`，改到对应代码时 `pnpm verify` 会带上。
+
+### 相同订阅来源下的双内核独立运行测试
+
+`pnpm test:rust dual_core` 验证两个内核在订阅来源相同时能否各自独立运行。外部 Mihomo 先加载模拟的 Clash Verge 运行配置 `clash-verge.yaml`。IOSwitch 再从该订阅提取所选节点和必要的中转，用自己的规则、DNS 和端口生成 `active.yaml`，启动档案内核。
+
+两个内核都不开 TUN。测试进程用临时注册表键模拟已启用的 Windows 系统代理，启动方的代理环境变量也指向外部内核。注册表映射只对测试进程生效，不改用户的系统代理。节点、DNS 和目标网站都在本机模拟。
+
+- 两条用例分别从规则模式和全局模式启动，覆盖外部应用改写订阅的 `7890` 和沿用订阅端口两种情况。IOSwitch 必须另选端口，拒绝回连外部入口。
+- 保持两个内核运行，用外部内核的管理接口切换模式再切回。每次都回读模式并发对照请求，规则模式通过机场 DNS 直连模拟网站，全局模式走另一个 HTTP 节点。外部内核的日志只允许出现对照请求。
+- 切换前、切换后和切回后，档案运行编号、内核进程、端口、规则模式和出口必须保持不变。每轮重新检查出口和 DNS，用新域名验证 HTTP、HTTPS 和 DoH 都经过档案节点。
+- 订阅带有 `fake-ip`、`respect-rules`、按域名指定的 DNS 和后备解析器。分别记录机场 DNS、系统 DNS 和档案 DoH 收到的查询。两台 DoH 都失败时不能改用机场或系统 DNS。档案节点断开时业务请求必须失败，恢复后原档案可继续使用。
 
 ## 真实验收
 

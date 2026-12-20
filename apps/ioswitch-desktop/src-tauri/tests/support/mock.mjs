@@ -19,6 +19,7 @@ const events = {
     doh_cf: [],
     doh_google: [],
     dns: [],
+    airport_dns: [],
     direct: [],
     subscription: [],
     relay: [],
@@ -42,6 +43,8 @@ const mode = {
     check_geo: "",
 };
 const sockets = new Set();
+// 关闭某台 DoH 时要连已经建立的隧道一起断开，否则内核可能复用旧连接继续解析。
+const dohSockets = new Map();
 const tlsOptions = {
     key: readFileSync(`${dir}/key.pem`),
     cert: readFileSync(`${dir}/cert.pem`),
@@ -141,12 +144,17 @@ const direct6 = http.createServer((_, res) => res.end("direct6"));
 const lanA = http.createServer((_, res) => res.end("lan"));
 const lanB = http.createServer((_, res) => res.end("lan"));
 
-const dns = dgram.createSocket("udp4");
-dns.on("message", (message, from) => {
-    const { name, reply } = answer(message, "127.0.0.1");
-    events.dns.push(name);
-    dns.send(reply, from.port, from.address);
-});
+// 系统和机场都能解析出同一地址，分开记录才能发现请求走错了解析器。
+async function listenDns(queries) {
+    const dns = dgram.createSocket("udp4");
+    dns.on("message", (message, from) => {
+        const { name, reply } = answer(message, "127.0.0.1");
+        queries.push(name);
+        dns.send(reply, from.port, from.address);
+    });
+    await new Promise(ok => dns.bind(0, "127.0.0.1", ok));
+    return dns.address().port;
+}
 
 // 用中转发往 ISP 的源端口关联两端的同一条连接，区分业务、出口探测和绕过中转的请求。
 const relayByPort = new Map();
@@ -154,6 +162,13 @@ function record(isp, socket, target) {
     events[isp].push(target);
     events.routes.push({ isp, target, relay: relayByPort.get(socket.remotePort) ?? null });
 }
+
+const isDohHost = host => host === "1.1.1.1" || host === "8.8.8.8";
+const dohOff = host =>
+    mode.doh === "off" ||
+    mode.doh_off === "both" ||
+    (mode.doh_off === "cf" && host === "1.1.1.1") ||
+    (mode.doh_off === "google" && host === "8.8.8.8");
 
 const ports = {};
 const socks = net.createServer(socket => {
@@ -180,13 +195,11 @@ const socks = net.createServer(socket => {
         const rest = data.subarray(6 + size);
         socket.off("data", onData);
         record("socks", socket, `${host}:${port}`);
-        const dohOff =
-            mode.doh === "off" ||
-            mode.doh_off === "both" ||
-            (mode.doh_off === "cf" && host === "1.1.1.1") ||
-            (mode.doh_off === "google" && host === "8.8.8.8");
-        if (dohOff && (host === "1.1.1.1" || host === "8.8.8.8"))
-            return socket.end(Buffer.from([5, 5, 0, 1, 0, 0, 0, 0, 0, 0]));
+        if (isDohHost(host) && dohOff(host)) return socket.end(Buffer.from([5, 5, 0, 1, 0, 0, 0, 0, 0, 0]));
+        if (isDohHost(host)) {
+            dohSockets.set(socket, host);
+            socket.on("close", () => dohSockets.delete(socket));
+        }
         const targetPort =
             host === "subscription.test" && port === ports.subscription
                 ? ports.subscription
@@ -335,11 +348,12 @@ const control = http.createServer((req, res) => {
     for (const [key, value] of url.searchParams) mode[key] = value;
     if (mode.close_relay === "a") relayA.close();
     if (mode.socks === "off") for (const socket of sockets) socket.destroy();
+    for (const [socket, host] of dohSockets) if (dohOff(host)) socket.destroy();
     res.end(JSON.stringify(events));
 });
 
-await new Promise(ok => dns.bind(0, "127.0.0.1", ok));
-ports.dns = dns.address().port;
+ports.dns = await listenDns(events.dns);
+ports.airport_dns = await listenDns(events.airport_dns);
 ports.site = await listen(site);
 ports.tls = await listen(tls);
 ports.tls_cf = await listen(tlsCf);
