@@ -253,8 +253,11 @@ fn workflow(
         for (phase, target) in [("换节点", node), ("切回原节点", &input.node)] {
             let at = shell(core)?.at;
             let child = launch()?;
-            core.set_line(&second, proxy, target)
-                .map_err(|_| (Failed, "换节点失败"))?;
+            // 记下桌面端的报错原文，报错里不含订阅地址和节点凭据
+            if let Err(error) = core.set_line(&second, proxy, target) {
+                report.step(phase, Failed, &error);
+                return Err((Failed, "换节点失败"));
+            }
             let snapshot = core.snapshot();
             if snapshot.current.as_deref() != Some(&second)
                 || !snapshot
