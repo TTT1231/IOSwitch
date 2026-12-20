@@ -22,6 +22,7 @@ const events = {
     direct: [],
     subscription: [],
     relay: [],
+    routes: [],
     airport: [],
     airport_requests: [],
     exit_failures: 0,
@@ -147,6 +148,13 @@ dns.on("message", (message, from) => {
     dns.send(reply, from.port, from.address);
 });
 
+// 用中转发往 ISP 的源端口关联两端的同一条连接，区分业务、出口探测和绕过中转的请求。
+const relayByPort = new Map();
+function record(isp, socket, target) {
+    events[isp].push(target);
+    events.routes.push({ isp, target, relay: relayByPort.get(socket.remotePort) ?? null });
+}
+
 const ports = {};
 const socks = net.createServer(socket => {
     sockets.add(socket);
@@ -171,7 +179,7 @@ const socks = net.createServer(socket => {
         const port = data.readUInt16BE(4 + size);
         const rest = data.subarray(6 + size);
         socket.off("data", onData);
-        events.socks.push(`${host}:${port}`);
+        record("socks", socket, `${host}:${port}`);
         const dohOff =
             mode.doh === "off" ||
             mode.doh_off === "both" ||
@@ -209,7 +217,7 @@ const httpProxy = http.createServer((req, res) => {
         res.writeHead(400);
         return res.end();
     }
-    events.http.push(`${url.hostname}:${url.port || 80}`);
+    record("http", req.socket, `${url.hostname}:${url.port || 80}`);
     const targetPort = url.hostname === "127.0.0.1" ? Number(url.port) || 80 : ports.site;
     const upstream = http.request(
         {
@@ -230,7 +238,7 @@ const httpProxy = http.createServer((req, res) => {
 httpProxy.on("connect", (req, clientSocket, head) => {
     const [host, rawPort] = req.url.split(":");
     const port = Number(rawPort) || 443;
-    events.http.push(`${host}:${port}`);
+    record("http", clientSocket, `${host}:${port}`);
     const targetPort =
         port !== 443
             ? ports.site
@@ -260,6 +268,9 @@ function relay(id) {
         const port = [ports.socks, ports.http].find(value => req.url === "127.0.0.1:" + value);
         if (!port || mode.fail_relay === id) return client.destroy();
         const target = net.connect(port, "127.0.0.1", () => {
+            const source = target.localPort;
+            relayByPort.set(source, id);
+            target.once("close", () => relayByPort.delete(source));
             client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
             target.write(head);
             target.pipe(client).pipe(target);

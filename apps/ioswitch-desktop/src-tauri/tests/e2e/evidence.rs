@@ -76,6 +76,9 @@ pub fn check_listener(
 pub struct Attempt {
     pub status: u16,
     pub ms: u64,
+    /// curl 每个地址单独启动，按本次连接的源端口核对同一域名的多次查询。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// 这次的正文，不写进报告。每次各留一份，重试后仍能用第一次看到的内容
@@ -195,10 +198,10 @@ pub fn parse_cache(stdout: &str, domains: &[String]) -> Cache {
     if value["service"].as_str() != Some("Running") {
         problems.push("Dnscache 服务没在运行");
     }
-    match (&value["max_ttl"], value["ttl_error"].is_null()) {
-        (_, false) => problems.push("读不到 MaxCacheTtl"),
-        (serde_json::Value::Null, true) => {}
-        (ttl, true) if ttl.as_u64().is_some_and(|ttl| ttl >= 60) => {}
+    match (value.get("max_ttl"), value["ttl_error"].is_null()) {
+        (_, false) | (None, _) => problems.push("读不到 MaxCacheTtl"),
+        (Some(serde_json::Value::Null), true) => {}
+        (Some(ttl), true) if ttl.as_u64().is_some_and(|ttl| ttl >= 60) => {}
         _ => problems.push("MaxCacheTtl 小于 60 秒"),
     }
     problems.dedup();
@@ -215,6 +218,7 @@ pub struct Site {
     pub client: &'static str,
     pub host: String,
     pub trace: Option<Trace>,
+    pub route_verified: bool,
     pub limited: bool,
     /// 实际请求了几次。
     pub attempts: usize,
@@ -267,8 +271,14 @@ pub fn judge_sites(sites: &[Site]) -> Judged {
     }
 }
 
-/// 看到档案基准出口的网站给的 `loc` 都一致时直接用，否则要查 IPLeak。
+/// 看到基准出口的网站要有线路证据，且地区一致，否则单独经档案查询 IPLeak。
 pub fn baseline_loc(exit: IpAddr, sites: &[Site]) -> Option<String> {
+    if sites
+        .iter()
+        .any(|s| !s.route_verified && s.trace.as_ref().is_some_and(|t| t.ip == exit))
+    {
+        return None;
+    }
     ipcheck::baseline_loc(exit, sites.iter().filter_map(|s| s.trace.as_ref()))
 }
 
@@ -555,6 +565,7 @@ mod ip_dns {
         Site {
             client,
             host: host.into(),
+            route_verified: true,
             trace: trace.map(|(ip, loc)| Trace {
                 ip: ip.parse().unwrap(),
                 loc: loc.into(),
@@ -585,12 +596,24 @@ mod ip_dns {
     #[test]
     fn profile_region_uses_sites_only_when_they_agree() {
         let exit: IpAddr = "203.0.113.7".parse().unwrap();
-        let same = [
+        let mut same = [
             site("curl", "claude.ai", Some(("203.0.113.7", "TW"))),
             site("Node", "claude.ai", Some(("203.0.113.7", "TW"))),
             site("Node", "chatgpt.com", Some(("2001:db8::7", "JP"))),
         ];
         assert_eq!(baseline_loc(exit, &same), Some("TW".into()));
+        same[2].route_verified = false;
+        assert_eq!(
+            baseline_loc(exit, &same),
+            Some("TW".into()),
+            "不同出口不参与判断"
+        );
+        same[0].route_verified = false;
+        assert_eq!(
+            baseline_loc(exit, &same),
+            None,
+            "缺日志时不能直接认定出口地区"
+        );
         let differ = [
             site("curl", "claude.ai", Some(("203.0.113.7", "TW"))),
             site("Node", "claude.ai", Some(("203.0.113.7", "JP"))),
@@ -718,6 +741,7 @@ mod ip_dns {
             reply(r#""count":0"#, r#""count":0"#, "Running", "30"),
             clean.replace(r#""max_ttl":null"#, r#""ttl_error":"denied""#),
             clean.replace("s-b.ipleak.net", "other"),
+            clean.replace(r#""max_ttl":null,"#, ""),
             "not json".into(),
         ] {
             assert!(

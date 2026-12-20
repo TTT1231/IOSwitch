@@ -88,6 +88,7 @@ pub struct Report {
     missing: usize,
     runs: usize,
     parts: [Option<Verdict>; 3],
+    checked_phases: Vec<String>,
 }
 
 impl Report {
@@ -101,6 +102,7 @@ impl Report {
             missing: 0,
             runs: 0,
             parts: [None; 3],
+            checked_phases: vec![],
         }
     }
 
@@ -150,10 +152,31 @@ impl Report {
 
     /// 分开写业务回归和真实网络验收，避免只看退出码就当成真实线路通过。
     /// 最后一行 JSON 供程序读取，不计入通过、失败、未执行。
-    pub fn summary(&mut self, business: bool) {
-        let real = |v: Option<Verdict>| v.unwrap_or(Unexecuted);
-        let business = if business {
-            real(self.parts[Part::Business as usize])
+    pub fn summary(&mut self, suite: &str) {
+        let expected: &[&str] = if suite == "--full" {
+            &["主节点", "换节点", "切回原节点"]
+        } else {
+            &["主节点"]
+        };
+        // 即使前一轮已失败，也要明确哪些节点根本没测。缺轮只影响对应的网络分项。
+        if !self.simulated {
+            for &phase in expected {
+                if self.checked_phases.iter().any(|p| p == phase) {
+                    continue;
+                }
+                for (part, label) in [(Part::Ip, "出口检测"), (Part::Dns, "DNS 检测")] {
+                    self.record_in(
+                        part,
+                        &format!("{phase}/{label}"),
+                        Unexecuted,
+                        "流程没有到达本轮检测",
+                        serde_json::Value::Null,
+                    );
+                }
+            }
+        }
+        let business = if suite != "--ip" {
+            self.parts[Part::Business as usize].unwrap_or(Unexecuted)
         } else {
             Unexecuted
         };
@@ -161,8 +184,8 @@ impl Report {
             (Unexecuted, Unexecuted)
         } else {
             (
-                real(self.parts[Part::Ip as usize]),
-                real(self.parts[Part::Dns as usize]),
+                self.parts[Part::Ip as usize].unwrap_or(Unexecuted),
+                self.parts[Part::Dns as usize].unwrap_or(Unexecuted),
             )
         };
         let network = if self.simulated {
@@ -185,6 +208,7 @@ impl Report {
         self.write(json!({
             "simulated": self.simulated,
             "business_regression": business,
+            "checked_phases": self.checked_phases,
             "real_ip_check": ip,
             "real_dns_check": dns,
             "real_network_acceptance": network
@@ -414,6 +438,20 @@ fn request_route(
     }))
 }
 
+fn curl_route(
+    log: &str,
+    host: &str,
+    rows: &[Connection],
+    port: Option<u16>,
+) -> Result<Option<String>, &'static str> {
+    // 仍检查整批是否出现错误线路，但成功证据必须来自这次 curl。
+    request_route(log, host, rows, false)?;
+    let Some(row) = rows.iter().find(|r| Some(r.local_port) == port) else {
+        return Ok(None);
+    };
+    request_route(log, host, std::slice::from_ref(row), false)
+}
+
 fn read_log(path: &Path, offset: u64) -> std::io::Result<String> {
     let mut log = fs::File::open(path)?;
     if log.metadata()?.len() >= offset {
@@ -445,7 +483,7 @@ struct Round {
     /// 缺依赖或代理环境不符时重试也没用。
     final_: bool,
     routes: Vec<(String, String)>,
-    /// 内核日志里找不到 `profile-proxy` 记录的目标。
+    /// 内核日志里找不到 `profile-proxy` 记录的完整 URL。同一域名下的不同查询不能共用证据。
     absent: Vec<String>,
 }
 
@@ -514,12 +552,12 @@ fn merge(first: Round, second: Option<Round>, retry: &[usize], urls: &[String]) 
             // 第一轮缺日志的目标，只有还在用第一轮响应的才算数；重试的目标看第二轮。
             let kept: Vec<&str> = (0..urls.len())
                 .filter(|i| !retry.contains(i))
-                .map(|i| url_host(&urls[i]))
+                .map(|i| urls[i].as_str())
                 .collect();
             absent.retain(|h| kept.contains(&h.as_str()));
-            for host in second.absent {
-                if !absent.contains(&host) {
-                    absent.push(host);
+            for url in second.absent {
+                if !absent.contains(&url) {
+                    absent.push(url);
                 }
             }
         }
@@ -660,6 +698,7 @@ impl Report {
                     client,
                     host: (*host).into(),
                     trace: row.and_then(|r| evidence::parse_trace(r.status(), r.body())),
+                    route_verified: fetch.problems.is_empty() && !fetch.absent.contains(&urls[i]),
                     limited: row.is_some_and(Fetched::limited),
                     attempts: row.map_or(0, |r| r.attempts.len()),
                 });
@@ -683,15 +722,15 @@ impl Report {
             let dns_ok = |r: &Fetched| evidence::dns_reply(r, &session).problem.is_none();
             let fetch = self.fetch(shell, case, &urls, &dns_ok);
             caches.push((client, self.cache(shell, &domains)));
-            let problems = labeled(client, &fetch.problems);
+            let mut problems = labeled(client, &fetch.problems);
+            problems.extend(fetch.absent.iter().map(|url| {
+                (
+                    Unexecuted,
+                    format!("{client}：{url} 缺少 profile-proxy 日志"),
+                )
+            }));
             local_problems.extend(problems.iter().cloned());
             dns_problems.extend(problems);
-            local_problems.extend(
-                fetch
-                    .absent
-                    .iter()
-                    .map(|h| (Unexecuted, format!("{client}：{h} 缺少 profile-proxy 日志"))),
-            );
             let seen_now = dns_seen(client, session, &fetch);
             if let [first, second] = seen_now.replies.as_slice() {
                 late += second
@@ -714,7 +753,7 @@ impl Report {
             ips.push(exit);
         }
         let mut geo = vec![];
-        let mut geo_problems = vec![];
+        let mut exit_problems = vec![];
         if !ips.is_empty() {
             let urls: Vec<_> = ips
                 .iter()
@@ -729,14 +768,24 @@ impl Report {
                     .is_some()
             };
             let fetch = self.fetch(shell, "get-curl", &urls, &geo_ok);
-            geo_problems = labeled("IPLeak 地区查询", &fetch.problems);
-            geo_problems.extend(fetch.absent.iter().map(|h| {
-                (
-                    Unexecuted,
-                    format!("IPLeak 地区查询：{h} 缺少 profile-proxy 日志"),
-                )
-            }));
+            let problems = labeled("IPLeak 地区查询", &fetch.problems);
+            if loc.is_none() {
+                exit_problems.extend(problems.iter().cloned());
+            }
+            dns_problems.extend(problems);
             for (i, ip) in ips.iter().enumerate() {
+                if fetch.absent.contains(&urls[i]) {
+                    let missing = (
+                        Unexecuted,
+                        format!("IPLeak 地区查询：{ip} 缺少 profile-proxy 日志"),
+                    );
+                    if loc.is_none() && *ip == exit {
+                        exit_problems.push(missing.clone());
+                    }
+                    if servers.contains(ip) {
+                        dns_problems.push(missing);
+                    }
+                }
                 let row = fetch.rows.as_ref().map(|rows| &rows[i]);
                 geo.push((
                     *ip,
@@ -757,15 +806,14 @@ impl Report {
             ),
         };
         let profile = evidence::judge_profile(code.as_deref(), source);
-        let profile = settle(profile, if loc.is_none() { &geo_problems } else { &[] });
+        let profile = settle(profile, &exit_problems);
         let site = settle(evidence::judge_sites(&sites), &site_problems);
-        dns_problems.extend(geo_problems.iter().cloned());
         let dns = settle(evidence::judge_dns(&seen, &geo), &dns_problems);
         let local = settle(evidence::judge_local(&caches, &[]), &local_problems);
 
         let sites_json: Vec<_> = sites
             .iter()
-            .map(|s| json!({ "client": s.client, "host": s.host, "trace": s.trace, "limited": s.limited, "attempts": s.attempts }))
+            .map(|s| json!({ "client": s.client, "host": s.host, "trace": s.trace, "route_verified": s.route_verified, "limited": s.limited, "attempts": s.attempts }))
             .collect();
         self.record_in(
             Part::Ip,
@@ -820,6 +868,7 @@ impl Report {
             json!({ "requests": requests }),
         );
         self.desktop_check(shell, phase);
+        self.checked_phases.push(phase.to_owned());
     }
 }
 
@@ -860,19 +909,23 @@ impl Report {
                 .iter()
                 .filter(|i| (i.name == "DNS") == dns)
                 .collect();
-            let verdict = if items.is_empty() {
-                Unexecuted
+            let required: &[&str] = if dns {
+                &["DNS"]
             } else {
-                items
-                    .iter()
-                    .map(|i| match i.status {
-                        ipcheck::Status::Passed => Passed,
-                        ipcheck::Status::Failed => Failed,
-                        _ => Unexecuted,
-                    })
-                    .fold(Passed, Verdict::worse)
+                &["出口", "Claude", "ChatGPT"]
             };
-            let reason = items
+            let complete = required
+                .iter()
+                .all(|name| items.iter().any(|item| item.name == *name));
+            let verdict = items
+                .iter()
+                .map(|i| match i.status {
+                    ipcheck::Status::Passed => Passed,
+                    ipcheck::Status::Failed => Failed,
+                    _ => Unexecuted,
+                })
+                .fold(if complete { Passed } else { Unexecuted }, Verdict::worse);
+            let mut reason = items
                 .iter()
                 .map(|i| {
                     let mut text = format!("{} {}", i.name, i.regions.join("、"));
@@ -886,6 +939,9 @@ impl Report {
                 })
                 .collect::<Vec<_>>()
                 .join("；");
+            if !complete {
+                reason.push_str("（桌面端检查缺项）");
+            }
             self.record_in(
                 part,
                 name,
@@ -968,21 +1024,27 @@ impl Round {
             self.unexecuted.push("缺少内核日志起始位置".into());
             return;
         };
-        let mut hosts: Vec<&str> = vec![];
-        for url in urls {
-            if !hosts.contains(&url_host(url)) {
-                hosts.push(url_host(url));
-            }
-        }
         let until = Instant::now() + Duration::from_secs(3);
         loop {
             let log = read_log(shell.log, offset).unwrap_or_default();
             self.routes.clear();
             let mut absent = vec![];
-            for host in &hosts {
-                match request_route(&log, host, &rows, false) {
-                    Ok(Some(line)) => self.routes.push((host.to_string(), line)),
-                    Ok(None) => absent.push(host.to_string()),
+            for (i, url) in urls.iter().enumerate() {
+                let host = url_host(url);
+                let attempt = self
+                    .rows
+                    .as_ref()
+                    .and_then(|batch| batch[i].attempts.last());
+                let port = attempt.and_then(|a| a.local_port);
+                // Node 的每批目标域名都不同。curl 逐个查地区，同一域名可能对应多个地址。
+                let result = if case == "get-curl" && self.rows.is_some() {
+                    curl_route(&log, host, &rows, port)
+                } else {
+                    request_route(&log, host, &rows, false)
+                };
+                match result {
+                    Ok(Some(line)) => self.routes.push((url.clone(), line)),
+                    Ok(None) => absent.push(url.clone()),
                     Err(reason) => {
                         self.failed.push(format!("{host}：{reason}"));
                         return;
@@ -1025,6 +1087,55 @@ fn stderr_tail(stderr: &str) -> String {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn full_summary_does_not_credit_checks_to_unvisited_nodes() {
+        for (suite, phases, missing, dns) in [
+            ("--smoke", vec!["主节点"], 0, Passed),
+            ("--full", vec!["主节点"], 4, Passed),
+            ("--full", vec!["主节点"], 4, Failed),
+            ("--full", vec!["主节点", "换节点"], 2, Passed),
+            ("--full", vec!["主节点", "换节点", "切回原节点"], 0, Passed),
+        ] {
+            let file = std::env::temp_dir().join(format!(
+                "ioswitch-summary-{:x}.jsonl",
+                getrandom::u64().unwrap()
+            ));
+            let mut report =
+                Report::new(std::env::temp_dir(), fs::File::create_new(&file).unwrap());
+            report.step("激活", Passed, "");
+            for &phase in &phases {
+                report.checked_phases.push(phase.into());
+                report.record_in(Part::Ip, phase, Passed, "", serde_json::Value::Null);
+                report.record_in(Part::Dns, phase, dns, "", serde_json::Value::Null);
+            }
+            report.summary(suite);
+            assert_eq!(report.missing, missing);
+            let expected = if missing > 0 { Unexecuted } else { Passed };
+            assert_eq!(report.result(), expected.worse(dns));
+            drop(report);
+            let rows = fs::read_to_string(&file).unwrap();
+            fs::remove_file(file).unwrap();
+            let entries: Vec<serde_json::Value> = rows
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect();
+            let summary = entries.last().unwrap();
+            assert_eq!(summary["checked_phases"], json!(phases));
+            assert_eq!(summary["business_regression"], "passed");
+            assert_eq!(summary["real_ip_check"], json!(expected));
+            assert_eq!(summary["real_dns_check"], json!(expected.worse(dns)));
+            assert_eq!(
+                summary["real_network_acceptance"],
+                json!(expected.worse(dns))
+            );
+            if missing > 0 {
+                assert!(entries.iter().any(
+                    |row| row["case"] == "切回原节点/DNS 检测" && row["status"] == "unexecuted"
+                ));
+            }
+        }
+    }
 
     #[test]
     fn full_suite_adds_every_terminal_check_once() {
@@ -1118,6 +1229,7 @@ mod tests {
             attempts: vec![evidence::Attempt {
                 status,
                 ms: 1,
+                local_port: None,
                 error: error.map(String::from),
                 body: body.into(),
             }],
@@ -1175,6 +1287,38 @@ mod tests {
     }
 
     #[test]
+    fn same_host_queries_cannot_share_route_evidence() {
+        let rows = [45001, 45002].map(|local_port| Connection {
+            pid: 10,
+            local_port,
+            peer: "127.0.0.1:42000".parse().unwrap(),
+        });
+        let log = "[TCP] 127.0.0.1:45001 --> geo.test:443 match Match using profile-proxy";
+        assert!(
+            curl_route(log, "geo.test", &rows, Some(45001))
+                .unwrap()
+                .is_some()
+        );
+        for port in [None, Some(45002), Some(45003)] {
+            assert!(curl_route(log, "geo.test", &rows, port).unwrap().is_none());
+        }
+        let urls = ["https://geo.test/a", "https://geo.test/b"].map(String::from);
+        let first = Round {
+            rows: Some(vec![
+                row(&urls[0], 503, None, ""),
+                row(&urls[1], 200, None, ""),
+            ]),
+            absent: urls.to_vec(),
+            ..Round::default()
+        };
+        let second = Round {
+            rows: Some(vec![row(&urls[0], 200, None, "")]),
+            ..Round::default()
+        };
+        assert_eq!(merge(first, Some(second), &[0], &urls).absent, urls[1..]);
+    }
+
+    #[test]
     fn merging_keeps_failures_and_drops_only_resolved_gaps() {
         let urls = vec![
             "https://a.test/x".to_string(),
@@ -1208,7 +1352,7 @@ mod tests {
                 row(&urls[0], 503, None, ""),
                 row(&urls[1], 200, None, ""),
             ]),
-            absent: vec!["a.test".into(), "b.test".into()],
+            absent: vec!["https://a.test/x".into(), "https://b.test/x".into()],
             ..Round::default()
         };
         let retry = retry_targets(&first, &urls, &valid);
@@ -1218,7 +1362,7 @@ mod tests {
             ..Round::default()
         };
         let fetch = merge(first, Some(second), &retry, &urls);
-        assert_eq!(fetch.absent, vec!["b.test".to_string()]);
+        assert_eq!(fetch.absent, vec!["https://b.test/x".to_string()]);
 
         // 两轮都没有结果时，缺证据保留。
         let first = Round {
@@ -1332,11 +1476,11 @@ mod tests {
         assert_eq!(retry, vec![0]);
         let second = Round {
             rows: Some(vec![row(&urls[0], 200, None, "")]),
-            absent: vec!["a.test".into()],
+            absent: vec!["https://a.test/x".into()],
             ..Round::default()
         };
         let fetch = merge(first, Some(second), &retry, &urls);
-        assert_eq!(fetch.absent, vec!["a.test".to_string()]);
+        assert_eq!(fetch.absent, vec!["https://a.test/x".to_string()]);
         assert!(fetch.problems.is_empty());
 
         // 对照：重试的日志齐全就不缺证据；没重试的目标仍看第一轮。
@@ -1346,7 +1490,7 @@ mod tests {
                 row(&urls[1], 200, None, ""),
             ]),
             routes: vec![("a.test".into(), "第一轮的 a".into())],
-            absent: vec!["b.test".into()],
+            absent: vec!["https://b.test/x".into()],
             ..Round::default()
         };
         let second = Round {
@@ -1355,7 +1499,7 @@ mod tests {
             ..Round::default()
         };
         let fetch = merge(first, Some(second), &[0], &urls);
-        assert_eq!(fetch.absent, vec!["b.test".to_string()]);
+        assert_eq!(fetch.absent, vec!["https://b.test/x".to_string()]);
     }
 
     #[test]
@@ -1457,6 +1601,14 @@ mod tests {
                 rows.iter().all(|r| r.attempts.len() == 1),
                 "{case}: 脚本每个地址只请求一次"
             );
+            if case == "get-curl" {
+                let ports: HashSet<_> = rows
+                    .iter()
+                    .filter_map(|r| r.attempts[0].local_port)
+                    .collect();
+                assert_eq!(ports.len(), urls.len());
+                assert!(!ports.contains(&0));
+            }
             assert!(
                 evidence::parse_trace(rows[0].status(), rows[0].body()).is_some(),
                 "{case}: 正常结果"

@@ -13,7 +13,7 @@ use crate::{
     verdict::Verdict::*,
 };
 use ioswitch_desktop_lib::{
-    app::{Core, powershell},
+    app::{Core, Snapshot, powershell},
     network::{Endpoint, Settings, Status, latency, listeners},
 };
 use simulate::Simulation;
@@ -121,8 +121,13 @@ fn cleaned(at: Endpoint, apps: &[u32]) -> Check {
 }
 
 // 每次真正切换线路后执行一次，避免在同一状态重复请求。
-fn verify_switch(core: &Core, report: &mut Report, phase: &str) -> Check {
-    let session = shell(core)?;
+fn verify_switch(
+    session: &Shell<'_>,
+    report: &mut Report,
+    phase: &str,
+    mut simulation: Option<&mut Simulation>,
+    target: &str,
+) -> Check {
     let at = session.at;
     let ports = listeners().map_err(|_| (Unexecuted, "无法读取新内核监听"))?;
     let owned: Vec<_> = ports.iter().filter(|r| r.pid == at.core_pid).collect();
@@ -157,11 +162,28 @@ fn verify_switch(core: &Core, report: &mut Report, phase: &str) -> Check {
         "旧进程和端口已清理，新内核监听和控制端口正常",
     );
     for case in ["explicit", "curl"] {
-        report.check(&session, phase, case);
+        let before = simulation.as_mut().map(|s| s.counts()).transpose()?;
+        let result = report.check(session, phase, case);
+        if let Some((simulation, before)) = simulation.as_mut().zip(before) {
+            let after = simulation.counts()?;
+            let reached = [0, 1].map(|i| after[i] > before[i]);
+            let expected = simulate::NODES.map(|name| name == target);
+            if reached != expected && (result == Passed || reached.contains(&true)) {
+                return Err((Failed, "模拟请求未按所选节点转发"));
+            }
+            if result == Passed {
+                report.step(
+                    &format!("{phase}/{case}/节点"),
+                    Passed,
+                    &format!("请求只到达{target}"),
+                );
+            }
+        }
     }
     Ok(())
 }
 
+/// 只有走到完整验收末尾才返回重开后端要核对的快照。
 fn workflow(
     core: &Core,
     input: &Input,
@@ -169,7 +191,7 @@ fn workflow(
     mode: &str,
     mut simulation: Option<&mut Simulation>,
     report: &mut Report,
-) -> Check {
+) -> Check<Option<Snapshot>> {
     let id = core
         .create_profile("工作", proxy, &input.node)
         .map_err(|_| (Unexecuted, "未找到指定节点"))?;
@@ -182,12 +204,12 @@ fn workflow(
     report.step("激活", Passed, "内核已启动，出口核对完成");
     if mode == "--ip" {
         report.ip_checks(&session, "主节点");
-        return Ok(());
+        return Ok(None);
     }
     let full = mode == "--full";
     for case in SMOKE {
         if report.check(&session, "冒烟", case) != Passed && *case == "env" {
-            return Ok(());
+            return Ok(None);
         }
     }
     report.ip_checks(&session, "主节点");
@@ -198,7 +220,7 @@ fn workflow(
     }
     report.check(&session, "下载后", "curl");
     if !full {
-        return Ok(());
+        return Ok(None);
     }
 
     // 商店版 PowerShell 不能作为受管终端，多终端用 Cmd 验，各机器都一样
@@ -239,7 +261,17 @@ fn workflow(
         return Err((Failed, "当前档案没有切换"));
     }
     cleaned(session.at, &terminals)?;
-    verify_switch(core, report, "切换档案")?;
+    let switched = shell(core)?;
+    if switched.exit != session.exit {
+        return Err((Failed, "切换档案后同一节点的出口变化"));
+    }
+    verify_switch(
+        &switched,
+        report,
+        "切换档案",
+        simulation.as_deref_mut(),
+        &input.node,
+    )?;
 
     if let Some(node) = &input.second {
         if node.trim().is_empty() || *node == input.node {
@@ -251,7 +283,8 @@ fn workflow(
             // 记下桌面端的报错原文，报错里不含订阅地址和节点凭据
             if let Err(error) = core.set_line(&second, proxy, target) {
                 report.step(phase, Failed, &error);
-                return Err((Failed, "换节点失败"));
+                // 已按阶段计入失败，只做清理。不要再报一次「验收失败」或重开未激活的档案。
+                return Ok(None);
             }
             let snapshot = core.snapshot();
             if snapshot.current.as_deref() != Some(&second)
@@ -263,25 +296,17 @@ fn workflow(
                 return Err((Failed, "切换节点后档案身份或节点不符"));
             }
             cleaned(at, &[child])?;
-            let before = simulation.as_mut().map(|s| s.counts()).transpose()?;
-            verify_switch(core, report, phase)?;
-            // 模拟节点的出口 IP 相同，只有转发记录能区分请求到了哪个节点。
-            if let Some((simulation, before)) = simulation.as_mut().zip(before) {
-                let after = simulation.counts()?;
-                let reached = [0, 1].map(|i| after[i] > before[i]);
-                if reached != simulate::NODES.map(|name| name == target) {
-                    return Err((Failed, "请求没有到达所选的模拟节点"));
-                }
-                report.step(phase, Passed, &format!("请求只到达{target}"));
-            } else {
-                let current = shell(core)?;
-                report.ip_checks(&current, phase);
+            let current = shell(core)?;
+            if target == &input.node && current.exit != session.exit {
+                return Err((Failed, "切回原节点后出口与主节点不符"));
             }
+            verify_switch(&current, report, phase, simulation.as_deref_mut(), target)?;
+            report.ip_checks(&current, phase);
         }
     } else {
         report.step("换节点", Unexecuted, "未指定 IOSWITCH_E2E_NODE_2");
     }
-    Ok(())
+    Ok(Some(core.snapshot()))
 }
 
 fn stop(core: &Core) -> Check {
@@ -358,7 +383,6 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
     if mode == "--desktop" {
         return desktop::run(&dir, &input, report);
     }
-    let full = mode == "--full";
     let core = open(&dir, &settings)?;
     let file = input
         .file
@@ -371,15 +395,21 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
         .next()
         .ok_or((Unexecuted, "配置里没有可用代理"))?;
     let result = workflow(&core, &input, &proxy, mode, simulation.as_mut(), report);
-    let before = core.snapshot();
     stop(&core)?;
     drop(core);
-    result?;
-    if full && let Some(previous) = before.manager.endpoint {
+    if let Some(before) = result? {
+        let previous = before
+            .manager
+            .endpoint
+            .ok_or((Failed, "重新打开前内核已停止"))?;
         let reopened = open(&dir, &settings)?;
         reopened.resume();
         let after = reopened.snapshot();
         let restored = after.current == before.current
+            && after.manager.exit_ip == before.manager.exit_ip
+            && after.profiles.iter().any(|p| {
+                Some(&p.id) == after.current.as_ref() && p.node == input.node && p.proxy == proxy
+            })
             && after.manager.endpoint.is_some_and(|at| {
                 at.proxy_port == previous.proxy_port
                     && at.controller_port == previous.controller_port
@@ -389,7 +419,7 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
                 report.check(&session, "重新打开后端", "curl");
             })
         } else {
-            Err((Failed, "重新打开后未恢复档案或端口"))
+            Err((Failed, "重新打开后未恢复档案、节点、出口或端口"))
         };
         stop(&reopened)?;
         check?;
@@ -483,6 +513,7 @@ mod tests {
             "{}".into(),
             SAVED.replace(r#""current":"work""#, r#""current":"gone""#),
             SAVED.replace("exits", "other"),
+            SAVED.replace("true", r#""yes""#),
         ] {
             save(data, &broken);
             let result = input(data, &vars(&[]));

@@ -144,6 +144,9 @@ fn saved_profile(data: &Path) -> Check<Option<Current>> {
         .iter()
         .find(|p| p["id"] == saved["current"])
         .ok_or(bad)?;
+    if item.get("activated").is_some_and(|v| !v.is_boolean()) {
+        return Err(bad);
+    }
     if item["activated"] != true {
         return Ok(None);
     }
@@ -259,7 +262,7 @@ fn execute(data: &Path, mode: Option<&str>) -> std::io::Result<Verdict> {
         report.step("清理", Passed, "已清理本次临时文件");
     }
     if matches!(suite, Some("--smoke" | "--full" | "--ip")) {
-        report.summary(suite != Some("--ip"));
+        report.summary(suite.unwrap());
     }
     Ok(report.result())
 }

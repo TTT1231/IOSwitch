@@ -301,7 +301,7 @@ fn status_entries_agree_and_send_the_connection_marker() {
     });
     let short = run(&["-s"], Some(&desktop.name), "", &[]);
     let long = run(&["--status"], Some(&desktop.name), "", &[]);
-    assert!(short.status.success());
+    assert!(short.status.success() && long.status.success());
     assert_eq!(text(&short.stdout), text(&long.stdout));
     assert!(text(&short.stdout).contains("代理配置    未配置"));
     let proxy = format!("http://127.0.0.1:{PORT}");
@@ -316,6 +316,7 @@ fn status_entries_agree_and_send_the_connection_marker() {
             ("NODE_USE_ENV_PROXY", "1"),
         ],
     );
+    assert!(matched.status.success());
     let shown = text(&matched.stdout);
     assert!(shown.contains("代理配置    已匹配"), "{shown}");
     assert!(
@@ -329,6 +330,7 @@ fn status_entries_agree_and_send_the_connection_marker() {
         "",
         &[("IOSWITCH_CONNECTION", &protocol::marker("p1", "r1"))],
     );
+    assert!(stale.status.success());
     assert!(text(&stale.stdout).contains("连接状态    与当前档案不匹配"));
     assert!(text(&stale.stderr).contains("exit"));
     assert!(desktop.seen().contains(&Request::Status {
@@ -848,6 +850,8 @@ fn powershell_profiles_load_in_native_order_before_the_prompt() {
         let stages = waiter.join().unwrap();
         assert_eq!(stages.len(), 2, "{who} 没有两次复核");
         assert_eq!(stages[0].0, Stage::Profile);
+        assert_eq!(stages[1].0, Stage::Final, "{who} 没有完成最终复核");
+        assert!(stages[1].1.is_empty(), "{who} 最终复核仍有提醒");
         assert!(
             stages[0].1.iter().any(|note| note.name == "http_proxy"),
             "{who} 没有提醒 Profile 改了代理"
@@ -881,13 +885,26 @@ fn real_powershell_profile_paths_resolve() {
             .arg(POWERSHELL_PROFILES.join("; "))
             .output()
             .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
         let shown = text(&output.stdout);
         let paths: Vec<&str> = shown
             .lines()
             .filter(|line| !line.trim().is_empty())
             .collect();
         assert_eq!(paths.len(), 4, "{}：{shown}", program.display());
-        assert!(paths.iter().all(|path| path.ends_with(".ps1")), "{shown}");
+        assert_eq!(
+            paths.iter().collect::<std::collections::HashSet<_>>().len(),
+            4,
+            "{shown}"
+        );
+        for pair in paths.chunks_exact(2) {
+            assert!(Path::new(pair[0]).ends_with("profile.ps1"), "{shown}");
+            assert!(
+                Path::new(pair[1]).ends_with("Microsoft.PowerShell_profile.ps1"),
+                "{shown}"
+            );
+            assert_eq!(Path::new(pair[0]).parent(), Path::new(pair[1]).parent());
+        }
     }
 }
 

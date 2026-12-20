@@ -68,6 +68,7 @@ fn cert() -> &'static (PathBuf, Vec<u8>) {
         fs::create_dir_all(&dir).unwrap();
         let key = rcgen::generate_simple_self_signed(vec![
             "exit.test".into(),
+            "check.test".into(),
             "1.1.1.1".into(),
             "8.8.8.8".into(),
         ])
@@ -415,14 +416,14 @@ fn activate(manager: &Manager, profile: &Profile, apps: &[App]) -> Endpoint {
         .unwrap_or_else(|e| panic!("激活失败：{e}"))
 }
 
-/// 出口检查访问模拟服务。四个网站、IPLeak 都换成 exit.test 上的路径
+/// 出口检查访问模拟服务。四个网站、IPLeak 都换成 check.test，避免和激活时的出口探测混淆
 fn check_plan() -> ipcheck::Plan {
-    let trace = |site: &str| format!("https://exit.test/trace/{site}");
+    let trace = |site: &str| format!("https://check.test/trace/{site}");
     ipcheck::Plan {
         claude: vec![trace("claude.ai"), trace("api.anthropic.com")],
         chatgpt: vec![trace("chatgpt.com"), trace("api.openai.com")],
-        dns: "https://exit.test/dnsdetection/{name}".into(),
-        geo: "https://exit.test/json/{ip}".into(),
+        dns: "https://check.test/dnsdetection/{name}".into(),
+        geo: "https://check.test/json/{ip}".into(),
         gap: Duration::ZERO,
     }
 }
@@ -594,19 +595,38 @@ fn wait_for_subscription(world: &World, state: &str) {
     );
 }
 
+/// 只认这次业务请求对应的转发，后台出口探测或上一次同名请求不能代替它。
+fn through_relay(events: &Json, start: usize, isp: &str, relay: &str, host: &str) -> bool {
+    let target = format!("{host}:80");
+    let mut routes = events["routes"].as_array().unwrap()[start..]
+        .iter()
+        .filter(|row| row["target"] == target);
+    let matches = |row: &Json| row["isp"] == isp && row["relay"] == relay;
+    routes.next().is_some_and(matches) && routes.all(matches)
+}
+
+#[test]
+fn relay_evidence_must_belong_to_the_business_request() {
+    let events = serde_json::json!({"routes": [
+        {"target":"biz.test:80", "isp":"socks", "relay":"b"},
+        {"target":"exit.test:443", "isp":"socks", "relay":"b"},
+        {"target":"biz.test:80", "isp":"socks", "relay":null}
+    ]});
+    assert!(!through_relay(&events, 1, "socks", "b", "biz.test"));
+    assert!(!through_relay(&events, 0, "socks", "b", "biz.test"));
+    assert!(!through_relay(&events, 3, "socks", "b", "biz.test"));
+}
+
 fn assert_subscription_route(world: &World, at: Endpoint, isp: &str, relay: &str, host: &str) {
-    let before = world.control("")["relay"].as_array().unwrap().len();
+    let before = world.control("")["routes"].as_array().unwrap().len();
     let (code, body) = via(at, &format!("http://{host}/"));
     assert_eq!(code, "200", "{host}");
     assert_eq!(body, "via-upstream");
     let events = world.control("");
-    let hops = &events["relay"].as_array().unwrap()[before..];
-    let expected = format!("{relay} 127.0.0.1:{}", world.port(isp));
     assert!(
-        !hops.is_empty() && hops.iter().all(|item| item == &expected),
-        "{host} 中转错误 {hops:?}"
+        through_relay(&events, before, isp, relay, host),
+        "{host} 未经 {relay} 到 {isp}"
     );
-    assert!(world.saw(isp, &format!("{host}:80")));
     assert!(!world.saw("dns", host));
 }
 
@@ -646,14 +666,19 @@ fn subscription_live_updates_keep_isp_and_doh_on_chain() {
             |data| data.contains(&world.port("relay_b").to_string())
         )));
         assert_subscription_route(&world, at, isp, "b", "after.biz.test");
-        let before = world.control("")["relay"].as_array().unwrap().len();
+        let before = world.control("")["routes"].as_array().unwrap().len();
         let domain = "refresh.doh.test";
         assert_eq!(dns_query(&world, at, domain).0, "200");
         assert!(world.saw("doh", domain) && !world.saw("dns", domain));
-        assert!(world.saw(isp, "1.1.1.1:443") || world.saw(isp, "8.8.8.8:443"));
         let events = world.control("");
-        let hops = &events["relay"].as_array().unwrap()[before..];
-        assert!(!hops.is_empty() && hops.iter().all(|x| x.as_str().unwrap().starts_with("b ")));
+        let routes: Vec<_> = events["routes"].as_array().unwrap()[before..]
+            .iter()
+            .filter(|r| matches!(r["target"].as_str(), Some("1.1.1.1:443" | "8.8.8.8:443")))
+            .collect();
+        assert!(
+            !routes.is_empty() && routes.iter().all(|r| r["isp"] == isp && r["relay"] == "b"),
+            "更新后 DoH 未走新中转：{routes:?}"
+        );
         assert!(!world.saw("subscription", "unexpected"));
         let log = fs::read_to_string(&world.settings.log_file).unwrap();
         let direct: Vec<_> = log
@@ -1728,7 +1753,7 @@ fn ip_check_runs_after_activation_without_blocking_it() {
         1,
         "网站看到的出口地区一致时不再查出口"
     );
-    assert!(world.saw("socks", "exit.test:443"), "检查请求要经档案线路");
+    assert!(world.saw("socks", "check.test:443"), "检查请求要经档案线路");
 
     // 界面拿到的快照里只有检查结果，没有原来的核对项
     let json = serde_json::to_value(manager.state()).unwrap();
@@ -1791,10 +1816,7 @@ fn ip_check_follows_node_changes_even_with_the_same_exit() {
     )
     .unwrap();
     let core = first.open();
-    let proxy = core
-        .import_proxies(&[], &source.to_string_lossy())
-        .unwrap()
-        .remove(0);
+    let proxy = import_file(&core, &source);
     let id = core.create_profile("工作", &proxy, "甲").unwrap();
     let verify = |ip: &str, region: &str, status| {
         let check = settled(core.network());
@@ -2051,14 +2073,23 @@ fn line_stays_up_for_two_minutes() {
     assert!(count >= 60, "两分钟内只完成了 {count} 次请求");
     assert!(world.downloads() >= 3, "订阅没有按时更新两次");
     assert!(exits() - checked >= 15, "出口没有反复核对");
-    let hops = world.control("");
-    let hops = hops["relay"].as_array().unwrap();
-    let last = |id: &str| {
-        hops.iter()
-            .rposition(|x| x.as_str().unwrap().starts_with(id))
-    };
-    assert!(last("b ").is_some(), "第一次更新没有生效");
-    assert!(last("a ") > last("b "), "第二次更新没有生效");
+    let events = world.control("");
+    let mut changes = vec![];
+    for i in 0..count {
+        let host = format!("n{i}.soak.test");
+        let relay = ["a", "b"]
+            .into_iter()
+            .find(|r| through_relay(&events, 0, "socks", r, &host))
+            .unwrap_or_else(|| panic!("{host} 没有对应的中转记录"));
+        if changes.last() != Some(&relay) {
+            changes.push(relay);
+        }
+    }
+    assert_eq!(
+        changes,
+        ["a", "b", "a"],
+        "两次定时更新后业务请求应跟随中转变化"
+    );
     body.read_exact(&mut [0; 600]).unwrap();
     assert!(stream.try_wait().unwrap().is_none(), "长连接断了");
     stream.kill().unwrap();
@@ -2162,14 +2193,12 @@ fn line_recovers_after_simulated_sleep() {
         let url = format!("http://127.0.0.1:{control}/?{query}");
         serde_json::from_str(&curl(&["--noproxy", "*", &url]).1).expect("模拟服务没有响应")
     };
-    let last_relay = || {
-        let events = control("");
-        let last = events["relay"].as_array().unwrap().last().cloned();
-        last.unwrap().as_str().unwrap()[..1].to_owned()
-    };
     let request = |host: &str| via(at, &format!("http://{host}/"));
-    assert_eq!(request("before.sleep.test").0, "200");
-    assert_eq!(last_relay(), "a");
+    let routed = |host: &str, relay: &str| {
+        let before = control("")["routes"].as_array().unwrap().len();
+        request(host).0 == "200" && through_relay(&control(""), before, "socks", relay, host)
+    };
+    assert!(routed("before.sleep.test", "a"));
 
     let sleeping = [host.0.id(), core, shell];
     sleeping.iter().for_each(|pid| freeze(*pid, true));
@@ -2203,13 +2232,13 @@ fn line_recovers_after_simulated_sleep() {
     );
     // 睡眠期间到期的订阅在醒来后补上更新
     assert!(
-        wait(|| request("updated.sleep.test").0 == "200" && last_relay() == "b"),
+        wait(|| routed("updated.sleep.test", "b")),
         "醒来后没有更新到期的订阅"
     );
     // 再经过几轮出口和管理接口检查，确认不是刚好还没发现问题
     thread::sleep(Duration::from_secs(6));
     assert!(sleeping.iter().all(|pid| alive(*pid)));
-    assert_eq!(request("stable.sleep.test").0, "200");
+    assert!(routed("stable.sleep.test", "b"));
     let events = control("");
     for kind in ["direct", "dns"] {
         let list = events[kind].as_array().unwrap();
@@ -4389,6 +4418,7 @@ fn doh_fails_over_between_resolvers() {
         let manager = Manager::new(world.settings.clone());
         let at = activate(&manager, &world.profile("A"), &[]);
         for round in 0..2 {
+            let before = world.control("");
             let name = format!("all-down-{round}-{}.biz.test", at.proxy_port);
             let (code, reply) = dns_query(&world, at, &name);
             assert_eq!(code, "500", "第 {round} 轮：{reply}");
@@ -4397,14 +4427,13 @@ fn doh_fails_over_between_resolvers() {
                 !event_names(&world.control(""), "doh").contains(&name),
                 "第 {round} 轮 DoH 停用后仍收到 {name}"
             );
+            let socks = added(&before, &world.control(""), "socks");
+            assert!(
+                socks.iter().any(|item| item == "1.1.1.1:443")
+                    && socks.iter().any(|item| item == "8.8.8.8:443"),
+                "第 {round} 轮两台 DoH 没有都被尝试：{socks:?}"
+            );
         }
-        let events = world.control("");
-        let socks = event_names(&events, "socks");
-        assert!(
-            socks.iter().any(|item| item == "1.1.1.1:443")
-                && socks.iter().any(|item| item == "8.8.8.8:443"),
-            "两台 DoH 没有都被尝试：{events}"
-        );
         system_dns_works(&world);
     }
 }
@@ -4434,6 +4463,7 @@ fn doh_single_resolver_configs_repeat() {
         let manager = Manager::new(settings);
         let at = activate(&manager, &world.profile("A"), &[]);
         for round in 0..3 {
+            let before = world.control("");
             let name = format!("single-{label}-{round}-{}.biz.test", at.proxy_port);
             let (code, reply) = controller(
                 at.controller_port,
@@ -4464,7 +4494,7 @@ fn doh_single_resolver_configs_repeat() {
                 "{label} 第 {round} 轮未配置的解析器收到了 {name}：{events}"
             );
             assert!(
-                event_names(&events, "socks")
+                added(&before, &events, "socks")
                     .iter()
                     .any(|item| item == peer),
                 "{label} 第 {round} 轮没有经代理连接 {peer}"
