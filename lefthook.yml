@@ -8,6 +8,8 @@ pre-commit:
           glob: "*.{js,jsx,ts,tsx,cjs,mjs,cts,mts,json,jsonc}"
           run: node_modules/.bin/oxfmt --no-error-on-unmatched-pattern {staged_files}
           stage_fixed: true
+        - name: secrets
+          run: node scripts/check-secrets.ts {staged_files}
 commit-msg:
     jobs:
         - name: commit title

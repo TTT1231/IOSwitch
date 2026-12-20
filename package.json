@@ -21,7 +21,11 @@
         "test:e2e:subscription": "pnpm -C apps/ioswitch-desktop test:e2e:subscription",
         "test:e2e:failure": "pnpm -C apps/ioswitch-desktop test:e2e:failure",
         "check:msg": "node scripts/check-msg.ts",
-        "check:ci:static": "pnpm lint && pnpm typecheck",
+        "verify": "node scripts/verify.ts",
+        "check:pr": "node scripts/check-pr.ts",
+        "check:secrets": "node scripts/check-secrets.ts --all",
+        "check:links": "node scripts/check-links.ts",
+        "check:ci:static": "pnpm lint && pnpm typecheck && pnpm check:secrets && pnpm check:links",
         "check:ci:unit": "pnpm test"
     },
     "devDependencies": {

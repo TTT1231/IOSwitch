@@ -58,7 +58,20 @@ function main(): boolean {
     }
     console.log("\n== 桌面端");
     const desktop = cargo(
-        ["nextest", "run", "--lib", "--test", "acceptance", "--example", "terminal", "--example", "doh-check", ...args],
+        // 按名字筛选却一个用例都没跑到，算失败
+        [
+            "nextest",
+            "run",
+            "--no-tests=fail",
+            "--lib",
+            "--test",
+            "acceptance",
+            "--example",
+            "terminal",
+            "--example",
+            "doh-check",
+            ...args,
+        ],
         crate,
         { IOSWITCH_MIHOMO: core, IOSWITCH_CLI: cli },
     );
