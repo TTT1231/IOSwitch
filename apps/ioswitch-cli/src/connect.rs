@@ -1,0 +1,304 @@
+//! `ioswitch -c` 和 `ioswitch -c --managed`。
+//!
+//! 普通连接：在当前窗口创建子 Shell，只给它和它的子进程配代理。启动期间用临时作业兜底，
+//! 子 Shell 的启动脚本复核通过、桌面端确认档案没变后才放行，放行后作业不再结束任何进程，
+//! 桌面端也不持有它，切档时子 Shell 照常保留。
+//! 受管连接：请桌面端按设置另开受管终端，只转告桌面端最终确认的结果。
+
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::{Duration, Instant},
+};
+
+use ioswitch_terminal::{
+    check,
+    env::{self, Fit},
+    pipe::{self, Listener, Wait},
+    process::{self, Job, Process, Suspended},
+    protocol::{self, Connected, Launch, LaunchReply, Mode, Prepared, Reply, Request, Stage},
+    shell::{self, Context, PLAIN_BADGE},
+};
+
+use crate::{
+    client::{self, Desktop},
+    ctrl, detect,
+};
+
+/// 用户启动脚本的最长执行时间。只回收卡住的启动，不靠它挡住提前出现的提示符
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(120);
+/// 受管终端从打开窗口到最终确认的等待上限
+const MANAGED_TIMEOUT: Duration = Duration::from_secs(180);
+
+fn fail(message: &str) -> ExitCode {
+    eprintln!("{message}");
+    ExitCode::from(1)
+}
+
+fn cwd() -> io::Result<PathBuf> {
+    std::env::current_dir()
+}
+
+fn already(status: &protocol::Status) -> ExitCode {
+    if status.caller_managed {
+        eprintln!("当前终端已受管，不再启动子 Shell");
+    } else if let Some(profile) = &status.profile {
+        eprintln!(
+            "当前终端已连接 IOSwitch · {} · 节点 {}",
+            profile.name, profile.node
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+pub fn managed() -> ExitCode {
+    let detected = detect::parent_shell();
+    let desktop = match client::open() {
+        Ok(desktop) => desktop,
+        Err(error) => return fail(&error.message()),
+    };
+    let Ok(cwd) = cwd() else {
+        return fail("当前目录已不存在，换个目录再试");
+    };
+    let request = Request::Connect {
+        mode: Mode::Managed,
+        shell: detected.shell,
+        cwd,
+        connection: std::env::var(env::CONNECTION).ok(),
+    };
+    match desktop.ask(&request, Wait::up_to(MANAGED_TIMEOUT)) {
+        Ok(Reply::Connected(Connected { profile, node })) => {
+            eprintln!("已打开受管终端 · {profile} · 节点 {node}");
+            ExitCode::SUCCESS
+        }
+        Ok(Reply::Failed(failure)) => fail(&failure.message),
+        Ok(_) => fail("IOSwitch 的回复无效，请更新 IOSwitch"),
+        Err(error) => fail(&error.message()),
+    }
+}
+
+pub fn plain() -> ExitCode {
+    let detected = detect::parent_shell();
+    let desktop = match client::open() {
+        Ok(desktop) => desktop,
+        Err(error) => return fail(&error.message()),
+    };
+    let Ok(cwd) = cwd() else {
+        return fail("当前目录已不存在，换个目录再试");
+    };
+    let request = Request::Connect {
+        mode: Mode::Plain,
+        shell: detected.shell,
+        cwd: cwd.clone(),
+        connection: std::env::var(env::CONNECTION).ok(),
+    };
+    let prepared = match desktop.ask(&request, Wait::up_to(Duration::from_secs(15))) {
+        Ok(Reply::Prepared(prepared)) => prepared,
+        Ok(Reply::Already(status)) => return already(&status),
+        Ok(Reply::Failed(failure)) => return fail(&failure.message),
+        Ok(_) => return fail("IOSwitch 的回复无效，请更新 IOSwitch"),
+        Err(error) => return fail(&error.message()),
+    };
+    if detected.guessed {
+        eprintln!("没有认出当前的 Shell，改用 Cmd");
+    }
+    let own = env::assess(
+        &env::proxy_entries(std::env::vars_os()),
+        prepared.proxy_port,
+    );
+    match own.fit {
+        Fit::Matched => eprintln!("代理配置已匹配"),
+        Fit::Partial | Fit::Conflict => {
+            eprintln!("当前终端的代理设置和档案不一致，只在新环境中调整：");
+            for issue in &own.issues {
+                eprintln!("  {}", issue.describe());
+            }
+        }
+        Fit::Unset => {}
+    }
+    match start(&desktop, &detected, &prepared, &cwd) {
+        Ok(code) => {
+            eprintln!("已退出代理环境");
+            std::process::exit(code as i32)
+        }
+        Err(message) => {
+            desktop.tell(&Request::Cancel);
+            fail(&message)
+        }
+    }
+}
+
+/// 启动子 Shell 并等它退出，返回它的退出码。放行前的任何失败都先结束本次子树
+fn start(
+    desktop: &Desktop,
+    detected: &detect::Detected,
+    prepared: &Prepared,
+    cwd: &Path,
+) -> Result<u32, String> {
+    let ticket = protocol::ticket();
+    if ticket.is_empty() {
+        return Err("无法生成随机数".into());
+    }
+    let report = pipe::launch_name(&ticket).map_err(|error| error.to_string())?;
+    let listener = Listener::bind(&report).map_err(|error| error.to_string())?;
+    let check = std::env::current_exe().map_err(|error| error.to_string())?;
+    let temp = std::env::temp_dir();
+    let launch = shell::launch(
+        detected.shell,
+        &Context {
+            port: prepared.proxy_port,
+            check: &check,
+            report: &report,
+            ticket: &ticket,
+            badge: PLAIN_BADGE,
+            cwd: Some(cwd),
+            temp: &temp,
+        },
+    );
+    let rc = launch.rc.as_ref().map(|(path, _)| path.clone());
+    let _cleanup = Cleanup(rc.clone());
+    if let Some((path, text)) = &launch.rc {
+        std::fs::write(path, text).map_err(|error| error.to_string())?;
+    }
+    let mut environment = env::build(std::env::vars_os(), prepared.proxy_port);
+    environment.push((env::CONNECTION.into(), prepared.marker.clone().into()));
+    shell::finish_env(detected.shell, &mut environment, &launch.extra);
+
+    let job = Job::new().map_err(|error| error.to_string())?;
+    let guard = ctrl::guard();
+    guard.watch_job(job.raw());
+    let mut child = process::spawn_suspended(
+        &detected.program,
+        &launch.args,
+        launch.raw.as_deref(),
+        &environment,
+        Some(cwd),
+        // 商店版 PowerShell 不能在创建时放进作业，挂起后再加入。普通连接不要求后代都在作业里
+        None,
+    )
+    .map_err(|error| format!("打不开 {}：{error}", detected.program.display()))?;
+    job.assign(&child.process)
+        .map_err(|error| format!("无法管理子 Shell：{error}"))?;
+    if !child.process.in_job(job.raw()).unwrap_or(false) {
+        return Err("无法管理子 Shell".into());
+    }
+    if guard.cancelled() {
+        return Err("已取消".into());
+    }
+    child.resume().map_err(|error| error.to_string())?;
+    let connected = match serve(
+        &listener, &child, &job, &ticket, prepared, desktop, &guard, &check,
+    ) {
+        Ok(connected) => connected,
+        Err(message) => {
+            job.terminate(1);
+            return Err(message);
+        }
+    };
+    drop(listener);
+    let _ = connected;
+    let code = child
+        .process
+        .wait(None)
+        .map_err(|error| error.to_string())?
+        .unwrap_or(1);
+    drop(guard);
+    Ok(code)
+}
+
+struct Cleanup(Option<PathBuf>);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// 等子 Shell 里的检查程序报告。只接受本次作业里的 ioswitch.exe
+#[allow(clippy::too_many_arguments)]
+fn serve(
+    listener: &Listener,
+    child: &Suspended,
+    job: &Job,
+    ticket: &str,
+    prepared: &Prepared,
+    desktop: &Desktop,
+    guard: &ctrl::Guard,
+    check: &Path,
+) -> Result<Connected, String> {
+    let deadline = Instant::now() + SCRIPT_TIMEOUT;
+    let stop = || guard.cancelled() || !child.process.alive();
+    loop {
+        let pipe = listener
+            .accept(Wait::until(deadline).or_cancel(&stop))
+            .map_err(|error| match error.kind() {
+                _ if guard.cancelled() => "已取消，没有连接".to_string(),
+                io::ErrorKind::Interrupted => "子 Shell 在完成检查前退出，没有连接".into(),
+                io::ErrorKind::TimedOut => "启动脚本执行太久，没有连接".into(),
+                _ => error.to_string(),
+            })?;
+        // 商店版 PowerShell 启动的程序不在作业里，普通连接只核对程序和请求编号
+        let trusted = pipe
+            .client_pid()
+            .and_then(Process::open_query)
+            .is_ok_and(|peer| {
+                peer.image()
+                    .is_ok_and(|image| process::same_file(&image, check))
+            });
+        if !trusted {
+            continue;
+        }
+        let Ok(Launch::Check {
+            ticket: reported,
+            stage,
+            env,
+            ..
+        }) = pipe.receive::<Launch>(Wait::up_to(Duration::from_secs(10)).or_cancel(&stop))
+        else {
+            continue;
+        };
+        if reported != ticket {
+            let _ = pipe.send(&LaunchReply::Deny {
+                message: "这次终端启动请求已失效".into(),
+            });
+            continue;
+        }
+        let reply = check::review(stage, &env, prepared.proxy_port);
+        if stage == Stage::Profile {
+            let _ = pipe.send(&reply);
+            continue;
+        }
+        if let LaunchReply::Deny { message } = reply {
+            let _ = pipe.send(&LaunchReply::Deny {
+                message: String::new(),
+            });
+            return Err(message);
+        }
+        let connected = match desktop.ask(&Request::Commit, Wait::up_to(Duration::from_secs(15))) {
+            Ok(Reply::Connected(connected)) => connected,
+            Ok(Reply::Failed(failure)) => {
+                let _ = pipe.send(&LaunchReply::Deny {
+                    message: String::new(),
+                });
+                return Err(failure.message);
+            }
+            Ok(_) => return Err("IOSwitch 的回复无效，请更新 IOSwitch".into()),
+            Err(error) => return Err(error.message()),
+        };
+        job.release()
+            .map_err(|error| format!("无法放行子 Shell：{error}"))?;
+        guard.release();
+        eprintln!(
+            "已连接 IOSwitch · {} · 节点 {}\n\n\
+             警告  请勿手动或通过启动脚本更改代理设置，否则请求可能改走其他代理或直接联网。\n\
+             当前终端未受管。代理失效时，请求可能失败，部分程序可能自行直连。\n\
+             切换档案后仍保留原代理地址。原 Shell 临时定义的函数和别名不会带进来。输入 exit 返回原终端。\n",
+            connected.profile, connected.node
+        );
+        let _ = pipe.send(&LaunchReply::Continue { notes: vec![] });
+        return Ok(connected);
+    }
+}

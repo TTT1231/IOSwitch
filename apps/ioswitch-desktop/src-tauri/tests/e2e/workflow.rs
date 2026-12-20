@@ -206,15 +206,13 @@ fn workflow(
         return Ok(());
     }
 
-    let launch = || {
-        core.launch("powershell")
-            .map_err(|_| (Failed, "受管终端启动失败"))
-    };
+    // 商店版 PowerShell 不能作为受管终端，多终端用 Cmd 验，各机器都一样
+    let launch = || core.launch("cmd").map_err(|_| (Failed, "受管终端启动失败"));
     let terminals = [launch()?, launch()?];
     if terminals[0] == terminals[1] || !terminals.into_iter().all(alive) {
         return Err((Failed, "两个受管终端未同时存活"));
     }
-    report.step("多终端", Passed, "同一档案的两个 PowerShell 同时运行");
+    report.step("多终端", Passed, "同一档案的两个受管终端同时运行");
     // 仅测主节点，不遍历用户配置中的其他线路。用激活后已下载的中转缓存。
     let network = core.network();
     let chain = network.line(&id, &input.node, None);
@@ -255,8 +253,11 @@ fn workflow(
         for (phase, target) in [("换节点", node), ("切回原节点", &input.node)] {
             let at = shell(core)?.at;
             let child = launch()?;
-            core.set_line(&second, proxy, target)
-                .map_err(|_| (Failed, "换节点失败"))?;
+            // 记下桌面端的报错原文，报错里不含订阅地址和节点凭据
+            if let Err(error) = core.set_line(&second, proxy, target) {
+                report.step(phase, Failed, &error);
+                return Err((Failed, "换节点失败"));
+            }
             let snapshot = core.snapshot();
             if snapshot.current.as_deref() != Some(&second)
                 || !snapshot
@@ -341,6 +342,11 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
     std::fs::create_dir(&dir).map_err(|_| (Unexecuted, "无法创建临时档案目录"))?;
     let mut settings = Settings::new(exe, dir.join("mihomo"), dir.join("mihomo.log"));
     settings.hide_console = true;
+    // 受管终端的窗口助手：验收命令先把 ioswitch.exe 构建到 target/debug/cli
+    settings.cli = env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("cli").join("ioswitch.exe")))
+        .filter(|cli| cli.is_file());
     settings.timeout = Duration::from_secs(15);
     // 桌面端激活后的检查只在真实线路的冒烟、完整验收和 --ip 里跑，结果和上面的检测一起记下。
     // 模拟节点没有自己的出口，订阅和故障专项也用不上它的请求。

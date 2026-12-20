@@ -4,7 +4,7 @@
 
 ## 本机自动化测试
 
-`pnpm test:rust` 使用真实的 Mihomo，其余服务都在本机模拟，不访问外网。需要 Node、Python、PowerShell 7 和 Git Bash，以及一个内网 IPv4 地址。内核文件的获取方式见 [binaries](../../apps/ioswitch-desktop/src-tauri/binaries/README.md)。
+`pnpm test:rust` 使用真实的 Mihomo 和真实的 `ioswitch.exe`，其余服务都在本机模拟，不访问外网。需要 Node、Python、PowerShell 7 和 Git Bash，以及一个内网 IPv4 地址。内核文件的获取方式见 [binaries](../../apps/ioswitch-desktop/src-tauri/binaries/README.md)。
 
 编译后约 2 分半，其中连续运行和模拟睡眠两个用例各约 2 分钟。`pnpm test:rust:fast` 跳过这两个，约 1 分钟。
 
@@ -25,8 +25,17 @@
 | 出口变化、内核退出、端口变化、管理接口失联时停掉应用       | `runtime_*`、`core_exit_stops_apps`、`controller_loss_*`                                 |
 | 管理接口偶尔失败不误停                                     | `controller_brief_failures_*`、`healthy_controller_*`                                    |
 | 停止或切换后没有残留，清理失败就不启动新档案               | `stopping_profile_*`、`switch_*`、`node_change_rebuilds_core`                            |
-| ioswitch 被强制结束，内核和应用也结束                      | `killing_ioswitch_stops_core_and_apps`                                                   |
+| IOSwitch 被强制结束，内核和应用也结束                      | `killing_ioswitch_stops_core_and_apps`                                                   |
 | 同一档案可以开多个终端，停止时一起关闭                     | `second_terminal_opens_in_same_profile`                                                  |
+| 三种 Shell 的受管终端：代理、目录、受管状态，切档一起关闭  | `terminal_cli_managed_terminals_are_protected_and_close_on_switch`                       |
+| 启动脚本首行就有代理，脚本改的代理被提醒并修正             | `terminal_cli_startup_scripts_see_the_proxy_first_and_changes_are_fixed`                 |
+| 启动脚本提前退出、放行前中断、启动中停档，不留可输入的终端 | `terminal_cli_failed_startup_*`、`terminal_cli_interrupting_*`、`terminal_cli_stopping_*` |
+| 商店版 PowerShell 在执行用户配置前被拒绝                   | `terminal_cli_store_powershell_is_refused_before_any_script`                             |
+| `ioswitch -c --managed` 按发起目录另开受管终端             | `terminal_cli_managed_connection_*`                                                      |
+| `ioswitch -s` 区分档案、配置和受管；桌面端未开、无档案     | `terminal_cli_status_*`                                                                  |
+| `ioswitch -c` 切档不跟随，显示不匹配和已失效，不嵌套       | `terminal_cli_plain_connection_*`                                                        |
+| 用过的启动请求重放被拒；同名终端单独关闭不影响另一个       | `terminal_cli_replayed_*`、`terminal_cli_closing_one_*`                                  |
+| 有节点标识才改提示符，多行提示符加在输入行                 | `terminal_cli_prompt_badge_*`                                                            |
 | 订阅更新、失败、过期和直连范围                             | `subscription_*`                                                                         |
 | 首次导入 Clash Verge 的配置，档案靠自己的底稿启动          | `default_source_follows_clash_verge`                                                     |
 | 代理的导入、改名、删除限制，快照不含订阅地址               | `proxies_can_be_imported_*`                                                              |
@@ -47,7 +56,7 @@
 | 按子进程 TCP 源端口核对线路，拒绝误用后台探测记录          | `shell_child_connection_is_observed`、`background_exit_probe_is_not_a_client_request`    |
 | 激活后在后台检查出口和 DNS 地区，不挡激活，旧结果不写回    | `ip_check_*`、`subscription_exit_may_change_with_its_parameters`、`network::ipcheck`     |
 
-业务请求只依赖终端留给子进程的环境，所以完整的业务请求只在 PowerShell 里跑。PowerShell、Cmd 和 Git Bash 不同的只有启动脚本，由 `startup_scripts_give_children_the_proxy` 各跑一次真实脚本，用同一个子程序核对代理变量、起始目录和版本行。`windows_terminal` 默认不跑，会弹出 Windows Terminal 和控制台窗口，核对三种终端都能被接管、停止档案时一起关闭。
+业务请求只依赖终端留给子进程的环境，所以完整的业务请求只在 PowerShell 里跑。受管终端和命令行的用例在 `terminal_cli_` 和 `apps/ioswitch-cli/tests/cli.rs`，要真窗口或授权的见[不进每次 PR 的用例](../testing.md#不进每次-pr-的用例)。
 
 ## 真实验收
 
@@ -86,7 +95,7 @@ pnpm test:e2e
 - 设置了环境变量但缺少配置或主节点，或者档案文件损坏、缺少出口记录，都报未执行，不会改用模拟。提供 YAML 时，激活核对到的出口作为本次后续请求的基准。第二个节点只用于换节点检查，完成后切回主节点。
 - 订阅缓存相对路径默认从 YAML 所在目录算起。订阅和故障专项可以用 `IOSWITCH_E2E_PROVIDER_DIR` 指定缓存相对路径的起点。来源文件和缓存保持只读。
 - 需要 Git、curl、npm，完整验收还需要 Node、Python、pip 和 pnpm。实际执行的[业务命令](../../apps/ioswitch-desktop/src-tauri/tests/e2e/client.ps1)在新建的临时目录里克隆或下载，验证提交和检出文件、包名和版本、wheel 内容，禁用依赖安装脚本。每条命令单独检查进程树和线路。
-- 只想检查已打开的真实桌面终端时，可用 `cargo build --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --example terminal` 构建，再在 ioswitch 打开的 PowerShell 7 里直接运行 `apps\ioswitch-desktop\src-tauri\target\debug\examples\terminal.exe`。这个 PowerShell 必须是 ioswitch 的子进程：先在「设置」里把 PowerShell 的窗口选成「控制台窗口」再打开，在 Windows Terminal 里打开的会报未执行。它会核对父进程链和代理监听者，与完整验收共用客户端检查。
+- 只想检查已打开的真实桌面终端时，可用 `cargo build --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --example terminal` 构建，再在 IOSwitch 打开的 PowerShell 里直接运行 `apps\ioswitch-desktop\src-tauri\target\debug\examples\terminal.exe`。先在「设置」里把 PowerShell 的窗口选成「控制台窗口」再打开，在 Windows Terminal 里打开的会报未执行。它核对 IOSwitch → 助手 → PowerShell 的进程链和代理监听者，与完整验收共用客户端检查。
 
 ### 模拟线路
 

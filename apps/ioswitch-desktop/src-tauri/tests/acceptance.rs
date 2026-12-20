@@ -8,6 +8,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -110,6 +111,8 @@ impl World {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let mut mock = Command::new("node")
+            // 模拟服务不需要窗口；测试进程临时离开控制台时也不会弹出来
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
             .arg(support("mock.mjs"))
             .arg(&cert().0)
             .args(lan.map(|ip| ip.to_string()))
@@ -133,6 +136,8 @@ impl World {
         settings.timeout = Duration::from_secs(3);
         // 出口检查会经节点发请求，只在专门的用例里打开，免得干扰其他用例核对的请求
         settings.ip_check = None;
+        // 受管终端的窗口助手，由 pnpm test:rust 先构建
+        settings.cli = std::env::var_os("IOSWITCH_CLI").map(PathBuf::from);
         Self {
             mock,
             ports,
@@ -1464,7 +1469,7 @@ fn proxies_update_running_line_in_place() {
     let work = core.create_profile("工作", &id, "自建").unwrap();
     core.activate(&work).unwrap();
     let at = core.snapshot().manager.endpoint.unwrap();
-    let shell = core.launch("powershell").unwrap();
+    let shell = core.launch("cmd").unwrap();
     assert_subscription_route(&world, at, "socks", "a", "before.biz.test");
     let config = world.running_config();
     let provider = &config["proxy-providers"]["profile-provider-1"];
@@ -1608,7 +1613,7 @@ fn proxies_exit_may_change_only_with_its_parameters() {
     let work = core.create_profile("工作", &id, "出口").unwrap();
     core.activate(&work).unwrap();
     let at = core.snapshot().manager.endpoint;
-    let shell = core.launch("powershell").unwrap();
+    let shell = core.launch("cmd").unwrap();
     let saved = || world.saved()["exits"][format!("{id}/出口")].clone();
     let old = saved();
     assert_eq!(old["ip"], EXIT);
@@ -1941,7 +1946,7 @@ fn open_scheduled(world: &World) -> (Arc<Core>, Endpoint, u32) {
     core.save_proxy(&id, "机场", true, 1).unwrap();
     let work = core.create_profile("工作", &id, "出口").unwrap();
     core.activate(&work).unwrap();
-    let shell = core.launch("powershell").unwrap();
+    let shell = core.launch("cmd").unwrap();
     core.schedule();
     let at = core.snapshot().manager.endpoint.unwrap();
     (core, at, shell)
@@ -2531,9 +2536,9 @@ fn profile_keeps_identity_when_node_changes() {
     assert_eq!(first.manager.profile.as_deref(), Some("工作"));
     let old = first.manager.endpoint.unwrap();
 
-    // 界面上的 PowerShell 能启动。AI 客户端本期不提供
-    let shell = core.launch("powershell").unwrap();
-    assert_eq!(core.running_apps(), ["PowerShell 7"]);
+    // 界面上的终端能启动。AI 客户端本期不提供
+    let shell = core.launch("cmd").unwrap();
+    assert_eq!(core.running_apps(), ["Cmd"]);
     assert!(alive(old.core_pid) && alive(shell));
     assert!(core.launch("chatgpt").unwrap_err().contains("下期"));
 
@@ -3579,12 +3584,12 @@ fn stopping_profile_stops_shell_child() {
     assert!(!alive(node), "档案停止后终端的子进程仍存活");
 }
 
-/// 在 Windows Terminal 里打开的终端不是 ioswitch 的子进程，也要带上代理变量，
-/// 停止档案时一起关闭。PowerShell、cmd 和 Git Bash 各开一个，再用 conhost 当作用户选的
-/// 其他终端程序开一个 PowerShell。
+/// 三种 Shell 分别在控制台、Windows Terminal 和用户选的其他终端程序（这里用系统自带的
+/// conhost，参数留空）里打开，共九组。窗口先运行 ioswitch 助手，Shell 由助手创建，
+/// 创建时就带着档案代理；停止档案时九个终端和各自的助手全部退出。
 /// 会弹出窗口，需要显式运行：`pnpm test:rust windows_terminal -- --ignored`
 #[test]
-#[ignore = "会打开 Windows Terminal 窗口"]
+#[ignore = "会打开 Windows Terminal 和控制台窗口"]
 fn windows_terminal_shell_is_managed() {
     let wt = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
         .join(r"Microsoft\WindowsApps\wt.exe");
@@ -3594,91 +3599,94 @@ fn windows_terminal_shell_is_managed() {
     settings.hide_console = false;
     let manager = Manager::new(settings);
     let at = activate(&manager, &world.profile("A"), &[]);
-    // 用户在设置里选的常是商店的快捷方式，它和实际运行的路径不同
-    let alias = wt.with_file_name("pwsh.exe");
-    let pwsh = if fs::symlink_metadata(&alias).is_ok() {
-        alias
-    } else {
-        test_shell().to_owned()
-    };
+    // 商店版 PowerShell 不能作为受管终端，用独立安装的 pwsh，没有就用系统自带的 Windows PowerShell
+    let powershell = ioswitch_desktop_lib::app::powershell()
+        .filter(|path| {
+            !path
+                .to_string_lossy()
+                .to_lowercase()
+                .contains("windowsapps")
+        })
+        .map(Path::to_owned)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+        });
     let bash = ioswitch_desktop_lib::app::git_bash().expect("需要 Git Bash");
     let windows_terminal = |name: &str| Host {
         program: wt.clone(),
-        args: ["-w", "new", "--title", name, "--", Host::COMMAND]
-            .map(String::from)
-            .to_vec(),
+        args: [
+            "-w",
+            "new",
+            "--title",
+            name,
+            "--suppressApplicationTitle",
+            "--",
+            Host::COMMAND,
+        ]
+        .map(String::from)
+        .to_vec(),
     };
-    // 设置里选“其他”、参数留空的情况：命令直接加在终端程序后面。系统自带的 conhost 也是这样用的
+    // 设置里选“其他”、参数留空：命令直接加在终端程序后面
     let other = Host {
         program: PathBuf::from(std::env::var_os("SystemRoot").unwrap())
             .join(r"System32\conhost.exe"),
         args: vec![],
     };
     let shells = [
-        (
-            Shell::PowerShell,
-            "PowerShell 7",
-            pwsh.clone(),
-            vec!["-NoProfile", "-NoExit"],
-            windows_terminal("PowerShell 7"),
-        ),
+        (Shell::PowerShell, "PowerShell", powershell),
         (
             Shell::Cmd,
             "Cmd",
             PathBuf::from(std::env::var_os("ComSpec").unwrap()),
-            vec![],
-            windows_terminal("Cmd"),
         ),
-        (
-            Shell::Bash,
-            "Git Bash",
-            bash,
-            vec![],
-            windows_terminal("Git Bash"),
-        ),
-        (
-            Shell::PowerShell,
-            "PowerShell 7（其他）",
-            pwsh,
-            vec!["-NoProfile", "-NoExit"],
-            other,
-        ),
+        (Shell::Bash, "Git Bash", bash),
     ];
     let proxy = format!("http://127.0.0.1:{}", at.proxy_port);
     let mut pids = vec![];
-    for (kind, name, program, args, host) in shells {
-        let app = App {
-            name: name.into(),
-            program: program.clone(),
-            args: args.into_iter().map(String::from).collect(),
-            cwd: Some(world.dir.clone()),
-            console: true,
-        };
-        let pid = manager
-            .launch_terminal(&app, kind, Some(&host), Some("US01"))
-            .unwrap_or_else(|error| panic!("{name} 没有打开：{error}"));
-        assert!(alive(pid), "{name} 已退出");
-        let mut system = System::new();
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
-            true,
-            ProcessRefreshKind::nothing()
-                .with_environ(UpdateKind::Always)
-                .with_exe(UpdateKind::Always),
-        );
-        let process = system.process(Pid::from_u32(pid)).expect("终端已退出");
-        assert_eq!(
-            process.exe().and_then(Path::file_name),
-            program.file_name(),
-            "{name} 接管的进程不对"
-        );
-        assert_ne!(
-            process.parent().map(|parent| parent.as_u32()),
-            Some(std::process::id()),
-            "{name} 应由 Windows Terminal 启动"
-        );
-        // bash 的 export 只改它自己的环境表，系统里看到的还是启动时的，留给下面的子进程核对
-        if kind != Shell::Bash {
+    let mut names = vec![];
+    for (kind, shell_name, program) in &shells {
+        for (window, host) in [
+            ("控制台", None),
+            ("Windows Terminal", Some(windows_terminal(shell_name))),
+            ("其他", Some(other.clone())),
+        ] {
+            let name = format!("{shell_name}（{window}）");
+            let app = App {
+                name: name.clone(),
+                program: program.clone(),
+                args: vec![],
+                cwd: Some(world.dir.clone()),
+                console: true,
+            };
+            let pid = manager
+                .launch_terminal(&app, *kind, host.as_ref(), Some("US01"))
+                .unwrap_or_else(|error| panic!("{name} 没有打开：{error}"));
+            assert!(alive(pid), "{name} 已退出");
+            let mut system = System::new();
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing()
+                    .with_environ(UpdateKind::Always)
+                    .with_exe(UpdateKind::Always),
+            );
+            let process = system.process(Pid::from_u32(pid)).expect("终端已退出");
+            assert_eq!(
+                process.exe().and_then(Path::file_name),
+                program.file_name(),
+                "{name} 接管的进程不对"
+            );
+            let helper = process.parent().expect("找不到窗口助手");
+            assert_eq!(
+                system
+                    .process(helper)
+                    .and_then(|p| p.exe())
+                    .and_then(Path::file_name),
+                Some(std::ffi::OsStr::new("ioswitch.exe")),
+                "{name} 应由 ioswitch 助手创建"
+            );
+            // Shell 创建时的环境就带着档案代理，不靠启动后的脚本补
             let env: Vec<String> = process
                 .environ()
                 .iter()
@@ -3691,18 +3699,16 @@ fn windows_terminal_shell_is_managed() {
             ] {
                 assert!(env.contains(&expected), "{name} 缺少 {expected}");
             }
+            pids.extend([pid, helper.as_u32()]);
+            names.push(name);
         }
-        pids.push(pid);
     }
-    assert_eq!(
-        manager.state().apps,
-        ["PowerShell 7", "Cmd", "Git Bash", "PowerShell 7（其他）"]
-    );
-    let leftovers: Vec<_> = fs::read_dir(&world.dir)
+    assert_eq!(manager.state().apps, names);
+    let leftovers: Vec<_> = fs::read_dir(world.run_dir())
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("terminal-"))
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".sh"))
         .collect();
     assert!(leftovers.is_empty(), "启动文件没有清理：{leftovers:?}");
     manager.stop().unwrap();
@@ -4881,12 +4887,15 @@ fn runtime_port_change_stops_profile() {
             &format!("http://127.0.0.1:{}/configs", at.controller_port),
         ]);
         assert_eq!(code, "204");
-        // 发现变化后内核很快会被停掉，所以监听和停止都算改动已生效
+        // 发现变化后内核很快会被停掉，所以监听和停止都算改动已生效。
+        // 内核换端口要一点时间，慢的机器上不能只看一眼
         let suffix = format!(":{extra}");
-        listeners()
-            .iter()
-            .any(|(address, pid)| *pid == at.core_pid && address.ends_with(&suffix))
-            || !alive(at.core_pid)
+        wait(|| {
+            listeners()
+                .iter()
+                .any(|(address, pid)| *pid == at.core_pid && address.ends_with(&suffix))
+                || !alive(at.core_pid)
+        })
     });
     assert!(changed, "内核没有监听新端口");
     assert!(
@@ -4895,6 +4904,27 @@ fn runtime_port_change_stops_profile() {
     );
     assert!(manager.state().error.unwrap().contains("端口的归属"));
     assert!(wait(|| !pids.iter().any(|pid| alive(*pid))));
+    assert_eq!(cores(), NONE);
+}
+
+/// 管理接口卡住时停档：不等它响应，立即结束应用
+#[test]
+fn stopping_does_not_wait_for_a_hung_controller() {
+    let world = World::new();
+    let manager = Manager::new(world.settings.clone());
+    let at = activate(&manager, &world.profile("A"), &[world.app("app")]);
+    let pids = world.app_dumps("app").map(|dump| pid(&dump));
+    // 内核挂起后，管理端口还能建立连接，但不会回复
+    freeze(at.core_pid, true);
+    let begun = Instant::now();
+    let stopping = thread::spawn(move || manager.stop());
+    assert!(wait(|| !pids.iter().any(|pid| alive(*pid))), "应用没有停");
+    let elapsed = begun.elapsed();
+    let _ = stopping.join();
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "停档等了管理接口 {elapsed:?}"
+    );
     assert_eq!(cores(), NONE);
 }
 
@@ -5013,3 +5043,9 @@ fn node_change_rebuilds_core() {
     );
     assert!(second.saw("socks", "exit.test:443"));
 }
+
+#[path = "acceptance/terminal_cli.rs"]
+mod terminal_cli;
+
+#[path = "acceptance/windows.rs"]
+mod windows;

@@ -1,19 +1,36 @@
-// 运行桌面端的 Rust 测试。参数是测试名的一部分，例如 pnpm test:rust subscription
+// 运行 Rust 测试。参数是桌面端测试名的一部分，例如 pnpm test:rust subscription
+// 先构建 ioswitch.exe：桌面端的受管终端和 terminal_cli_ 用例都要用它。
+// 不带测试名时完整运行，另外分别测共享模块和命令行两个工程；带测试名时只筛选桌面端
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
-const crate = join(import.meta.dirname, "../apps/ioswitch-desktop/src-tauri");
+import { buildCli } from "./build-cli.ts";
+
+const root = join(import.meta.dirname, "..");
+const crate = join(root, "apps/ioswitch-desktop/src-tauri");
+const cliCrate = join(root, "apps/ioswitch-cli");
+const shared = join(root, "crates/ioswitch-terminal");
 const core = process.env.IOSWITCH_MIHOMO ?? join(crate, "binaries/mihomo-x86_64-pc-windows-msvc.exe");
 
-function cargo(args: string[], quiet = false): boolean {
+function cargo(args: string[], cwd: string, env: NodeJS.ProcessEnv = {}, quiet = false): boolean {
     const { error, status } = spawnSync("cargo", args, {
-        cwd: crate,
-        env: { ...process.env, IOSWITCH_MIHOMO: core },
+        cwd,
+        env: { ...process.env, ...env },
         stdio: quiet ? "ignore" : "inherit",
     });
     if (error) throw error;
     return status === 0;
+}
+
+/** 没有指定测试名就是完整运行。`--profile` 后面的值不算测试名 */
+function isFullRun(args: string[]): boolean {
+    for (let i = 0; i < args.length; i++) {
+        if (args[i] === "--") return true;
+        if (args[i] === "--profile") i++;
+        else if (!args[i].startsWith("-")) return false;
+    }
+    return true;
 }
 
 function main(): boolean {
@@ -21,23 +38,31 @@ function main(): boolean {
         console.error(`找不到 Mihomo 内核：${core}\n获取方式见 src-tauri/binaries/README.md`);
         return false;
     }
-    // Cargo 不能在 Cargo.toml 里声明命令行工具，缺少时在这里安装
-    if (!cargo(["nextest", "--version"], true)) {
-        console.log("首次运行，正在安装 cargo-nextest，需要几分钟");
-        if (!cargo(["install", "--locked", "cargo-nextest"])) return false;
+    const args = process.argv.slice(2);
+    const cli = buildCli();
+    if (!cli) {
+        console.error("ioswitch.exe 构建失败");
+        return false;
     }
-    return cargo([
-        "nextest",
-        "run",
-        "--lib",
-        "--test",
-        "acceptance",
-        "--example",
-        "terminal",
-        "--example",
-        "doh-check",
-        ...process.argv.slice(2),
-    ]);
+    let ok = true;
+    if (isFullRun(args) && !process.env.IOSWITCH_SKIP_CRATES) {
+        for (const project of [shared, cliCrate]) {
+            console.log(`\n== cargo test ${project.slice(root.length + 1)}`);
+            ok = cargo(["test", "--manifest-path", join(project, "Cargo.toml")], root) && ok;
+        }
+    }
+    // Cargo 不能在 Cargo.toml 里声明命令行工具，缺少时在这里安装
+    if (!cargo(["nextest", "--version"], crate, {}, true)) {
+        console.log("首次运行，正在安装 cargo-nextest，需要几分钟");
+        if (!cargo(["install", "--locked", "cargo-nextest"], crate)) return false;
+    }
+    console.log("\n== 桌面端");
+    const desktop = cargo(
+        ["nextest", "run", "--lib", "--test", "acceptance", "--example", "terminal", "--example", "doh-check", ...args],
+        crate,
+        { IOSWITCH_MIHOMO: core, IOSWITCH_CLI: cli },
+    );
+    return desktop && ok;
 }
 
-if (!main()) process.exitCode = 1;
+if (import.meta.main && !main()) process.exitCode = 1;

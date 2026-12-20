@@ -1510,6 +1510,7 @@ name = "ioswitch-desktop"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
+ "ioswitch-terminal",
  "rcgen",
  "regex",
  "serde",
@@ -1522,6 +1523,16 @@ dependencies = [
  "tauri-plugin-dialog",
  "ureq",
  "windows 0.61.3",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ioswitch-terminal"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "serde",
+ "serde_json",
  "windows-sys 0.61.2",
 ]
 

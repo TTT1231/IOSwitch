@@ -69,7 +69,7 @@ fn owned(hwnd: HWND, pid: u32) -> bool {
 
 fn window(pid: u32, class: &str) -> Option<HWND> {
     let value: Vec<_> = class.encode_utf16().chain(Some(0)).collect();
-    let (class, title) = if class == "ioswitch" {
+    let (class, title) = if class == "IOSwitch" {
         (ptr::null(), value.as_ptr())
     } else {
         (value.as_ptr(), ptr::null())
@@ -120,7 +120,7 @@ pub enum Answer {
     Quiet,
 }
 
-const QUIT_TITLE: &str = "退出 ioswitch？";
+const QUIT_TITLE: &str = "退出 IOSwitch？";
 
 pub struct Com;
 
@@ -225,8 +225,8 @@ impl Ui {
         // SAFETY: 调用方已初始化 COM。
         let automation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
             .map_err(|_| (Unexecuted, "无法连接 Windows UI Automation"))?;
-        let main = wait(25, "未出现 ioswitch 主窗口", || {
-            window(pid, "ioswitch")
+        let main = wait(25, "未出现 IOSwitch 主窗口", || {
+            window(pid, "IOSwitch")
         })?;
         let tray = wait(20, "未创建托盘图标", || window(pid, "tray_icon_app"))?;
         let ui = Self {

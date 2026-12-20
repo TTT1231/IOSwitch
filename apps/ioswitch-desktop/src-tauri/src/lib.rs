@@ -1,5 +1,6 @@
 pub mod app;
 mod badge;
+pub mod ipc;
 pub mod network;
 pub mod proxies;
 mod tray;
@@ -8,9 +9,19 @@ mod tray;
 #[path = "../tests/e2e/fixture.rs"]
 mod fixture;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tauri::Manager as _;
+
+/// 本地管道和桌面进程同生共死。退出时先停止接单，再停档
+struct Pipe(Mutex<Option<ipc::Server>>);
+
+/// 打开 `ioswitch` 命令用的本地管道。缺少 ioswitch.exe 或管道名被占用时只是用不了命令行
+fn serve(core: &Arc<app::Core>) -> Option<ipc::Server> {
+    let cli = core.network().settings().cli.clone()?;
+    let name = ioswitch_terminal::pipe::default_name().ok()?;
+    ipc::start(core.clone(), ipc::Options { name, cli }).ok()
+}
 
 pub fn run() {
     if !tray::single_instance() {
@@ -25,6 +36,7 @@ pub fn run() {
         .setup(|app| {
             let core = app::Core::new(app.handle()).map_err(Box::<dyn std::error::Error>::from)?;
             app.manage(core.clone());
+            app.manage(Pipe(Mutex::new(serve(&core))));
             tray::setup(app)?;
             #[cfg(feature = "desktop-e2e")]
             fixture::show_aside(app)?;
@@ -59,6 +71,9 @@ pub fn run() {
         .expect("启动 Tauri 应用失败");
     application.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
+            if let Some(server) = app::lock(&handle.state::<Pipe>().0).take() {
+                server.stop();
+            }
             handle.state::<Arc<app::Core>>().shutdown();
         }
     });

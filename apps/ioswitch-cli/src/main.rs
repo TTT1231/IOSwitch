@@ -1,0 +1,87 @@
+//! `ioswitch`：IOSwitch 的命令行。和桌面端同版安装，不另存档案，也不启动内核。
+//! 帮助、版本和状态写标准输出，错误和提醒写标准错误，不混进业务命令的输出。
+
+mod args;
+mod check;
+mod client;
+mod connect;
+mod ctrl;
+mod detect;
+mod helper;
+mod inuse;
+mod path;
+mod status;
+
+use std::{ffi::OsString, process::ExitCode, time::Duration};
+
+use args::Command;
+use ioswitch_terminal::{
+    env,
+    pipe::Wait,
+    protocol::{Reply, Request},
+};
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // 内部入口：窗口助手、脚本后的检查、安装维护（PATH 和文件占用）。不出现在帮助里
+    match args.first().and_then(|arg| arg.to_str()) {
+        Some("__helper") => return helper::run(&args[1..]),
+        Some("__check") => return check::run(&args[1..]),
+        Some("__path") => return path::run(&args[1..]),
+        Some("__inuse") => return inuse::run(&args[1..]),
+        _ => {}
+    }
+    match args::parse(&args) {
+        Ok(Command::Help) => {
+            println!("{}", args::HELP);
+            ExitCode::SUCCESS
+        }
+        Ok(Command::Version) => {
+            println!("ioswitch {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Ok(Command::Status) => status(),
+        Ok(Command::Brief) => {
+            println!("{}\n", args::BRIEF);
+            status()
+        }
+        Ok(Command::Connect { managed: false }) => connect::plain(),
+        Ok(Command::Connect { managed: true }) => connect::managed(),
+        Err(message) => {
+            eprintln!("ioswitch：{message}\n用法见 ioswitch -h");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn status() -> ExitCode {
+    let rendered = match client::open().and_then(|desktop| {
+        desktop.ask(
+            &Request::Status {
+                connection: std::env::var(env::CONNECTION).ok(),
+            },
+            Wait::up_to(Duration::from_secs(10)),
+        )
+    }) {
+        Ok(Reply::Status(status)) => {
+            let local = status
+                .profile
+                .as_ref()
+                .and_then(|profile| profile.proxy_port)
+                .map(|port| env::assess(&env::proxy_entries(std::env::vars_os()), port));
+            status::render(&status, local.as_ref())
+        }
+        Ok(Reply::Failed(failure)) => status::unavailable(&failure.message),
+        Ok(_) => status::unavailable("IOSwitch 的回复无效，请更新 IOSwitch"),
+        Err(error) => status::unavailable(&error.message()),
+    };
+    print!("{}", rendered.stdout);
+    for hint in &rendered.hints {
+        eprintln!("{hint}");
+    }
+    if rendered.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}

@@ -52,11 +52,16 @@ pub fn client() -> ExitCode {
         return Failed.into();
     };
     let log = data.join("logs/mihomo.log");
+    // 受管终端本身是 Windows PowerShell（商店版 PowerShell 不能作为受管终端），
+    // 业务命令脚本要 PowerShell 7，在终端里另起
+    let pwsh = ioswitch_desktop_lib::app::powershell()
+        .map(Path::to_owned)
+        .unwrap_or(session.pwsh);
     let shell = Shell {
         at: session.at,
         exit: profile.exit,
         log: &log,
-        pwsh: &session.pwsh,
+        pwsh: &pwsh,
         manager: None,
     };
     let request = work.join("request");
@@ -151,8 +156,10 @@ impl Desktop {
             serde_json::from_slice(&bytes).map_err(|_| (Failed, "无效的终端检查结果"))?;
         let (shell, _) =
             identity(Pid::from_u32(receipt.client)).map_err(|_| (Failed, "终端客户端已结束"))?;
-        let (parent, _) = identity(shell).map_err(|_| (Failed, "受管终端已结束"))?;
-        if parent.as_u32() != self.0.id() {
+        // 受管终端由 ioswitch 窗口助手创建，助手由本轮的桌面进程创建
+        let (helper, _) = identity(shell).map_err(|_| (Failed, "受管终端已结束"))?;
+        let (parent, helper_exe) = identity(helper).map_err(|_| (Failed, "窗口助手已结束"))?;
+        if !helper_exe.ends_with("ioswitch.exe") || parent.as_u32() != self.0.id() {
             return Err((Failed, "请求不属于本轮启动的桌面进程"));
         }
         let at = Endpoint {
@@ -164,7 +171,7 @@ impl Desktop {
             phase,
             receipt.status,
             &format!(
-                "桌面 PID {} → PowerShell PID {shell}，内核 PID {}，{}",
+                "桌面 PID {} → 助手 PID {helper} → PowerShell PID {shell}，内核 PID {}，{}",
                 self.0.id(),
                 at.core_pid,
                 receipt.reason
