@@ -4,7 +4,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { version } from "node:os";
 import { join } from "node:path";
-import { parseArgs } from "node:util";
+import { parseArgs, stripVTControlCharacters } from "node:util";
 
 import { browser, changedFiles, plan } from "./test-plan.ts";
 
@@ -38,7 +38,7 @@ const sum = (output: string, pattern: RegExp) => [...output.matchAll(pattern)].r
 
 /** 从输出里读出用例数，读不到就只按退出码写。 */
 export function describe(command: string, code: number, output: string): Row {
-    const text = output.replace(/\x1b\[[0-9;]*m/g, "");
+    const text = stripVTControlCharacters(output);
     let name = `\`${command}\``;
     let result: string | undefined;
 
