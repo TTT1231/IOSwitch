@@ -25,9 +25,10 @@ function Get-Urls {
         $first = $false
         $file = Join-Path $work ([guid]::NewGuid().ToString('n'))
         $watch = [Diagnostics.Stopwatch]::StartNew()
-        $code = curl.exe -sS --max-time 15 -o $file -w '%{http_code}' $url 2>$null
+        $info = curl.exe -sS --max-time 15 -o $file -w '%{http_code} %{local_port}' $url 2>$null
+        $code, $port = "$info" -split ' '
         # 传输中断时 curl 仍会给出已收到的状态码，同时退出码非零，例如 18 表示正文不完整。
-        $attempt = [ordered]@{ status = [int]($code -as [int]); ms = $watch.ElapsedMilliseconds }
+        $attempt = [ordered]@{ status = [int]($code -as [int]); local_port = [int]($port -as [uint16]); ms = $watch.ElapsedMilliseconds }
         if ($LASTEXITCODE) { $attempt.error = "curl $LASTEXITCODE" }
         # 空文件读出来是 $null，统一成空字符串，避免整批 JSON 解析失败。
         $body = ''
