@@ -1774,6 +1774,53 @@ fn ip_check_reports_unsupported_dns_and_rate_limits() {
     assert!(manager.recheck().is_err(), "没有运行时不能检查");
 }
 
+/// 两个节点出口相同，DNS 服务器不同。换节点和切回都要重新取样。
+#[test]
+fn ip_check_follows_node_changes_even_with_the_same_exit() {
+    let (mut first, second) = (World::new(), World::new());
+    first.settings.ip_check = Some(check_plan());
+    first.control("check_geo=198.51.100.53=HK");
+    second.control("check_dns=198.51.100.54");
+    let source = first.dir.join("nodes.yaml");
+    fs::write(
+        &source,
+        proxies(&[
+            node("甲", "socks5", first.port("socks")),
+            node("乙", "socks5", second.port("socks")),
+        ]),
+    )
+    .unwrap();
+    let core = first.open();
+    let proxy = core
+        .import_proxies(&[], &source.to_string_lossy())
+        .unwrap()
+        .remove(0);
+    let id = core.create_profile("工作", &proxy, "甲").unwrap();
+    let verify = |ip: &str, region: &str, status| {
+        let check = settled(core.network());
+        let dns = check_item(&check, "DNS");
+        assert_eq!(dns.ips, [ip.parse::<std::net::IpAddr>().unwrap()]);
+        assert_eq!(dns.regions, [region]);
+        assert_eq!(dns.status, status);
+    };
+    core.activate(&id).unwrap();
+    verify("198.51.100.53", "HK", ipcheck::Status::Failed);
+    core.set_line(&id, &proxy, "乙").unwrap();
+    verify("198.51.100.54", "JP", ipcheck::Status::Passed);
+    core.set_line(&id, &proxy, "甲").unwrap();
+    verify("198.51.100.53", "HK", ipcheck::Status::Failed);
+    assert_eq!(
+        first.control("")["check"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|path| **path == "/dnsdetection/")
+            .count(),
+        4
+    );
+    core.stop().unwrap();
+}
+
 /// 换了会话，旧检查的结果不写回
 #[test]
 fn ip_check_result_is_dropped_when_the_line_changes() {
