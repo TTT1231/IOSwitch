@@ -54,26 +54,23 @@ apps/ioswitch-cli/                   命令行 ioswitch.exe，和桌面端同版
 └── tests/cli.rs                     真实 ioswitch.exe 的输出、退出码和子 Shell
 crates/ioswitch-terminal/            桌面端和命令行共用：代理环境、协议、命名管道、Shell 启动脚本
 docs/
-├── testing.md                       测试策略：改了什么跑什么，结果怎么算
+├── testing.md                       测试策略：pnpm verify 管不了的部分，结果怎么算
 └── desktop/
     ├── behavior-core.md             行为：用户怎么用，出了问题看到什么、怎么恢复
     ├── design-core.md               设计：内核怎么实现，为什么这样做
     ├── acceptance.md                网络验收：每条测试验什么，真实线路怎么准备
     └── not-do.md                    明确不做的事
-scripts/                             提交规范检查、Rust 测试入口、构建 ioswitch.exe、清理
-.github/workflows/                   CI 和 PR 标题检查
+scripts/                             提交信息、PR 正文和凭据检查，Rust 测试入口、构建 ioswitch.exe、清理
+.github/workflows/                   CI，PR 标题和正文检查
 ```
 
 ## 先读什么
 
 - 改功能前读[内核行为](docs/desktop/behavior-core.md)，改了行为同步更新它。改内核前再读[内核设计](docs/desktop/design-core.md)。
 - [明确不做](docs/desktop/not-do.md)里的事不要自行加回开发或验收，涉及 Agent 联网时先读。
-- 改完按[测试策略](docs/testing.md)选测试，由 Agent 自己跑。
-- 提交信息按[提交规范](scripts/check-msg.ts)。
+- 改完跑 `pnpm verify`，再看[测试策略](docs/testing.md)里脚本判断不了的部分。
 
 ## 注意事项
 
-- 如实报告测试结果：跳过、没匹配到用例、缺环境都不等于通过。
-- PR 只写实际跑过的版本、命令和结果，模拟的要注明。缺档案、节点或订阅时，先在本机模拟并跑完再提 PR。确实模拟不了的，在对话里告诉用户试过什么、为什么不行，需要做的提 issue，不写进 PR。
-- 真实线路只在本机显式运行。个人配置、订阅、节点凭据、出口记录、报告不得写入代码或提交。
+- 确实模拟不了的测试，在对话里告诉用户试过什么、为什么不行，需要做的提 issue，不写进 PR。
 - 文档只写应用本身。行为文档写用户怎么用、看到什么、出了问题怎么办，不写实现；实现写进设计文档。lint、格式化、编辑器和 Git hooks 的配置不写进文档。

@@ -56,7 +56,7 @@
 | 按子进程 TCP 源端口核对线路，拒绝误用后台探测记录          | `shell_child_connection_is_observed`、`background_exit_probe_is_not_a_client_request`    |
 | 激活后在后台检查出口和 DNS 地区，不挡激活，旧结果不写回    | `ip_check_*`、`subscription_exit_may_change_with_its_parameters`、`network::ipcheck`     |
 
-业务请求只依赖终端留给子进程的环境，所以完整的业务请求只在 PowerShell 里跑。受管终端和命令行的用例在 `terminal_cli_` 和 `apps/ioswitch-cli/tests/cli.rs`，要真窗口或授权的见[不进每次 PR 的用例](../testing.md#不进每次-pr-的用例)。
+业务请求只依赖终端留给子进程的环境，所以完整的业务请求只在 PowerShell 里跑。受管终端和命令行的用例在 `terminal_cli_` 和 `apps/ioswitch-cli/tests/cli.rs`，要真窗口或授权的标了 `#[ignore]`，改到对应代码时 `pnpm verify` 会带上。
 
 ## 真实验收
 
