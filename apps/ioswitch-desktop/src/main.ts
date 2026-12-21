@@ -90,10 +90,13 @@ function chipsRow(snapshot: Snapshot, profile: Profile): string {
     const open = (...kinds: MenuKind[]) => Boolean(S.menu && kinds.includes(S.menu.kind));
     const name = esc(proxy?.name ?? "");
     const sub = brokenSubscription(snapshot);
+    // 断网或连不上时，延迟和检查结果都是之前的，不再成立
+    const down = Boolean(sub?.missing) || snapshot.manager.stalled !== null;
     const chips = [
-        `<div class="line" data-key="line"><button class="chip" id="chip-proxy" data-action="pick-proxy" aria-haspopup="listbox" aria-expanded="${open("proxy")}" ${off}>${icon("route")}<span class="muted">代理</span><b class="cut" data-tip="${name}" data-tip-cut>${name}</b>${icon("down")}</button><button class="chip" id="chip-node" data-action="pick-node" aria-haspopup="listbox" aria-expanded="${open("node")}" ${off}><span class="muted">节点</span><b class="cut" data-tip="${esc(profile.node)}" data-tip-cut>${esc(profile.node)}</b>${proxy && !sub?.missing && profile.node in proxy.delays ? delayTag(proxy, profile.node) : ""}${icon("down")}</button></div>`,
+        `<div class="line" data-key="line"><button class="chip" id="chip-proxy" data-action="pick-proxy" aria-haspopup="listbox" aria-expanded="${open("proxy")}" ${off}>${icon("route")}<span class="muted">代理</span><b class="cut" data-tip="${name}" data-tip-cut>${name}</b>${icon("down")}</button><button class="chip" id="chip-node" data-action="pick-node" aria-haspopup="listbox" aria-expanded="${open("node")}" ${off}><span class="muted">节点</span><b class="cut" data-tip="${esc(profile.node)}" data-tip-cut>${esc(profile.node)}</b>${proxy && !down && profile.node in proxy.delays ? delayTag(proxy, profile.node) : ""}${icon("down")}</button></div>`,
     ];
-    if (sub?.failure && !sub.missing) {
+    // 下面的卡片已经在说线路的问题时，不再另外提示
+    if (sub?.failure && !down) {
         const busy = S.action === "subscription";
         chips.push(
             `<button class="chip enter warn" data-key="sub" data-action="refresh-subscription" data-tip="${esc(plainError(sub.failure.reason))}，点击重试" ${off}>${icon("sync", busy ? "spin" : "")}订阅更新失败</button>`,
@@ -103,12 +106,11 @@ function chipsRow(snapshot: Snapshot, profile: Profile): string {
     }
     if (staysListed(snapshot, profile)) {
         const moving = isMoving(snapshot);
-        // 检查结果是失效前的，断网时不再成立
         if (moving)
             chips.push(
                 `<span class="chip enter" data-key="moving" role="status">${icon("run", "spin")}${S.action ? "正在切换" : "正在启动"}</span>`,
             );
-        else if (!sub?.missing) chips.push(checkChip(snapshot.manager.ip_check));
+        else if (!down) chips.push(checkChip(snapshot.manager.ip_check));
         chips.push(
             `<button class="chip enter" data-key="terminal" data-action="pick-terminal" aria-haspopup="listbox" aria-expanded="${open("terminal")}" ${off || (S.opening ? "disabled" : "")}>${S.opening ? icon("run", "spin") : icon("term")}终端${icon("down")}</button>`,
         );
@@ -118,17 +120,26 @@ function chipsRow(snapshot: Snapshot, profile: Profile): string {
 
 const isOffline = (snapshot: Snapshot) => snapshot.manager.subscriptions.some(sub => sub.missing);
 
-/** 节点没了就等于断网。直接写在页面上，旁边就能换，不用先点开再看。平时收起，出现和消失都展开收拢 */
-function offlineCard(snapshot: Snapshot, profile: Profile): string {
-    const shown = isOffline(snapshot);
-    // 没了的也可能是线路里的中转，这时不能说成是所选节点
-    const kept = findProxy(snapshot, profile.proxy)?.nodes.some(node => node.name === profile.node);
+/** 节点没了就等于断网，线路一直连不上也一样。直接写在页面上，旁边就能换，不用先点开再看。平时收起，出现和消失都展开收拢 */
+function offlineCard(snapshot: Snapshot): string {
+    const missing = isOffline(snapshot);
+    const stalled = missing ? null : snapshot.manager.stalled;
+    const shown = missing || stalled !== null;
     const off = isBusy(snapshot) ? "disabled" : "";
     const busy = S.action === "subscription";
+    // 提前更新订阅也失败了，重试比换节点更直接
+    const failure = stalled === "node" && snapshot.manager.subscriptions.some(sub => sub.failure);
+    // 一眼就要看懂：标题说出了什么事，必要时补一个原因，不写解释
+    const text = missing
+        ? "<h2>网络已断开</h2>"
+        : stalled === "exit"
+          ? "<h2>节点连接失败</h2>"
+          : `<h2>节点连不上</h2>${failure ? "<p>订阅更新失败</p>" : ""}`;
+    const retry = missing ? "重新检查" : failure ? "重试" : "";
     return `<div class="fold ${shown ? "shown" : ""}" data-key="offline" ${shown ? "" : "inert"}><div><section class="card offline" ${shown ? 'role="alert"' : ""}>
         <div class="logo">${icon("offline")}</div>
-        <div class="grow"><h2>网络已断开</h2><p>${kept ? "当前线路" : `${esc(profile.node)} `}已不可用</p></div>
-        <button type="button" class="icon" data-key="retry" data-action="refresh-subscription" data-tip="重新检查" aria-label="重新检查" ${off}>${icon("sync", busy ? "spin" : "")}</button>
+        <div class="grow">${text}</div>
+        ${retry ? `<button type="button" class="btn" data-key="retry" data-action="refresh-subscription" ${off}>${busy ? icon("run", "spin") : retry}</button>` : ""}
         <button class="btn primary" data-key="change" data-action="change-node" aria-haspopup="listbox" ${off}>换节点</button>
     </section></div></div>`;
 }
@@ -157,14 +168,25 @@ function readySection(snapshot: Snapshot, profile: Profile): string {
         ? manager.status === "running"
             ? "正在关闭"
             : "正在启动"
-        : failed || profile.activated
+        : profile.activated
           ? "未运行"
           : "未激活";
+    // 失败的原因就写在档案名下面，旁边的按钮已经说了怎么办，原因里不再重复
+    const status = failed
+        ? `<p class="reason" ${manager.error ? `data-tip="${esc(manager.error)}"` : ""}>${esc(withoutNextStep(plainError(manager.error ?? "档案启动失败")))}</p>`
+        : `<p class="muted">${text}</p>`;
     return `<section class="ready enter" data-key="ready">
         <div class="logo">${icon("layers")}</div>
-        <div class="grow"><h2>${esc(profile.name)}</h2><p class="muted">${text}</p></div>
+        <div class="grow"><h2>${esc(profile.name)}</h2>${status}</div>
         ${lost ? `<button class="btn" data-key="retry" data-action="activate" data-id="${esc(profile.id)}">重试</button><button class="btn primary" data-key="change" data-action="change-node" aria-haspopup="listbox">换节点</button>` : `<button class="btn primary" data-key="start" data-action="activate" data-id="${esc(profile.id)}" ${busy ? "disabled" : ""}>${busy ? icon("run", "spin") : failed || profile.activated ? "重试" : "激活"}</button>`}
-    </section>${failed ? `<div class="error ready-error enter" data-key="error">${icon("fail")}<span ${manager.error ? `data-tip="${esc(manager.error)}"` : ""}>${esc(plainError(manager.error ?? "档案启动失败"))}</span></div>` : ""}`;
+    </section>`;
+}
+
+/** 只留出了什么事：去掉“已停止使用”这类结果和“请重试”这类做法，状态和按钮已经说明了 */
+function withoutNextStep(text: string): string {
+    return text
+        .replace(/，(可以重试或换一个节点|请换一个节点|换一个或稍后重试|请重试)$/, "")
+        .replace(/，(已停止使用|没有启动|暂时不能用)$/, "");
 }
 
 function profilesPage(snapshot: Snapshot): string {
@@ -187,7 +209,7 @@ function profilesPage(snapshot: Snapshot): string {
         return `<div class="wrap enter" data-key="profiles">${head}${problems}<div class="empty blank" data-key="blank"><div class="logo">${icon("layers")}</div><h2>${any ? "没有使用中的档案" : "还没有档案"}</h2><button class="btn primary" data-action="${any ? "pick-profile" : "new-profile"}">${any ? "选择档案" : `${icon("plus")}新建档案`}</button></div></div>`;
     }
     const body = staysListed(snapshot, profile)
-        ? offlineCard(snapshot, profile) +
+        ? offlineCard(snapshot) +
           accountsSection(profile.id, {
               menu: S.menu?.kind === "account" ? S.menu.owner : undefined,
               offline: isOffline(snapshot),
@@ -904,7 +926,10 @@ async function createProfile() {
 async function refreshSubscription() {
     const ok = await perform("subscription", "refresh_subscription", {});
     if (!ok) return;
-    if (S.snapshot?.manager.subscriptions.some(sub => sub.missing)) toast("线路还是连不上，请换一个节点", true);
+    const manager = S.snapshot?.manager;
+    if (manager?.subscriptions.some(sub => sub.missing)) toast("线路还是连不上，请换一个节点", true);
+    // 连不上的提示等下次查到出口才消失，这时还不能说线路好了
+    else if (manager?.stalled) toast("订阅已更新");
     else toast("已更新，线路可以用了");
 }
 

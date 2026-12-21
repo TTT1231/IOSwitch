@@ -10,7 +10,7 @@ use std::{
     net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdout, Command, Stdio},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -23,7 +23,7 @@ use ioswitch_desktop_lib::{
     app::Core,
     network::{
         App, ControllerProbe, Endpoint, Error, Host, LanRule, Manager, Profile, Settings, Shell,
-        Status, clash::ClashConfig, ipcheck, render,
+        Stall, Status, clash::ClashConfig, ipcheck, render,
     },
     proxies::ProxyInfo,
 };
@@ -956,7 +956,35 @@ fn subscription_refreshes_in_place_without_stopping_apps() {
     assert!(manager.state().subscriptions[0].failure.is_some());
     assert_subscription_route(&world, at, "socks", "a", "kept.biz.test");
 
-    // 更新时正在进行的长连接不能断，例如 AI 正在流式回答
+    // 内核下载的中转换了参数：正在进行的长连接立即断开，重连走新的中转
+    let (mut stream, _body) = long_stream(at);
+    world.control("subscription=b");
+    manager.refresh_subscriptions().unwrap();
+    assert!(
+        wait(|| stream.try_wait().unwrap().is_some()),
+        "中转换了，旧连接没有断开"
+    );
+    assert_subscription_route(&world, at, "socks", "b", "after.biz.test");
+
+    // 再更新一次，中转没变：长连接不断，例如 AI 正在流式回答
+    let (mut stream, mut body) = long_stream(at);
+    manager.refresh_subscriptions().unwrap();
+    // 等过内核换节点的核对时间。模拟服务每 0.1 秒发一个字节，管道里不会有这么多存量
+    thread::sleep(Duration::from_secs(2));
+    body.read_exact(&mut [0; 30]).unwrap();
+    assert!(
+        stream.try_wait().unwrap().is_none(),
+        "订阅没变，却断开了长连接"
+    );
+    stream.kill().unwrap();
+    stream.wait().unwrap();
+    assert!(manager.state().subscriptions[0].failure.is_none());
+    assert_eq!(manager.state().endpoint, Some(at));
+    assert!(pids.iter().all(|pid| alive(*pid)), "更新订阅不应停止应用");
+}
+
+/// 经档案入口一直在传数据的长连接，例如 AI 正在流式回答。读到第一个字节才返回
+fn long_stream(at: Endpoint) -> (Child, ChildStdout) {
     let mut stream = Command::new("curl.exe")
         .args(["-s", "-N", "--noproxy", "", "-x"])
         .arg(format!("http://127.0.0.1:{}", at.proxy_port))
@@ -966,18 +994,19 @@ fn subscription_refreshes_in_place_without_stopping_apps() {
         .unwrap();
     let mut body = stream.stdout.take().unwrap();
     body.read_exact(&mut [0; 1]).unwrap();
+    (stream, body)
+}
 
-    world.control("subscription=b");
-    manager.refresh_subscriptions().unwrap();
-    assert_subscription_route(&world, at, "socks", "b", "after.biz.test");
-    // 模拟服务每 0.1 秒发一个字节，管道里不会有这么多存量
-    body.read_exact(&mut [0; 30]).unwrap();
-    assert!(stream.try_wait().unwrap().is_none(), "更新订阅断开了长连接");
-    stream.kill().unwrap();
-    stream.wait().unwrap();
-    assert!(manager.state().subscriptions[0].failure.is_none());
-    assert_eq!(manager.state().endpoint, Some(at));
-    assert!(pids.iter().all(|pid| alive(*pid)), "更新订阅不应停止应用");
+/// 比 `wait` 久，等后台连续几轮查出口
+fn wait_long(mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(40);
+    while Instant::now() < end {
+        if done() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    false
 }
 
 fn proxy(core: &Core, id: &str) -> ProxyInfo {
@@ -1536,26 +1565,26 @@ fn proxies_update_running_line_in_place() {
             .contains("airport-secret")
     );
 
-    // 更新时正在传输的长连接，例如 AI 正在流式回答
-    let open_stream = || {
-        let mut stream = Command::new("curl.exe")
-            .args(["-s", "-N", "--noproxy", "", "-x"])
-            .arg(format!("http://127.0.0.1:{}", at.proxy_port))
-            .arg("http://long.test/slow")
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut body = stream.stdout.take().unwrap();
-        body.read_exact(&mut [0; 1]).unwrap();
-        (stream, body)
-    };
-    let (mut stream, mut body) = open_stream();
-
+    // 更新时正在传输的长连接，例如 AI 正在流式回答。中转换了参数，旧连接多半已经不通，
+    // 立即断开让程序重连，重连就走新的中转
+    let (mut stream, _body) = long_stream(at);
     world.airport(&proxies(&[relay("relay_b")]));
     core.update_proxy(&id).unwrap();
+    assert!(
+        wait(|| stream.try_wait().unwrap().is_some()),
+        "中转换了，旧连接没有断开"
+    );
     assert_subscription_route(&world, at, "socks", "b", "after.biz.test");
+
+    // 线路上的节点没变，只有别的节点变了：正在进行的连接不受影响
+    let (mut stream, mut body) = long_stream(at);
+    world.airport(&proxies(&[relay("relay_b"), node("别的", "http", 1)]));
+    core.update_proxy(&id).unwrap();
     body.read_exact(&mut [0; 30]).unwrap();
-    assert!(stream.try_wait().unwrap().is_none(), "更新断开了长连接");
+    assert!(
+        stream.try_wait().unwrap().is_none(),
+        "别的节点变了，却断开了长连接"
+    );
     stream.kill().unwrap();
     stream.wait().unwrap();
     let same = |core: &Core| {
@@ -1581,16 +1610,16 @@ fn proxies_update_running_line_in_place() {
             node("别的", "http", 1),
         ]),
     ] {
-        let (mut stream, mut rest) = open_stream();
+        let (mut stream, _rest) = long_stream(at);
         world.airport(&body);
         core.refresh_subscription().unwrap();
         assert!(same(&core).subscriptions[0].missing);
         assert_chain_blocked(&world, at, "missing.biz.test");
-        // 只拦新连接，已经建立的继续走原来的节点
-        rest.read_exact(&mut [0; 30]).unwrap();
-        assert!(stream.try_wait().unwrap().is_none(), "节点消失断开了旧连接");
-        stream.kill().unwrap();
-        stream.wait().unwrap();
+        // 已经建立的连接也立即断开，不再走原来的节点
+        assert!(
+            wait(|| stream.try_wait().unwrap().is_some()),
+            "节点没了，旧连接没有断开"
+        );
         world.airport(&proxies(&[relay("relay_a")]));
         core.update_proxy(&id).unwrap();
         assert!(!same(&core).subscriptions[0].missing);
@@ -1621,9 +1650,10 @@ fn proxies_update_running_line_in_place() {
     world.assert_logs_clean();
 }
 
-/// 先写临时文件再替换时，内核的文件监视照常生效，不依赖管理接口
+/// 内核监视着 ioswitch 写入的节点文件，别人改了它，内核会直接换上。
+/// 当作节点被换掉：立即停掉应用，不直连。原样重写不算改动
 #[test]
-fn proxies_file_replacement_is_noticed_by_core() {
+fn proxies_file_tampering_stops_line() {
     let world = World::new();
     world.airport(&proxies(&[node("甲", "socks5", world.port("socks"))]));
     let core = world.open();
@@ -1634,24 +1664,199 @@ fn proxies_file_replacement_is_noticed_by_core() {
     let work = core.create_profile("工作", &id, "甲").unwrap();
     core.activate(&work).unwrap();
     let at = core.snapshot().manager.endpoint.unwrap();
+    let shell = core.launch("cmd").unwrap();
     let file = world.run_dir().join("providers/profile-provider-0.yaml");
-    for round in 0..2 {
-        let (kind, port) = [("http", "http"), ("socks5", "socks")][round];
-        let temp = file.with_extension("tmp");
-        fs::write(&temp, proxies(&[node("甲", kind, world.port(port))])).unwrap();
+    let temp = file.with_extension("tmp");
+    let replace = |data: &[u8]| {
+        fs::write(&temp, data).unwrap();
         fs::rename(&temp, &file).unwrap();
-        let mut count = 0;
-        assert!(
-            wait(|| {
-                count += 1;
-                let host = format!("watch-{round}-{count}.test");
-                via(at, &format!("http://{host}/"));
-                world.saw(port, &host)
-            }),
-            "第 {round} 次替换后内核没有加载"
-        );
-    }
+    };
+    replace(&fs::read(&file).unwrap());
+    thread::sleep(Duration::from_secs(2));
+    let state = core.snapshot().manager;
+    assert_eq!(state.status, Status::Running, "{:?}", state.error);
+    assert_eq!(via(at, "http://same.tamper.test/").0, "200");
+
+    replace(proxies(&[node("甲", "http", world.port("http"))]).as_bytes());
+    assert!(
+        wait(|| core.snapshot().manager.status == Status::Failed),
+        "节点文件被改了还在运行"
+    );
+    let error = core.snapshot().manager.error.unwrap();
+    assert!(error.contains("节点配置被改动"), "{error}");
+    assert!(wait(|| !alive(shell)), "应用没有停");
+    assert!(wait(|| cores().is_empty()), "内核没有停");
+    assert!(!world.saw("direct", "") && !world.saw("dns", "tamper.test"));
+}
+
+/// 机场换了密钥：旧连接不断也不通。更新订阅后旧连接立即断开，不用等到超时；
+/// 新连接用新密钥，不沿用旧通道。内核经线路访问 DoH 的通道也一样，不会让下一次解析卡住
+#[test]
+fn proxies_key_change_closes_old_connections() {
+    let world = World::new();
+    // 像真实的 DoH 一样复用通道，换密钥后这条通道也会不断也不通
+    world.control("doh_keep=on");
+    let line = |key: &str| {
+        proxies(&[
+            format!(
+                "{{name: 中转, type: http, server: 127.0.0.1, port: {}, username: u, password: {key}}}",
+                world.port("relay_k")
+            ),
+            node("出口", "socks5", world.port("socks")).replace('}', ", dialer-proxy: 中转}"),
+        ])
+    };
+    world.airport(&line("k1"));
+    let core = world.open();
+    let id = core
+        .import_proxies(&[], &world.airport_url())
+        .unwrap()
+        .remove(0);
+    let work = core.create_profile("工作", &id, "出口").unwrap();
+    core.activate(&work).unwrap();
+    let at = core.snapshot().manager.endpoint.unwrap();
+    let shell = core.launch("cmd").unwrap();
+    assert_subscription_route(&world, at, "socks", "k", "before.key.test");
+    assert_eq!(dns_query(&world, at, "before.doh.key.test").0, "200");
+    let (mut stream, _body) = long_stream(at);
+
+    // 机场换了密钥，还没更新订阅：新连接被拒绝，旧连接卡住
+    world.control("relay_key=k2");
+    let (code, _) = via(at, "http://stale.key.test/");
+    assert!(!code.starts_with('2'), "旧密钥还能连上");
+    thread::sleep(Duration::from_secs(1));
+    assert!(
+        stream.try_wait().unwrap().is_none(),
+        "旧连接应该卡住而不是断开"
+    );
+
+    world.airport(&line("k2"));
+    core.update_proxy(&id).unwrap();
+    assert!(
+        wait(|| stream.try_wait().unwrap().is_some()),
+        "更新后旧连接还挂着"
+    );
+    assert_subscription_route(&world, at, "socks", "k", "after.key.test");
+    // 旧的 DoH 通道留着的话，这次解析要卡满内核的 5 秒超时才失败
+    let started = Instant::now();
+    let (code, reply) = dns_query(&world, at, "after.doh.key.test");
+    assert_eq!(code, "200", "{reply}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "更新后第一次解析卡了 {:?}",
+        started.elapsed()
+    );
+    assert_only_doh(&world, "after.doh.key.test");
+    let state = core.snapshot().manager;
+    assert_eq!(state.endpoint, Some(at), "内核重启了");
+    assert!(alive(shell), "更新停掉了应用");
+    assert!(!world.saw("direct", "") && !world.saw("dns", "key.test"));
     core.stop().unwrap();
+    assert_eq!(cores(), NONE);
+}
+
+/// 线路连续连不上时分段测：出口节点不通只提示；机场节点不通先提前更新一次订阅，
+/// 下载失败或节点没变才提示，节点换了参数就自动恢复，节点没了就断网。全程不直连，不停应用
+#[test]
+fn proxies_stalled_line_updates_early_once() {
+    let mut world = World::new();
+    world.settings.exit_interval = Duration::from_secs(1);
+    world.settings.latency_url = "http://probe.test/".into();
+    world.airport(&relayed(&world, "relay_a"));
+    let core = world.open();
+    let id = core
+        .import_proxies(&[], &world.airport_url())
+        .unwrap()
+        .remove(0);
+    let work = core.create_profile("工作", &id, "出口").unwrap();
+    core.activate(&work).unwrap();
+    let at = core.snapshot().manager.endpoint.unwrap();
+    let shell = core.launch("cmd").unwrap();
+    let stalled = || core.snapshot().manager.stalled;
+    let running = || {
+        let state = core.snapshot().manager;
+        assert_eq!(state.status, Status::Running, "{:?}", state.error);
+        assert_eq!(state.endpoint, Some(at), "内核重启了");
+        assert!(alive(shell), "停掉了应用");
+    };
+
+    // 出口节点不通、机场节点通：不更新订阅
+    let downloads = world.downloads();
+    world.control("socks=off");
+    assert!(
+        wait_long(|| stalled() == Some(Stall::Exit)),
+        "没有提示出口节点连不上"
+    );
+    assert_eq!(world.downloads(), downloads, "出口节点的问题不该更新订阅");
+    world.control("socks=on");
+    assert!(wait_long(|| stalled().is_none()), "恢复后提示没有消失");
+    running();
+
+    // 机场节点不通，提前更新时下载失败：继续用旧节点，提示连不上和更新失败
+    world.control("fail_relay=a");
+    world.airport("down");
+    assert!(
+        wait_long(|| stalled() == Some(Stall::Node)),
+        "没有提示节点连不上"
+    );
+    assert_eq!(world.downloads(), downloads + 1);
+    let subs = core.snapshot().manager.subscriptions;
+    assert!(
+        subs.iter().any(|sub| sub.failure.is_some()),
+        "没有提示订阅更新失败"
+    );
+    world.airport(&relayed(&world, "relay_a"));
+    world.control("fail_relay=none");
+    assert!(wait_long(|| stalled().is_none()));
+    running();
+
+    // 下载成功但机场节点没变：提示连不上，这次连不上期间不再提前更新
+    world.control("fail_relay=a");
+    assert!(wait_long(|| stalled() == Some(Stall::Node)));
+    thread::sleep(Duration::from_secs(4));
+    assert_eq!(
+        world.downloads(),
+        downloads + 2,
+        "同一次连不上更新了不止一次"
+    );
+    world.control("fail_relay=none");
+    assert!(wait_long(|| stalled().is_none()));
+    running();
+
+    // 机场节点换了参数：自动换上，不提示
+    world.control("fail_relay=a");
+    world.airport(&relayed(&world, "relay_b"));
+    assert!(wait_long(|| world.downloads() == downloads + 3));
+    assert!(
+        wait_long(|| {
+            let host = format!("moved-{}.stall.test", world.downloads());
+            via(at, &format!("http://{host}/")).0 == "200"
+        }),
+        "换了中转没有恢复"
+    );
+    assert_subscription_route(&world, at, "socks", "b", "after.stall.test");
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(stalled(), None);
+    running();
+
+    // 机场节点没了：断网，不再提示连不上
+    world.control("fail_relay=b");
+    world.airport(&proxies(&[node("别的", "http", 1)]));
+    assert!(
+        wait_long(|| {
+            let state = core.snapshot().manager;
+            state.subscriptions.iter().any(|sub| sub.missing)
+        }),
+        "节点没了没有断网"
+    );
+    assert_eq!(stalled(), None);
+    assert_chain_blocked(&world, at, "gone.stall.test");
+    running();
+    for kind in ["direct", "dns"] {
+        assert!(!world.saw(kind, "stall.test"), "{kind} 收到了业务请求");
+    }
+    assert!(!world.saw("direct", ""));
+    core.stop().unwrap();
+    assert_eq!(cores(), NONE);
 }
 
 /// 出口节点的参数被订阅更新改变时接受新 IP，没变而 IP 变了照旧停应用
@@ -1954,7 +2159,8 @@ fn ipapi_key_is_saved_and_used_after_reopening() {
 }
 
 /// 先让旧密钥的补查到达模拟服务，等新状态生效后才放行。只有旧结果带 VPN 标记。
-fn with_late_ipapi(change: impl FnOnce(&World, &Core, &str)) {
+/// `kept` 为 false 时，换完以后旧补查的连接应该已经被断开
+fn with_late_ipapi(kept: bool, change: impl FnOnce(&World, &Core, &str)) {
     let mut world = World::new();
     world.settings.ip_check = Some(check_plan());
     world.settings.exit_interval = Duration::from_secs(1);
@@ -1978,15 +2184,23 @@ fn with_late_ipapi(change: impl FnOnce(&World, &Core, &str)) {
     assert!(world.saw("check", &format!("/ipapi/{EXIT}/old")));
     change(&world, &core, &proxy);
     let expected = core.network().state().ip_check.unwrap();
-    assert_eq!(
-        world.control("ipapi=release")["ipapi"],
-        "waiting",
-        "旧补查提前结束"
-    );
-    assert!(
-        wait(|| world.control("")["ipapi"] == "done"),
-        "旧补查没有完整返回"
-    );
+    if kept {
+        assert_eq!(
+            world.control("ipapi=release")["ipapi"],
+            "waiting",
+            "旧补查提前结束"
+        );
+        assert!(
+            wait(|| world.control("")["ipapi"] == "done"),
+            "旧补查没有完整返回"
+        );
+    } else {
+        assert!(
+            wait(|| world.control("")["ipapi"] == "aborted"),
+            "换了节点，旧补查的连接还挂着"
+        );
+        world.control("ipapi=release");
+    }
     assert_eq!(
         core.network().state().ip_check,
         Some(expected),
@@ -1997,7 +2211,7 @@ fn with_late_ipapi(change: impl FnOnce(&World, &Core, &str)) {
 
 #[test]
 fn ipapi_late_reply_after_key_change() {
-    with_late_ipapi(|world, core, _| {
+    with_late_ipapi(true, |world, core, _| {
         core.set_ipapi_key("new").unwrap();
         let check = security_settled(core.network());
         assert!(world.saw("check", &format!("/ipapi/{EXIT}/new")));
@@ -2007,7 +2221,7 @@ fn ipapi_late_reply_after_key_change() {
 
 #[test]
 fn ipapi_late_reply_after_key_removal() {
-    with_late_ipapi(|_, core, _| {
+    with_late_ipapi(true, |_, core, _| {
         core.clear_ipapi_key().unwrap();
         let check = core.network().state().ip_check.unwrap();
         assert_eq!(check.security_key, Some("missing"));
@@ -2020,8 +2234,8 @@ fn ipapi_late_reply_after_node_change() {
     let next = World::new();
     let exit = "198.51.100.7";
     next.control(&format!("exit={exit}"));
-    with_late_ipapi(|world, core, proxy| {
-        // 订阅原地换节点，旧连接仍能返回。手动换节点会停掉旧内核，测不到晚到的有效响应。
+    with_late_ipapi(false, |world, core, proxy| {
+        // 订阅原地换了出口节点的参数，经过线路的旧连接都会断开，旧补查也跟着结束，不会晚到
         let at = core.network().state().endpoint.unwrap();
         world.airport(&proxies(&[node("出口", "socks5", next.port("socks"))]));
         core.update_proxy(proxy).unwrap();
@@ -2266,21 +2480,21 @@ fn open_scheduled(world: &World) -> (Arc<Core>, Endpoint, u32) {
 }
 
 /// 连续使用两分钟，期间订阅到期更新两次、出口反复核对。每个请求都要成功，
-/// 内核、终端和一直开着的长连接都不能断
+/// 内核和终端不能断。一直开着的长连接只在中转换了参数时断开
 #[test]
 fn line_stays_up_for_two_minutes() {
     let mut world = World::new();
     world.settings.exit_interval = Duration::from_secs(5);
     let (core, at, shell) = open_scheduled(&world);
-    let mut stream = Command::new("curl.exe")
-        .args(["-s", "-N", "--noproxy", "", "-x"])
-        .arg(format!("http://127.0.0.1:{}", at.proxy_port))
-        .arg("http://long.test/slow")
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut body = stream.stdout.take().unwrap();
-    body.read_exact(&mut [0; 1]).unwrap();
+    let (mut stream, mut output) = long_stream(at);
+    // 中转换了参数时旧连接会被断开，重连后继续用
+    let mut cut = 0;
+    let mut reconnect = |stream: &mut Child, output: &mut ChildStdout| {
+        if stream.try_wait().unwrap().is_some() {
+            cut += 1;
+            (*stream, *output) = long_stream(at);
+        }
+    };
 
     let exits = || {
         let seen = world.control("");
@@ -2311,9 +2525,12 @@ fn line_stays_up_for_two_minutes() {
         assert_eq!(state.endpoint, Some(at), "内核重启了");
         assert!(state.subscriptions[0].failure.is_none());
         assert!(alive(shell), "终端意外关闭");
+        reconnect(&mut stream, &mut output);
         count += 1;
         thread::sleep(Duration::from_secs(1));
     }
+    thread::sleep(Duration::from_secs(1));
+    reconnect(&mut stream, &mut output);
     assert!(count >= 60, "两分钟内只完成了 {count} 次请求");
     assert!(world.downloads() >= 3, "订阅没有按时更新两次");
     assert!(exits() - checked >= 15, "出口没有反复核对");
@@ -2334,7 +2551,9 @@ fn line_stays_up_for_two_minutes() {
         ["a", "b", "a"],
         "两次定时更新后业务请求应跟随中转变化"
     );
-    body.read_exact(&mut [0; 600]).unwrap();
+    // 只在中转换掉的两次断开，查出口和定时更新本身不断开
+    assert_eq!(cut, 2, "长连接断开的次数不对");
+    output.read_exact(&mut [0; 10]).unwrap();
     assert!(stream.try_wait().unwrap().is_none(), "长连接断了");
     stream.kill().unwrap();
     stream.wait().unwrap();

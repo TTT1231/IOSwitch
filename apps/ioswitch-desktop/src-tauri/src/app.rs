@@ -417,7 +417,7 @@ impl Core {
         settings.cli = find_cli();
         settings.timeout = Duration::from_secs(15);
         settings.hide_console = cfg!(feature = "desktop-e2e");
-        let core = Self::open(data_dir, default, clash_dir, settings)?;
+        let core = Self::build(data_dir, default, clash_dir, settings);
         #[cfg(feature = "desktop-e2e")]
         let core = {
             let mut core = core;
@@ -434,6 +434,7 @@ impl Core {
             }
             core
         };
+        core.update_early();
         Ok(core)
     }
 
@@ -444,6 +445,35 @@ impl Core {
         clash_dir: Option<PathBuf>,
         settings: Settings,
     ) -> Result<Arc<Self>, String> {
+        let core = Self::build(data_dir, default, clash_dir, settings);
+        core.update_early();
+        Ok(core)
+    }
+
+    /// 线路连不上、查出是机场节点的问题时，内核可以让这里提前下载一次订阅
+    fn update_early(self: &Arc<Self>) {
+        let core = Arc::downgrade(self);
+        self.manager.set_updater(Arc::new(move |profile: &str| {
+            let Some(core) = core.upgrade() else {
+                return false;
+            };
+            let proxy = {
+                let inner = lock(&core.inner);
+                match (&inner.active, &inner.saved.current) {
+                    (Some(line), Some(current)) if current == profile => line.proxy.clone(),
+                    _ => return false,
+                }
+            };
+            core.update_proxy(&proxy).is_ok()
+        }));
+    }
+
+    fn build(
+        data_dir: PathBuf,
+        default: Option<PathBuf>,
+        clash_dir: Option<PathBuf>,
+        settings: Settings,
+    ) -> Arc<Self> {
         let log_file = settings.log_file.clone();
         let profiles_file = data_dir.join("profiles.json");
         let saved = Saved::load(&profiles_file);
@@ -485,7 +515,7 @@ impl Core {
         core.sync_proxies();
         core.seed_proxies(default.as_deref());
         core.update_known_proxies();
-        Ok(core)
+        core
     }
 
     /// 原生调用方可以在同一档案的受管环境中执行命令，不向 WebView 暴露此接口。

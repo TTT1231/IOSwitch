@@ -4,6 +4,7 @@ use std::{fs, net::Ipv6Addr, path::Path};
 
 use serde_json::json;
 use serde_yaml_ng::{Mapping, Value};
+use sha2::{Digest, Sha256};
 
 use super::{Error, Profile, Settings, clash::Hop, store};
 
@@ -117,11 +118,14 @@ pub fn render(
     serde_yaml_ng::to_string(&config).map_err(yaml)
 }
 
+/// 中转节点的名称前缀，后面跟第几跳
+pub(super) const RELAY_PREFIX: &str = "profile-relay-";
+
 pub(super) fn hop_name(index: usize) -> String {
     if index == 0 {
         "profile-proxy".into()
     } else {
-        format!("profile-relay-{index}")
+        format!("{RELAY_PREFIX}{index}")
     }
 }
 
@@ -158,14 +162,38 @@ pub(super) fn seed_providers(dir: &Path, chain: &[Hop]) -> Result<(), Error> {
     Ok(())
 }
 
-/// 写入只含一个节点的订阅文件。内核会监视它，所以先写临时文件再替换
-pub(super) fn write_provider(dir: &Path, index: usize, node: &Value) -> Result<(), Error> {
-    let mut cache = Mapping::new();
-    cache.insert("proxies".into(), Value::Sequence(vec![node.clone()]));
-    let data = serde_yaml_ng::to_string(&cache).map_err(yaml)?;
+/// 写入只含一个节点的订阅文件，返回写入内容的指纹。内核会监视它，所以先写临时文件再替换
+pub(super) fn write_provider(dir: &Path, index: usize, node: &Value) -> Result<String, Error> {
+    let data = provider_text(node)?;
     fs::create_dir_all(dir.join("providers"))
         .map_err(|_| Error::Config("无法初始化档案订阅缓存".into()))?;
-    store::replace(&dir.join(provider_path(index)), &data)
+    store::replace(&dir.join(provider_path(index)), &data)?;
+    Ok(file_print(data.as_bytes()))
+}
+
+pub(super) fn provider_text(node: &Value) -> Result<String, Error> {
+    let mut cache = Mapping::new();
+    cache.insert("proxies".into(), Value::Sequence(vec![node.clone()]));
+    serde_yaml_ng::to_string(&cache).map_err(yaml)
+}
+
+/// 节点文件内容的指纹。和写入时的一个字节不同就算被改过
+pub(super) fn file_print(data: &[u8]) -> String {
+    Sha256::digest(data)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// 订阅文件里这个节点的参数指纹。文件不在或节点不在时为空
+pub(super) fn provider_node_print(dir: &Path, index: usize, name: &str) -> Option<String> {
+    let cache = super::clash::read(&dir.join(provider_path(index))).ok()?;
+    let node = cache
+        .get("proxies")?
+        .as_sequence()?
+        .iter()
+        .find(|node| node.get("name").and_then(Value::as_str) == Some(name))?;
+    Some(super::clash::fingerprint(node))
 }
 
 /// 节点不在订阅里了。文件不能为空，否则内核继续用旧节点，所以换成一个选不中的名称

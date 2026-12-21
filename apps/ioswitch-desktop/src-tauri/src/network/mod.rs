@@ -210,8 +210,23 @@ pub struct State {
     pub apps: Vec<String>,
     /// 当前线路依赖的订阅。没有自动更新时为空
     pub subscriptions: Vec<SubscriptionStatus>,
+    /// 线路连续连不上时查出的原因。恢复后为空
+    pub stalled: Option<Stall>,
     pub error: Option<String>,
 }
+
+/// 线路连续连不上，分段测出来是哪一段的问题
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stall {
+    /// 机场节点（线路最后一跳）连不上
+    Node,
+    /// 机场节点能连上，出口节点连不上
+    Exit,
+}
+
+/// 立即下载档案线路用到的、由 ioswitch 更新的订阅，返回是否下载成功。参数是档案编号
+pub type Updater = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// 正在使用的出口，供调用方保存
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -268,6 +283,8 @@ const LOG_LIMIT: u64 = 10 * 1024 * 1024;
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 /// 管理接口连续失败这么多次才算失联，短暂卡顿不结束用户的应用
 const CONTROLLER_FAILURES: u32 = 3;
+/// 运行期查出口连续失败这么多次才算线路连不上
+const STALL_FAILURES: u32 = 2;
 const EXIT_CHECK: &str = "出口 IP";
 
 pub struct Manager(Arc<Shared>);
@@ -283,6 +300,8 @@ struct Shared {
     /// 激活、停止和故障清理互斥，同一时间只运行一个流程
     flow: Mutex<()>,
     inner: Mutex<Inner>,
+    /// 线路连不上时提前更新订阅。没有设置时只提示
+    updater: Mutex<Option<Updater>>,
 }
 
 struct Inner {
@@ -295,6 +314,8 @@ struct Inner {
     security: Option<ipcheck::SecurityPart>,
     /// 第几次单独补查 ipapi.is，密钥又换了时旧结果不再写入
     security_run: u64,
+    /// 线路每次从连不上恢复就加一，之前的提前更新结果不再写入
+    outage: u64,
 }
 
 /// 一次激活的全部资源。丢弃时结束内核和应用，磁盘上的配置留给下次启动。
@@ -398,12 +419,13 @@ impl Session {
         if exit.download().is_none() {
             return Some(clash::fingerprint(&exit.node));
         }
-        let cache = clash::read(&self.dir.join(config::provider_path(0))).ok()?;
-        let nodes = cache.get("proxies")?.as_sequence()?;
-        let node = nodes
-            .iter()
-            .find(|node| node.get("name").and_then(Value::as_str) == Some(exit.name()))?;
-        Some(clash::fingerprint(node))
+        config::provider_node_print(&self.dir, 0, exit.name())
+    }
+
+    /// 由 ioswitch 写入的节点文件被改过或删掉了
+    fn tampered(&mut self) -> bool {
+        let dir = &self.dir;
+        self.subscriptions.iter_mut().any(|sub| sub.tampered(dir))
     }
 }
 
@@ -446,6 +468,7 @@ impl Manager {
             check_run: 0,
             security: None,
             security_run: 0,
+            outage: 0,
         };
         Self(Arc::new(Shared {
             settings,
@@ -455,7 +478,13 @@ impl Manager {
             ipapi_key: Mutex::new(None),
             flow: Mutex::new(()),
             inner: Mutex::new(inner),
+            updater: Mutex::new(None),
         }))
+    }
+
+    /// 线路连不上时怎么提前更新由 ioswitch 下载的订阅
+    pub fn set_updater(&self, updater: Updater) {
+        *lock(&self.0.updater) = Some(updater);
     }
 
     /// 换了 ipapi.is 密钥。下次检查起用新的，不自动重新检查
@@ -675,10 +704,11 @@ impl Manager {
     }
 
     /// 订阅更新后让正在运行的档案用上新节点。不重启内核，不停应用。
-    /// `config` 是更新后的完整配置
+    /// 线路上的节点换了参数或没了，就断开经过线路的连接，让程序立即重连；
+    /// 线路上的节点都没变时什么也不动。`config` 是更新后的完整配置
     pub fn apply(&self, id: &str, config: &clash::ClashConfig) -> Result<Applied, Error> {
         let _flow = lock(&self.0.flow);
-        let (at, secret, dir, old) = {
+        let (at, secret, dir, old, before) = {
             let inner = lock(&self.0.inner);
             let Some(session) = inner
                 .session
@@ -687,11 +717,17 @@ impl Manager {
             else {
                 return Ok(Applied::Idle);
             };
+            let before: Vec<_> = session
+                .subscriptions
+                .iter()
+                .map(|sub| (sub.index, sub.written.clone(), sub.missing))
+                .collect();
             (
                 session.endpoint,
                 session.secret.clone(),
                 session.dir.clone(),
                 session.chain.clone(),
+                before,
             )
         };
         if !old.iter().any(clash::Hop::managed) {
@@ -724,37 +760,62 @@ impl Manager {
         }
         let mut chain = old.clone();
         let mut missing = false;
-        for (index, node) in fresh {
-            let name = old[index].name();
-            let next = node.clone().unwrap_or_else(|| config::missing_node(name));
-            config::write_provider(&dir, index, &next)?;
-            let path = format!("/providers/proxies/{}", config::provider_id(index));
-            let reply = controller::request(at, Some(&secret), "PUT", &path)?;
-            if reply.code != 204 {
-                // 内核仍在用旧节点，文件也换回来
-                config::write_provider(&dir, index, &chain[index].node)?;
-                return Err(Error::Command("内核不接受更新后的节点".into()));
-            }
-            let path = format!("/proxies/{}", config::hop_name(index));
-            let group = controller::request(at, Some(&secret), "GET", &path)?;
-            let lost = group.body["now"] != name;
-            missing |= lost;
-            if let Some(node) = node {
-                chain[index].node = node;
-            }
-            if let Some(session) = &mut lock(&self.0.inner).session {
-                session.chain = chain.clone();
-                for sub in &mut session.subscriptions {
-                    if sub.index == index {
-                        sub.missing = lost;
+        let mut moved = false;
+        let result = (|| {
+            for (index, node) in fresh {
+                let name = old[index].name();
+                let next = node.clone().unwrap_or_else(|| config::missing_node(name));
+                let (written, was_missing) = before
+                    .iter()
+                    .find(|(at, ..)| *at == index)
+                    .map(|(_, written, missing)| (written.clone(), *missing))
+                    .unwrap_or_default();
+                // 内容和正在用的一字不差，这一跳没变
+                let text = config::provider_text(&next)?;
+                if written.as_deref() == Some(config::file_print(text.as_bytes()).as_str()) {
+                    missing |= was_missing;
+                    continue;
+                }
+                moved = true;
+                let print = config::write_provider(&dir, index, &next)?;
+                self.0.wrote(index, print);
+                let path = format!("/providers/proxies/{}", config::provider_id(index));
+                let reply = controller::request(at, Some(&secret), "PUT", &path)?;
+                if reply.code != 204 {
+                    // 内核仍在用旧节点，文件也换回来
+                    let print = config::write_provider(&dir, index, &chain[index].node)?;
+                    self.0.wrote(index, print);
+                    return Err(Error::Command("内核不接受更新后的节点".into()));
+                }
+                let path = format!("/proxies/{}", config::hop_name(index));
+                let group = controller::request(at, Some(&secret), "GET", &path)?;
+                let lost = group.body["now"] != name;
+                missing |= lost;
+                if let Some(node) = node {
+                    chain[index].node = node;
+                }
+                if let Some(session) = &mut lock(&self.0.inner).session {
+                    session.chain = chain.clone();
+                    for sub in &mut session.subscriptions {
+                        if sub.index == index {
+                            sub.missing = lost;
+                        }
                     }
                 }
             }
+            Ok(())
+        })();
+        // 旧连接还连着换掉的节点，多数已经不通，只会卡到超时
+        if moved {
+            close_line(at, &secret);
         }
+        result?;
         if missing {
             return Ok(Applied::Missing);
         }
-        store::write_base(&dir, &chain)?;
+        if moved {
+            store::write_base(&dir, &chain)?;
+        }
         Ok(Applied::Updated)
     }
 
@@ -1021,6 +1082,7 @@ impl State {
             ip_check: None,
             apps: vec![],
             subscriptions: vec![],
+            stalled: None,
             error: None,
         }
     }
@@ -1075,6 +1137,83 @@ impl Shared {
             Ok(_) => Ok(()),
             Err(e) => Err(Error::Core(format!("无法确认旧端口已关闭：{e}"))),
         }
+    }
+
+    /// 刚写过第 `index` 跳的节点文件，之后按这次的内容核对
+    fn wrote(&self, index: usize, print: String) {
+        if let Some(session) = &mut lock(&self.inner).session
+            && let Some(sub) = session
+                .subscriptions
+                .iter_mut()
+                .find(|sub| sub.index == index)
+        {
+            sub.wrote(print);
+        }
+    }
+
+    /// 线路连不上、分段测出是机场节点的问题时，提前更新一次订阅。
+    /// 订阅里这个节点换了参数就会自动恢复，不提示；下载失败或节点没变才提示连不上
+    fn update_early(self: &Arc<Self>, endpoint: Endpoint, run: String, index: usize, outage: u64) {
+        const DOWNLOAD_WAIT: Duration = Duration::from_secs(30);
+        let shared = Arc::downgrade(self);
+        thread::spawn(move || {
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let current = |inner: &Inner| {
+                inner
+                    .session
+                    .as_ref()
+                    .filter(|session| session.endpoint == endpoint && session.run_id == run)
+                    .map(|session| {
+                        let hop = &session.chain[index];
+                        (
+                            session.dir.clone(),
+                            session.profile.clone(),
+                            session.secret.clone(),
+                            session.recorder.clone(),
+                            hop.name().to_string(),
+                            hop.download().is_some(),
+                        )
+                    })
+            };
+            let Some((dir, profile, secret, recorder, name, kernel)) =
+                current(&lock(&shared.inner))
+            else {
+                return;
+            };
+            let before = config::provider_node_print(&dir, index, &name);
+            let downloaded = if kernel {
+                let path = format!("/providers/proxies/{}", config::provider_id(index));
+                match controller::request_within(
+                    endpoint,
+                    Some(&secret),
+                    "PUT",
+                    &path,
+                    DOWNLOAD_WAIT,
+                ) {
+                    Ok(reply) if reply.code == 204 => true,
+                    Ok(reply) => {
+                        // 响应可能带订阅地址，只保留固定类别
+                        let class = error_class(reply.body["message"].as_str().unwrap_or_default());
+                        recorder.fail(index, class);
+                        false
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                let updater = lock(&shared.updater).clone();
+                updater.is_some_and(|update| update(&profile))
+            };
+            let after = config::provider_node_print(&dir, index, &name);
+            // 节点没了由“网络已断开”提示，参数变了会自动恢复
+            let stall =
+                (!downloaded || (after.is_some() && after == before)).then_some(Stall::Node);
+            let mut inner = lock(&shared.inner);
+            if inner.outage == outage && current(&inner).is_some() {
+                inner.state.stalled = stall;
+            }
+        });
     }
 
     fn fail(&self, message: String) {
@@ -1208,6 +1347,12 @@ impl Shared {
         session.run_id = new_run_id();
         let mut checks = verify_core(&session, profile, self.settings.timeout)?;
         wait_forwarding(&mut session, self.settings.timeout)?;
+        let Session {
+            subscriptions, dir, ..
+        } = &mut session;
+        for sub in subscriptions {
+            sub.settle(dir);
+        }
         let exit = probe_exit(&self.settings, session.endpoint.proxy_port, "激活")?;
         let planned = session.exit_print.clone();
         if let Some(print) = session.live_print() {
@@ -1398,7 +1543,7 @@ impl Shared {
             endpoint,
             secret,
             dir: dir.clone(),
-            subscriptions: subscription::track(profile),
+            subscriptions: subscription::track(profile)?,
             recorder,
             profile: profile.id.clone(),
             chain: profile.chain.clone(),
@@ -1605,6 +1750,70 @@ fn controller_healthy(shared: &Shared, at: Endpoint, secret: &str) -> Result<(),
     Ok(())
 }
 
+/// 断开经过线路的连接，让程序立即重连、用上新节点。内核经线路访问 DoH 的连接、
+/// 中转那一层的连接也在列表里，一起断开。本机和授权内网的直连不经过线路，不受影响
+fn close_line(at: Endpoint, secret: &str) {
+    let Ok(reply) = controller::request(at, Some(secret), "GET", "/connections") else {
+        return;
+    };
+    let line = config::hop_name(0);
+    let on_line = |hop: &serde_json::Value| {
+        hop.as_str()
+            .is_some_and(|hop| hop == line || hop.starts_with(config::RELAY_PREFIX))
+    };
+    let ids: Vec<String> = reply.body["connections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item["chains"]
+                .as_array()
+                .is_some_and(|chains| chains.iter().any(on_line))
+        })
+        .filter_map(|item| item["id"].as_str().map(percent_encode))
+        .collect();
+    for id in ids {
+        let _ = controller::request(at, Some(secret), "DELETE", &format!("/connections/{id}"));
+    }
+}
+
+/// 查出口连续失败后分段测：先测整条线路，再只测最后一跳（机场节点）
+enum Diagnosis {
+    /// 线路是通的，只是查出口的网站连不上
+    Fine,
+    /// 这一跳（机场节点）连不上
+    Node(usize),
+    /// 机场节点通，出口节点连不上
+    Exit,
+}
+
+fn diagnose(settings: &Settings, at: Endpoint, secret: &str, last: usize) -> Diagnosis {
+    let reachable = |index: usize| {
+        let limit = settings.latency_timeout;
+        let path = format!(
+            "/proxies/{}/delay?timeout={}&url={}",
+            config::hop_name(index),
+            limit.as_millis(),
+            percent_encode(&settings.latency_url),
+        );
+        controller::request_within(
+            at,
+            Some(secret),
+            "GET",
+            &path,
+            limit + Duration::from_secs(2),
+        )
+        .is_ok_and(|reply| reply.code == 200)
+    };
+    if reachable(0) {
+        Diagnosis::Fine
+    } else if last == 0 || !reachable(last) {
+        Diagnosis::Node(last)
+    } else {
+        Diagnosis::Exit
+    }
+}
+
 /// 持续检查内核、端口归属、Controller 和出口，异常时停掉受管应用
 fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
     thread::spawn(move || {
@@ -1615,6 +1824,9 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
         let mut failures = 0;
         // 上一轮核对时的指纹。内核先写文件再换节点，连续两轮相同才确定新节点已经生效
         let mut settled = None;
+        // 连续几次查不到出口。每次连不上只分段测一次，恢复后重新计
+        let mut exit_failures = 0;
+        let mut diagnosed = false;
         loop {
             thread::sleep(WATCH_INTERVAL);
             let Some(shared) = shared.upgrade() else {
@@ -1635,6 +1847,8 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
             };
             let mut changed = None;
             let mut accepted = None;
+            let mut recovered = false;
+            let mut diagnosis = None;
             if Instant::now() > next_exit {
                 let known = lock(&shared.inner).state.exit_ip;
                 let prints = || {
@@ -1642,24 +1856,45 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                     let session = inner.session.as_ref()?;
                     Some((session.exit_print.clone(), session.live_print()?))
                 };
-                // 暂时连不上不算出口变化：请求只会失败，不会改走其他线路
-                if let (Some(known), Ok(exit)) = (
-                    known,
-                    probe_exit(&shared.settings, endpoint.proxy_port, "运行期"),
-                ) {
-                    match prints() {
-                        // 出口节点的参数更新过，新 IP 是正常结果
-                        Some((old, live)) if old != live => {
-                            if known != exit || settled.as_ref() == Some(&live) {
-                                accepted = Some((exit, live.clone()));
+                let probe = known.map(|known| {
+                    (
+                        known,
+                        probe_exit(&shared.settings, endpoint.proxy_port, "运行期"),
+                    )
+                });
+                match probe {
+                    Some((known, Ok(exit))) => {
+                        recovered = diagnosed;
+                        exit_failures = 0;
+                        diagnosed = false;
+                        match prints() {
+                            // 出口节点的参数更新过，新 IP 是正常结果
+                            Some((old, live)) if old != live => {
+                                if known != exit || settled.as_ref() == Some(&live) {
+                                    accepted = Some((exit, live.clone()));
+                                }
+                                settled = Some(live);
                             }
-                            settled = Some(live);
+                            _ if known != exit => {
+                                changed = Some(format!("出口从 {known} 变成 {exit}"));
+                            }
+                            _ => {}
                         }
-                        _ if known != exit => {
-                            changed = Some(format!("出口从 {known} 变成 {exit}"));
-                        }
-                        _ => {}
                     }
+                    // 暂时连不上不算出口变化：请求只会失败，不会改走其他线路。
+                    // 连续失败才分段测，看是哪一段连不上
+                    Some((_, Err(_))) => {
+                        exit_failures += 1;
+                        if exit_failures >= STALL_FAILURES && !diagnosed {
+                            diagnosed = true;
+                            let last = lock(&shared.inner)
+                                .session
+                                .as_ref()
+                                .map_or(0, |session| session.chain.len().saturating_sub(1));
+                            diagnosis = Some(diagnose(&shared.settings, at, &secret, last));
+                        }
+                    }
+                    None => {}
                 }
                 next_exit = Instant::now() + interval;
             }
@@ -1691,18 +1926,52 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                         recorder,
                         ..
                     } = session;
+                    // 内核下载的线路节点没了或换了参数，旧连接多半已经不通
+                    let mut close = false;
                     for sub in subscriptions {
                         if sub.poll(dir, recorder) && controller_error.is_none() {
-                            sub.check(at, &secret);
+                            close |= sub.check(at, &secret);
                         }
+                        close |= sub.take_moved();
+                    }
+                    if close && controller_error.is_none() {
+                        close_line(at, &secret);
                     }
                     if let Some((_, print)) = &accepted {
                         session.exit_print = print.clone();
                     }
-                    session.healthy().err().or(controller_error).or(changed)
+                    let tampered = session.tampered().then(|| "节点配置被改动".to_string());
+                    session
+                        .healthy()
+                        .err()
+                        .or(controller_error)
+                        .or(tampered)
+                        .or(changed)
                 }
                 _ => return,
             };
+            // 机场节点连不上时，能提前更新订阅的先更新，结果出来再决定提示什么
+            let mut early = None;
+            match diagnosis {
+                Some(Diagnosis::Exit) => inner.state.stalled = Some(Stall::Exit),
+                Some(Diagnosis::Node(index)) => {
+                    let updatable = inner.session.as_ref().is_some_and(|session| {
+                        let hop = &session.chain[index];
+                        (hop.managed() && lock(&shared.updater).is_some())
+                            || hop.download().is_some_and(|sub| sub.proxy == "DIRECT")
+                    });
+                    if updatable {
+                        early = Some((index, inner.outage));
+                    } else {
+                        inner.state.stalled = Some(Stall::Node);
+                    }
+                }
+                Some(Diagnosis::Fine) | None => {}
+            }
+            if recovered {
+                inner.state.stalled = None;
+                inner.outage += 1;
+            }
             let mut moved = None;
             if let Some((exit, _)) = accepted {
                 inner.state.exit_ip = Some(exit);
@@ -1724,6 +1993,9 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
             drop(inner);
             if let Some(exit) = moved.filter(|_| problem.is_none()) {
                 shared.check(endpoint, exit);
+            }
+            if let Some((index, outage)) = early.filter(|_| problem.is_none()) {
+                shared.update_early(endpoint, run.clone(), index, outage);
             }
             if let Some(problem) = problem {
                 shared.fail(match shared.clean() {

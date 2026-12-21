@@ -1388,9 +1388,12 @@ button.chip:is(.warn, .bad):hover:enabled {
     flex: none;
     border-radius: var(--r-pill);
 }
-.ready-error {
-    max-width: 520px;
-    margin: 10px auto 0;
+/* 启动失败的原因，写在档案名下面 */
+.ready .reason {
+    margin-top: 2px;
+    font-size: 13px;
+    color: var(--bad);
+    overflow-wrap: anywhere;
 }
 
 /* 延迟，单位毫秒。测试中先显示“…”。颜色和 Clash Verge 相同 */

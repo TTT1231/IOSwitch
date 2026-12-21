@@ -2,7 +2,8 @@
 // 用法：node mock.mjs <证书目录> [内网 IPv4]。启动后在 stdout 输出一行端口 JSON。
 // 控制接口：GET /?key=value 修改 mode 并返回目前收到的事件：
 //   airport=<订阅正文>|down|hang、airport_fail=<状态码>|cut（正文照发，cut 在发完声明的长度前断开）、
-//   socks=on|off、doh=on|off、doh_off=cf|google|both、exit=<IP>|none、exit_failures=<次数>。
+//   socks=on|off、doh=on|off、doh_off=cf|google|both、doh_keep=on（DoH 响应后不断开）、exit=<IP>|none、exit_failures=<次数>。
+// 中转：fail_relay=<编号> 拒绝连接，hang_relay=<编号> 不回应，relay_key=<密码> 换掉 relay_k 的密码。
 // 出口和 DNS 检查：check_loc=<网站看到的地区>、check_trace=ok|limit、check_delay=<毫秒>、
 //   check_dns=<逗号分开的 DNS 服务器>、check_geo=<IP>=<地区>,…（没列的按 check_loc）、
 //   check_more=on|off（browserleaks 和 surfshark 打不开）。ipapi.is 的密钥是 bad 时按无效处理。
@@ -44,6 +45,7 @@ const mode = {
     check_dns: "198.51.100.53",
     check_geo: "",
     check_more: "on",
+    relay_key: "k1",
 };
 const sockets = new Set();
 let releaseIpapi;
@@ -96,8 +98,9 @@ const dohHandler = resolver => async (req, res) => {
     events.doh.push(name);
     if (resolver) events[resolver].push(name);
     res.setHeader("content-type", "application/dns-message");
-    // 每个 DoH 响应后断开连接，避免解析器之间复用隧道掩盖某台机器的故障与重连
-    res.setHeader("connection", "close");
+    // 每个 DoH 响应后断开连接，避免解析器之间复用隧道掩盖某台机器的故障与重连。
+    // doh_keep=on 时保持连接，像真实的 DoH 一样复用同一条隧道
+    if (mode.doh_keep !== "on") res.setHeader("connection", "close");
     res.end(reply);
 };
 
@@ -334,16 +337,27 @@ httpProxy.on("connect", (req, clientSocket, head) => {
     clientSocket.on("close", () => target.destroy());
 });
 
-// 中转只允许到本次模拟的两个 ISP 端口。缺少这一跳时 ISP 仍可达，测试必须能识别。
-function relay(id) {
+// 带密钥的中转建立过的通道。机场换了密钥后它们不断开，但不再转发
+const keyedTunnels = new Set();
+const relayAuth = () => "Basic " + Buffer.from("u:" + mode.relay_key).toString("base64");
+
+// 中转只允许到本次模拟的两个 ISP 端口，和分段测线路用的 probe.test。缺少这一跳时 ISP 仍可达，测试必须能识别。
+// keyed 的中转按 relay_key 核对用户 u 的密码，密码不对的新连接被拒绝
+function relay(id, keyed = false) {
     const server = http.createServer();
     server.on("connect", (req, client, head) => {
         client.on("error", () => {});
         events.relay.push(id + " " + req.url);
         // 收下请求但一直不回应，模拟中转失去响应
         if (mode.hang_relay === id) return;
-        const port = [ports.socks, ports.http].find(value => req.url === "127.0.0.1:" + value);
+        const port =
+            req.url === "probe.test:80"
+                ? ports.site
+                : [ports.socks, ports.http].find(value => req.url === "127.0.0.1:" + value);
         if (!port || mode.fail_relay === id) return client.destroy();
+        const key = mode.relay_key;
+        if (keyed && req.headers["proxy-authorization"] !== relayAuth())
+            return client.end("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
         const target = net.connect(port, "127.0.0.1", () => {
             const source = target.localPort;
             relayByPort.set(source, id);
@@ -351,6 +365,10 @@ function relay(id) {
             client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
             target.write(head);
             target.pipe(client).pipe(target);
+            if (!keyed) return;
+            const tunnel = { client, target, key };
+            keyedTunnels.add(tunnel);
+            client.once("close", () => keyedTunnels.delete(tunnel));
         });
         target.on("error", () => client.destroy());
         client.on("close", () => target.destroy());
@@ -416,6 +434,13 @@ const control = http.createServer((req, res) => {
         mode.ipapi = "";
     }
     if (mode.close_relay === "a") relayA.close();
+    // 旧密钥的通道不断也不通，和机场换密钥后多数节点的表现一样
+    for (const { client, target, key } of keyedTunnels) {
+        if (key === mode.relay_key) continue;
+        target.unpipe(client);
+        client.unpipe(target);
+        target.pause();
+    }
     if (mode.socks === "off") for (const socket of sockets) socket.destroy();
     for (const [socket, host] of dohSockets) if (dohOff(host)) socket.destroy();
     res.end(JSON.stringify(events));
@@ -431,6 +456,7 @@ ports.socks = await listen(socks);
 ports.http = await listen(httpProxy);
 ports.relay_a = await listen(relayA);
 ports.relay_b = await listen(relay("b"));
+ports.relay_k = await listen(relay("k", true));
 ports.subscription = await listen(subscription);
 ports.direct = await listen(direct);
 ports.direct6 = await listen(direct6, "::1");
