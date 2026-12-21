@@ -48,9 +48,7 @@ impl Relay {
                 "请提供已缓存的中转配置，或设置 IOSWITCH_E2E_PROVIDER_DIR",
             ));
         };
-        if node["type"].as_str() != Some("anytls") || node["sni"].as_str().is_none() {
-            return Err((Unexecuted, "该专项需要配置了 SNI 的 AnyTLS 中转"));
-        }
+        relayable(&node).map_err(|reason| (Unexecuted, reason))?;
         let mut child = Command::new("node")
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e/relay.mjs"))
             .stdin(Stdio::piped())
@@ -75,6 +73,28 @@ impl Relay {
         self.replies.read_line(&mut line).map_err(|_| err)?;
         line.trim().parse().map_err(|_| err)
     }
+}
+
+/// 测试在本机插一个 TCP 转发，把中转的地址改成 127.0.0.1。走 TCP 的协议都能这样断开；
+/// 用了 TLS 的还要写明 SNI，否则改地址后握手用的域名变了，证书核对不过
+fn relayable(node: &Value) -> Result<(), &'static str> {
+    let kind = node["type"].as_str().unwrap_or_default();
+    if matches!(kind, "hysteria" | "hysteria2" | "tuic" | "wireguard") {
+        return Err("中转走 UDP，本机的 TCP 转发断不开它");
+    }
+    let tls = matches!(kind, "anytls" | "trojan")
+        || node["tls"].as_bool() == Some(true)
+        || node.get("reality-opts").is_some();
+    let named = ["sni", "servername"]
+        .iter()
+        .any(|key| node[*key].as_str().is_some_and(|name| !name.is_empty()));
+    if tls && !named {
+        return Err("中转用了 TLS 但没写 SNI（sni 或 servername），改成本机地址后证书核对不过");
+    }
+    if node.get("plugin").is_some() {
+        return Err("中转用了 Shadowsocks 插件，暂时不支持");
+    }
+    Ok(())
 }
 
 const INTERVAL: u32 = 20;
@@ -200,4 +220,39 @@ pub(super) fn run(
     manager.stop().map_err(|_| (Failed, "未能停止专项档案"))?;
     cleaned(at, &[pid])?;
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relayable;
+
+    fn node(text: &str) -> serde_yaml_ng::Value {
+        serde_yaml_ng::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn relay_accepts_any_tcp_protocol_with_the_names_it_needs() {
+        for ok in [
+            "{type: anytls, sni: a.example}",
+            "{type: trojan, sni: a.example}",
+            "{type: vless, tls: true, servername: a.example}",
+            "{type: vless, servername: a.example, reality-opts: {public-key: x}}",
+            "{type: vmess}",
+            "{type: ss, cipher: aes-128-gcm}",
+            "{type: socks5}",
+            "{type: http}",
+        ] {
+            assert!(relayable(&node(ok)).is_ok(), "{ok}");
+        }
+        for bad in [
+            "{type: anytls}",
+            "{type: trojan, sni: ''}",
+            "{type: vmess, tls: true}",
+            "{type: hysteria2, sni: a.example}",
+            "{type: tuic}",
+            "{type: ss, plugin: obfs}",
+        ] {
+            assert!(relayable(&node(bad)).is_err(), "{bad}");
+        }
+    }
 }

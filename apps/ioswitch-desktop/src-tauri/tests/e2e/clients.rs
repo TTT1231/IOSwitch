@@ -133,6 +133,24 @@ impl Report {
         }));
     }
 
+    /// 地区检查的结果取决于第三方检测网站和节点能不能访问它们，和 IOSwitch 无关。
+    /// 拿不到数据时只提醒，不算未执行；查到不支持的地区照常算失败。分项汇总仍记为未执行
+    fn record_region(
+        &mut self,
+        part: Part,
+        name: &str,
+        verdict: Verdict,
+        reason: &str,
+        details: serde_json::Value,
+    ) {
+        if verdict != Unexecuted {
+            return self.record_in(part, name, verdict, reason, details);
+        }
+        let slot = &mut self.parts[part as usize];
+        *slot = Some(slot.map_or(Unexecuted, |v| v.worse(Unexecuted)));
+        self.note(name, &format!("没拿到第三方检测结果：{reason}"), details);
+    }
+
     pub fn step(&mut self, name: &str, verdict: Verdict, reason: &str) {
         self.record(name, verdict, reason, serde_json::Value::Null);
     }
@@ -809,21 +827,21 @@ impl Report {
             .iter()
             .map(|s| json!({ "client": s.client, "host": s.host, "trace": s.trace, "route_verified": s.route_verified, "limited": s.limited, "attempts": s.attempts }))
             .collect();
-        self.record_in(
+        self.record_region(
             Part::Ip,
             &format!("{phase}/IP 检测/档案出口地区"),
             profile.0,
             &profile.1,
             json!({ "exit": exit, "loc": code, "source": source }),
         );
-        self.record_in(
+        self.record_region(
             Part::Ip,
             &format!("{phase}/IP 检测/网站出口地区"),
             site.0,
             &site.1,
             json!({ "sites": sites_json, "regions_effective": evidence::REGIONS_EFFECTIVE }),
         );
-        self.record_in(Part::Dns, &format!("{phase}/DNS 检测/DNS 地区"), dns.0, &dns.1, json!({
+        self.record_region(Part::Dns, &format!("{phase}/DNS 检测/DNS 地区"), dns.0, &dns.1, json!({
                 "servers": servers, "geo": geo,
                 "seen": seen.iter().map(|s| json!({ "client": s.client, "session": s.session, "servers": s.servers() })).collect::<Vec<_>>()
             }));
@@ -929,16 +947,14 @@ impl Report {
                 })
                 .collect::<Vec<_>>()
                 .join("；");
-            if !complete {
+            let details = json!({ "exit": check.exit, "items": items });
+            if complete {
+                // 检查本身做完了，个别项没拿到第三方数据
+                self.record_region(part, name, verdict, &reason, details);
+            } else {
                 reason.push_str("（桌面端检查缺项）");
+                self.record_in(part, name, verdict, &reason, details);
             }
-            self.record_in(
-                part,
-                name,
-                verdict,
-                &reason,
-                json!({ "exit": check.exit, "items": items }),
-            );
         }
     }
 }
