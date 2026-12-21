@@ -5,15 +5,13 @@
 use std::{ffi::OsString, process::ExitCode};
 
 use ioswitch_terminal::{
-    check::notes_text,
+    check::{EXPIRED, notes_text},
     env,
     pipe::{self, Wait},
     protocol::{Launch, LaunchReply, Stage},
 };
 
 use crate::client::verify_peer;
-
-const EXPIRED: &str = "这次终端启动请求已失效";
 
 pub fn run(args: &[OsString]) -> ExitCode {
     let stage = match args.first().and_then(|arg| arg.to_str()) {

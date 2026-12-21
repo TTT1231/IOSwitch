@@ -2,7 +2,7 @@
 //! 按文件的确切路径问 Restart Manager，不按进程名结束任何程序。
 //! 退出码：0 没有被占用，3 被占用，1 查询失败。
 
-use std::{ffi::OsString, process::ExitCode, ptr};
+use std::{ffi::OsString, os::windows::ffi::OsStrExt, process::ExitCode, ptr};
 
 use windows_sys::Win32::{
     Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS},
@@ -24,7 +24,7 @@ pub fn holders(path: &std::path::Path) -> std::io::Result<Vec<u32>> {
         return Err(std::io::Error::from_raw_os_error(code as i32));
     }
     let result = (|| {
-        let file: Vec<u16> = path.as_os_str().encode_wide_null();
+        let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let files = [file.as_ptr()];
         // SAFETY: 只登记一个以 0 结尾的路径
         let code = unsafe {
@@ -68,17 +68,6 @@ pub fn holders(path: &std::path::Path) -> std::io::Result<Vec<u32>> {
     // SAFETY: 结束本次会话
     unsafe { RmEndSession(session) };
     result
-}
-
-trait EncodeWideNull {
-    fn encode_wide_null(&self) -> Vec<u16>;
-}
-
-impl EncodeWideNull for std::ffi::OsStr {
-    fn encode_wide_null(&self) -> Vec<u16> {
-        use std::os::windows::ffi::OsStrExt;
-        self.encode_wide().chain(Some(0)).collect()
-    }
 }
 
 pub fn run(args: &[OsString]) -> ExitCode {

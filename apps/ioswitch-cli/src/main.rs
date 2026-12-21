@@ -72,7 +72,7 @@ fn status() -> ExitCode {
             status::render(&status, local.as_ref())
         }
         Ok(Reply::Failed(failure)) => status::unavailable(&failure.message),
-        Ok(_) => status::unavailable("IOSwitch 的回复无效，请更新 IOSwitch"),
+        Ok(_) => status::unavailable(client::INVALID_REPLY),
         Err(error) => status::unavailable(&error.message()),
     };
     print!("{}", rendered.stdout);

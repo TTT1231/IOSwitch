@@ -140,8 +140,8 @@ fn handle(core: &Core, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
     loop {
         let request = match receive(pipe, Wait::up_to(IDLE).or_cancel(&stopped)) {
             Ok(request) => request,
-            Err(Some(reply)) => {
-                let _ = pipe.send(&reply);
+            Err(Some(failure)) => {
+                let _ = pipe.send(&Reply::Failed(failure));
                 return;
             }
             Err(None) => return,
@@ -164,7 +164,7 @@ fn handle(core: &Core, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
                         _ => return,
                     }
                 }
-                Err(reply) => reply,
+                Err(reply) => *reply,
             },
             Request::Connect {
                 mode: Mode::Managed,
@@ -181,19 +181,19 @@ fn handle(core: &Core, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
 }
 
 /// 读一条请求。版本不同时回一条失败，其他错误直接断开
-fn receive(pipe: &Pipe, wait: Wait) -> Result<Request, Option<Reply>> {
+fn receive(pipe: &Pipe, wait: Wait) -> Result<Request, Option<Failure>> {
     let body = pipe.receive_raw(wait).map_err(|_| None)?;
     match protocol::decode::<Request>(&body) {
         Ok(request) => Ok(request),
-        Err(DecodeError::Version(_)) => Err(Some(failed(
+        Err(DecodeError::Version(_)) => Err(Some(Failure::new(
             Code::Version,
             "IOSwitch 和 ioswitch 命令的版本不一致，请更新 IOSwitch",
         ))),
-        Err(DecodeError::Invalid(_)) => Err(Some(failed(Code::Invalid, "请求无效"))),
+        Err(DecodeError::Invalid(_)) => Err(Some(Failure::new(Code::Invalid, "请求无效"))),
     }
 }
 
-/// 从实际运行记录取最少的状态。不含控制端口、密钥、订阅地址和节点凭据
+/// 命令行需要的状态。不含控制端口、密钥、订阅地址和节点凭据
 pub fn status(core: &Core, caller: Option<&Process>, connection: Option<&str>) -> Status {
     let state = core.manager.state();
     let run = core.manager.run();
@@ -278,22 +278,23 @@ fn prepare(
     core: &Core,
     caller: &Process,
     connection: Option<&str>,
-) -> Result<(Prepared, Run), Reply> {
+) -> Result<(Prepared, Run), Box<Reply>> {
     let status = status(core, Some(caller), connection);
     if status.caller_managed {
-        return Err(Reply::Already(status));
+        return Err(Reply::Already(status).into());
     }
     if let Some(connection) = &status.connection {
-        return Err(match connection.validity {
+        let reply = match connection.validity {
             Validity::Current => Reply::Already(status),
             _ => failed(
                 Code::Stale,
                 "原连接已失效，请先输入 exit 返回原终端，再执行 ioswitch -c",
             ),
-        });
+        };
+        return Err(reply.into());
     }
     let (Some(run), Some(profile)) = (core.manager.run(), status.profile.as_ref()) else {
-        return Err(not_running(&status));
+        return Err(not_running(&status).into());
     };
     Ok((
         Prepared {
@@ -311,19 +312,15 @@ fn commit(core: &Core, run: &Run) -> Reply {
     if core.manager.run().as_ref() != Some(run) {
         return failed(Code::Changed, "档案已停止或切换，没有连接，请重试");
     }
-    let status = status(core, None, None);
-    let profile = status.profile.unwrap_or(ProfileStatus {
-        name: String::new(),
-        node: String::new(),
-        core: CoreState::Running,
-        line: LineState::Normal,
-        proxy_port: None,
-        error: None,
-    });
-    Reply::Connected(Connected {
-        profile: profile.name,
-        node: profile.node,
-    })
+    connected(status(core, None, None))
+}
+
+fn connected(status: Status) -> Reply {
+    let (profile, node) = status
+        .profile
+        .map(|profile| (profile.name, profile.node))
+        .unwrap_or_default();
+    Reply::Connected(Connected { profile, node })
 }
 
 fn managed(core: &Core, shell: protocol::Shell, cwd: PathBuf) -> Reply {
@@ -335,20 +332,7 @@ fn managed(core: &Core, shell: protocol::Shell, cwd: PathBuf) -> Reply {
         return failed(Code::Invalid, &format!("目录 {} 已不存在", cwd.display()));
     }
     match core.launch_shell(ShellId::from_kind(shell), Some(cwd)) {
-        Ok(_) => {
-            let profile = status.profile.unwrap_or(ProfileStatus {
-                name: String::new(),
-                node: String::new(),
-                core: CoreState::Running,
-                line: LineState::Normal,
-                proxy_port: None,
-                error: None,
-            });
-            Reply::Connected(Connected {
-                profile: profile.name,
-                node: profile.node,
-            })
-        }
+        Ok(_) => connected(status),
         Err(error) => failed(Code::Launch, &readable(&error)),
     }
 }

@@ -12,6 +12,8 @@ use ioswitch_terminal::{
     protocol::{self, Code, DecodeError, Failure, Reply, Request},
 };
 
+pub const INVALID_REPLY: &str = "IOSwitch 的回复无效，请更新 IOSwitch";
+
 /// 连不上桌面端的原因
 #[derive(Debug)]
 pub enum Unavailable {

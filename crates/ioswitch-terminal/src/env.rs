@@ -174,7 +174,7 @@ fn bypass_items(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// 比较 `env` 和档案代理。`env` 是环境的全部或只含代理相关的几项都可以
+/// 比较 `env` 和档案代理。`env` 可以是整个环境，也可以只有代理相关的几项
 pub fn assess<K: AsRef<str>, V: AsRef<str>>(env: &[(K, V)], port: u16) -> Assessment {
     let mut issues = vec![];
     let mut missing = vec![];
@@ -267,7 +267,7 @@ pub fn assess<K: AsRef<str>, V: AsRef<str>>(env: &[(K, V)], port: u16) -> Assess
     Assessment { fit, issues }
 }
 
-/// 只取代理相关的变量，用于报告给桌面端或普通连接核对。其他变量不出本机进程
+/// 只挑出代理相关的变量。报告给等待方时，别的变量不带出去
 pub fn proxy_entries<I, K, V>(env: I) -> Vec<(String, String)>
 where
     I: IntoIterator<Item = (K, V)>,

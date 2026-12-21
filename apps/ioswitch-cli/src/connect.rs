@@ -7,6 +7,7 @@
 
 use std::{
     io,
+    os::windows::io::AsHandle,
     path::{Path, PathBuf},
     process::ExitCode,
     time::{Duration, Instant},
@@ -36,10 +37,6 @@ fn fail(message: &str) -> ExitCode {
     ExitCode::from(1)
 }
 
-fn cwd() -> io::Result<PathBuf> {
-    std::env::current_dir()
-}
-
 fn already(status: &protocol::Status) -> ExitCode {
     if status.caller_managed {
         eprintln!("当前终端已受管，不再启动子 Shell");
@@ -58,7 +55,7 @@ pub fn managed() -> ExitCode {
         Ok(desktop) => desktop,
         Err(error) => return fail(&error.message()),
     };
-    let Ok(cwd) = cwd() else {
+    let Ok(cwd) = std::env::current_dir() else {
         return fail("当前目录已不存在，换个目录再试");
     };
     let request = Request::Connect {
@@ -73,7 +70,7 @@ pub fn managed() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Reply::Failed(failure)) => fail(&failure.message),
-        Ok(_) => fail("IOSwitch 的回复无效，请更新 IOSwitch"),
+        Ok(_) => fail(client::INVALID_REPLY),
         Err(error) => fail(&error.message()),
     }
 }
@@ -84,7 +81,7 @@ pub fn plain() -> ExitCode {
         Ok(desktop) => desktop,
         Err(error) => return fail(&error.message()),
     };
-    let Ok(cwd) = cwd() else {
+    let Ok(cwd) = std::env::current_dir() else {
         return fail("当前目录已不存在，换个目录再试");
     };
     let request = Request::Connect {
@@ -97,7 +94,7 @@ pub fn plain() -> ExitCode {
         Ok(Reply::Prepared(prepared)) => prepared,
         Ok(Reply::Already(status)) => return already(&status),
         Ok(Reply::Failed(failure)) => return fail(&failure.message),
-        Ok(_) => return fail("IOSwitch 的回复无效，请更新 IOSwitch"),
+        Ok(_) => return fail(client::INVALID_REPLY),
         Err(error) => return fail(&error.message()),
     };
     if detected.guessed {
@@ -180,24 +177,20 @@ fn start(
     .map_err(|error| format!("打不开 {}：{error}", detected.program.display()))?;
     job.assign(&child.process)
         .map_err(|error| format!("无法管理子 Shell：{error}"))?;
-    if !child.process.in_job(job.raw()).unwrap_or(false) {
+    if !child.process.in_job(job.as_handle()).unwrap_or(false) {
         return Err("无法管理子 Shell".into());
     }
     if guard.cancelled() {
         return Err("已取消".into());
     }
     child.resume().map_err(|error| error.to_string())?;
-    let connected = match serve(
+    if let Err(message) = serve(
         &listener, &child, &job, &ticket, prepared, desktop, &guard, &check,
     ) {
-        Ok(connected) => connected,
-        Err(message) => {
-            job.terminate(1);
-            return Err(message);
-        }
-    };
+        job.terminate(1);
+        return Err(message);
+    }
     drop(listener);
-    let _ = connected;
     let code = child
         .process
         .wait(None)
@@ -228,7 +221,7 @@ fn serve(
     desktop: &Desktop,
     guard: &ctrl::Guard,
     check: &Path,
-) -> Result<Connected, String> {
+) -> Result<(), String> {
     let deadline = Instant::now() + SCRIPT_TIMEOUT;
     let stop = || guard.cancelled() || !child.process.alive();
     loop {
@@ -262,7 +255,7 @@ fn serve(
         };
         if reported != ticket {
             let _ = pipe.send(&LaunchReply::Deny {
-                message: "这次终端启动请求已失效".into(),
+                message: check::EXPIRED.into(),
             });
             continue;
         }
@@ -271,21 +264,23 @@ fn serve(
             let _ = pipe.send(&reply);
             continue;
         }
-        if let LaunchReply::Deny { message } = reply {
+        // 原因由本进程打印，检查程序只需知道不放行
+        let deny = || {
             let _ = pipe.send(&LaunchReply::Deny {
                 message: String::new(),
             });
+        };
+        if let LaunchReply::Deny { message } = reply {
+            deny();
             return Err(message);
         }
         let connected = match desktop.ask(&Request::Commit, Wait::up_to(Duration::from_secs(15))) {
             Ok(Reply::Connected(connected)) => connected,
             Ok(Reply::Failed(failure)) => {
-                let _ = pipe.send(&LaunchReply::Deny {
-                    message: String::new(),
-                });
+                deny();
                 return Err(failure.message);
             }
-            Ok(_) => return Err("IOSwitch 的回复无效，请更新 IOSwitch".into()),
+            Ok(_) => return Err(client::INVALID_REPLY.into()),
             Err(error) => return Err(error.message()),
         };
         job.release()
@@ -299,6 +294,6 @@ fn serve(
             connected.profile, connected.node
         );
         let _ = pipe.send(&LaunchReply::Continue { notes: vec![] });
-        return Ok(connected);
+        return Ok(());
     }
 }

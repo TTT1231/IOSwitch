@@ -8,7 +8,7 @@ use windows_sys::Win32::System::Registry::{
 
 use super::process;
 
-/// Windows 系统代理里记录过的地址，即使代理当前没有启用也拒绝回连
+/// 系统代理里填过的端口，没启用的也算
 pub fn system_proxy_ports() -> Vec<u16> {
     let subkey = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
     let name = "ProxyServer";

@@ -1,5 +1,5 @@
 //! 命名管道。只允许本机当前用户访问，拒绝远程连接，不开 TCP 端口。
-//! 读写都能设期限和取消条件：等待方不能因为对方卡住而卡住，停档时要能立刻放弃等待。
+//! 读写都能设期限和取消条件：对方卡住时等待方能脱身，停档时立刻放弃等待。
 
 use std::{
     io,
@@ -686,11 +686,11 @@ mod tests {
     }
 
     /// 经网络路径连进来的客户端被拒绝。对照组是同样权限、不拒绝远程的管道：
-    /// 它能连上，说明本机的网络路径本身可用。
-    /// 验的是系统对拒绝远程标志的处理，要本机开着 Server 服务，改到管道创建时跑：
+    /// 经网络路径连进来的客户端被拒绝。先连一条权限相同、不拒绝远程的对照管道，
+    /// 确认本机的网络路径可用（要开着 Server 服务）。改了管道创建后手动跑：
     /// `cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored`
     #[test]
-    #[ignore = "需要本机 Server 服务，改到管道创建时跑"]
+    #[ignore = "需要本机 Server 服务，改了管道创建后手动跑"]
     fn remote_clients_are_rejected() {
         let ours = test_name("remote");
         let _listener = Listener::bind(&ours).unwrap();

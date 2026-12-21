@@ -152,13 +152,10 @@ impl Desktop {
                     pipe.receive::<Request>(Wait::up_to(Duration::from_secs(60)))
                 {
                     record.lock().unwrap().push(request.clone());
-                    match answer(&request) {
-                        Some(reply) => {
-                            if pipe.send(&reply).is_err() {
-                                break;
-                            }
-                        }
-                        None => {}
+                    if let Some(reply) = answer(&request)
+                        && pipe.send(&reply).is_err()
+                    {
+                        break;
                     }
                 }
             }
@@ -897,7 +894,7 @@ fn real_powershell_profile_paths_resolve() {
             4,
             "{shown}"
         );
-        for pair in paths.chunks_exact(2) {
+        for pair in paths.as_chunks::<2>().0 {
             assert!(Path::new(pair[0]).ends_with("profile.ps1"), "{shown}");
             assert!(
                 Path::new(pair[1]).ends_with("Microsoft.PowerShell_profile.ps1"),
