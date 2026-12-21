@@ -1,25 +1,74 @@
 /** 后端快照的结构，与 src-tauri 里的同名类型对应 */
 export type Status = "stopped" | "starting" | "running" | "failed";
 
-/** 激活后检查 Claude、ChatGPT 看到的出口和 DNS 在不在支持地区。`checking` 是还在查 */
+/** 激活后检查 Claude 看到的出口和 DNS 在不在支持地区。`checking` 是还在查 */
 export type CheckStatus = "checking" | "passed" | "failed" | "unexecuted";
 
+/** 一个地址在哪、属于谁、被哪些网站看到 */
+export interface CheckHost {
+    ip: string;
+    /** 国家或地区代码，还没查到时为空 */
+    country: string | null;
+    /** 城市，照检测网站的写法 */
+    place: string | null;
+    isp: string | null;
+    asn: number | null;
+    /** 例如 claude.ai、browserleaks */
+    seen_by: string[];
+    /** 在不在 Claude 支持的地区，查不到时为空 */
+    supported: boolean | null;
+}
+
 export interface CheckItem {
-    /** 出口、Claude、ChatGPT、DNS */
+    /** 出口、Claude、DNS */
     name: string;
+    /** 还在查时是 `checking`，已经看到的地址照常列出 */
     status: CheckStatus;
     /** 国家或地区代码，不在支持地区的排在前面 */
     regions: string[];
-    /** 出口 IP、网站看到的地址、DNS 服务器 */
-    ips: string[];
+    /** 出口、网站看到的地址、DNS 服务器 */
+    hosts: CheckHost[];
     /** 没查完的原因 */
     problem: string | null;
 }
 
+/** IPPure 对它看到的地址的评估，不参与判定 */
+export interface Quality {
+    ip: string;
+    /** 0 到 100，越低越干净 */
+    score: number;
+    residential: boolean;
+    broadcast: boolean;
+}
+
+/** ipapi.is 对出口的安全检测。VPN 服务商、情报源数量只在有记录时返回 */
+export interface Security {
+    vpn: boolean;
+    /** 例如 NordVPN */
+    vpn_service: string | null;
+    proxy: boolean;
+    tor: boolean;
+    crawler: boolean;
+    abuser: boolean;
+    /** 命中的恶意情报源数量，只在有滥用记录时有（ipapi.is 的 abuser.source_count） */
+    abuse_hits: number | null;
+    /** 查过的情报源总数（abuser.total_sources），界面不显示 */
+    abuse_sources: number | null;
+    /** 所属组织的滥用评分（company.abuser_score），例如 "0.0098 (Elevated)" */
+    company_abuse: string | null;
+}
+
 export interface IpCheck {
+    /** 三项都查完之前是 `checking`，查完一项先显示一项 */
     status: CheckStatus;
     exit: string;
     items: CheckItem[];
+    quality: Quality | null;
+    quality_problem: string | null;
+    security: Security | null;
+    security_problem: string | null;
+    /** 密钥有问题时请用户重新填：missing 没填，invalid 无效 */
+    security_key: "missing" | "invalid" | null;
 }
 
 export interface Endpoint {
@@ -126,4 +175,6 @@ export interface Snapshot {
     resuming: boolean;
     shells: ShellSettings[];
     confirm_quit: boolean;
+    /** 填过 ipapi.is 密钥时是它的后四位，太短时为空字符串；没填是 null */
+    ipapi_key_tail: string | null;
 }

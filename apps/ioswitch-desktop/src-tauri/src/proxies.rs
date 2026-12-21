@@ -289,6 +289,64 @@ fn read_text(file: &Path) -> Result<String, String> {
     fs::read_to_string(file).map_err(|_| format!("无法读取 {name}"))
 }
 
+/// 默认按字段脱敏，兼容行内映射、引号和多行值。
+fn mask_config(value: &mut Value) {
+    const MASK: &str = "••••••";
+    match value {
+        Value::Mapping(map) => {
+            for (key, child) in map {
+                let field = key
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .replace('_', "-");
+                if [
+                    "password",
+                    "passwd",
+                    "secret",
+                    "token",
+                    "uuid",
+                    "private-key",
+                    "pre-shared-key",
+                    "preshared-key",
+                    "auth",
+                    "header",
+                    "cookie",
+                    "credential",
+                    "api-key",
+                ]
+                .iter()
+                .any(|part| field.contains(part))
+                    || matches!(
+                        field.as_str(),
+                        "url"
+                            | "username"
+                            | "key"
+                            | "psk"
+                            | "id"
+                            | "users"
+                            | "path"
+                            | "obfs-param"
+                            | "client-fingerprint-key"
+                    )
+                {
+                    *child = Value::String(MASK.into());
+                } else {
+                    mask_config(child);
+                }
+            }
+        }
+        Value::Sequence(list) => list.iter_mut().for_each(mask_config),
+        Value::Tagged(_) => *value = Value::String(MASK.into()),
+        Value::String(text)
+            if text.contains("://") && (text.contains('?') || text.contains('@')) =>
+        {
+            *text = MASK.into()
+        }
+        _ => {}
+    }
+}
+
 fn modified_ms(file: &Path) -> Option<u64> {
     let at = fs::metadata(file).ok()?.modified().ok()?;
     Some(at.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
@@ -740,6 +798,19 @@ impl Core {
         Ok(())
     }
 
+    pub fn proxy_file(&self, id: &str, reveal: bool) -> Result<String, String> {
+        let path = {
+            let inner = lock(&self.inner);
+            let proxy = inner.saved.proxy(id)?;
+            self.proxy_dir(&proxy.id).join(SOURCE)
+        };
+        let mut source = clash::read(&path).map_err(|e| e.to_string())?;
+        if !reveal {
+            mask_config(&mut source);
+        }
+        to_text(&source)
+    }
+
     /// 有档案在用时拒绝删除
     pub fn delete_proxy(&self, id: &str) -> Result<(), String> {
         let mut inner = lock(&self.inner);
@@ -1011,6 +1082,17 @@ mod tests {
 
     use super::*;
     use crate::network::Settings;
+
+    #[test]
+    fn proxy_file_masks_nested_credentials() {
+        let mut yaml: Value = serde_yaml_ng::from_str(
+            "mixed-port: 7890\nproxies: [{name: Tokyo, password: hidden1, uuid: hidden2}]\nproxy-providers:\n  A:\n    url: https://test.invalid/hidden3\n    header: {Authorization: hidden4}\nauthentication: [hidden5]\nprivate_key: |\n  hidden6\n"
+        ).unwrap();
+        mask_config(&mut yaml);
+        let file = to_text(&yaml).unwrap();
+        assert!(!file.contains("hidden"));
+        assert!(file.contains("Tokyo") && file.contains("mixed-port: 7890"));
+    }
 
     fn proxy(name: &str) -> Proxy {
         let source = Source::Url {

@@ -278,6 +278,8 @@ struct Shared {
     controller_probe: Option<ControllerProbe>,
     /// 当前回连拒绝端口。更换配置来源后由调用方更新
     known_proxies: Mutex<Vec<u16>>,
+    /// 用户填的 ipapi.is 密钥。每次检查开始时读取
+    ipapi_key: Mutex<Option<String>>,
     /// 激活、停止和故障清理互斥，同一时间只运行一个流程
     flow: Mutex<()>,
     inner: Mutex<Inner>,
@@ -289,6 +291,10 @@ struct Inner {
     state: State,
     /// 第几次出口检查。重新检查或换了会话后，旧的检查结果不再写入
     check_run: u64,
+    /// 本次检查之后单独补查的 ipapi.is 结果，整个检查后写回的结果也用它
+    security: Option<ipcheck::SecurityPart>,
+    /// 第几次单独补查 ipapi.is，密钥又换了时旧结果不再写入
+    security_run: u64,
 }
 
 /// 一次激活的全部资源。丢弃时结束内核和应用，磁盘上的配置留给下次启动。
@@ -438,15 +444,23 @@ impl Manager {
             last_ports: vec![],
             state: State::empty(Status::Stopped),
             check_run: 0,
+            security: None,
+            security_run: 0,
         };
         Self(Arc::new(Shared {
             settings,
             stopper,
             controller_probe,
             known_proxies: Mutex::new(known),
+            ipapi_key: Mutex::new(None),
             flow: Mutex::new(()),
             inner: Mutex::new(inner),
         }))
+    }
+
+    /// 换了 ipapi.is 密钥。下次检查起用新的，不自动重新检查
+    pub fn set_ipapi_key(&self, key: Option<String>) {
+        *lock(&self.0.ipapi_key) = key;
     }
 
     /// 更新回连拒绝端口。下一次生成配置和取端口时生效。
@@ -542,6 +556,12 @@ impl Manager {
         };
         self.0.check(endpoint, exit);
         Ok(())
+    }
+
+    /// 换了 ipapi.is 密钥后只重查风险标记，出口、网站和 DNS 的结果不动。
+    /// 删掉密钥时直接换回填写框。没有运行的档案时什么也不做，下次激活自然会查
+    pub fn recheck_security(&self) {
+        self.0.check_security();
     }
 
     /// 还没启动内核就已确定无法使用，例如节点不在配置里。已有会话时不覆盖它的状态
@@ -1070,9 +1090,12 @@ impl Shared {
     /// 在后台检查出口和 DNS 的地区，不挡激活和应用。上一次还没查完就作废，
     /// 结果只写回同一个会话
     fn check(self: &Arc<Self>, endpoint: Endpoint, exit: Ipv4Addr) {
-        let Some(plan) = self.settings.ip_check.clone() else {
+        let Some(mut plan) = self.settings.ip_check.clone() else {
             return;
         };
+        if let Some(key) = lock(&self.ipapi_key).clone() {
+            plan.ipapi_key = Some(key);
+        }
         let run = {
             let mut inner = lock(&self.inner);
             // 重新检查和停止同时发生时，会话可能已经换了
@@ -1084,7 +1107,8 @@ impl Shared {
                 return;
             }
             inner.check_run += 1;
-            inner.state.ip_check = Some(ipcheck::IpCheck::checking(exit));
+            inner.security = None;
+            inner.state.ip_check = Some(ipcheck::IpCheck::checking(&plan, exit));
             inner.check_run
         };
         let shared = Arc::downgrade(self);
@@ -1110,12 +1134,71 @@ impl Shared {
                     .upgrade()
                     .is_none_or(|shared| !current(&lock(&shared.inner)))
             };
-            let result = ipcheck::run(&plan, exit, &get, &stop);
-            if let Some(shared) = shared.upgrade() {
-                let mut inner = lock(&shared.inner);
-                if current(&inner) {
-                    inner.state.ip_check = Some(result);
+            // 查完一部分就写回一部分，界面边查边显示
+            let report = |check: &ipcheck::IpCheck| {
+                if let Some(shared) = shared.upgrade() {
+                    let mut inner = lock(&shared.inner);
+                    if current(&inner) {
+                        let check = match &inner.security {
+                            Some(part) => check.clone().with_security(part),
+                            None => check.clone(),
+                        };
+                        inner.state.ip_check = Some(check);
+                    }
                 }
+            };
+            ipcheck::run(&plan, exit, &get, &stop, &report);
+        });
+    }
+
+    fn check_security(self: &Arc<Self>) {
+        let Some(mut plan) = self.settings.ip_check.clone() else {
+            return;
+        };
+        plan.ipapi_key = lock(&self.ipapi_key).clone();
+        let has_key = plan.ipapi_key.is_some();
+        let (endpoint, exit, run) = {
+            let mut inner = lock(&self.inner);
+            let (Some(session), Some(check)) = (&inner.session, &inner.state.ip_check) else {
+                return;
+            };
+            let (endpoint, exit) = (session.endpoint, check.exit);
+            inner.security_run += 1;
+            let part = if has_key {
+                ipcheck::SecurityPart::checking()
+            } else {
+                ipcheck::SecurityPart::missing()
+            };
+            inner.state.ip_check = inner.state.ip_check.take().map(|c| c.with_security(&part));
+            inner.security = Some(part);
+            (endpoint, exit, (inner.check_run, inner.security_run))
+        };
+        if !has_key {
+            return;
+        }
+        let shared = Arc::downgrade(self);
+        thread::spawn(move || {
+            let agent = match shared.upgrade() {
+                Some(shared) => agent(&shared.settings, endpoint.proxy_port, true).ok(),
+                None => return,
+            };
+            let get = |url: &str| {
+                agent
+                    .as_ref()
+                    .map_or_else(ipcheck::Reply::default, |agent| check_reply(agent, url))
+            };
+            let part = ipcheck::check_security(&plan, exit, &get);
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let mut inner = lock(&shared.inner);
+            let same_session = inner
+                .session
+                .as_ref()
+                .is_some_and(|session| session.endpoint == endpoint);
+            if same_session && (inner.check_run, inner.security_run) == run {
+                inner.state.ip_check = inner.state.ip_check.take().map(|c| c.with_security(&part));
+                inner.security = Some(part);
             }
         });
     }

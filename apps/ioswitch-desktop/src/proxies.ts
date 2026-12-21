@@ -36,6 +36,7 @@ let editing: {
     typed: string;
     error: string;
     confirming: boolean;
+    fromMenu: boolean;
     busy: boolean;
 } | null = null;
 
@@ -186,7 +187,7 @@ async function pickFile() {
 }
 
 // ===== 编辑 =====
-function openEdit(proxy: Proxy) {
+function openEdit(proxy: Proxy, fromMenu = false) {
     editing = {
         id: proxy.id,
         name: proxy.name,
@@ -195,11 +196,12 @@ function openEdit(proxy: Proxy) {
         minutes: String(proxy.interval_minutes),
         typed: String(proxy.interval_minutes),
         error: "",
-        confirming: false,
+        confirming: fromMenu,
+        fromMenu,
         busy: false,
     };
     drawEdit();
-    testOnce(proxy);
+    if (!fromMenu) testOnce(proxy);
 }
 
 function drawEdit() {
@@ -293,6 +295,7 @@ function confirmDelete() {
 
 function cancelDelete() {
     if (!editing || editing.busy) return;
+    if (editing.fromMenu) return closeDialog();
     editing.confirming = false;
     drawEdit();
 }
@@ -344,8 +347,128 @@ export function drawProxyDialogs() {
     drawEdit();
 }
 
+function yamlLine(line: string) {
+    const match = /^(\s*(?:- )?)([^:]+):(\s.*|$)/.exec(line);
+    const prefix = match ? `${esc(match[1])}<span class="yaml-key">${esc(match[2])}</span>:` : "";
+    const value = match ? match[3] : line;
+    const kind = /^\s*\d+(?:\.\d+)?$/.test(value) ? "number" : "value";
+    return `${prefix}<span class="yaml-${kind}">${esc(value)}</span>`;
+}
+
+/** serde_yaml 允许列表的短横线和父键同列。按层级和同级序号记住折叠，避免脱敏改变行号。 */
+function yamlTree(text: string, folded: Set<string>) {
+    const lines = text.replace(/\n$/, "").split(/\r?\n/);
+    const levels = lines.map(line => line.search(/\S/) * 2 + Number(/^\s*-(?: |$)/.test(line)));
+    const stack = [{ level: -1, path: "", children: 0 }];
+    const html: string[] = [];
+    for (const [i, line] of lines.entries()) {
+        while (stack.length > 1 && stack[stack.length - 1].level >= levels[i]) {
+            stack.pop();
+            html.push("</details>");
+        }
+        const parent = stack[stack.length - 1];
+        const path = `${parent.path}/${parent.children++}`;
+        const row = `<span class="gutter" data-line="${i + 1}"></span>${yamlLine(line)}`;
+        if (levels[i + 1] > levels[i]) {
+            stack.push({ level: levels[i], path, children: 0 });
+            html.push(`<details data-path="${path}" ${folded.has(path) ? "" : "open"}><summary>${row}</summary>`);
+        } else html.push(`<div>${row}</div>`);
+    }
+    return html.join("") + "</details>".repeat(stack.length - 1);
+}
+
+async function viewFile(proxy: Proxy) {
+    openDialog("查看文件", '<div class="dbody yaml-loading">正在读取…</div>', "", "file-view");
+    const loading = dialog.querySelector(".yaml-loading");
+    try {
+        const read = (reveal: boolean) => invoke<string>("proxy_file", { id: proxy.id, reveal });
+        const masked = await read(false);
+        if (!dialog.open || !loading?.isConnected) return;
+        openDialog(
+            "查看文件",
+            `<div class="file-meta"><span class="cut grow">${esc(proxy.name)}</span><button type="button" class="mini"></button></div><div class="yaml" tabindex="0" aria-label="YAML 配置">${yamlTree(masked, new Set())}</div>`,
+            "",
+            "file-view",
+        );
+        const eye = dialog.querySelector<HTMLButtonElement>(".file-meta .mini")!;
+        const yaml = dialog.querySelector<HTMLElement>(".yaml")!;
+        let visible = false;
+        function setVisible(show: boolean) {
+            visible = show;
+            eye.innerHTML = icon(show ? "eye" : "eyeOff");
+            eye.dataset.tip = show ? "隐藏敏感字段" : "显示敏感字段";
+            eye.setAttribute("aria-label", eye.dataset.tip);
+            eye.setAttribute("aria-pressed", String(show));
+        }
+        setVisible(false);
+        eye.onclick = async () => {
+            eye.disabled = true;
+            try {
+                const lines = visible ? masked : await read(true);
+                if (!dialog.open || !eye.isConnected) return;
+                const folded = new Set(
+                    Array.from(
+                        yaml.querySelectorAll<HTMLDetailsElement>("details:not([open])"),
+                        block => block.dataset.path!,
+                    ),
+                );
+                const top = yaml.scrollTop;
+                yaml.innerHTML = yamlTree(lines, folded);
+                yaml.scrollTop = top;
+                setVisible(!visible);
+            } catch (error) {
+                if (dialog.open && eye.isConnected) toast(plainError(String(error)), true);
+            } finally {
+                eye.disabled = false;
+            }
+        };
+    } catch (error) {
+        if (dialog.open && loading?.isConnected) loading.textContent = plainError(String(error));
+    }
+}
+
+function bindCardMenu() {
+    const menu = document.createElement("div");
+    menu.popover = "auto";
+    menu.className = "proxy-menu";
+    menu.setAttribute("role", "menu");
+    document.body.append(menu);
+    document.addEventListener("contextmenu", event => {
+        const card = event.target instanceof Element ? event.target.closest<HTMLElement>("article.proxy") : null;
+        const snapshot = host.snapshot();
+        const proxy = findProxy(snapshot, card?.dataset.key);
+        if (!card || !snapshot || !proxy || dialog.open) return;
+        event.preventDefault();
+        const used = snapshot.profiles.some(profile => profile.proxy === proxy.id);
+        menu.innerHTML = `<button role="menuitem">${icon("file")}查看文件</button>${used ? "" : `<button role="menuitem" class="delete">${icon("trash")}删除</button>`}`;
+        menu.onclick = click => {
+            const button = click.target instanceof Element && click.target.closest("button");
+            if (!button) return;
+            menu.hidePopover();
+            const current = host.snapshot();
+            const selected = findProxy(current, proxy.id);
+            if (!current || !selected) return;
+            if (!button.classList.contains("delete")) void viewFile(selected);
+            else if (!current.profiles.some(profile => profile.proxy === selected.id)) openEdit(selected, true);
+        };
+        menu.showPopover();
+        menu.style.left = `${Math.max(6, Math.min(event.clientX, innerWidth - menu.offsetWidth - 6))}px`;
+        menu.style.top = `${Math.max(6, Math.min(event.clientY, innerHeight - menu.offsetHeight - 6))}px`;
+        menu.querySelector("button")?.focus({ preventScroll: true });
+    });
+    menu.addEventListener("keydown", event => {
+        if (event.key === "Tab") return menu.hidePopover();
+        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+        event.preventDefault();
+        const buttons = menu.querySelectorAll("button");
+        buttons[document.activeElement === buttons[0] ? buttons.length - 1 : 0].focus();
+    });
+    window.addEventListener("resize", () => menu.hidePopover());
+}
+
 export function bindProxies(target: Host) {
     host = target;
+    bindCardMenu();
     document.addEventListener("click", event => {
         const button = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-action]") : null;
         if (!button || (button instanceof HTMLButtonElement && button.disabled)) return;
@@ -391,6 +514,7 @@ export function bindProxies(target: Host) {
             input.value = editing.typed = editing.minutes;
     });
     dialog.addEventListener("close", () => {
+        if (!dialog.open && dialog.classList.contains("file-view")) dialog.replaceChildren();
         editing = null;
         importing = null;
     });

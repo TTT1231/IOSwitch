@@ -1,11 +1,14 @@
-//! IP 和 DNS 检查：Claude、ChatGPT 看到的出口，以及实际查询 DNS 的服务器，在不在 Claude 支持的地区。
+//! IP 和 DNS 检查：Claude 看到的出口，以及实际查询 DNS 的服务器，在不在 Claude 支持的地区。
 //!
 //! 档案激活后由 ioswitch 经档案线路跑一次，结果显示在档案页。验收脚本用同一份名单和解析。
-//! 出口地区来自 Cloudflare 的 `/cdn-cgi/trace`，DNS 服务器和它们的地区来自 IPLeak。
+//! 出口地区来自 Cloudflare 的 `/cdn-cgi/trace`。DNS 服务器来自 IPLeak、browserleaks 和 surfshark，
+//! 后两家自带位置，其余的在 IPLeak 查。出口的质量系数和住宅、广播属性来自 IPPure，
+//! VPN、代理、Tor、爬虫、滥用标记来自 ipapi.is（要用户的密钥），都只给人看。
 
 use serde::Serialize;
 use std::{
     net::{IpAddr, Ipv4Addr},
+    sync::{Mutex, PoisonError},
     thread,
     time::Duration,
 };
@@ -217,10 +220,46 @@ pub fn parse_dns_reply(status: u16, body: &str, session: &str) -> DnsReply {
     reply
 }
 
+/// 一个地址的位置和网络服务商
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Geo {
     pub country: String,
+    /// 城市或省份，照检测网站的写法
+    pub place: Option<String>,
     pub isp: Option<String>,
+    pub asn: Option<u32>,
+}
+
+impl Geo {
+    fn new(country: &str) -> Option<Self> {
+        Some(Self {
+            country: country_code(country)?,
+            place: None,
+            isp: None,
+            asn: None,
+        })
+    }
+}
+
+/// 去掉首尾空白，空的算没有
+fn text(value: &serde_json::Value) -> Option<String> {
+    let text = value.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn first_text(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| text(&value[*key]))
+}
+
+/// 数字或 `AS15169` 这样的写法都认
+fn asn(value: &serde_json::Value) -> Option<u32> {
+    match value {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => s.trim().trim_start_matches("AS").parse().ok(),
+        _ => None,
+    }
+    .and_then(|n| u32::try_from(n).ok())
+    .filter(|n| *n > 0)
 }
 
 /// IPLeak `json/<IP>` 的返回。地址必须和查询的一致，且有有效的国家代码。
@@ -234,26 +273,202 @@ pub fn parse_geo(status: u16, body: &str, ip: IpAddr) -> Option<Geo> {
     }
     Some(Geo {
         country: country_code(value["country_code"].as_str()?)?,
-        isp: ["isp_name", "isp", "org"]
-            .iter()
-            .find_map(|key| value[*key].as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned),
+        place: first_text(&value, &["city_name", "region_name"]),
+        isp: first_text(&value, &["isp_name", "isp", "org"]),
+        asn: asn(&value["as_number"]),
     })
+}
+
+/// IPPure 对它看到的地址的评估。只给人看，不参与判定
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Quality {
+    /// IPPure 看到的地址
+    pub ip: IpAddr,
+    /// IPPure 系数，0 到 100，越低越干净
+    pub score: u8,
+    /// 住宅 IP，否则是机房
+    pub residential: bool,
+    /// 广播 IP，否则是原生
+    pub broadcast: bool,
+}
+
+/// IPPure `v1/info` 的返回。地址、系数和两个属性缺一个都不用，位置可以没有
+pub fn parse_quality(status: u16, body: &str) -> Option<(Quality, Option<Geo>)> {
+    if status != 200 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let quality = Quality {
+        ip: value["ip"].as_str()?.trim().parse().ok()?,
+        score: u8::try_from(value["fraudScore"].as_u64()?)
+            .ok()
+            .filter(|score| *score <= 100)?,
+        residential: value["isResidential"].as_bool()?,
+        broadcast: value["isBroadcast"].as_bool()?,
+    };
+    let geo = value["countryCode"]
+        .as_str()
+        .and_then(Geo::new)
+        .map(|geo| Geo {
+            place: first_text(&value, &["city", "region"]),
+            isp: text(&value["asOrganization"]),
+            asn: asn(&value["asn"]),
+            ..geo
+        });
+    Some((quality, geo))
+}
+
+/// ipapi.is 对出口的安全检测。只给人看，不参与判定
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Security {
+    pub vpn: bool,
+    /// VPN 服务商，例如 NordVPN，查到时才有
+    pub vpn_service: Option<String>,
+    pub proxy: bool,
+    pub tor: bool,
+    pub crawler: bool,
+    pub abuser: bool,
+    /// 命中的恶意情报源数量，有滥用记录时才有
+    pub abuse_hits: Option<u32>,
+    /// 查过的情报源总数，有滥用记录时才有
+    pub abuse_sources: Option<u32>,
+    /// 所属组织的滥用评分，例如 "0.0098 (Elevated)"
+    pub company_abuse: Option<String>,
+}
+
+const KEY_INVALID: &str = "密钥无效";
+/// 试了几次都没连上 ipapi.is，界面给重试
+const UNREACHABLE: &str = "暂时连不上 ipapi.is";
+const QUOTA_USED: &str = "今天的查询额度用完了";
+
+/// ipapi.is `?q=<IP>&key=<密钥>` 的返回。地址必须和查询的一致，五项标记缺一个都不用。
+/// 密钥不对、额度用完、限流分别给出原因
+pub fn parse_security(status: u16, body: &str, ip: IpAddr) -> Result<Security, &'static str> {
+    let value: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let code = value["error_code"].as_str().unwrap_or_default();
+    match status {
+        200 => {}
+        429 => return Err(LIMITED),
+        _ if code.contains("QUOTA") || code.contains("LIMIT") => return Err(QUOTA_USED),
+        401 | 403 => return Err(KEY_INVALID),
+        _ => return Err(NO_RESULT),
+    }
+    let same = value["ip"]
+        .as_str()
+        .and_then(|found| found.trim().parse::<IpAddr>().ok())
+        == Some(ip);
+    let flag = |key: &str| value[key].as_bool();
+    let count = |value: &serde_json::Value| value.as_u64().and_then(|n| u32::try_from(n).ok());
+    match (
+        same,
+        flag("is_vpn"),
+        flag("is_proxy"),
+        flag("is_tor"),
+        flag("is_crawler"),
+        flag("is_abuser"),
+    ) {
+        (true, Some(vpn), Some(proxy), Some(tor), Some(crawler), Some(abuser)) => Ok(Security {
+            vpn,
+            vpn_service: text(&value["vpn"]["service"]),
+            proxy,
+            tor,
+            crawler,
+            abuser,
+            abuse_hits: count(&value["abuser"]["source_count"]),
+            abuse_sources: count(&value["abuser"]["total_sources"]),
+            company_abuse: text(&value["company"]["abuser_score"]),
+        }),
+        _ => Err(NO_RESULT),
+    }
+}
+
+/// 补充 DNS 检测网站的返回格式
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsFormat {
+    /// `{"<IP>": ["<国家代码>", "<国家>, <城市>", "<服务商>"]}`
+    Browserleaks,
+    /// `{"<IP>": {"CountryCode": …, "City": …, "ISP": …}}`
+    Surfshark,
+}
+
+/// 补充 DNS 检测网站一次请求看到的服务器。正文不是对象算没拿到；
+/// 地址无效的条目跳过，位置认不出的只记地址
+pub fn parse_more_dns(
+    format: DnsFormat,
+    status: u16,
+    body: &str,
+) -> Option<Vec<(IpAddr, Option<Geo>)>> {
+    if status != 200 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let found = value
+        .as_object()?
+        .iter()
+        .filter_map(|(key, info)| {
+            let ip = key.trim().parse().ok()?;
+            let geo = match format {
+                DnsFormat::Browserleaks => info[0].as_str().and_then(Geo::new).map(|geo| Geo {
+                    // 第二项是“国家, 城市”，只留城市
+                    place: info[1]
+                        .as_str()
+                        .and_then(|place| place.rsplit_once(','))
+                        .map(|(_, city)| city.trim().to_owned())
+                        .filter(|city| !city.is_empty()),
+                    isp: text(&info[2]),
+                    ..geo
+                }),
+                DnsFormat::Surfshark => {
+                    info["CountryCode"]
+                        .as_str()
+                        .and_then(Geo::new)
+                        .map(|geo| Geo {
+                            place: text(&info["City"]),
+                            isp: text(&info["ISP"]),
+                            ..geo
+                        })
+                }
+            };
+            Some((ip, geo))
+        })
+        .collect();
+    Some(found)
 }
 
 // ---------- 激活后的检查 ----------
 
+/// 补充的 DNS 检测网站
+#[derive(Clone, Debug)]
+pub struct MoreDns {
+    /// 结果里显示的名字
+    pub name: &'static str,
+    /// `{label}` 换成随机标签
+    pub url: String,
+    /// 请求几次，每次换一个标签
+    pub times: usize,
+    pub format: DnsFormat,
+}
+
+/// 桌面端和受管终端验收分别访问每个域名的 `/cdn-cgi/trace`。
+pub const CLAUDE_SITES: [&str; 3] = ["claude.ai", "claude.com", "api.anthropic.com"];
+
 /// 检查访问的地址。测试时换成本机模拟服务
 #[derive(Clone, Debug)]
 pub struct Plan {
-    /// Claude 两个网站的 `/cdn-cgi/trace`
+    /// Claude 各网站的 `/cdn-cgi/trace`
     pub claude: Vec<String>,
-    pub chatgpt: Vec<String>,
     /// `{name}` 换成“会话-随机标签”
     pub dns: String,
     /// `{ip}` 换成要查的地址
     pub geo: String,
+    /// IPPure `v1/info`。经档案线路请求，它看到的就是出口
+    pub quality: String,
+    /// ipapi.is 的几个机房，`{ip}` 换成出口，`{key}` 换成密钥。连不上前一个就换下一个
+    pub security: Vec<String>,
+    /// ipapi.is 的密钥。没有就不查，界面请用户填
+    pub ipapi_key: Option<String>,
+    /// 补充的 DNS 检测网站，排在前面的位置优先。看到的服务器一起判定，没拿到结果不算缺证据
+    pub more_dns: Vec<MoreDns>,
     /// 两次 IPLeak 请求之间的间隔
     pub gap: Duration,
 }
@@ -261,11 +476,42 @@ pub struct Plan {
 impl Default for Plan {
     fn default() -> Self {
         let trace = |host: &str| format!("https://{host}/cdn-cgi/trace");
+        let more = |name, url: &str, times, format| MoreDns {
+            name,
+            url: url.into(),
+            times,
+            format,
+        };
         Self {
-            claude: vec![trace("claude.ai"), trace("api.anthropic.com")],
-            chatgpt: vec![trace("chatgpt.com"), trace("api.openai.com")],
+            claude: CLAUDE_SITES.map(trace).into(),
             dns: "https://{name}.ipleak.net/dnsdetection/".into(),
             geo: "https://ipleak.net/json/{ip}".into(),
+            quality: "https://my.ippure.com/v1/info".into(),
+            // 先美国，再新加坡、德国。日本没有单独的地址，最后用 api，它按延迟自动分机房
+            security: ["us", "sg", "de", "api"]
+                .map(|host| format!("https://{host}.ipapi.is/?q={{ip}}&key={{key}}"))
+                .to_vec(),
+            ipapi_key: None,
+            more_dns: vec![
+                more(
+                    "browserleaks",
+                    "https://{label}.dns4.browserleaks.net/",
+                    3,
+                    DnsFormat::Browserleaks,
+                ),
+                more(
+                    "browserleaks",
+                    "https://{label}.dns6.browserleaks.net/",
+                    3,
+                    DnsFormat::Browserleaks,
+                ),
+                more(
+                    "surfshark",
+                    "https://{label}.ipv4.surfsharkdns.com/",
+                    5,
+                    DnsFormat::Surfshark,
+                ),
+            ],
             gap: Duration::from_secs(1),
         }
     }
@@ -298,21 +544,165 @@ impl Status {
     }
 }
 
+const NAMES: [&str; 3] = ["出口", "Claude", "DNS"];
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IpCheck {
+    /// 三项都查完之前是 `Checking`，查完一项就先显示一项
     pub status: Status,
     /// 检查的是哪个出口
     pub exit: Ipv4Addr,
-    /// 出口、Claude、ChatGPT、DNS 四项
+    /// 出口、Claude、DNS 三项
     pub items: Vec<Item>,
+    /// IPPure 的评估，不参与判定
+    pub quality: Option<Quality>,
+    /// IPPure 没查到的原因
+    pub quality_problem: Option<String>,
+    /// ipapi.is 的安全检测，不参与判定
+    pub security: Option<Security>,
+    /// ipapi.is 没查到的原因
+    pub security_problem: Option<String>,
+    /// 密钥有问题时界面请用户重新填：`missing` 没填，`invalid` 无效
+    pub security_key: Option<&'static str>,
+}
+
+/// 结果里 ipapi.is 的三项。填好或删掉密钥后只换这三项，别的结果不动
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecurityPart {
+    security: Option<Security>,
+    problem: Option<String>,
+    key: Option<&'static str>,
+}
+
+impl SecurityPart {
+    /// `found` 为空且 `finished` 为假时还在查，三项都留空，界面显示“正在查”
+    fn new(has_key: bool, found: Option<&Result<Security, &'static str>>, finished: bool) -> Self {
+        if !has_key {
+            return Self::missing();
+        }
+        match found {
+            Some(Ok(found)) => Self {
+                security: Some(found.clone()),
+                problem: None,
+                key: None,
+            },
+            Some(Err(reason)) => Self {
+                security: None,
+                problem: Some((*reason).into()),
+                key: (*reason == KEY_INVALID).then_some("invalid"),
+            },
+            None => Self {
+                security: None,
+                problem: finished.then(|| NO_RESULT.into()),
+                key: None,
+            },
+        }
+    }
+
+    pub fn missing() -> Self {
+        Self {
+            security: None,
+            problem: None,
+            key: Some("missing"),
+        }
+    }
+
+    /// 有密钥、还没查完
+    pub fn checking() -> Self {
+        Self::new(true, None, false)
+    }
+}
+
+/// 只用 ipapi.is 查一次出口，填好密钥后用，不重跑整个检查
+pub fn check_security(plan: &Plan, exit: Ipv4Addr, get: &Get<'_>) -> SecurityPart {
+    match &plan.ipapi_key {
+        Some(key) => {
+            let found = security(plan, get, IpAddr::V4(exit), key);
+            SecurityPart::new(true, Some(&found), true)
+        }
+        None => SecurityPart::missing(),
+    }
 }
 
 impl IpCheck {
-    pub fn checking(exit: Ipv4Addr) -> Self {
+    #[must_use]
+    pub fn with_security(mut self, part: &SecurityPart) -> Self {
+        self.security.clone_from(&part.security);
+        self.security_problem.clone_from(&part.problem);
+        self.security_key = part.key;
+        self
+    }
+
+    pub fn checking(plan: &Plan, exit: Ipv4Addr) -> Self {
+        let items = NAMES
+            .map(|name| Item {
+                name,
+                status: Status::Checking,
+                regions: vec![],
+                hosts: if name == "出口" {
+                    vec![Host::new(IpAddr::V4(exit))]
+                } else {
+                    vec![]
+                },
+                problem: None,
+            })
+            .into();
         Self {
             status: Status::Checking,
             exit,
-            items: vec![],
+            items,
+            quality: None,
+            quality_problem: None,
+            security: None,
+            security_problem: None,
+            security_key: plan.ipapi_key.is_none().then_some("missing"),
+        }
+    }
+}
+
+/// 一个地址在哪、属于谁、被哪些网站看到
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Host {
+    pub ip: IpAddr,
+    /// 国家或地区代码，还没查到时为空
+    pub country: Option<String>,
+    pub place: Option<String>,
+    pub isp: Option<String>,
+    pub asn: Option<u32>,
+    /// 看到它的网站，例如 claude.ai、browserleaks
+    pub seen_by: Vec<String>,
+    /// 在不在 Claude 支持的地区，查不到或分不出时为空
+    pub supported: Option<bool>,
+}
+
+impl Host {
+    fn new(ip: IpAddr) -> Self {
+        Self {
+            ip,
+            country: None,
+            place: None,
+            isp: None,
+            asn: None,
+            seen_by: vec![],
+            supported: None,
+        }
+    }
+
+    /// 国家以先给的为准，城市只从同一国家的来源补；服务商和 ASN 和位置无关，缺了就补
+    fn locate(&mut self, geo: &Geo) {
+        let country = self.country.get_or_insert_with(|| geo.country.clone());
+        if *country == geo.country && self.place.is_none() {
+            self.place.clone_from(&geo.place);
+        }
+        if self.isp.is_none() {
+            self.isp.clone_from(&geo.isp);
+        }
+        self.asn = self.asn.or(geo.asn);
+    }
+
+    fn seen(&mut self, by: &str) {
+        if !self.seen_by.iter().any(|name| name == by) {
+            self.seen_by.push(by.into());
         }
     }
 }
@@ -323,8 +713,8 @@ pub struct Item {
     pub status: Status,
     /// 看到的国家或地区代码，不在支持地区的排在前面
     pub regions: Vec<String>,
-    /// 出口 IP；网站看到的地址；观测到的 DNS 服务器
-    pub ips: Vec<IpAddr>,
+    /// 出口；网站看到的地址；观测到的 DNS 服务器
+    pub hosts: Vec<Host>,
     /// 没查完的原因
     pub problem: Option<String>,
 }
@@ -347,6 +737,8 @@ pub type Get<'a> = dyn Fn(&str) -> Reply + Sync + 'a;
 const LIMITED: &str = "检测网站限流了";
 const NO_RESULT: &str = "没拿到结果";
 const NO_REGION: &str = "查不到地区";
+/// IPLeak 看到的 DNS 服务器在结果里的名字
+const IPLEAK: &str = "ipleak";
 
 /// 无效的结果重试一次，限流不重试
 fn fetch(get: &Get<'_>, url: &str, valid: impl Fn(&Reply) -> bool) -> Vec<Reply> {
@@ -375,9 +767,49 @@ fn trace(get: &Get<'_>, url: &str) -> Result<Trace, &'static str> {
     last(&fetch(get, url, |r| parse(r).is_some()), parse, NO_RESULT)
 }
 
+/// 密钥不对、额度用完、限流都不重试。连不上就换下一个机房：实测有节点一直连不上
+/// ipapi.is 的新加坡机房，别的机房却正常。其余无效结果重试一次
+fn security(plan: &Plan, get: &Get<'_>, ip: IpAddr, key: &str) -> Result<Security, &'static str> {
+    let mut urls = plan
+        .security
+        .iter()
+        .map(|url| url.replace("{ip}", &ip.to_string()).replace("{key}", key));
+    let Some(mut url) = urls.next() else {
+        return Err(NO_RESULT);
+    };
+    let mut retried = false;
+    loop {
+        let reply = get(&url);
+        let found = parse_security(reply.status, &reply.body, ip);
+        if found != Err(NO_RESULT) {
+            return found;
+        }
+        if reply.status == 0 {
+            match urls.next() {
+                Some(next) => url = next,
+                None => return Err(UNREACHABLE),
+            }
+        } else if retried {
+            return found;
+        } else {
+            retried = true;
+        }
+    }
+}
+
+fn quality(get: &Get<'_>, url: &str) -> Result<(Quality, Option<Geo>), &'static str> {
+    let parse = |r: &Reply| parse_quality(r.status, &r.body);
+    last(&fetch(get, url, |r| parse(r).is_some()), parse, NO_RESULT)
+}
+
 /// 用同一个会话先后请求两个随机域名，第二次是为了收到晚到的查询。
-/// 每个域名返回合并后的结果，以及有没有被限流
-fn dns(plan: &Plan, get: &Get<'_>, stop: &(dyn Fn() -> bool + Sync)) -> Vec<(DnsReply, bool)> {
+/// 每个域名的结果先交给 `seen`，最后返回合并后的结果，以及有没有被限流
+fn dns(
+    plan: &Plan,
+    get: &Get<'_>,
+    stop: &(dyn Fn() -> bool + Sync),
+    seen: &dyn Fn(&DnsReply),
+) -> Vec<(DnsReply, bool)> {
     let session = token(40);
     let mut replies = vec![];
     for (index, label) in [token(10), token(10)].iter().enumerate() {
@@ -391,7 +823,9 @@ fn dns(plan: &Plan, get: &Get<'_>, stop: &(dyn Fn() -> bool + Sync)) -> Vec<(Dns
         let parse = |r: &Reply| parse_dns_reply(r.status, &r.body, &session);
         let attempts = fetch(get, &url, |r| parse(r).problem.is_none());
         let limited = attempts.iter().any(Reply::limited);
-        replies.push((DnsReply::merge(attempts.iter().map(parse)), limited));
+        let reply = DnsReply::merge(attempts.iter().map(parse));
+        seen(&reply);
+        replies.push((reply, limited));
     }
     replies
 }
@@ -402,8 +836,21 @@ fn locate(plan: &Plan, get: &Get<'_>, ip: IpAddr) -> Result<Geo, &'static str> {
     last(&fetch(get, &url, |r| parse(r).is_some()), parse, NO_REGION)
 }
 
-/// 地区和查不到的原因合成一项。有不在支持地区的就算失败，其次没查完
-fn item(name: &'static str, ips: Vec<IpAddr>, seen: Vec<Result<String, &'static str>>) -> Item {
+/// 地区和查不到的原因合成一项。有不在支持地区的就算失败，其次没查完。
+/// `pending` 时还在查，先列出已经看到的；已经看到不支持的不用等
+fn item(
+    name: &'static str,
+    mut hosts: Vec<Host>,
+    seen: Vec<Result<String, &'static str>>,
+    pending: bool,
+) -> Item {
+    for host in &mut hosts {
+        host.supported = host.country.as_deref().and_then(|code| match region(code) {
+            Region::Supported(_) => Some(true),
+            Region::Unsupported(_) => Some(false),
+            Region::Unknown => None,
+        });
+    }
     let mut status = if seen.is_empty() {
         Status::Unexecuted
     } else {
@@ -433,106 +880,357 @@ fn item(name: &'static str, ips: Vec<IpAddr>, seen: Vec<Result<String, &'static 
         }
     }
     regions.sort_by_key(|code| !matches!(region(code), Region::Unsupported(_)));
+    // 已经看到不支持的就定了，其余的还在查
+    if pending && status != Status::Failed {
+        status = Status::Checking;
+    }
     Item {
         name,
         status,
         regions,
-        ips,
+        hosts,
         problem: (status == Status::Unexecuted).then(|| problem.unwrap_or(NO_RESULT).into()),
     }
 }
 
-/// 跑一次检查。`get` 经档案线路发请求；`stop` 返回 true 时结果已经没用，尽快结束
+/// 网站地址里的域名，例如 `https://claude.ai/cdn-cgi/trace` 是 claude.ai
+fn site_name(url: &str) -> &str {
+    url.trim_end_matches("/cdn-cgi/trace")
+        .rsplit('/')
+        .next()
+        .unwrap_or(url)
+}
+
+/// 一个 DNS 检测网站看到的一台服务器
+struct Seen {
+    ip: IpAddr,
+    /// 越小位置越优先：补充网站按 Plan 里的顺序，IPLeak 最后
+    rank: usize,
+    name: &'static str,
+    geo: Option<Geo>,
+}
+
+/// 各路请求到目前为止的结果。`None` 是还没查完
+#[derive(Default)]
+struct Progress {
+    sites: Vec<Option<Result<Trace, &'static str>>>,
+    quality: Option<Result<(Quality, Option<Geo>), &'static str>>,
+    security: Option<Result<Security, &'static str>>,
+    seen: Vec<Seen>,
+    /// IPLeak 两次 `dnsdetection` 合并后的结果，以及有没有被限流
+    ipleak: Option<Vec<(DnsReply, bool)>>,
+    /// 在 IPLeak 查的地区
+    geo: Vec<(IpAddr, Result<Geo, &'static str>)>,
+    finished: bool,
+}
+
+impl Progress {
+    fn add(&mut self, ip: IpAddr, rank: usize, name: &'static str, geo: Option<Geo>) {
+        if !self.seen.iter().any(|s| s.ip == ip && s.rank == rank) {
+            self.seen.push(Seen {
+                ip,
+                rank,
+                name,
+                geo,
+            });
+        }
+    }
+
+    fn lookup(&self, ip: IpAddr) -> Option<&Result<Geo, &'static str>> {
+        self.geo
+            .iter()
+            .find(|(found, _)| *found == ip)
+            .map(|(_, found)| found)
+    }
+}
+
+/// 由目前的结果算出界面看到的样子。没查完的项是 `Checking`，已经看到的地址照常列出
+fn snapshot(plan: &Plan, exit: Ipv4Addr, p: &Progress) -> IpCheck {
+    let exit_ip = IpAddr::V4(exit);
+    let sites_done = p.sites.iter().all(Option::is_some);
+    let traces = p.sites.iter().flatten().filter_map(|s| s.as_ref().ok());
+    let loc = sites_done.then(|| baseline_loc(exit_ip, traces)).flatten();
+    let (quality, ippure_geo) = match &p.quality {
+        Some(Ok((quality, geo))) => (Some(quality), geo.as_ref()),
+        _ => (None, None),
+    };
+    let exit_geo = ippure_geo
+        .filter(|_| quality.is_some_and(|q| q.ip == exit_ip))
+        .or_else(|| p.lookup(exit_ip).and_then(|found| found.as_ref().ok()));
+
+    // 出口地区：网站看到的一致就用，否则看 IPPure，再不行查 IPLeak
+    let exit_seen = if !sites_done {
+        None
+    } else if let Some(loc) = loc {
+        Some(Ok(loc))
+    } else if let Some(geo) = exit_geo {
+        Some(Ok(geo.country.clone()))
+    } else if let Some(Err(reason)) = p.lookup(exit_ip) {
+        Some(Err(*reason))
+    } else {
+        p.finished.then_some(Err(NO_REGION))
+    };
+    let mut exit_host = Host::new(exit_ip);
+    if let Some(Ok(code)) = &exit_seen {
+        exit_host.country = Some(code.clone());
+    }
+    if let Some(geo) = exit_geo {
+        exit_host.locate(geo);
+    }
+    let mut exit_hosts = vec![exit_host];
+    // IPPure 看到的不是档案出口时也列出来，它的评估说的是那个地址
+    if let Some(quality) = quality.filter(|q| q.ip != exit_ip) {
+        let mut host = Host::new(quality.ip);
+        if let Some(geo) = ippure_geo {
+            host.locate(geo);
+        }
+        exit_hosts.push(host);
+    }
+
+    let claude = {
+        let mut hosts: Vec<Host> = vec![];
+        let mut seen = vec![];
+        let mut errors = vec![];
+        let mut pending = false;
+        for (url, found) in plan.claude.iter().zip(&p.sites) {
+            let Some(found) = found else {
+                pending = true;
+                continue;
+            };
+            let domain = site_name(url);
+            match found {
+                Ok(trace) => {
+                    seen.push(Ok(trace.loc.clone()));
+                    // 同一地址也可能报出不同地区，不能把不支持的地区藏到另一行里。
+                    if let Some(host) = hosts
+                        .iter_mut()
+                        .find(|h| h.ip == trace.ip && h.country.as_ref() == Some(&trace.loc))
+                    {
+                        host.seen(domain);
+                        continue;
+                    }
+                    let mut host = Host::new(trace.ip);
+                    host.country = Some(trace.loc.clone());
+                    host.seen(domain);
+                    if let Some(geo) = exit_geo.filter(|_| trace.ip == exit_ip) {
+                        host.locate(geo);
+                    }
+                    hosts.push(host);
+                }
+                Err(reason) => {
+                    seen.push(Err(*reason));
+                    let message = if *reason == LIMITED {
+                        "限流了"
+                    } else {
+                        reason
+                    };
+                    errors.push(format!("{domain} {message}"));
+                }
+            }
+        }
+        let mut result = item(NAMES[1], hosts, seen, pending && !p.finished);
+        if !errors.is_empty() {
+            result.problem = Some(errors.join("，"));
+        }
+        result
+    };
+
+    // DNS 服务器按先看到的排，位置按来源的先后
+    let mut servers: Vec<Host> = vec![];
+    for seen in &p.seen {
+        if !servers.iter().any(|h| h.ip == seen.ip) {
+            servers.push(Host::new(seen.ip));
+        }
+    }
+    let mut ranked: Vec<&Seen> = p.seen.iter().collect();
+    ranked.sort_by_key(|seen| seen.rank);
+    for seen in ranked {
+        if let Some(host) = servers.iter_mut().find(|h| h.ip == seen.ip) {
+            host.seen(seen.name);
+            if let Some(geo) = &seen.geo {
+                host.locate(geo);
+            }
+        }
+    }
+    for host in &mut servers {
+        if let Some(Ok(geo)) = p.lookup(host.ip) {
+            host.locate(geo);
+        }
+    }
+    let mut dns_seen: Vec<_> = servers
+        .iter()
+        .filter_map(|host| match (&host.country, p.lookup(host.ip)) {
+            (Some(code), _) => Some(Ok(code.clone())),
+            (None, Some(Err(reason))) => Some(Err(*reason)),
+            (None, _) if p.finished => Some(Err(NO_REGION)),
+            _ => None,
+        })
+        .collect();
+    // 只有 IPLeak 缺证据算没查完，补充网站没拿到结果不算
+    if let Some(replies) = &p.ipleak {
+        for (reply, limited) in replies {
+            if reply.problem.is_some() {
+                dns_seen.push(Err(if *limited { LIMITED } else { NO_RESULT }));
+            }
+        }
+        if replies.len() < 2 {
+            dns_seen.push(Err(NO_RESULT));
+        }
+    } else if p.finished {
+        dns_seen.push(Err(NO_RESULT));
+    }
+    if p.finished && servers.is_empty() {
+        dns_seen.push(Err("没拿到 DNS 服务器"));
+    }
+
+    let exit_pending = exit_seen.is_none();
+    let items = vec![
+        item(
+            NAMES[0],
+            exit_hosts,
+            exit_seen.into_iter().collect(),
+            exit_pending,
+        ),
+        claude,
+        item(NAMES[2], servers, dns_seen, !p.finished),
+    ];
+    IpCheck {
+        status: if p.finished {
+            items
+                .iter()
+                .fold(Status::Passed, |status, item| status.worse(item.status))
+        } else {
+            Status::Checking
+        },
+        exit,
+        items,
+        quality: quality.cloned(),
+        quality_problem: match &p.quality {
+            Some(Err(reason)) => Some((*reason).into()),
+            None if p.finished => Some(NO_RESULT.into()),
+            _ => None,
+        },
+        security: None,
+        security_problem: None,
+        security_key: None,
+    }
+    .with_security(&SecurityPart::new(
+        plan.ipapi_key.is_some(),
+        p.security.as_ref(),
+        p.finished,
+    ))
+}
+
+/// 收集各路结果，每有变化就把算好的结果交出去
+struct Board<'a> {
+    plan: &'a Plan,
+    exit: Ipv4Addr,
+    progress: Mutex<Progress>,
+    report: &'a (dyn Fn(&IpCheck) + Sync),
+}
+
+impl Board<'_> {
+    fn update(&self, change: impl FnOnce(&mut Progress)) -> IpCheck {
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        change(&mut progress);
+        let check = snapshot(self.plan, self.exit, &progress);
+        // 拿着锁交出去，后算出的结果不会被先算出的盖掉
+        (self.report)(&check);
+        check
+    }
+}
+
+/// 跑一次检查。`get` 经档案线路发请求；`stop` 返回 true 时结果已经没用，尽快结束。
+/// 每查完一部分就把目前的结果交给 `report`，最后返回查完的结果
 pub fn run(
     plan: &Plan,
     exit: Ipv4Addr,
     get: &Get<'_>,
     stop: &(dyn Fn() -> bool + Sync),
+    report: &(dyn Fn(&IpCheck) + Sync),
 ) -> IpCheck {
-    let exit_ip = IpAddr::V4(exit);
-    // 网站和 DNS 互不依赖，同时查。几个网站不在同一家，也同时查
-    let (sites, replies) = thread::scope(|scope| {
-        let sites: Vec<_> = plan
-            .claude
-            .iter()
-            .chain(&plan.chatgpt)
-            .map(|url| scope.spawn(move || trace(get, url)))
-            .collect();
-        let replies = dns(plan, get, stop);
-        let sites: Vec<_> = sites
-            .into_iter()
-            .map(|handle| handle.join().unwrap_or(Err(NO_RESULT)))
-            .collect();
-        (sites, replies)
+    let board = Board {
+        plan,
+        exit,
+        progress: Mutex::new(Progress {
+            sites: vec![None; plan.claude.len()],
+            ..Progress::default()
+        }),
+        report,
+    };
+    board.update(|_| {});
+    let board = &board;
+    // 网站、IPPure、各家 DNS 检测互不依赖，同时查。IPLeak 的两次请求按顺序来
+    thread::scope(|scope| {
+        let mut waits = vec![];
+        for (index, url) in plan.claude.iter().enumerate() {
+            waits.push(scope.spawn(move || {
+                let found = trace(get, url);
+                board.update(|p| p.sites[index] = Some(found));
+            }));
+        }
+        waits.push(scope.spawn(|| {
+            let found = quality(get, &plan.quality);
+            board.update(|p| p.quality = Some(found));
+        }));
+        if let Some(key) = &plan.ipapi_key {
+            waits.push(scope.spawn(move || {
+                let found = security(plan, get, IpAddr::V4(exit), key);
+                board.update(|p| p.security = Some(found));
+            }));
+        }
+        for (rank, site) in plan.more_dns.iter().enumerate() {
+            for _ in 0..site.times {
+                waits.push(scope.spawn(move || {
+                    if stop() {
+                        return;
+                    }
+                    let reply = get(&site.url.replace("{label}", &token(10)));
+                    if let Some(found) = parse_more_dns(site.format, reply.status, &reply.body) {
+                        board.update(|p| {
+                            for (ip, geo) in found {
+                                p.add(ip, rank, site.name, geo);
+                            }
+                        });
+                    }
+                }));
+            }
+        }
+        let rank = plan.more_dns.len();
+        let replies = dns(plan, get, stop, &|reply| {
+            board.update(|p| {
+                for ip in &reply.servers {
+                    p.add(*ip, rank, IPLEAK, None);
+                }
+            });
+        });
+        board.update(|p| p.ipleak = Some(replies));
+        for wait in waits {
+            let _ = wait.join();
+        }
     });
 
-    let loc = baseline_loc(exit_ip, sites.iter().filter_map(|s| s.as_ref().ok()));
-    let mut servers: Vec<IpAddr> = vec![];
-    for ip in replies.iter().flat_map(|(reply, _)| &reply.servers) {
-        if !servers.contains(ip) {
-            servers.push(*ip);
-        }
-    }
-    // 地区都在 IPLeak 查，一个一个来，免得被限流
-    let mut ips = servers.clone();
-    if loc.is_none() && !ips.contains(&exit_ip) {
+    // 别处没给位置的 DNS 服务器，以及还定不下地区的出口，在 IPLeak 一个一个查，免得被限流
+    let now = board.update(|_| {});
+    let mut ips: Vec<IpAddr> = now.items[2]
+        .hosts
+        .iter()
+        .filter(|host| host.country.is_none())
+        .map(|host| host.ip)
+        .collect();
+    let exit_ip = IpAddr::V4(exit);
+    if now.items[0].status == Status::Checking && !ips.contains(&exit_ip) {
         ips.push(exit_ip);
     }
-    let mut geo = vec![];
     for ip in ips {
         if stop() {
             break;
         }
         thread::sleep(plan.gap);
-        geo.push((ip, locate(plan, get, ip)));
+        let found = locate(plan, get, ip);
+        board.update(|p| p.geo.push((ip, found)));
     }
-    let country = |ip: IpAddr| match geo.iter().find(|(found, _)| *found == ip) {
-        Some((_, found)) => found.as_ref().map(|g| g.country.clone()).map_err(|e| *e),
-        None => Err(NO_REGION),
-    };
-
-    let exit_region = loc.ok_or(()).or_else(|()| country(exit_ip));
-    let site = |range: std::ops::Range<usize>| {
-        let mut seen = vec![];
-        let mut ips = vec![];
-        for found in &sites[range] {
-            if let Ok(trace) = found
-                && !ips.contains(&trace.ip)
-            {
-                ips.push(trace.ip);
-            }
-            seen.push(found.as_ref().map(|t| t.loc.clone()).map_err(|e| *e));
-        }
-        (ips, seen)
-    };
-    let (claude_ips, claude) = site(0..plan.claude.len());
-    let (chatgpt_ips, chatgpt) = site(plan.claude.len()..sites.len());
-    let mut dns_seen: Vec<_> = servers.iter().map(|ip| country(*ip)).collect();
-    for (reply, limited) in &replies {
-        if reply.problem.is_some() {
-            dns_seen.push(Err(if *limited { LIMITED } else { NO_RESULT }));
-        }
-    }
-    if replies.len() < 2 {
-        dns_seen.push(Err(NO_RESULT));
-    }
-    if servers.is_empty() {
-        dns_seen.push(Err("没拿到 DNS 服务器"));
-    }
-
-    let items = vec![
-        item("出口", vec![exit_ip], vec![exit_region]),
-        item("Claude", claude_ips, claude),
-        item("ChatGPT", chatgpt_ips, chatgpt),
-        item("DNS", servers, dns_seen),
-    ];
-    IpCheck {
-        status: items
-            .iter()
-            .fold(Status::Passed, |status, item| status.worse(item.status)),
-        exit,
-        items,
-    }
+    board.update(|p| p.finished = true)
 }
 
 fn token(len: usize) -> String {
@@ -627,12 +1325,14 @@ mod tests {
         );
         assert_eq!(baseline_loc(exit, &[trace("2001:db8::7", "TW")]), None);
 
-        let body = r#"{"ip":"203.0.113.7","country_code":"TW","isp_name":"Example"}"#;
+        let body = r#"{"ip":"203.0.113.7","country_code":"TW","isp_name":"Example","as_number":64500,"city_name":"Taipei"}"#;
         assert_eq!(
             parse_geo(200, body, exit),
             Some(Geo {
                 country: "TW".into(),
-                isp: Some("Example".into())
+                place: Some("Taipei".into()),
+                isp: Some("Example".into()),
+                asn: Some(64500),
             })
         );
         assert_eq!(
@@ -709,12 +1409,37 @@ mod tests {
 
     fn plan() -> Plan {
         Plan {
-            claude: vec!["trace/claude.ai".into(), "trace/api.anthropic.com".into()],
-            chatgpt: vec!["trace/chatgpt.com".into(), "trace/api.openai.com".into()],
+            claude: CLAUDE_SITES.map(|site| format!("trace/{site}")).into(),
             dns: "dns/{name}".into(),
             geo: "geo/{ip}".into(),
+            quality: "quality".into(),
+            security: vec!["security/{ip}/{key}".into(), "security2/{ip}/{key}".into()],
+            ipapi_key: None,
+            more_dns: vec![],
             gap: Duration::ZERO,
         }
+    }
+
+    fn ips(item: &Item) -> Vec<IpAddr> {
+        item.hosts.iter().map(|host| host.ip).collect()
+    }
+
+    /// ipapi.is 的返回。`risky` 时有 VPN、滥用记录和情报源数量
+    fn ipapi(ip: &str, risky: bool) -> Reply {
+        let extra = if risky {
+            r#","vpn":{"service":"NordVPN"},"abuser":{"source_count":7,"total_sources":54}"#
+        } else {
+            ""
+        };
+        ok(format!(
+            r#"{{"ip":"{ip}","is_vpn":{risky},"is_proxy":{risky},"is_tor":false,"is_crawler":false,"is_abuser":{risky},"company":{{"abuser_score":"0.0098 (Elevated)"}}{extra}}}"#
+        ))
+    }
+
+    fn ippure(ip: &str, country: &str) -> Reply {
+        ok(format!(
+            r#"{{"ip":"{ip}","asn":64500,"asOrganization":"Example","countryCode":"{country}","city":"Tokyo","fraudScore":6,"isResidential":false,"isBroadcast":true}}"#
+        ))
     }
 
     fn ok(body: String) -> Reply {
@@ -739,6 +1464,16 @@ mod tests {
 
     /// 记下每次请求；`answer` 拿到地址和它是第几次被请求（从 0 开始）
     fn check(answer: impl Fn(&str, usize) -> Reply + Sync) -> (IpCheck, Vec<String>) {
+        let (result, calls, _) = check_with(&plan(), answer);
+        (result, calls)
+    }
+
+    /// 同上，另外返回每次交给界面的结果
+    fn check_with(
+        plan: &Plan,
+        answer: impl Fn(&str, usize) -> Reply + Sync,
+    ) -> (IpCheck, Vec<String>, Vec<IpCheck>) {
+        let reports = Mutex::new(vec![]);
         let calls = Mutex::new(vec![]);
         let get = |url: &str| {
             let seen = {
@@ -749,14 +1484,19 @@ mod tests {
             };
             answer(url, seen)
         };
-        let result = run(&plan(), EXIT.parse().unwrap(), &get, &|| false);
-        (result, calls.into_inner().unwrap())
+        let report = |check: &IpCheck| reports.lock().unwrap().push(check.clone());
+        let result = run(plan, EXIT.parse().unwrap(), &get, &|| false, &report);
+        let reports = reports.into_inner().unwrap();
+        assert_eq!(reports.last(), Some(&result), "最后交出去的就是查完的结果");
+        (result, calls.into_inner().unwrap(), reports)
     }
 
     /// 所有网站看到出口在日本，DNS 服务器也在日本
     fn normal(url: &str, _: usize) -> Reply {
         match url.split('/').next().unwrap() {
             "trace" => trace(EXIT, "JP"),
+            "quality" => ippure(EXIT, "JP"),
+            "security" | "security2" => ipapi(EXIT, false),
             "dns" => servers(url, &format!(r#""{JP}""#)),
             _ => geo(url, "JP"),
         }
@@ -767,17 +1507,18 @@ mod tests {
     }
 
     #[test]
-    fn supported_line_passes_and_reports_four_items() {
+    fn supported_line_passes_and_reports_three_items() {
         let (result, calls) = check(normal);
         assert_eq!(result.status, Status::Passed, "{result:?}");
         let names: Vec<_> = result.items.iter().map(|item| item.name).collect();
-        assert_eq!(names, ["出口", "Claude", "ChatGPT", "DNS"]);
+        assert_eq!(names, ["出口", "Claude", "DNS"]);
         assert!(result.items.iter().all(|item| item.regions == ["JP"]));
         assert_eq!(
-            named(&result, "出口").ips,
+            ips(named(&result, "出口")),
             [EXIT.parse::<IpAddr>().unwrap()]
         );
-        assert_eq!(named(&result, "DNS").ips, [JP.parse::<IpAddr>().unwrap()]);
+        assert_eq!(ips(named(&result, "DNS")), [JP.parse::<IpAddr>().unwrap()]);
+        assert_eq!(named(&result, "DNS").hosts[0].seen_by, [IPLEAK]);
         assert!(
             !calls.contains(&format!("geo/{EXIT}")),
             "网站看到的出口地区一致时不用再查"
@@ -789,19 +1530,384 @@ mod tests {
     }
 
     #[test]
-    fn exit_region_comes_from_ipleak_when_no_site_saw_the_exit() {
-        let (result, calls) = check(|url, n| match url {
+    fn exit_region_comes_from_ippure_then_ipleak_when_no_site_saw_the_exit() {
+        let missed = |url: &str, n| match url {
             u if u.starts_with("trace/") => trace("2001:db8::7", "JP"),
             u if u == format!("geo/{EXIT}") => geo(u, "TW"),
             _ => normal(url, n),
+        };
+        let (result, calls) = check(|url, n| match url {
+            "quality" => ippure(EXIT, "KR"),
+            _ => missed(url, n),
+        });
+        assert!(
+            !calls.contains(&format!("geo/{EXIT}")),
+            "IPPure 看到了出口就不再查 IPLeak"
+        );
+        let exit = &named(&result, "出口").hosts[0];
+        assert_eq!(exit.country.as_deref(), Some("KR"));
+        assert_eq!(exit.isp.as_deref(), Some("Example"));
+        assert_eq!(exit.asn, Some(64500));
+        assert_eq!(
+            result.quality,
+            Some(Quality {
+                ip: EXIT.parse().unwrap(),
+                score: 6,
+                residential: false,
+                broadcast: true,
+            })
+        );
+
+        let (result, calls) = check(|url, n| match url {
+            "quality" => Reply::default(),
+            _ => missed(url, n),
         });
         assert!(calls.contains(&format!("geo/{EXIT}")));
         assert_eq!(named(&result, "出口").regions, ["TW"]);
-        assert_eq!(result.status, Status::Passed);
+        assert_eq!(result.status, Status::Passed, "IPPure 没查到不影响判定");
+        assert_eq!(result.quality, None);
+        assert_eq!(result.quality_problem.as_deref(), Some(NO_RESULT));
         assert_eq!(
-            named(&result, "Claude").ips,
+            ips(named(&result, "Claude")),
             ["2001:db8::7".parse::<IpAddr>().unwrap()]
         );
+        assert_eq!(
+            named(&result, "Claude").hosts[0].seen_by,
+            ["claude.ai", "claude.com", "api.anthropic.com"]
+        );
+    }
+
+    #[test]
+    fn ippure_seeing_another_address_is_listed_apart() {
+        let (result, _) = check(|url, n| match url {
+            "quality" => ippure("2001:db8::9", "JP"),
+            _ => normal(url, n),
+        });
+        let exit = named(&result, "出口");
+        assert_eq!(
+            ips(exit),
+            [
+                EXIT.parse::<IpAddr>().unwrap(),
+                "2001:db8::9".parse().unwrap()
+            ]
+        );
+        assert_eq!(exit.hosts[0].isp, None, "别的地址的服务商不算到出口上");
+        assert_eq!(result.status, Status::Passed);
+    }
+
+    #[test]
+    fn each_part_shows_up_as_soon_as_it_is_done() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+        let claude_done = AtomicBool::new(false);
+        let reports = Mutex::new(vec![]);
+        let get = |url: &str| {
+            if url.starts_with("dns/") {
+                // DNS 等 Claude 先出结果
+                let until = Instant::now() + Duration::from_secs(5);
+                while !claude_done.load(Ordering::SeqCst) && Instant::now() < until {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            normal(url, 0)
+        };
+        let report = |check: &IpCheck| {
+            if named(check, "Claude").status != Status::Checking {
+                claude_done.store(true, Ordering::SeqCst);
+            }
+            reports.lock().unwrap().push(check.clone());
+        };
+        let exit = EXIT.parse().unwrap();
+        let result = run(&plan(), exit, &get, &|| false, &report);
+        let reports = reports.into_inner().unwrap();
+        assert_eq!(
+            reports[0],
+            IpCheck::checking(&plan(), exit),
+            "一开始三项都在查"
+        );
+        assert!(
+            reports.iter().any(|c| c.status == Status::Checking
+                && named(c, "Claude").status == Status::Passed
+                && named(c, "DNS").status == Status::Checking),
+            "Claude 查完就先显示"
+        );
+        assert!(
+            reports
+                .iter()
+                .any(|c| c.status == Status::Checking && !named(c, "DNS").hosts.is_empty()),
+            "DNS 服务器边查边列"
+        );
+        assert_eq!(result.status, Status::Passed);
+    }
+
+    #[test]
+    fn unsupported_shows_before_the_check_finishes() {
+        let (result, _, reports) = check_with(&plan(), |url, n| match url {
+            u if u.starts_with("dns/") => servers(u, &format!(r#""{HK}""#)),
+            u if u == format!("geo/{HK}") => geo(u, "HK"),
+            _ => normal(url, n),
+        });
+        assert!(
+            reports
+                .iter()
+                .any(|c| c.status == Status::Checking && named(c, "DNS").status == Status::Failed),
+            "看到不支持的就先报，不等其余的"
+        );
+        assert_eq!(result.status, Status::Failed);
+        assert_eq!(named(&result, "DNS").hosts[0].supported, Some(false));
+    }
+
+    #[test]
+    fn ipapi_replies_are_parsed() {
+        let exit: IpAddr = EXIT.parse().unwrap();
+        let clean = ipapi(EXIT, false);
+        let found = parse_security(200, &clean.body, exit).unwrap();
+        assert!(!found.vpn && !found.abuser);
+        assert_eq!(found.abuse_hits, None, "没有滥用记录时不返回情报源数量");
+        assert_eq!(found.company_abuse.as_deref(), Some("0.0098 (Elevated)"));
+
+        let risky = parse_security(200, &ipapi(EXIT, true).body, exit).unwrap();
+        assert_eq!(risky.vpn_service.as_deref(), Some("NordVPN"));
+        assert_eq!((risky.abuse_hits, risky.abuse_sources), (Some(7), Some(54)));
+
+        let invalid = r#"{"error":"Invalid API key","error_code":"ERR_FORBIDDEN_INVALID_API_KEY"}"#;
+        assert_eq!(parse_security(403, invalid, exit), Err(KEY_INVALID));
+        let quota = r#"{"error":"quota","error_code":"ERR_QUOTA_EXCEEDED"}"#;
+        assert_eq!(parse_security(403, quota, exit), Err(QUOTA_USED));
+        assert_eq!(parse_security(429, "", exit), Err(LIMITED));
+        assert_eq!(
+            parse_security(200, &ipapi("203.0.113.8", false).body, exit),
+            Err(NO_RESULT),
+            "地址不符"
+        );
+        assert_eq!(
+            parse_security(200, &clean.body.replace("is_tor", "x"), exit),
+            Err(NO_RESULT),
+            "标记缺一个都不用"
+        );
+    }
+
+    #[test]
+    fn ipapi_runs_only_with_a_key_and_never_decides_the_result() {
+        // 没有密钥：不请求，界面请用户填
+        let (result, calls) = check(normal);
+        assert!(!calls.iter().any(|c| c.starts_with("security/")));
+        assert_eq!(result.security_key, Some("missing"));
+        assert_eq!(
+            (result.security.as_ref(), result.security_problem.as_ref()),
+            (None, None)
+        );
+
+        // 有密钥：经同一个 get 请求，带上出口和密钥
+        let keyed = Plan {
+            ipapi_key: Some("k1".into()),
+            ..plan()
+        };
+        let (result, calls, _) = check_with(&keyed, |url, n| match url {
+            u if u.starts_with("security/") => ipapi(EXIT, true),
+            _ => normal(url, n),
+        });
+        assert!(calls.contains(&format!("security/{EXIT}/k1")));
+        assert_eq!(result.security_key, None);
+        assert!(result.security.as_ref().is_some_and(|s| s.vpn && s.abuser));
+        assert_eq!(result.status, Status::Passed, "有风险标记也不影响判定");
+
+        // 密钥无效：不重试，界面请用户重填
+        let (result, calls, _) = check_with(&keyed, |url, n| match url {
+            u if u.starts_with("security/") => Reply {
+                status: 403,
+                body: r#"{"error_code":"ERR_FORBIDDEN_INVALID_API_KEY"}"#.into(),
+            },
+            _ => normal(url, n),
+        });
+        assert_eq!(
+            calls.iter().filter(|c| c.starts_with("security/")).count(),
+            1
+        );
+        assert_eq!(result.security_key, Some("invalid"));
+        assert_eq!(result.security_problem.as_deref(), Some(KEY_INVALID));
+        assert_eq!(result.status, Status::Passed);
+
+        // 第一个机房连不上，换下一个就查到了，不算失败
+        let (result, calls, _) = check_with(&keyed, |url, n| match url {
+            u if u.starts_with("security/") => Reply::default(),
+            _ => normal(url, n),
+        });
+        let asked: Vec<_> = calls.iter().filter(|c| c.starts_with("security")).collect();
+        assert_eq!(
+            asked,
+            [
+                &format!("security/{EXIT}/k1"),
+                &format!("security2/{EXIT}/k1")
+            ]
+        );
+        assert!(result.security.is_some(), "{result:?}");
+        assert_eq!(result.security_problem, None);
+
+        // 每个机房都连不上才说明
+        let (result, calls, _) = check_with(&keyed, |url, n| match url {
+            u if u.starts_with("security") => Reply::default(),
+            _ => normal(url, n),
+        });
+        assert_eq!(
+            calls.iter().filter(|c| c.starts_with("security")).count(),
+            2
+        );
+        assert_eq!(result.security_problem.as_deref(), Some(UNREACHABLE));
+        assert_eq!(result.security_key, None);
+
+        // 连上了但内容不对，同一个机房重试一次后仍是没拿到结果，不换机房
+        let (result, calls, _) = check_with(&keyed, |url, n| match url {
+            u if u.starts_with("security/") => Reply {
+                status: 200,
+                body: "{}".into(),
+            },
+            _ => normal(url, n),
+        });
+        assert_eq!(
+            calls.iter().filter(|c| c.starts_with("security")).count(),
+            2
+        );
+        assert!(!calls.iter().any(|c| c.starts_with("security2")));
+        assert_eq!(result.security_problem.as_deref(), Some(NO_RESULT));
+    }
+
+    fn more_plan() -> Plan {
+        let more = |name, url: &str, times, format| MoreDns {
+            name,
+            url: url.into(),
+            times,
+            format,
+        };
+        Plan {
+            more_dns: vec![
+                more("browserleaks", "bl/{label}", 2, DnsFormat::Browserleaks),
+                more("surfshark", "ss/{label}", 1, DnsFormat::Surfshark),
+            ],
+            ..plan()
+        }
+    }
+
+    #[test]
+    fn more_dns_sites_add_servers_with_their_location() {
+        const OTHER: &str = "198.51.100.77";
+        let (result, calls, _) = check_with(&more_plan(), |url, n| {
+            match url.split('/').next().unwrap() {
+                "bl" => ok(format!(
+                    r#"{{"{HK}":["HK","Hong Kong, Hong Kong","Google LLC"],"{JP}":["JP","Japan, Tokyo","Cloudflare"]}}"#
+                )),
+                "ss" => ok(format!(
+                    r#"{{"{JP}":{{"CountryCode":"JP","City":"Osaka","ISP":"Cloudflare"}},"{OTHER}":{{"CountryCode":"","City":"","ISP":""}}}}"#
+                )),
+                _ => normal(url, n),
+            }
+        });
+        let count = |prefix: &str| calls.iter().filter(|c| c.starts_with(prefix)).count();
+        assert_eq!(count("bl/"), 2);
+        assert_eq!(count("ss/"), 1);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.starts_with("geo/"))
+                .collect::<Vec<_>>(),
+            [&format!("geo/{OTHER}")],
+            "别处给了位置的不再查"
+        );
+        let dns = named(&result, "DNS");
+        assert_eq!(dns.status, Status::Failed);
+        assert_eq!(dns.regions, ["HK", "JP"]);
+        let host = |ip: &str| dns.hosts.iter().find(|h| h.ip.to_string() == ip).unwrap();
+        let jp = host(JP);
+        assert_eq!(
+            jp.seen_by,
+            ["browserleaks", "surfshark", IPLEAK],
+            "按 Plan 里的顺序"
+        );
+        assert_eq!(
+            jp.place.as_deref(),
+            Some("Tokyo"),
+            "排在前面的网站给的位置优先"
+        );
+        assert_eq!(jp.isp.as_deref(), Some("Cloudflare"));
+        assert_eq!(host(HK).place.as_deref(), Some("Hong Kong"));
+        assert_eq!(
+            host(OTHER).country.as_deref(),
+            Some("JP"),
+            "没给位置的在 IPLeak 查"
+        );
+        assert_eq!(dns.hosts.len(), 3);
+    }
+
+    #[test]
+    fn more_dns_sites_failing_do_not_block_a_pass() {
+        let (result, _, _) = check_with(&more_plan(), |url, n| {
+            match url.split('/').next().unwrap() {
+                "bl" => Reply {
+                    status: 503,
+                    body: String::new(),
+                },
+                "ss" => ok("<html></html>".into()),
+                _ => normal(url, n),
+            }
+        });
+        assert_eq!(named(&result, "DNS").status, Status::Passed, "{result:?}");
+        assert_eq!(result.status, Status::Passed);
+    }
+
+    #[test]
+    fn ippure_and_more_dns_replies_are_parsed() {
+        let body = r#"{"ip":"203.0.113.7","asn":64500,"asOrganization":"Example","countryCode":"TW","city":"Taipei","fraudScore":6,"isResidential":true,"isBroadcast":false}"#;
+        let (quality, geo) = parse_quality(200, body).unwrap();
+        assert_eq!(quality.score, 6);
+        assert!(quality.residential && !quality.broadcast);
+        assert_eq!(
+            geo,
+            Some(Geo {
+                country: "TW".into(),
+                place: Some("Taipei".into()),
+                isp: Some("Example".into()),
+                asn: Some(64500),
+            })
+        );
+        assert_eq!(parse_quality(200, &body.replace("fraudScore", "x")), None);
+        assert_eq!(parse_quality(200, &body.replace(":6,", ":600,")), None);
+        assert_eq!(parse_quality(429, body), None);
+        let no_place = parse_quality(200, &body.replace(r#""TW""#, r#""XX""#)).unwrap();
+        assert_eq!(no_place.1, None, "位置认不出也留着评估");
+
+        let bl = r#"{"74.125.41.30":["TW","Taiwan, Taipei","Google LLC"],"bad":["TW","x","y"],"2404:6800::1":["XX","",""]}"#;
+        let found = parse_more_dns(DnsFormat::Browserleaks, 200, bl).unwrap();
+        assert_eq!(found.len(), 2, "地址无效的跳过");
+        let geo_of = |ip: &str| {
+            found
+                .iter()
+                .find(|(found, _)| found.to_string() == ip)
+                .unwrap()
+                .1
+                .clone()
+        };
+        assert_eq!(
+            geo_of("74.125.41.30"),
+            Some(Geo {
+                country: "TW".into(),
+                place: Some("Taipei".into()),
+                isp: Some("Google LLC".into()),
+                asn: None,
+            })
+        );
+        assert_eq!(geo_of("2404:6800::1"), None);
+        assert_eq!(
+            parse_more_dns(DnsFormat::Browserleaks, 200, "{}"),
+            Some(vec![])
+        );
+
+        let ss = r#"{"74.125.41.30":{"ISP":"Google Servers","Country":"Taiwan","City":"","IP":"74.125.41.30","Leak":true,"CountryCode":"TW"}}"#;
+        let found = parse_more_dns(DnsFormat::Surfshark, 200, ss).unwrap();
+        let geo = found[0].1.as_ref().unwrap();
+        assert_eq!(geo.place, None);
+        assert_eq!(geo.isp.as_deref(), Some("Google Servers"));
+        assert_eq!(parse_more_dns(DnsFormat::Surfshark, 200, "[]"), None);
+        assert_eq!(parse_more_dns(DnsFormat::Surfshark, 0, ""), None);
     }
 
     #[test]
@@ -842,17 +1948,16 @@ mod tests {
                 status: 429,
                 body: String::new(),
             },
-            "trace/chatgpt.com" if n == 0 => ok("<html>Just a moment...</html>".into()),
+            "trace/claude.com" if n == 0 => ok("<html>Just a moment...</html>".into()),
             _ => normal(url, n),
         });
         let count = |u: &str| calls.iter().filter(|c| *c == u).count();
         assert_eq!(count("trace/claude.ai"), 1, "限流不重试");
-        assert_eq!(count("trace/chatgpt.com"), 2, "人机验证页重试一次");
+        assert_eq!(count("trace/claude.com"), 2, "人机验证页重试一次");
         let claude = named(&result, "Claude");
         assert_eq!(claude.status, Status::Unexecuted);
-        assert_eq!(claude.problem.as_deref(), Some(LIMITED));
-        assert_eq!(claude.regions, ["JP"], "另一个网站的结果照常显示");
-        assert_eq!(named(&result, "ChatGPT").status, Status::Passed);
+        assert_eq!(claude.problem.as_deref(), Some("claude.ai 限流了"));
+        assert_eq!(claude.regions, ["JP"], "其他网站的结果照常显示");
         assert_eq!(result.status, Status::Unexecuted);
     }
 
@@ -865,8 +1970,48 @@ mod tests {
         });
         let claude = named(&result, "Claude");
         assert_eq!(claude.status, Status::Failed);
-        assert_eq!(claude.problem, None);
+        assert_eq!(
+            claude.problem.as_deref(),
+            Some("api.anthropic.com 没拿到结果")
+        );
         assert_eq!(result.status, Status::Failed);
+    }
+
+    #[test]
+    fn claude_domains_keep_their_own_address_and_region() {
+        let (result, _) = check(|url, n| match url {
+            "trace/claude.com" => trace(EXIT, "HK"),
+            "trace/api.anthropic.com" => trace("2001:db8::7", "JP"),
+            _ => normal(url, n),
+        });
+        let claude = named(&result, "Claude");
+        assert_eq!(claude.status, Status::Failed);
+        assert_eq!(claude.hosts.len(), 3);
+        assert_eq!(claude.hosts[0].seen_by, ["claude.ai"]);
+        assert_eq!(claude.hosts[0].supported, Some(true));
+        assert_eq!(claude.hosts[1].seen_by, ["claude.com"]);
+        assert_eq!(claude.hosts[1].supported, Some(false));
+        assert_eq!(claude.hosts[2].seen_by, ["api.anthropic.com"]);
+        assert!(claude.hosts[2].ip.is_ipv6());
+    }
+
+    #[test]
+    fn missing_claude_com_cannot_be_replaced_by_other_domains() {
+        let (result, calls) = check(|url, n| match url {
+            "trace/claude.com" => Reply::default(),
+            _ => normal(url, n),
+        });
+        let claude = named(&result, "Claude");
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|url| *url == "trace/claude.com")
+                .count(),
+            2
+        );
+        assert_eq!(claude.problem.as_deref(), Some("claude.com 没拿到结果"));
+        assert_eq!(claude.hosts[0].seen_by, ["claude.ai", "api.anthropic.com"]);
+        assert_eq!(result.status, Status::Unexecuted);
     }
 
     #[test]
@@ -878,7 +2023,7 @@ mod tests {
         });
         let dns = named(&result, "DNS");
         assert_eq!(dns.status, Status::Unexecuted);
-        assert!(dns.ips.is_empty());
+        assert!(dns.hosts.is_empty());
         assert_eq!(dns.problem.as_deref(), Some(NO_RESULT));
 
         // 服务器地区查不到

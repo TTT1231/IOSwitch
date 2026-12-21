@@ -464,12 +464,6 @@ fn read_log(path: &Path, offset: u64) -> std::io::Result<String> {
 
 // ---------- IP 和 DNS 检测 ----------
 
-const SITES: [&str; 4] = [
-    "claude.ai",
-    "api.anthropic.com",
-    "chatgpt.com",
-    "api.openai.com",
-];
 const CLIENTS: [(&str, &str); 2] = [("curl", "get-curl"), ("Node", "get-node")];
 
 /// 一轮请求收齐的证据：命令输出、进程树连接和内核日志。中途出错也照样返回。
@@ -682,8 +676,8 @@ impl Report {
         let mut sites = vec![];
         let mut site_problems = vec![];
         let trace_ok = |r: &Fetched| evidence::parse_trace(r.status(), r.body()).is_some();
+        let urls = ipcheck::CLAUDE_SITES.map(|h| format!("https://{h}/cdn-cgi/trace"));
         for (client, case) in CLIENTS {
-            let urls = SITES.map(|h| format!("https://{h}/cdn-cgi/trace"));
             let fetch = self.fetch(shell, case, &urls, &trace_ok);
             site_problems.extend(labeled(client, &fetch.problems));
             site_problems.extend(
@@ -692,11 +686,11 @@ impl Report {
                     .iter()
                     .map(|h| (Unexecuted, format!("{client}：{h} 缺少 profile-proxy 日志"))),
             );
-            for (i, host) in SITES.iter().enumerate() {
+            for (i, host) in ipcheck::CLAUDE_SITES.into_iter().enumerate() {
                 let row = fetch.rows.as_ref().map(|rows| &rows[i]);
                 sites.push(Site {
                     client,
-                    host: (*host).into(),
+                    host: host.into(),
                     trace: row.and_then(|r| evidence::parse_trace(r.status(), r.body())),
                     route_verified: fetch.problems.is_empty() && !fetch.absent.contains(&urls[i]),
                     limited: row.is_some_and(Fetched::limited),
@@ -909,11 +903,7 @@ impl Report {
                 .iter()
                 .filter(|i| (i.name == "DNS") == dns)
                 .collect();
-            let required: &[&str] = if dns {
-                &["DNS"]
-            } else {
-                &["出口", "Claude", "ChatGPT"]
-            };
+            let required: &[&str] = if dns { &["DNS"] } else { &["出口", "Claude"] };
             let complete = required
                 .iter()
                 .all(|name| items.iter().any(|item| item.name == *name));
@@ -930,7 +920,7 @@ impl Report {
                 .map(|i| {
                     let mut text = format!("{} {}", i.name, i.regions.join("、"));
                     if dns {
-                        text.push_str(&format!("（{} 个服务器）", i.ips.len()));
+                        text.push_str(&format!("（{} 个服务器）", i.hosts.len()));
                     }
                     if let Some(problem) = &i.problem {
                         text.push_str(&format!("，{problem}"));
@@ -1395,7 +1385,9 @@ mod tests {
         let geo = |country: &str| {
             Some(evidence::Geo {
                 country: country.into(),
+                place: None,
                 isp: None,
+                asn: None,
             })
         };
         let valid = |r: &Fetched| evidence::dns_reply(r, S).problem.is_none();

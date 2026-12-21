@@ -29,9 +29,9 @@
 
 - ChatGPT、Codex、Claude 桌面应用。
 - IP 和 DNS 检测：
-    - IP 信誉和住宅、机房属性。IPAPI.is 免 Key 每个 IP 每天 30 次，Agent 反复运行很快用完。
     - ECS。还没确认哪个检测网站经档案线路拿得到，能分清“没带 ECS”和“没查到”。
-    - 第二个 DNS 来源，候选 DNSCheck.tools。
+    - 真实验收里 curl 和 Node 的第二个 DNS 来源。桌面端检查已经加了 browserleaks 和 surfshark。
+    - 真实验收里的 IP 信誉、住宅和机房属性、ipapi.is 风险标记。桌面端检查每次激活只问 IPPure 和 ipapi.is 各一次；ipapi.is 要用户的密钥，Agent 反复运行会撞上限流、耗光额度。
     - Python、PowerShell 和更多检测网站。
     - 单独的 pnpm 命令。
     - 没有真实线路时返回非零。

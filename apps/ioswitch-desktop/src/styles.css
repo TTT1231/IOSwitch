@@ -301,7 +301,9 @@ h3 {
 
 /* 文字可以选中复制的地方 */
 .error,
-.checks .value {
+.check-item .value,
+.hosts .ip,
+.hosts .text {
     user-select: text;
 }
 * {
@@ -381,51 +383,484 @@ h3 {
     height: 16px;
     margin-top: 2px;
 }
-.checks {
-    margin: 14px 0 0;
-    padding: 0;
-    list-style: none;
+/* 检查结果：每项一行结论，下面按地址列出位置、服务商和看到它的网站 */
+.check-item {
+    padding: 4px 0 10px;
+    border-top: 1px solid var(--line);
 }
-.checks li {
+.check-item:first-child {
+    border-top: 0;
+}
+.check-item .head {
     display: flex;
     align-items: center;
     gap: 10px;
-    min-height: 42px;
-    border-top: 1px solid var(--line);
+    min-height: 40px;
 }
-.checks li:first-child {
-    border-top: 0;
-}
-.checks .name {
-    width: 120px;
+.check-item .name {
+    min-width: 72px;
     flex: none;
-    color: var(--muted);
+    color: var(--text);
+    font-weight: 600;
 }
-.checks .value {
+.check-item .value {
     flex: 1;
     min-width: 0;
+    color: var(--text);
     word-break: break-word;
 }
-.checks li[data-status="failed"] .value {
+.check-item[data-status="checking"] .value {
+    color: var(--muted);
+}
+.check-item[data-status="failed"] .value {
     color: var(--bad);
 }
-.checks li[data-status="unexecuted"] .value {
+.check-item[data-status="unexecuted"] .value {
     color: var(--warn);
 }
-.checks .mark {
+.check-item .mark {
     display: flex;
     flex: none;
     color: var(--ok);
 }
-.checks .mark svg {
+.check-item .mark svg {
     width: 16px;
     height: 16px;
 }
-.checks li[data-status="failed"] .mark {
+.check-item[data-status="checking"] .mark {
+    color: var(--muted);
+}
+.check-item[data-status="failed"] .mark {
     color: var(--bad);
 }
-.checks li[data-status="unexecuted"] .mark {
+.check-item[data-status="unexecuted"] .mark {
     color: var(--warn);
+}
+.hosts {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    border: 1px solid var(--line);
+    border-radius: var(--r);
+    background: var(--bg);
+    overflow: hidden;
+}
+.hosts li {
+    display: grid;
+    grid-template-columns: 15em minmax(0, 1fr) 15.5em;
+    align-items: center;
+    gap: 16px;
+    padding: 9px 14px;
+    border-top: 1px solid var(--line);
+    font-size: 14px;
+    line-height: 1.5;
+    animation: host-in var(--fast) both;
+}
+.hosts li:first-child {
+    border-top: 0;
+}
+/* 隔行浅灰，表头不算 */
+.hosts li:nth-child(even of :not(.columns)) {
+    background: var(--side);
+}
+.hosts li.columns {
+    padding-block: 8px;
+    border-bottom: 1px solid var(--line-strong);
+    color: var(--text);
+    font-weight: 600;
+    animation: none;
+}
+.hosts li.columns + li {
+    border-top: 0;
+}
+.hosts .ip {
+    color: var(--text);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+.websites li {
+    grid-template-columns: 15em minmax(0, 1.45fr) minmax(0, 1fr);
+}
+.websites .domain {
+    font-weight: 500;
+    user-select: text;
+}
+.websites .address {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.ip-version {
+    padding: 1px 6px;
+    border-radius: var(--r-tag);
+    background: var(--soft);
+    color: var(--muted);
+    font-size: 12px;
+}
+@media (max-width: 780px) {
+    .websites li {
+        grid-template-columns: minmax(0, 1fr) auto;
+        row-gap: 4px;
+    }
+    .websites .address {
+        grid-column: 1 / -1;
+        grid-row: 2;
+    }
+}
+.hosts .where {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+}
+.hosts .place,
+.hosts .owner {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    color: var(--text);
+}
+.hosts .owner {
+    color: var(--muted);
+    font-size: 13px;
+}
+.hosts .text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+/* 国旗和服务商图标占同样的宽度，两行文字对齐 */
+.hosts .flag {
+    width: 18px;
+    flex: none;
+    font-size: 15px;
+    line-height: 1;
+    text-align: center;
+}
+.hosts .asn {
+    flex: none;
+    /* 比服务商名字淡，和白底的对比度仍有 4.5:1 */
+    color: #767676;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+.hosts .owner svg {
+    width: 15px;
+    height: 15px;
+    margin-inline: 1.5px;
+    flex: none;
+}
+.hosts li.bad .place .text {
+    color: var(--bad);
+}
+.hosts li.warn .place .text {
+    color: var(--warn);
+}
+.hosts .seen {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+.src {
+    height: 24px;
+    padding: 0 9px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-tag);
+    background: var(--bg);
+    box-shadow: 0 1px 0 #0000000a;
+    color: var(--text);
+    font-size: 12.5px;
+    white-space: nowrap;
+}
+.src.warn {
+    border-color: var(--warn-soft);
+    background: var(--warn-soft);
+    color: var(--warn);
+}
+.src svg {
+    width: 12px;
+    height: 12px;
+}
+/* IPPure 的评估，和网页上的样子一致 */
+.quality {
+    margin-top: 8px;
+    padding: 4px 14px 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--r);
+}
+.quality .note {
+    margin: 8px 0 0;
+    color: var(--muted);
+    font-size: 13px;
+}
+.qrow {
+    display: grid;
+    grid-template-columns: 15em minmax(0, 1fr);
+    align-items: center;
+    gap: 16px;
+    min-height: 42px;
+    border-top: 1px solid var(--line);
+}
+.qrow:first-child,
+.quality .note + .qrow {
+    border-top: 0;
+}
+.qname {
+    color: var(--text);
+    font-weight: 600;
+}
+/* 还没填密钥：一行填写框，字号和其他行一致 */
+.key-form {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-block: 6px;
+}
+.key-form .field {
+    flex: 1;
+    min-width: 0;
+    max-width: 320px;
+    height: 32px;
+    padding: 0 12px;
+    font-size: 13px;
+}
+.key-form .btn {
+    height: 32px;
+    padding: 0 14px;
+    font-size: 13px;
+}
+.key-form .link {
+    flex: none;
+    padding: 0 4px;
+    border: 0;
+    background: none;
+    color: var(--focus);
+    font-size: 13px;
+    cursor: pointer;
+}
+.key-form .link:hover {
+    text-decoration: underline;
+}
+.key-form .field[aria-invalid="true"] {
+    border-color: var(--warn);
+}
+.key-form .field[aria-invalid="true"]::placeholder {
+    color: var(--warn);
+}
+.qvalue {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+}
+.ip-strong {
+    margin-right: 4px;
+    color: var(--focus);
+    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    font-size: 15px;
+    font-weight: 600;
+    user-select: text;
+}
+.ip-place {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    /* 和前面的复制按钮隔开 */
+    margin-left: 10px;
+    color: var(--text);
+}
+.ip-place .flag {
+    font-size: 15px;
+    line-height: 1;
+}
+.qvalue.muted {
+    align-items: center;
+    color: var(--muted);
+}
+.qvalue.warn {
+    color: var(--warn);
+}
+.qvalue.failed {
+    align-items: center;
+    gap: 6px;
+    color: var(--warn);
+}
+/* 原因后面的重试，和原因隔开 */
+.qvalue.failed .link {
+    margin-left: 6px;
+}
+.qvalue svg {
+    width: 15px;
+    height: 15px;
+}
+/* IP 旁边的小按钮：浅灰方块，悬停加深 */
+.mini {
+    width: 28px;
+    height: 28px;
+    display: inline-grid;
+    place-items: center;
+    align-self: center;
+    flex: none;
+    padding: 0;
+    border: 0;
+    border-radius: 7px;
+    background: var(--soft);
+    color: var(--text);
+    transition: background var(--fast);
+}
+.mini:hover {
+    background: var(--active);
+}
+.mini svg {
+    width: 16px;
+    height: 16px;
+}
+.asn-code {
+    color: var(--text);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+}
+.asn-name {
+    min-width: 0;
+    color: var(--muted);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+}
+.pill {
+    justify-self: start;
+    padding: 2px 10px;
+    border-radius: var(--r-tag);
+    color: #fff;
+    font-size: 13px;
+}
+.pill.good {
+    background: #22c55e;
+}
+.pill.risk {
+    background: #f0607f;
+}
+.pill.warn {
+    background: #eab308;
+}
+/* 风险标记：没有的是浅绿描边加对勾，有的是浅红底加叉 */
+.qvalue.flags {
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+.risk-flag {
+    height: 26px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 10px 0 8px;
+    border: 1px solid #bbe5c8;
+    border-radius: var(--r-tag);
+    background: var(--ok-soft);
+    color: var(--ok);
+    font-size: 13px;
+    white-space: nowrap;
+}
+.risk-flag svg {
+    width: 14px;
+    height: 14px;
+}
+.risk-flag.on {
+    border-color: #f6c3c0;
+    background: var(--bad-soft);
+    color: var(--bad);
+    font-weight: 600;
+}
+.qrow.score {
+    align-items: end;
+    padding-block: 6px 2px;
+}
+.qrow.score .qname {
+    align-self: center;
+}
+.scale {
+    position: relative;
+    padding-top: 34px;
+}
+.scale .bands {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    height: 6px;
+}
+/* 每段都能悬停看范围和状态，上下多留一些好对准；悬停的那段变粗 */
+.scale .bands span {
+    position: relative;
+    transition: transform var(--fast);
+}
+.scale .bands span::before {
+    content: "";
+    position: absolute;
+    inset: -8px 0;
+}
+.scale .bands span:hover {
+    transform: scaleY(1.8);
+}
+@media (prefers-reduced-motion: reduce) {
+    .scale .bands span {
+        transition: none;
+    }
+}
+.scale .ticks {
+    position: relative;
+    height: 20px;
+    margin-top: 3px;
+    color: var(--muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+.scale .ticks span {
+    position: absolute;
+    left: var(--at);
+    transform: translateX(-50%);
+}
+.scale .ticks span:first-child {
+    transform: none;
+}
+.scale .ticks span:last-child {
+    transform: translateX(-100%);
+}
+/* 指针：气泡和小三角都用所在那一段的颜色，气泡靠边时不出界，小三角始终对准分数 */
+.scale .marker {
+    position: absolute;
+    top: 0;
+    left: clamp(48px, var(--at), calc(100% - 48px));
+    transform: translateX(-50%);
+    padding: 2px 9px;
+    border-radius: var(--r-tag);
+    background: var(--band);
+    color: #fff;
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+.scale .pointer {
+    position: absolute;
+    top: 24px;
+    left: var(--at);
+    border: 5px solid transparent;
+    border-top-color: var(--band);
+    transform: translateX(-50%);
+}
+
+@keyframes host-in {
+    from {
+        opacity: 0;
+        transform: translateY(-2px);
+    }
+}
+@media (prefers-reduced-motion: reduce) {
+    .hosts li {
+        animation: none;
+    }
 }
 .empty {
     padding: 26px 16px;
@@ -619,6 +1054,35 @@ button.chip:is(.warn, .bad):hover:enabled {
 .pref {
     justify-content: space-between;
     padding: 0 0 12px;
+}
+/* 设置页的 ipapi.is 密钥：左边名字和状态，右边填写框或更换、删除 */
+.key-pref {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 24px;
+    min-height: 32px;
+    padding: 4px 0 14px;
+}
+.key-pref .key-form {
+    flex: 0 1 420px;
+    padding: 0;
+}
+.key-pref .key-form .field {
+    max-width: none;
+}
+.key-tail {
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+.key-actions {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex: none;
+}
+.link.danger {
+    color: var(--bad);
 }
 .shell + .shell {
     border-top: 1px solid var(--line);
@@ -1511,8 +1975,9 @@ dialog[open] {
 dialog::backdrop {
     background: #0000004d;
 }
-.dbody .checks {
-    margin: 0;
+dialog.check-dialog {
+    width: min(820px, calc(100vw - 40px));
+    max-height: min(720px, calc(100vh - 48px));
 }
 
 /* 弹出层进出都有过渡，关闭时不会突然消失 */
@@ -1659,4 +2124,116 @@ dialog[open]::backdrop {
     .spin {
         animation-duration: 3s;
     }
+}
+
+.proxy-menu {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+    width: 164px;
+    padding: 5px;
+    border: 0;
+    border-radius: var(--r);
+    background: var(--bg);
+    box-shadow: var(--shadow);
+}
+.proxy-menu button {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 8px 12px;
+    border: 0;
+    background: transparent;
+    border-radius: var(--r-tag);
+}
+.proxy-menu button:is(:hover, :focus-visible) {
+    background: var(--soft);
+}
+.proxy-menu .delete {
+    color: var(--bad);
+}
+dialog.file-view {
+    width: min(1040px, calc(100vw - 48px));
+    height: min(820px, calc(100vh - 48px));
+}
+.file-meta {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    white-space: nowrap;
+    padding: 0 24px 14px;
+    color: var(--muted);
+    font-size: 13px;
+}
+.yaml {
+    overflow: auto;
+    flex: 1;
+    padding: 12px 0;
+    border-top: 1px solid var(--line);
+    white-space: pre;
+    user-select: text;
+    font:
+        15px/24px Consolas,
+        monospace;
+}
+.yaml :is(div, summary) {
+    width: max-content;
+    min-width: 100%;
+    padding-right: 24px;
+}
+.yaml summary {
+    cursor: pointer;
+    list-style: none;
+}
+.yaml :is(div, summary):hover {
+    background: #f2f7fc;
+}
+.yaml .gutter {
+    position: sticky;
+    left: 0;
+    display: inline-block;
+    width: 9ch;
+    padding: 0 30px 0 6px;
+    text-align: right;
+    color: #237893;
+    background: var(--bg);
+    user-select: none;
+}
+.yaml .gutter::before {
+    content: attr(data-line);
+}
+.yaml summary .gutter::after {
+    content: "";
+    position: absolute;
+    top: 8px;
+    right: 11px;
+    width: 8px;
+    height: 8px;
+    color: #424242;
+    border: solid currentColor;
+    border-width: 0 1.5px 1.5px 0;
+    transform: rotate(-45deg);
+}
+.yaml details[open] > summary .gutter::after {
+    transform: rotate(45deg);
+    top: 6px;
+}
+.yaml details:not([open]) > summary {
+    background: #e6f3ff;
+}
+.yaml details:not([open]) > summary::after {
+    content: "...";
+    padding-left: 4px;
+    letter-spacing: -1px;
+    color: #808080;
+}
+.yaml-key {
+    color: #007b85;
+}
+.yaml-value {
+    color: #004cc2;
+}
+.yaml-number {
+    color: #087845;
 }

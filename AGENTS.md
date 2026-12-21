@@ -29,7 +29,7 @@ apps/ioswitch-desktop/               桌面端，Tauri
     │       ├── process.rs           进程、作业对象和端口
     │       ├── controller.rs        内核管理接口
     │       ├── download.rs          下载订阅
-    │       ├── ipcheck.rs           激活后检查出口和 DNS 地区，支持地区名单
+    │       ├── ipcheck.rs           激活后检查出口和 DNS 地区、出口质量，边查边写回，支持地区名单
     │       ├── subscription.rs      订阅更新状态
     │       ├── latency.rs           测延迟
     │       ├── system.rs            本机已有的代理设置和代理程序

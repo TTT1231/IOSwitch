@@ -226,7 +226,7 @@ pub struct Site {
 
 pub type Judged = (Verdict, String);
 
-/// 8 个结果按客户端和网站分别判定，任一无效就不能算通过。
+/// 按客户端和网站分别判定，任一无效就不能算通过。
 pub fn judge_sites(sites: &[Site]) -> Judged {
     let mut failed = vec![];
     let mut missing = vec![];
@@ -589,7 +589,9 @@ mod ip_dns {
     fn geo(country: &str) -> Option<Geo> {
         Some(Geo {
             country: country.into(),
+            place: None,
             isp: Some("Example".into()),
+            asn: None,
         })
     }
 
@@ -599,7 +601,7 @@ mod ip_dns {
         let mut same = [
             site("curl", "claude.ai", Some(("203.0.113.7", "TW"))),
             site("Node", "claude.ai", Some(("203.0.113.7", "TW"))),
-            site("Node", "chatgpt.com", Some(("2001:db8::7", "JP"))),
+            site("Node", "claude.com", Some(("2001:db8::7", "JP"))),
         ];
         assert_eq!(baseline_loc(exit, &same), Some("TW".into()));
         same[2].route_verified = false;
@@ -708,7 +710,7 @@ mod ip_dns {
         // 一个网站明确不支持，另一个没有结果：保留失败。
         let sites = [
             site("curl", "claude.ai", Some(("203.0.113.7", "HK"))),
-            site("curl", "chatgpt.com", None),
+            site("curl", "claude.com", None),
         ];
         assert_eq!(judge_sites(&sites).0, Failed);
     }
@@ -778,12 +780,7 @@ mod ip_dns {
 
     #[test]
     fn sites_are_judged_per_client_and_site() {
-        let hosts = [
-            "claude.ai",
-            "api.anthropic.com",
-            "chatgpt.com",
-            "api.openai.com",
-        ];
+        let hosts = ["claude.ai", "claude.com", "api.anthropic.com"];
         let all = |loc: &'static str| {
             ["curl", "Node"]
                 .into_iter()
@@ -792,7 +789,11 @@ mod ip_dns {
         };
         assert_eq!(judge_sites(&all("TW")).0, Passed);
         let mut node_missing = all("TW");
-        node_missing[4].trace = None;
+        node_missing
+            .iter_mut()
+            .find(|s| s.client == "Node" && s.host == "claude.com")
+            .unwrap()
+            .trace = None;
         assert_eq!(
             judge_sites(&node_missing).0,
             Unexecuted,
@@ -817,7 +818,7 @@ mod ip_dns {
         let exit: IpAddr = "203.0.113.7".parse().unwrap();
         let sites = [
             site("curl", "claude.ai", Some(("203.0.113.7", "TW"))),
-            site("Node", "chatgpt.com", Some(("2001:db8::7", "JP"))),
+            site("Node", "claude.com", Some(("2001:db8::7", "JP"))),
         ];
         assert_eq!(judge_sites(&sites).0, Passed);
         let dns: IpAddr = "172.70.32.18".parse().unwrap();
@@ -826,9 +827,9 @@ mod ip_dns {
         assert!(
             notes
                 .iter()
-                .any(|n| n.contains("出口地址不一致") && n.contains("Node chatgpt.com"))
+                .any(|n| n.contains("出口地址不一致") && n.contains("Node claude.com"))
         );
-        assert!(notes.iter().any(|n| n.contains("IPv6：Node chatgpt.com")));
+        assert!(notes.iter().any(|n| n.contains("IPv6：Node claude.com")));
         assert!(notes.last().unwrap().contains("ECS 未检测"));
         let quiet = ip_notes(exit, Some("TW"), &sites[..1], &[], &[]);
         assert_eq!(quiet.len(), 1);

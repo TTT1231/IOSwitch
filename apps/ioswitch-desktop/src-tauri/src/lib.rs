@@ -55,17 +55,22 @@ pub fn run() {
             app::set_line,
             app::refresh_subscription,
             app::recheck,
+            app::recheck_security,
             app::launch_app,
             app::set_shell,
             app::pick_program,
             app::import_proxies,
             app::pick_file,
             app::save_proxy,
+            app::proxy_file,
             app::delete_proxy,
             app::update_proxy,
             app::test_proxy,
             app::quit,
             app::set_confirm_quit,
+            app::set_ipapi_key,
+            app::clear_ipapi_key,
+            app::open_ipapi_signup,
         ])
         .build(context)
         .expect("启动 Tauri 应用失败");
