@@ -16,7 +16,7 @@ import {
     testOnce,
 } from "./proxies";
 import { bindSettings, chooseWindow, settingsPage, windowChoices } from "./settings";
-import type { CheckItem, IpCheck, Profile, Snapshot, Subscription } from "./types";
+import type { CheckHost, CheckItem, IpCheck, Profile, Snapshot, Subscription } from "./types";
 import { closeDialog, dialog, esc, icon, iconButton, openDialog, toast } from "./ui";
 
 const PAGES = ["profiles", "proxies", "settings"] as const;
@@ -38,6 +38,8 @@ interface UiState {
     renaming: string | null;
     /** 正在打开终端 */
     opening: boolean;
+    /** 正在保存 ipapi.is 密钥 */
+    savingKey: boolean;
     refreshing: Promise<void> | null;
     lastSnapshot: string;
 }
@@ -50,6 +52,7 @@ const S: UiState = {
     menu: null,
     renaming: null,
     opening: false,
+    savingKey: false,
     refreshing: null,
     lastSnapshot: "",
 };
@@ -411,64 +414,320 @@ async function finishRename(value: string | null) {
 
 const cancelButton = '<button type="button" class="btn" data-action="close-dialog">取消</button>';
 
-const regionNames = new Intl.DisplayNames(["zh-CN"], { type: "region", style: "short" });
+const englishNames = new Intl.DisplayNames(["en"], { type: "region", style: "short" });
 
-/** 国家或地区代码换成中文名，认不出的照原样 */
-function regionName(code: string): string {
+/** 国家或地区代码换成英文名，和检测网站的写法一致，认不出的照原样 */
+function englishName(code: string): string {
     try {
-        return regionNames.of(code) ?? code;
+        // 浏览器给的是 “Hong Kong SAR” 这类全称，去掉看不懂的 SAR 后缀
+        return (englishNames.of(code) ?? code).replace(/ SAR( China)?$/, "");
     } catch {
         return code;
     }
 }
 
+/** 国家代码换成国旗字符，由内置的国旗字体显示 */
+const flag = (code: string) =>
+    /^[A-Z]{2}$/.test(code) ? String.fromCodePoint(...[...code].map(c => 0x1f1a5 + c.charCodeAt(0))) : "";
+
 /** 英文名后面接中文时空一格 */
 const spaced = (name: string) => (/[A-Za-z]$/.test(name) ? `${name} ` : name);
 
-/** 激活后自动检查。没通过时胶囊上直接写是哪一项，点开看全部 */
+/** 激活后自动检查。查到不支持的马上写是哪一项，不等其余的查完；点开看全部 */
 function checkChip(check: IpCheck | null): string {
     if (!check) return "";
-    if (check.status === "checking")
-        return `<span class="chip enter" data-key="checks" role="status">${icon("run", "spin")}正在检查</span>`;
-    if (check.status === "passed")
-        return `<button class="chip enter" data-key="checks" data-action="checks"><span class="s-pass">${icon("shield")}</span>检查通过</button>`;
     const failed = check.items.find(item => item.status === "failed");
     if (failed)
         return `<button class="chip enter bad" data-key="checks" data-action="checks">${icon("fail")}${esc(spaced(failed.name))}地区不支持</button>`;
+    if (check.status === "checking")
+        return `<button class="chip enter" data-key="checks" data-action="checks">${icon("run", "spin")}正在检查</button>`;
+    if (check.status === "passed")
+        return `<button class="chip enter" data-key="checks" data-action="checks"><span class="s-pass">${icon("shield")}</span>检查通过</button>`;
     const problem = check.items.find(item => item.problem)?.problem ?? "";
     return `<button class="chip enter warn" data-key="checks" data-action="checks" data-tip="${esc(problem)}">${icon("alert")}检查未完成</button>`;
 }
 
-/** 例如“203.0.113.7 · 日本”“香港、日本 · 5 个”“日本，检测网站限流了” */
+/** DNS 写地区和台数，例如“🇭🇰 Hong Kong · 28 个”。出口、Claude 的地区写在下面的行里，这里只写没查完的原因 */
 function checkValue(item: CheckItem): string {
-    const regions = item.regions.map(regionName).join("、");
-    const count = item.name === "DNS" && item.ips.length ? `${item.ips.length} 个` : "";
-    const head = item.name === "出口" ? item.ips[0] : "";
-    const text = [head, regions, count].filter(Boolean).join(" · ");
+    if (item.problem && isWebsite(item)) return item.problem;
+    const regions =
+        item.name === "DNS" ? item.regions.map(code => `${flag(code)} ${englishName(code)}`.trim()).join("、") : "";
+    const count = item.name === "DNS" && item.hosts.length ? `${item.hosts.length} 个` : "";
+    const text = [regions, count].filter(Boolean).join(" · ");
+    if (item.status === "checking") return text || "正在查";
     if (item.status !== "unexecuted" || !item.problem) return text;
     return text ? `${text}，${item.problem}` : item.problem;
 }
 
 const MARKS: Record<string, string> = { passed: "check", failed: "fail", unexecuted: "alert" };
 
+/** 国旗加英文的“国家, 城市”，和检测网站的写法一致，例如“🇭🇰 Hong Kong, Hong Kong” */
+function hostPlace(host: CheckHost, checking: boolean): string {
+    if (!host.country) return `<span class="text">${checking ? "正在查" : "查不到地区"}</span>`;
+    const name = [englishName(host.country), host.place].filter(Boolean).join(", ");
+    return `<span class="flag" aria-hidden="true">${flag(host.country)}</span><span class="text">${esc(name)}</span>`;
+}
+
+const isWebsite = (item: CheckItem) => item.name === "Claude";
+
+/** 出口 IP 打码：截图、录屏时点小眼睛藏起后两段 */
+let ipHidden = false;
+const masked = (ip: string) =>
+    ip.includes(":") ? `${ip.split(":").slice(0, 2).join(":")}:*:*` : `${ip.split(".").slice(0, 2).join(".")}.*.*`;
+const showIp = (ip: string, check: IpCheck) => (ipHidden && ip === check.exit ? masked(ip) : ip);
+
+/** 和 IPPure 网页的刻度一致：六段等宽，分界是 0、15、25、40、50、70、100 */
+const SCALE = [0, 15, 25, 40, 50, 70, 100];
+const BANDS = [
+    { color: "#166534", name: "极度纯净" },
+    { color: "#22c55e", name: "纯净" },
+    { color: "#84cc16", name: "中性" },
+    { color: "#eab308", name: "轻度风险" },
+    { color: "#f97316", name: "中度风险" },
+    { color: "#dc2626", name: "极度风险" },
+];
+
+/** 出口一栏：IP（可以打码、复制）、ASN，以及 IPPure 的来源、属性和系数刻度 */
+function exitPanel(check: IpCheck): string {
+    const quality = check.quality;
+    const host = check.items[0]?.hosts.find(h => h.ip === (quality?.ip ?? check.exit));
+    const exitCountry = check.items[0]?.hosts.find(h => h.ip === check.exit)?.country ?? check.items[0]?.regions[0];
+    const ipRow = `<div class="qrow"><span class="qname">IP</span><span class="qvalue">
+        <span class="ip-strong">${esc(showIp(check.exit, check))}</span>
+        <button type="button" class="mini" data-action="toggle-ip" data-tip="${ipHidden ? "显示完整 IP" : "隐藏后两段"}" aria-label="${ipHidden ? "显示完整 IP" : "隐藏后两段"}" aria-pressed="${ipHidden}">${icon(ipHidden ? "eyeOff" : "eye")}</button>
+        <button type="button" class="mini" data-action="copy-ip" data-tip="复制 IP" aria-label="复制 IP">${icon("clipboard")}</button>
+        ${exitCountry ? `<span class="ip-place"><span class="flag" aria-hidden="true">${flag(exitCountry)}</span>${esc(englishName(exitCountry))}</span>` : ""}
+    </span></div>`;
+    const asn =
+        host?.asn || host?.isp
+            ? `<div class="qrow"><span class="qname">ASN</span><span class="qvalue">${host.asn ? `<span class="asn-code">AS${host.asn}</span>` : ""}${host.isp ? `<span class="asn-name">${esc(host.isp)}</span>` : ""}</span></div>`
+            : "";
+    if (!quality) {
+        // IPPure 还在查，或者没查到
+        const state = check.quality_problem
+            ? `<span class="qvalue warn">${esc(check.quality_problem)}</span>`
+            : `<span class="qvalue muted">${icon("run", "spin")}正在查</span>`;
+        return `<div class="quality" data-key="quality">${ipRow}${asn}<div class="qrow"><span class="qname">IPPure</span>${state}</div>${securityRows(check)}</div>`;
+    }
+    const score = Math.min(100, Math.max(0, quality.score));
+    const band = Math.max(0, SCALE.findIndex((end, i) => i > 0 && score <= end) - 1);
+    const at = ((band + (score - SCALE[band]) / (SCALE[band + 1] - SCALE[band])) / BANDS.length) * 100;
+    const { color, name } = BANDS[band];
+    const pill = (good: boolean, text: string) => `<span class="pill ${good ? "good" : "risk"}">${text}</span>`;
+    const other = quality.ip === check.exit ? "" : `<p class="note">下面是 IPPure 对 ${esc(quality.ip)} 的评估</p>`;
+    return `<div class="quality" data-key="quality">
+        ${ipRow}
+        ${other}
+        ${asn}
+        <div class="qrow"><span class="qname">IP 来源</span>${pill(!quality.broadcast, quality.broadcast ? "广播 IP" : "原生 IP")}</div>
+        <div class="qrow"><span class="qname">IP 属性</span>${pill(quality.residential, quality.residential ? "住宅 IP" : "机房 IP")}</div>
+        <div class="qrow score"><span class="qname">IPPure 系数</span>
+            <div class="scale" role="img" aria-label="IPPure 系数 ${score}%，${name}">
+                <span class="marker" style="--at: ${at}%; --band: ${color}">${score}% ${name}</span>
+                <span class="pointer" style="--at: ${at}%; --band: ${color}"></span>
+                <div class="bands">${BANDS.map((b, i) => {
+                    const tip = `${SCALE[i]}–${SCALE[i + 1]} · ${b.name}${i === band ? `，当前 ${score}%` : ""}`;
+                    return `<span class="${i === band ? "current" : ""}" style="background: ${b.color}" data-tip="${tip}"></span>`;
+                }).join("")}</div>
+                <div class="ticks">${SCALE.map((n, i) => `<span style="--at: ${(i / BANDS.length) * 100}%">${n}</span>`).join("")}</div>
+            </div>
+        </div>
+        ${securityRows(check)}
+    </div>`;
+}
+
+/** ipapi.is 的组织滥用评分等级，从低到高 */
+const ABUSE_LEVELS: Record<string, { name: string; tone: "good" | "warn" | "risk" }> = {
+    "very low": { name: "很低", tone: "good" },
+    low: { name: "低", tone: "good" },
+    elevated: { name: "偏高", tone: "warn" },
+    high: { name: "高", tone: "risk" },
+    "very high": { name: "很高", tone: "risk" },
+};
+
+/** ipapi.is 的安全检测：五项风险标记、恶意情报命中和组织滥用评分。
+ *  恶意情报只在有滥用记录时才返回，组织评分没有时也不显示 */
+function securityRows(check: IpCheck): string {
+    const flagsName = `<span class="qname">风险标记</span>`;
+    const { security, security_problem: problem, security_key: keyState } = check;
+    if (!security) {
+        // 没填或密钥无效：行名已经说明查什么，这里只放填写框，不弹窗
+        if (keyState)
+            return `<div class="qrow">${flagsName}<form class="key-form" id="ipapi-key">
+                <input class="field" name="key" placeholder="${keyState === "invalid" ? "密钥无效，重新填" : "需要 ipapi.is 密钥"}" autocomplete="off" spellcheck="false" aria-label="ipapi.is 密钥" ${keyState === "invalid" ? 'aria-invalid="true"' : ""} />
+                <button type="submit" class="btn primary" ${S.savingKey ? "disabled" : ""}>${S.savingKey ? icon("run", "spin") : ""}保存</button>
+                <button type="button" class="link" data-action="ipapi-signup">免费申请</button>
+            </form></div>`;
+        // 没查到时两行照常留着，写明原因；重试只重查 ipapi.is，别的结果不动
+        if (problem)
+            return [
+                `<div class="qrow">${flagsName}<span class="qvalue failed">${icon("alert")}没查到，${esc(problem)}<button type="button" class="link" data-action="security-retry">重试</button></span></div>`,
+                `<div class="qrow"><span class="qname">组织滥用评分</span><span class="qvalue failed">${icon("alert")}没查到</span></div>`,
+            ].join("");
+        return `<div class="qrow">${flagsName}<span class="qvalue muted">${icon("run", "spin")}正在查</span></div>`;
+    }
+    const flagChip = (on: boolean, name: string, tip: string) =>
+        `<span class="risk-flag ${on ? "on" : ""}" data-tip="${esc(tip)}">${icon(on ? "fail" : "check")}${esc(name)}</span>`;
+    const vpnTip = security.vpn
+        ? `检测到 VPN${security.vpn_service ? `：${security.vpn_service}` : ""}`
+        : "未检测到 VPN";
+    const flags = [
+        flagChip(security.vpn, security.vpn && security.vpn_service ? `VPN · ${security.vpn_service}` : "VPN", vpnTip),
+        flagChip(security.proxy, "代理", security.proxy ? "检测到代理" : "未检测到代理"),
+        flagChip(security.tor, "Tor", security.tor ? "是 Tor 出口节点" : "不是 Tor 出口节点"),
+        flagChip(security.crawler, "爬虫", security.crawler ? "被识别为爬虫或机器人" : "未识别为爬虫或机器人"),
+        flagChip(security.abuser, "滥用", security.abuser ? "有滥用记录" : "没有滥用记录"),
+    ].join("");
+    const rows = [`<div class="qrow">${flagsName}<span class="qvalue flags">${flags}</span></div>`];
+    if (security.abuse_hits !== null) {
+        const hits = security.abuse_hits;
+        rows.push(
+            `<div class="qrow"><span class="qname">恶意情报</span><span class="qvalue"><span class="pill ${hits ? "risk" : "good"}">命中 ${hits} 个</span></span></div>`,
+        );
+    }
+    const company = security.company_abuse?.match(/^\s*([\d.]+)\s*\((.+)\)\s*$/);
+    if (company) {
+        const level = ABUSE_LEVELS[company[2].trim().toLowerCase()];
+        rows.push(
+            `<div class="qrow"><span class="qname">组织滥用评分</span><span class="qvalue"><span class="pill ${level?.tone ?? "warn"}">${esc(level?.name ?? company[2])}</span></span></div>`,
+        );
+    }
+    return rows.join("");
+}
+
+/** 网站按域名分行，DNS 按地址分行。 */
+function hostRow(host: CheckHost, check: IpCheck, item: CheckItem, mixed: boolean): string {
+    const checking = item.status === "checking";
+    const website = isWebsite(item);
+    const state = host.supported === false && (website || mixed) ? "bad" : !host.country && !checking ? "warn" : "";
+    const asn = host.asn
+        ? `<span class="asn" data-tip="网络编号（ASN），同一家运营商的编号相同">AS${host.asn}</span>`
+        : "";
+    const owner = host.isp || asn ? `${host.isp ? `<span class="text">${esc(host.isp)}</span>` : ""}${asn}` : "";
+    const ip = `<span class="ip">${esc(showIp(host.ip, check))}</span>`;
+    const where = `<span class="where"><span class="place">${hostPlace(host, checking)}</span>${owner ? `<span class="owner">${icon("network")}${owner}</span>` : ""}</span>`;
+    if (website) {
+        const version = host.ip.includes(":") ? "IPv6" : "IPv4";
+        return host.seen_by
+            .map(
+                domain => `<li data-key="${esc(domain)}" class="${state}">
+            <span class="domain">${esc(domain)}</span>
+            <span class="address"><span class="ip-version">${version}</span>${ip}</span>
+            ${where}
+        </li>`,
+            )
+            .join("");
+    }
+    const tags = host.seen_by.map(name => `<span class="src">${esc(name)}</span>`).join("");
+    return `<li data-key="${esc(host.ip)}" class="${state}">${ip}${where}<span class="seen">${tags}</span></li>`;
+}
+
+function checkSection(check: IpCheck, item: CheckItem): string {
+    const mark = item.status === "checking" ? icon("run", "spin") : icon(MARKS[item.status] ?? "");
+    const title = isWebsite(item) ? `${item.name} 看到的出口 IP` : item.name;
+    // DNS 服务器多，加一行表头
+    const columns =
+        item.name === "DNS" && item.hosts.length
+            ? '<li class="columns" data-key="columns"><span>IP</span><span>位置和网络服务商</span><span>检测网站</span></li>'
+            : "";
+    const mixed = item.hosts.some(host => host.supported === true) && item.hosts.some(host => host.supported === false);
+    // 出口的地址、ASN 和评估都在下面的出口一栏里
+    const hosts =
+        item.name === "出口" ? "" : columns + item.hosts.map(host => hostRow(host, check, item, mixed)).join("");
+    return `<section class="check-item" data-key="${esc(item.name)}" data-status="${item.status}">
+        <div class="head"><span class="name">${esc(title)}</span><span class="value">${esc(checkValue(item))}</span><span class="mark">${mark}</span></div>
+        ${hosts ? `<ul class="hosts${isWebsite(item) ? " websites" : ""}">${hosts}</ul>` : ""}
+        ${item.name === "出口" ? exitPanel(check) : ""}
+    </section>`;
+}
+
+const CHECKS_TITLE = "检查结果";
+
+/** 检查中也能打开，查完一项显示一项 */
 function openChecks(snapshot: Snapshot) {
     const check = snapshot.manager.ip_check;
-    if (!check || check.status === "checking") return;
-    const rows = check.items.map(item => {
-        // 出口已经写在值里，其余的地址放在悬停提示里
-        const tip = item.name === "出口" ? "" : item.ips.join("、");
-        return `<li data-status="${item.status}"><span class="name">${esc(item.name)}</span><span class="value" ${tip ? `data-tip="${esc(tip)}"` : ""}>${esc(checkValue(item))}</span><span class="mark">${icon(MARKS[item.status] ?? "")}</span></li>`;
-    });
+    if (!check) return;
+    const checking = check.status === "checking";
     openDialog(
-        "检查结果",
-        `<div class="dbody"><ul class="checks">${rows.join("")}</ul></div>`,
-        `<button type="button" class="btn" data-action="recheck">${icon("sync")}重新检查</button>`,
+        CHECKS_TITLE,
+        `<div class="dbody check-list">${check.items
+            .filter(item => item.name !== "ChatGPT")
+            .map(item => checkSection(check, item))
+            .join("")}</div>`,
+        `<button type="button" class="btn" data-action="recheck" ${checking ? "disabled" : ""}>${icon("sync", checking ? "spin" : "")}${checking ? "正在检查" : "重新检查"}</button>`,
+        "check-dialog",
     );
 }
 
-/** 重新检查不影响应用。胶囊马上变成“正在检查”，查完自己换成结果 */
+/** 快照更新后重画打开着的检查结果；档案停了就关掉 */
+function drawChecks(snapshot: Snapshot) {
+    if (!dialog.open || dialog.getAttribute("aria-label") !== CHECKS_TITLE) return;
+    if (snapshot.manager.ip_check) openChecks(snapshot);
+    else closeDialog();
+}
+
+/** 保存后后端马上用新密钥重新检查，结果照常一项一项出来 */
+async function saveIpapiKey(form: HTMLFormElement) {
+    const key = String(new FormData(form).get("key") ?? "").trim();
+    if (!key) {
+        form.querySelector("input")?.focus();
+        return toast("先填入密钥", true);
+    }
+    if (S.savingKey) return;
+    S.savingKey = true;
+    if (S.snapshot) openChecks(S.snapshot);
+    try {
+        await invoke("set_ipapi_key", { key });
+        toast("已保存，正在查");
+    } catch (error) {
+        toast(String(error), true);
+    }
+    S.savingKey = false;
+    await refresh(true);
+}
+
+/** 用系统浏览器打开注册页 */
+async function openIpapiSignup() {
+    try {
+        await invoke("open_ipapi_signup");
+    } catch (error) {
+        toast(String(error), true);
+    }
+}
+
+/** 复制的总是完整 IP，打码只管显示 */
+async function copyIp(snapshot: Snapshot) {
+    const ip = snapshot.manager.ip_check?.exit;
+    if (!ip) return;
+    try {
+        await navigator.clipboard.writeText(ip);
+    } catch {
+        // 没有剪贴板权限时退回老办法：选中一个临时文本框再复制
+        const area = document.createElement("textarea");
+        area.value = ip;
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        dialog.append(area);
+        area.select();
+        const copied = document.execCommand("copy");
+        area.remove();
+        if (!copied) return toast("没能复制，请手动选中 IP 复制", true);
+    }
+    toast("已复制 IP");
+}
+
+/** 只重查风险标记，那一行马上变成“正在查” */
+async function retrySecurity() {
+    try {
+        await invoke("recheck_security");
+    } catch (error) {
+        toast(String(error), true);
+    }
+    await refresh(true);
+}
+
+/** 重新检查不影响应用。打开着的结果马上变成“正在检查”，查完一项显示一项 */
 async function recheck() {
-    closeDialog();
     try {
         await invoke("recheck");
     } catch (error) {
@@ -515,6 +774,7 @@ function applySnapshot(next: Snapshot, force: boolean) {
     draw();
     drawMenu();
     drawProxyDialogs();
+    drawChecks(next);
 }
 
 async function refresh(force = false) {
@@ -729,6 +989,12 @@ function bindEvents() {
         else if (action === "confirm-delete") void deleteProfile(id);
         else if (action === "checks") openChecks(snapshot);
         else if (action === "recheck") void recheck();
+        else if (action === "ipapi-signup") void openIpapiSignup();
+        else if (action === "security-retry") void retrySecurity();
+        else if (action === "toggle-ip") {
+            ipHidden = !ipHidden;
+            openChecks(snapshot);
+        } else if (action === "copy-ip") void copyIp(snapshot);
         else if (action === "refresh-subscription") void refreshSubscription();
         else if (action === "change-node") {
             // 再点一次是收起
@@ -751,6 +1017,7 @@ function bindEvents() {
         const value = () => String(new FormData(form).get("value") ?? "");
         if (form.id === "setup") void createProfile();
         else if (form.id === "rename") void finishRename(value());
+        else if (form.id === "ipapi-key") void saveIpapiKey(form);
     });
 
     document.addEventListener("keydown", event => {

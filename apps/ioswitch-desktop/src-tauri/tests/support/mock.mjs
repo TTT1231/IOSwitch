@@ -4,7 +4,9 @@
 //   airport=<订阅正文>|down|hang、airport_fail=<状态码>|cut（正文照发，cut 在发完声明的长度前断开）、
 //   socks=on|off、doh=on|off、doh_off=cf|google|both、exit=<IP>|none、exit_failures=<次数>。
 // 出口和 DNS 检查：check_loc=<网站看到的地区>、check_trace=ok|limit、check_delay=<毫秒>、
-//   check_dns=<逗号分开的 DNS 服务器>、check_geo=<IP>=<地区>,…（没列的按 check_loc）。
+//   check_dns=<逗号分开的 DNS 服务器>、check_geo=<IP>=<地区>,…（没列的按 check_loc）、
+//   check_more=on|off（browserleaks 和 surfshark 打不开）。ipapi.is 的密钥是 bad 时按无效处理。
+//   ipapi=hold 暂扣下一次补查，ipapi=release 放行。只有暂扣的那次返回 VPN 标记。
 import dgram from "node:dgram";
 import { readFileSync } from "node:fs";
 import http from "node:http";
@@ -41,8 +43,10 @@ const mode = {
     check_delay: "0",
     check_dns: "198.51.100.53",
     check_geo: "",
+    check_more: "on",
 };
 const sockets = new Set();
+let releaseIpapi;
 // 关闭某台 DoH 时要连已经建立的隧道一起断开，否则内核可能复用旧连接继续解析。
 const dohSockets = new Map();
 const tlsOptions = {
@@ -97,10 +101,15 @@ const dohHandler = resolver => async (req, res) => {
     res.end(reply);
 };
 
-/** 出口和 DNS 检查：/trace/<网站>、/dnsdetection/<会话>-<标签>、/json/<IP> */
+/** 出口和 DNS 检查：/trace/<网站>、/dnsdetection/<会话>-<标签>、/json/<IP>、/ippure、
+ *  /browserleaks/<标签>、/surfshark/<标签>、/ipapi/<IP>/<密钥> */
 async function ipCheck(url, res) {
     const [, kind, name = ""] = url.pathname.split("/");
-    events.check.push(kind === "dnsdetection" ? "/dnsdetection/" : url.pathname);
+    const tagged = ["dnsdetection", "browserleaks", "surfshark"].includes(kind);
+    events.check.push(tagged ? `/${kind}/` : url.pathname);
+    const geo = Object.fromEntries(mode.check_geo.split(",").map(pair => pair.split("=")));
+    const country = ip => geo[ip] ?? mode.check_loc;
+    const servers = mode.check_dns.split(",");
     if (kind === "trace") {
         await new Promise(ok => setTimeout(ok, Number(mode.check_delay)));
         if (mode.check_trace === "limit") {
@@ -110,17 +119,72 @@ async function ipCheck(url, res) {
         return res.end(`fl=1\nip=${mode.exit}\nloc=${mode.check_loc}\n`);
     }
     if (kind === "dnsdetection") {
-        const ip = Object.fromEntries(mode.check_dns.split(",").map(server => [server, 1]));
+        const ip = Object.fromEntries(servers.map(server => [server, 1]));
         return res.end(JSON.stringify({ session: name.split("-")[0], ip }));
     }
-    const geo = Object.fromEntries(mode.check_geo.split(",").map(pair => pair.split("=")));
-    res.end(JSON.stringify({ ip: name, country_code: geo[name] ?? mode.check_loc }));
+    if (kind === "ipapi") {
+        const key = url.pathname.split("/")[3];
+        if (key === "bad") {
+            res.statusCode = 403;
+            return res.end(JSON.stringify({ error_code: "ERR_FORBIDDEN_INVALID_API_KEY" }));
+        }
+        const held = mode.ipapi === "hold";
+        if (held) {
+            mode.ipapi = "";
+            events.ipapi = "waiting";
+            // 补查线程写回或丢弃结果后才释放独立的 HTTP 客户端。提前断线不能算旧响应晚到。
+            res.socket.once("close", () => {
+                events.ipapi = res.writableFinished ? "done" : "aborted";
+            });
+            await new Promise(resolve => {
+                releaseIpapi = resolve;
+            });
+        }
+        return res.end(
+            JSON.stringify({
+                ip: name,
+                is_vpn: held,
+                is_proxy: false,
+                is_tor: false,
+                is_crawler: false,
+                is_abuser: false,
+                company: { abuser_score: "0.0098 (Elevated)" },
+            }),
+        );
+    }
+    if (kind === "ippure") {
+        return res.end(
+            JSON.stringify({
+                ip: mode.exit,
+                asn: 64500,
+                asOrganization: "Mock ISP",
+                countryCode: mode.check_loc,
+                city: "Tokyo",
+                fraudScore: 6,
+                isResidential: false,
+                isBroadcast: false,
+            }),
+        );
+    }
+    if (kind === "browserleaks" || kind === "surfshark") {
+        if (mode.check_more === "off") {
+            res.statusCode = 503;
+            return res.end();
+        }
+        const entry = ip =>
+            kind === "browserleaks"
+                ? [country(ip), "Mock, Tokyo", "Mock DNS"]
+                : { CountryCode: country(ip), City: "Osaka", ISP: "Mock DNS" };
+        return res.end(JSON.stringify(Object.fromEntries(servers.map(ip => [ip, entry(ip)]))));
+    }
+    res.end(JSON.stringify({ ip: name, country_code: country(name) }));
 }
 
 // 默认 TLS 服务处理出口探测；两台解析器各有独立入口，便于按解析器核对 DoH 走向。
 const tls = https.createServer(tlsOptions, async (req, res) => {
     const url = new URL(req.url, "https://mock");
-    if (/^\/(trace|dnsdetection|json)\//.test(url.pathname)) return ipCheck(url, res);
+    if (/^\/(trace|dnsdetection|json|browserleaks|surfshark|ipapi)\/|^\/ippure$/.test(url.pathname))
+        return ipCheck(url, res);
     if (url.pathname === "/ip") {
         const remaining = Number(mode.exit_failures || 0);
         if (remaining > 0) {
@@ -346,6 +410,11 @@ const subscription = http.createServer((req, res) => {
 const control = http.createServer((req, res) => {
     const url = new URL(req.url, "http://mock");
     for (const [key, value] of url.searchParams) mode[key] = value;
+    if (mode.ipapi === "release") {
+        releaseIpapi?.();
+        releaseIpapi = undefined;
+        mode.ipapi = "";
+    }
     if (mode.close_relay === "a") relayA.close();
     if (mode.socks === "off") for (const socket of sockets) socket.destroy();
     for (const [socket, host] of dohSockets) if (dohOff(host)) socket.destroy();

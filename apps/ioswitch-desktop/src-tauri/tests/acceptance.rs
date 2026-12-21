@@ -416,16 +416,33 @@ fn activate(manager: &Manager, profile: &Profile, apps: &[App]) -> Endpoint {
         .unwrap_or_else(|e| panic!("激活失败：{e}"))
 }
 
-/// 出口检查访问模拟服务。四个网站、IPLeak 都换成 check.test，避免和激活时的出口探测混淆
+/// 出口检查访问模拟服务。各网站、IPLeak、IPPure 和补充的 DNS 检测都换成 check.test，
+/// 避免和激活时的出口探测混淆
 fn check_plan() -> ipcheck::Plan {
     let trace = |site: &str| format!("https://check.test/trace/{site}");
+    let more = |name: &'static str, format| ipcheck::MoreDns {
+        name,
+        url: format!("https://check.test/{name}/{{label}}"),
+        times: 2,
+        format,
+    };
     ipcheck::Plan {
-        claude: vec![trace("claude.ai"), trace("api.anthropic.com")],
-        chatgpt: vec![trace("chatgpt.com"), trace("api.openai.com")],
+        claude: ipcheck::CLAUDE_SITES.map(trace).into(),
         dns: "https://check.test/dnsdetection/{name}".into(),
         geo: "https://check.test/json/{ip}".into(),
+        quality: "https://check.test/ippure".into(),
+        security: vec!["https://check.test/ipapi/{ip}/{key}".into()],
+        ipapi_key: None,
+        more_dns: vec![
+            more("browserleaks", ipcheck::DnsFormat::Browserleaks),
+            more("surfshark", ipcheck::DnsFormat::Surfshark),
+        ],
         gap: Duration::ZERO,
     }
+}
+
+fn check_ips(item: &ipcheck::Item) -> Vec<std::net::IpAddr> {
+    item.hosts.iter().map(|host| host.ip).collect()
 }
 
 /// 等检查结束，返回结果
@@ -439,6 +456,20 @@ fn settled(manager: &Manager) -> ipcheck::IpCheck {
         found.is_some()
     });
     found.expect("出口检查没有结束")
+}
+
+/// 单独补查 ipapi.is 后，等风险标记那一项有了结果
+fn security_settled(manager: &Manager) -> ipcheck::IpCheck {
+    let mut found = None;
+    wait(|| {
+        found = manager.state().ip_check.filter(|check| {
+            check.security.is_some()
+                || check.security_problem.is_some()
+                || check.security_key.is_some()
+        });
+        found.is_some()
+    });
+    found.expect("风险标记没有查完")
 }
 
 fn check_item<'a>(check: &'a ipcheck::IpCheck, name: &str) -> &'a ipcheck::Item {
@@ -1729,16 +1760,25 @@ fn ip_check_runs_after_activation_without_blocking_it() {
     assert_eq!(check.status, ipcheck::Status::Passed, "{check:?}");
     assert_eq!(check.exit, EXIT.parse::<Ipv4Addr>().unwrap());
     let names: Vec<_> = check.items.iter().map(|item| item.name).collect();
-    assert_eq!(names, ["出口", "Claude", "ChatGPT", "DNS"]);
+    assert_eq!(names, ["出口", "Claude", "DNS"]);
     assert!(check.items.iter().all(|item| item.regions == ["JP"]));
+    let exit = &check_item(&check, "出口").hosts;
+    assert_eq!(exit.len(), 1);
+    assert_eq!(exit[0].ip, EXIT.parse::<std::net::IpAddr>().unwrap());
     assert_eq!(
-        check_item(&check, "出口").ips,
-        [EXIT.parse::<std::net::IpAddr>().unwrap()]
+        exit[0].isp.as_deref(),
+        Some("Mock ISP"),
+        "出口的服务商来自 IPPure"
     );
+    assert_eq!(exit[0].asn, Some(64500));
+    assert_eq!(check.quality.as_ref().map(|q| q.score), Some(6));
+    let dns = &check_item(&check, "DNS").hosts;
     assert_eq!(
-        check_item(&check, "DNS").ips,
+        check_ips(check_item(&check, "DNS")),
         ["198.51.100.53".parse::<std::net::IpAddr>().unwrap()]
     );
+    assert_eq!(dns[0].seen_by, ["browserleaks", "surfshark", "ipleak"]);
+    assert_eq!(dns[0].isp.as_deref(), Some("Mock DNS"));
     let events = world.control("");
     let paths: Vec<_> = events["check"]
         .as_array()
@@ -1746,12 +1786,20 @@ fn ip_check_runs_after_activation_without_blocking_it() {
         .iter()
         .map(|x| x.as_str().unwrap())
         .collect();
-    assert_eq!(paths.iter().filter(|p| p.starts_with("/trace/")).count(), 4);
+    let mut traces: Vec<_> = paths
+        .iter()
+        .filter_map(|p| p.strip_prefix("/trace/"))
+        .collect();
+    traces.sort_unstable();
+    assert_eq!(traces, ["api.anthropic.com", "claude.ai", "claude.com"]);
     assert_eq!(paths.iter().filter(|p| **p == "/dnsdetection/").count(), 2);
+    assert_eq!(paths.iter().filter(|p| **p == "/browserleaks/").count(), 2);
+    assert_eq!(paths.iter().filter(|p| **p == "/surfshark/").count(), 2);
+    assert_eq!(paths.iter().filter(|p| **p == "/ippure").count(), 1);
     assert_eq!(
         paths.iter().filter(|p| p.starts_with("/json/")).count(),
-        1,
-        "网站看到的出口地区一致时不再查出口"
+        0,
+        "网站看到的出口地区一致、DNS 服务器别处给了位置时不再查 IPLeak"
     );
     assert!(world.saw("socks", "check.test:443"), "检查请求要经档案线路");
 
@@ -1778,25 +1826,221 @@ fn ip_check_reports_unsupported_dns_and_rate_limits() {
     assert_eq!(check_item(&check, "出口").status, ipcheck::Status::Passed);
     assert_eq!(manager.state().status, Status::Running, "没通过也不停档案");
 
-    world.control("check_geo=&check_trace=limit");
+    // 补充的 DNS 检测打不开时，服务器的地区改在 IPLeak 查，不算缺证据
+    world.control("check_geo=&check_trace=limit&check_more=off");
     let before = world.control("")["check"].as_array().unwrap().len();
     manager.recheck().unwrap();
     let check = settled(&manager);
     assert_eq!(check.status, ipcheck::Status::Unexecuted, "{check:?}");
-    assert_eq!(
-        check_item(&check, "Claude").problem.as_deref(),
-        Some("检测网站限流了")
-    );
+    let problem = check_item(&check, "Claude").problem.as_deref().unwrap();
+    assert!(problem.contains("claude.com 限流了"));
     assert_eq!(check_item(&check, "DNS").status, ipcheck::Status::Passed);
     let events = world.control("");
     let traces = events["check"].as_array().unwrap()[before..]
         .iter()
         .filter(|x| x.as_str().unwrap().starts_with("/trace/"))
         .count();
-    assert_eq!(traces, 4, "限流不重试");
+    assert_eq!(traces, 3, "限流不重试");
+    assert!(
+        events["check"].as_array().unwrap()[before..]
+            .iter()
+            .any(|x| x.as_str().unwrap() == "/json/198.51.100.53"),
+        "{events}"
+    );
     assert_eq!(manager.state().endpoint, Some(at), "重新检查不重启内核");
     manager.stop().unwrap();
     assert!(manager.recheck().is_err(), "没有运行时不能检查");
+}
+
+/// 有 ipapi.is 密钥才查，经档案线路带上出口和密钥；密钥无效时界面请用户重填，不影响判定。
+/// 填好密钥后只补查 ipapi.is，网站和 DNS 不重查
+#[test]
+fn ip_check_asks_ipapi_only_with_a_key() {
+    let mut world = World::new();
+    world.settings.ip_check = Some(check_plan());
+    let manager = Manager::new(world.settings.clone());
+    activate(&manager, &world.profile("A"), &[]);
+    let check = settled(&manager);
+    assert_eq!(check.security_key, Some("missing"));
+    let asked = |events: &serde_json::Value| {
+        events["check"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| x.as_str().unwrap().starts_with("/ipapi/"))
+            .count()
+    };
+    assert_eq!(asked(&world.control("")), 0, "没有密钥不请求");
+
+    let before = world.control("")["check"].as_array().unwrap().len();
+    manager.set_ipapi_key(Some("k1".into()));
+    manager.recheck_security();
+    let check = security_settled(&manager);
+    assert_eq!(check.security_key, None, "{check:?}");
+    assert_eq!(check.status, ipcheck::Status::Passed, "别的结果原样留着");
+    let security = check.security.expect("有密钥要查到安全检测");
+    assert!(!security.vpn);
+    assert_eq!(security.company_abuse.as_deref(), Some("0.0098 (Elevated)"));
+    let events = world.control("");
+    assert!(
+        events["check"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| *x == format!("/ipapi/{EXIT}/k1")),
+        "{events}"
+    );
+    let after: Vec<_> = events["check"].as_array().unwrap()[before..]
+        .iter()
+        .filter(|x| !x.as_str().unwrap().starts_with("/ipapi/"))
+        .collect();
+    assert!(after.is_empty(), "填好密钥只查 ipapi.is：{after:?}");
+
+    manager.set_ipapi_key(Some("bad".into()));
+    manager.recheck_security();
+    let check = security_settled(&manager);
+    assert_eq!(check.security_key, Some("invalid"));
+    assert_eq!(check.status, ipcheck::Status::Passed, "密钥无效不影响判定");
+    manager.stop().unwrap();
+}
+
+/// 密钥只认字母和数字，存进配置文件，不进快照；重新打开后检查照样用它
+#[test]
+fn ipapi_key_is_saved_and_used_after_reopening() {
+    let mut world = World::new();
+    world.settings.ip_check = Some(check_plan());
+    let core = world.open();
+    assert!(core.set_ipapi_key("  ").is_err());
+    assert!(
+        core.set_ipapi_key("k1&q=1.1.1.1").is_err(),
+        "密钥会拼进地址"
+    );
+    core.set_ipapi_key(" k1secret2demo ").unwrap();
+    let saved: Json =
+        serde_json::from_str(&fs::read_to_string(world.dir.join("profiles.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["ipapi_key"], "k1secret2demo", "{saved}");
+    let snapshot = serde_json::to_string(&core.snapshot()).unwrap();
+    assert!(!snapshot.contains("k1secret"), "密钥不进快照");
+    assert_eq!(core.snapshot().ipapi_key_tail.as_deref(), Some("demo"));
+    drop(core);
+
+    let core = world.open();
+    let source = world.dir.join("nodes.yaml");
+    fs::write(
+        &source,
+        proxies(&[node("甲", "socks5", world.port("socks"))]),
+    )
+    .unwrap();
+    let proxy = import_file(&core, &source);
+    let id = core.create_profile("工作", &proxy, "甲").unwrap();
+    core.activate(&id).unwrap();
+    let check = settled(core.network());
+    assert_eq!(check.security_key, None, "{check:?}");
+    assert!(
+        world.control("")["check"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| *x == format!("/ipapi/{EXIT}/k1secret2demo"))
+    );
+
+    // 删除后不再查，界面换回填写框
+    core.clear_ipapi_key().unwrap();
+    assert_eq!(core.snapshot().ipapi_key_tail, None);
+    let check = settled(core.network());
+    assert_eq!(check.security_key, Some("missing"), "{check:?}");
+    core.stop().unwrap();
+}
+
+/// 先让旧密钥的补查到达模拟服务，等新状态生效后才放行。只有旧结果带 VPN 标记。
+fn with_late_ipapi(change: impl FnOnce(&World, &Core, &str)) {
+    let mut world = World::new();
+    world.settings.ip_check = Some(check_plan());
+    world.settings.exit_interval = Duration::from_secs(1);
+    world.settings.timeout = Duration::from_secs(20);
+    world.airport(&proxies(&[node("出口", "socks5", world.port("socks"))]));
+    let core = world.open();
+    let proxy = core
+        .import_proxies(&[], &world.airport_url())
+        .unwrap()
+        .remove(0);
+    let id = core.create_profile("工作", &proxy, "出口").unwrap();
+    core.activate(&id).unwrap();
+    assert_eq!(settled(core.network()).security_key, Some("missing"));
+
+    world.control("ipapi=hold");
+    core.set_ipapi_key("old").unwrap();
+    assert!(
+        wait(|| world.control("")["ipapi"] == "waiting"),
+        "旧补查未到达"
+    );
+    assert!(world.saw("check", &format!("/ipapi/{EXIT}/old")));
+    change(&world, &core, &proxy);
+    let expected = core.network().state().ip_check.unwrap();
+    assert_eq!(
+        world.control("ipapi=release")["ipapi"],
+        "waiting",
+        "旧补查提前结束"
+    );
+    assert!(
+        wait(|| world.control("")["ipapi"] == "done"),
+        "旧补查没有完整返回"
+    );
+    assert_eq!(
+        core.network().state().ip_check,
+        Some(expected),
+        "迟到的补查覆盖了当前结果"
+    );
+    core.stop().unwrap();
+}
+
+#[test]
+fn ipapi_late_reply_after_key_change() {
+    with_late_ipapi(|world, core, _| {
+        core.set_ipapi_key("new").unwrap();
+        let check = security_settled(core.network());
+        assert!(world.saw("check", &format!("/ipapi/{EXIT}/new")));
+        assert!(!check.security.expect("新密钥应查到结果").vpn);
+    });
+}
+
+#[test]
+fn ipapi_late_reply_after_key_removal() {
+    with_late_ipapi(|_, core, _| {
+        core.clear_ipapi_key().unwrap();
+        let check = core.network().state().ip_check.unwrap();
+        assert_eq!(check.security_key, Some("missing"));
+        assert!(check.security.is_none() && check.security_problem.is_none());
+    });
+}
+
+#[test]
+fn ipapi_late_reply_after_node_change() {
+    let next = World::new();
+    let exit = "198.51.100.7";
+    next.control(&format!("exit={exit}"));
+    with_late_ipapi(|world, core, proxy| {
+        // 订阅原地换节点，旧连接仍能返回。手动换节点会停掉旧内核，测不到晚到的有效响应。
+        let at = core.network().state().endpoint.unwrap();
+        world.airport(&proxies(&[node("出口", "socks5", next.port("socks"))]));
+        core.update_proxy(proxy).unwrap();
+        assert!(
+            wait(|| core.network().state().ip_check.is_some_and(|check| {
+                check.exit == exit.parse::<Ipv4Addr>().unwrap()
+                    && check.status == ipcheck::Status::Passed
+            })),
+            "新节点没有完成出口检查"
+        );
+        assert_eq!(core.network().state().endpoint, Some(at));
+        assert!(next.saw("check", &format!("/ipapi/{exit}/old")));
+        assert!(
+            !settled(core.network())
+                .security
+                .expect("新节点应查到结果")
+                .vpn
+        );
+    });
 }
 
 /// 两个节点出口相同，DNS 服务器不同。换节点和切回都要重新取样。
@@ -1821,7 +2065,7 @@ fn ip_check_follows_node_changes_even_with_the_same_exit() {
     let verify = |ip: &str, region: &str, status| {
         let check = settled(core.network());
         let dns = check_item(&check, "DNS");
-        assert_eq!(dns.ips, [ip.parse::<std::net::IpAddr>().unwrap()]);
+        assert_eq!(check_ips(dns), [ip.parse::<std::net::IpAddr>().unwrap()]);
         assert_eq!(dns.regions, [region]);
         assert_eq!(dns.status, status);
     };

@@ -12,6 +12,8 @@ const WINDOWS: { id: Window; name: string }[] = [
 /** 刚选下、后端还没保存完的窗口，先显示出来 */
 let pending: { shell: ShellId; window: Window } | null = null;
 let saving = false;
+/** 设置页里正在更换 ipapi.is 密钥 */
+let editingKey = false;
 
 /** 中文里夹的英文名两边留空格 */
 const spaced = (name: string) => (/^[\x20-\x7e]+$/.test(name) ? ` ${name} ` : name);
@@ -43,6 +45,41 @@ function shellRow(shell: ShellSettings, menuOpen: boolean): string {
     </div>`;
 }
 
+/** ipapi.is 密钥：一行。没填时直接给填写框；填过显示后四位，可以更换、删除 */
+function ipapiRow(snapshot: Snapshot): string {
+    const tail = snapshot.ipapi_key_tail;
+    const off = saving ? "disabled" : "";
+    const form = (cancel: boolean) => `<form class="key-form" id="ipapi-key-settings">
+        <input class="field" name="key" placeholder="需要 ipapi.is 密钥" autocomplete="off" spellcheck="false" aria-label="ipapi.is 密钥" ${cancel ? "autofocus" : ""} />
+        <button type="submit" class="btn primary" ${off}>保存</button>
+        ${cancel ? `<button type="button" class="link" data-action="key-cancel" ${off}>取消</button>` : `<button type="button" class="link" data-action="ipapi-signup">免费申请</button>`}
+    </form>`;
+    const right =
+        tail === null
+            ? form(false)
+            : editingKey
+              ? form(true)
+              : `<div class="key-actions">${tail ? `<span class="key-tail" data-tip="已填密钥的后四位">···${esc(tail)}</span>` : ""}<button type="button" class="link" data-action="key-change" ${off}>更换</button><button type="button" class="link danger" data-action="key-clear" ${off}>删除</button></div>`;
+    return `<div class="key-pref" data-key="ipapi"><span class="key-name">ipapi.is 密钥</span>${right}</div>`;
+}
+
+async function setIpapiKey(key: string | null) {
+    if (!host || saving) return;
+    saving = true;
+    host.draw();
+    let problem = "";
+    try {
+        await invoke(key === null ? "clear_ipapi_key" : "set_ipapi_key", key === null ? {} : { key });
+    } catch (error) {
+        problem = String(error);
+    }
+    await host.refresh();
+    saving = false;
+    if (!problem) editingKey = false;
+    host.draw();
+    toast(problem || (key === null ? "已删除密钥" : "已保存密钥"), Boolean(problem));
+}
+
 /** `menuShell` 是窗口菜单正打开的那种终端 */
 export function settingsPage(snapshot: Snapshot, menuShell: string | null): string {
     return `<div class="wrap enter" data-key="settings">
@@ -50,6 +87,10 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
         <section class="card group" data-key="terminal">
             <div class="row group-head" data-key="head">${icon("term")}<h2>终端</h2></div>
             <div class="shells" data-key="shells">${snapshot.shells.map(shell => shellRow(shell, shell.id === menuShell)).join("")}</div>
+        </section>
+        <section class="card group" data-key="check">
+            <div class="row group-head" data-key="head">${icon("shield")}<h2>出口检查</h2></div>
+            ${ipapiRow(snapshot)}
         </section>
         <section class="card group" data-key="quit">
             <label class="row pref" data-key="confirm">退出前确认<input type="checkbox" role="switch" class="switch" id="confirm-quit" ${snapshot.confirm_quit ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
@@ -151,6 +192,14 @@ export function bindSettings(next: Host) {
     document.addEventListener("click", event => {
         const target = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>("button[data-action]");
         if (!target || target.disabled || saving) return;
+        const { action: keyAction } = target.dataset;
+        if (keyAction === "key-change" || keyAction === "key-cancel") {
+            editingKey = keyAction === "key-change";
+            host?.draw();
+            if (editingKey) document.querySelector<HTMLInputElement>("#ipapi-key-settings input")?.focus();
+            return;
+        }
+        if (keyAction === "key-clear") return void setIpapiKey(null);
         const shell = findShell(target.dataset.shell);
         if (!shell) return;
         const { action } = target.dataset;
@@ -158,6 +207,17 @@ export function bindSettings(next: Host) {
             void pickThen(shell.id, program => ({ program }), `已换成选择的${spaced(shell.name)}`);
         else if (action === "settings-terminal")
             void pickThen(shell.id, terminal => ({ terminal, window: "custom" }), "已换成选择的终端程序");
+    });
+    document.addEventListener("submit", event => {
+        const form = event.target;
+        if (!(form instanceof HTMLFormElement) || form.id !== "ipapi-key-settings") return;
+        event.preventDefault();
+        const key = String(new FormData(form).get("key") ?? "").trim();
+        if (!key) {
+            form.querySelector("input")?.focus();
+            return toast("先填入密钥", true);
+        }
+        void setIpapiKey(key);
     });
     // 改完参数，回车或移开焦点时保存
     document.addEventListener("change", event => {

@@ -67,6 +67,8 @@ pub struct Snapshot {
     pub shells: Vec<ShellSettings>,
     /// 从托盘退出前先确认
     pub confirm_quit: bool,
+    /// 填过 ipapi.is 密钥时是它的后四位，供核对；短于 8 位时为空字符串。没填是 None
+    pub ipapi_key_tail: Option<String>,
 }
 
 struct AppTarget {
@@ -192,6 +194,9 @@ pub(crate) struct Saved {
     /// 退出时勾了“不再提醒”，从托盘退出不再确认
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet_quit: bool,
+    /// 出口检查查 VPN、代理等标记用的 ipapi.is 密钥。不进快照
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipapi_key: Option<String>,
 }
 
 /// 设置页和“终端”菜单里的终端
@@ -443,6 +448,7 @@ impl Core {
         let profiles_file = data_dir.join("profiles.json");
         let saved = Saved::load(&profiles_file);
         let resuming = saved.resumable().is_some();
+        let ipapi_key = saved.ipapi_key.clone();
         // 上次测延迟时被强制结束，目录里可能留有凭据
         let _ = fs::remove_dir_all(latency::root(&settings));
         let core = Arc::new(Self {
@@ -467,6 +473,7 @@ impl Core {
             }),
             manager: Manager::new(settings),
         });
+        core.manager.set_ipapi_key(ipapi_key);
         {
             let mut inner = lock(&core.inner);
             let proxies = inner.saved.proxies.clone();
@@ -522,6 +529,14 @@ impl Core {
                 .map(|shell| self.shell_settings(shell, inner.saved.shell(shell)))
                 .to_vec(),
             confirm_quit: !inner.saved.quiet_quit,
+            ipapi_key_tail: inner.saved.ipapi_key.as_deref().map(|key| {
+                let chars: Vec<char> = key.chars().collect();
+                if chars.len() >= 8 {
+                    chars[chars.len() - 4..].iter().collect()
+                } else {
+                    String::new()
+                }
+            }),
         }
     }
 
@@ -538,6 +553,42 @@ impl Core {
         saved.quiet_quit = !on;
         saved.save(&self.profiles_file)?;
         inner.saved = saved;
+        Ok(())
+    }
+
+    /// 保存 ipapi.is 密钥。档案正在运行时马上用新密钥查风险标记
+    pub fn set_ipapi_key(&self, key: &str) -> Result<(), String> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("先填入密钥".into());
+        }
+        // 密钥会拼进请求地址，只认字母、数字和连字符
+        if key.len() > 64
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("密钥格式不对，请从 ipapi.is 复制完整的密钥".into());
+        }
+        self.store_ipapi_key(Some(key.to_owned()))
+    }
+
+    /// 删除 ipapi.is 密钥。正在运行的档案的风险标记那一行换回填写框
+    pub fn clear_ipapi_key(&self) -> Result<(), String> {
+        self.store_ipapi_key(None)
+    }
+
+    fn store_ipapi_key(&self, key: Option<String>) -> Result<(), String> {
+        {
+            let mut inner = lock(&self.inner);
+            let mut saved = inner.saved.clone();
+            saved.ipapi_key = key.clone();
+            saved.save(&self.profiles_file)?;
+            inner.saved = saved;
+        }
+        self.manager.set_ipapi_key(key);
+        // 只补查风险标记，别的结果不动
+        self.manager.recheck_security();
         Ok(())
     }
 
@@ -1321,6 +1372,15 @@ pub async fn save_proxy(
 }
 
 #[tauri::command]
+pub async fn proxy_file(
+    core: State<'_, Arc<Core>>,
+    id: String,
+    reveal: bool,
+) -> Result<String, String> {
+    blocking(core, move |core| core.proxy_file(&id, reveal)).await
+}
+
+#[tauri::command]
 pub async fn delete_proxy(core: State<'_, Arc<Core>>, id: String) -> Result<(), String> {
     blocking(core, move |core| core.delete_proxy(&id)).await
 }
@@ -1344,6 +1404,27 @@ pub fn set_confirm_quit(core: State<'_, Arc<Core>>, on: bool) -> Result<(), Stri
     core.set_confirm_quit(on)
 }
 
+/// 保存后马上用新密钥重新检查，结果从快照里读取
+#[tauri::command]
+pub fn set_ipapi_key(core: State<'_, Arc<Core>>, key: String) -> Result<(), String> {
+    core.set_ipapi_key(&key)
+}
+
+#[tauri::command]
+pub fn clear_ipapi_key(core: State<'_, Arc<Core>>) -> Result<(), String> {
+    core.clear_ipapi_key()
+}
+
+/// 用系统浏览器打开 ipapi.is 的注册页。地址写死，界面传不进别的
+#[tauri::command]
+pub fn open_ipapi_signup() -> Result<(), String> {
+    std::process::Command::new("explorer.exe")
+        .arg("https://ipapi.is/app/signup")
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "没能打开浏览器，请手动访问 ipapi.is".to_string())
+}
+
 /// 只启动测试，结果从快照里逐个读取。给了 `node` 时只测这一个
 #[tauri::command]
 pub fn test_proxy(
@@ -1361,6 +1442,12 @@ pub fn test_proxy(
 #[tauri::command]
 pub fn recheck(core: State<'_, Arc<Core>>) -> Result<(), String> {
     core.recheck()
+}
+
+/// 只重查 ipapi.is 的风险标记，结果从快照里读取
+#[tauri::command]
+pub fn recheck_security(core: State<'_, Arc<Core>>) {
+    core.manager.recheck_security();
 }
 
 #[tauri::command]

@@ -407,7 +407,7 @@ impl Ui {
         self.click(self.main, UIA_ButtonControlTypeId, "激活", 25)
     }
 
-    /// 激活后自动检查出口和 DNS，查完胶囊才能点开。检查结果取决于线路，这里只核对显示的出口
+    /// 等出口和 DNS 查完再打开。检查结果取决于线路，这里只核对出口栏的 IP。
     pub fn launch(&self, profile: &str, exit: std::net::Ipv4Addr) -> Check {
         let chip = wait(
             150,
@@ -427,11 +427,12 @@ impl Ui {
         .map_err(|_| (Failed, "无法打开检查结果"))?;
         let exit = exit.to_string();
         wait(5, "检查结果里没有已核对的出口", || {
-            self.search(self.main, UIA_ListItemControlTypeId, |v| {
-                v.strip_prefix("出口")
-                    .and_then(|rest| rest.trim().split([' ', '，']).next())
-                    .is_some_and(|ip| ip == exit)
-            })
+            let text = self.dialog_text("检查结果")?;
+            let (_, value) = text.split_once("出口")?.1.split_once("IP")?;
+            let address = value
+                .split(|c: char| !c.is_ascii_digit() && c != '.')
+                .next()?;
+            (address == exit).then_some(())
         })?;
         self.press("关闭")?;
         let menu = wait(10, "界面上没有终端菜单", || {
