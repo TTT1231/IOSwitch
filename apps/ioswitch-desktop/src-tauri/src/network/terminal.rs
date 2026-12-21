@@ -24,7 +24,7 @@ use std::{
 
 use super::{
     App, Error, Host, Kind, ManagedChild, RunningApp, Shared, Stage as AppStage, lock,
-    next_instance, process::Job,
+    next_instance, process::Job, protect,
 };
 use ioswitch_terminal::{
     check,
@@ -175,7 +175,7 @@ impl Shared {
         let report = pipe::launch_name(&token).map_err(|error| failed(&error.to_string()))?;
         let listener = Listener::bind(&report).map_err(|error| failed(&error.to_string()))?;
         let since = now();
-        let (ticket, port, dir) = {
+        let (ticket, port) = {
             let _flow = lock(&self.flow);
             let mut inner = lock(&self.inner);
             let session = inner
@@ -203,7 +203,7 @@ impl Shared {
                 rc: Mutex::new(None),
                 done: AtomicBool::new(false),
             };
-            (ticket, session.endpoint.proxy_port, session.dir.clone())
+            (ticket, session.endpoint.proxy_port)
         };
         let cancelled = || !ticket.current();
 
@@ -283,6 +283,11 @@ impl Shared {
                 extra: vec![],
             }
         } else {
+            // 启动脚本放在只有当前用户能改的临时目录，下次启动时整个清空
+            let temp = self.settings.temp_dir.join("terminal");
+            if shell == Shell::Bash {
+                protect(&temp)?;
+            }
             let launch = shell::launch(
                 shell,
                 &Context {
@@ -292,7 +297,7 @@ impl Shared {
                     ticket: &token,
                     badge: badge.unwrap_or_default(),
                     cwd: app.cwd.as_deref(),
-                    temp: &dir,
+                    temp: &temp,
                 },
             );
             if let Some((path, text)) = &launch.rc {

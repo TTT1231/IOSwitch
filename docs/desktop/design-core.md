@@ -246,14 +246,16 @@
 | `mihomo/`                                               | 各档案的内核文件，见[每个档案的内核文件](#每个档案的内核文件)                                                        | 删除档案时                                               |
 | `profiles.json`                                         | 档案、代理（含订阅地址）、当前档案，以及每个代理的每个节点对应的出口 IP 和参数指纹。出口 IP 记录目前只能手动从这里删 | 不清理。文件损坏时另存为 `profiles.json.bad`             |
 | `proxies/<代理编号>/`                                   | `source.yaml` 是代理的完整内容，`overlay.yaml` 是在 Clash Verge 里另外加的部分                                       | 删除代理时                                               |
-| `latency/`                                              | 测延迟的临时内核文件                                                                                                 | 测完立即删除                                             |
 | `logs/mihomo.log`                                       | 内核日志，订阅地址已隐藏                                                                                             | 持续追加，满 10 MB 换新文件，旧的留一份 `mihomo.log.old` |
 | `logs/subscription.log`                                 | 订阅更新的成功和失败记录，不含订阅地址                                                                               | 不清理，持续追加                                         |
 | `logs/exit-probe.log`                                   | 出口核对的失败和重试                                                                                                 | 不清理，持续追加                                         |
 | `logs/ioswitch-e2e-*.jsonl`、`logs/ioswitch-doh-*.json` | 显式运行验收命令时生成的本机报告                                                                                     | 每次新建，按需清理                                       |
-| `mihomo/<档案编号>/ioswitch-<请求编号>.sh`              | 受管 Git Bash 的临时启动文件，只含端口号                                                                             | 读完自删，打开失败时由桌面端删除                         |
+| `temp/latency/`                                         | 测延迟的临时内核文件                                                                                                 | 测完立即删除                                             |
+| `temp/terminal/ioswitch-<请求编号>.sh`                  | 受管 Git Bash 的临时启动文件，只含端口号                                                                             | 读完自删，打开失败时由桌面端删除                         |
 
-`proxies/`、`latency/` 和 `mihomo/` 里的目录只有当前 Windows 用户能读。订阅地址和节点凭据不进日志、报错和常规界面快照。
+`temp/` 只放运行中用到的临时文件，每次启动时整个清空，被强制结束时留下的也一起清掉。上次的受管终端和测延迟内核已随上次的 IOSwitch 结束，不会还在用。
+
+`proxies/`、`mihomo/` 和 `temp/` 里的目录只有当前 Windows 用户能读。订阅地址和节点凭据不进日志、报错和常规界面快照。
 
 ## 时间和次数
 

@@ -98,6 +98,8 @@ pub struct Settings {
     pub core: PathBuf,
     /// 各档案的内核文件，含密钥和节点凭据，只允许当前用户访问。停止后保留
     pub runtime_dir: PathBuf,
+    /// 只在运行中用到的临时文件，只允许当前用户访问，启动时整个清空
+    pub temp_dir: PathBuf,
     /// 内核日志，不含密钥，放在运行目录之外
     pub log_file: PathBuf,
     /// 本机其他代理的端口，禁止回连
@@ -135,6 +137,7 @@ impl Settings {
         let probe_log_file = log_file.with_file_name("exit-probe.log");
         Self {
             core,
+            temp_dir: runtime_dir.with_file_name("temp"),
             runtime_dir,
             log_file,
             known_proxies: vec![],
@@ -2362,6 +2365,23 @@ pub(crate) fn protect(dir: &Path) -> Result<(), Error> {
         Ok(())
     } else {
         Err(Error::Config("无法限制运行目录的访问权限".into()))
+    }
+}
+
+/// 启动时清掉上次留下的临时文件。上次的受管终端和测延迟内核已随上次的 IOSwitch 结束，
+/// 不会还在用。旧版本把它们放在 `latency/` 和档案目录里，一起清掉
+pub fn clear_temp(settings: &Settings) {
+    let _ = fs::remove_dir_all(&settings.temp_dir);
+    let _ = fs::remove_dir_all(settings.runtime_dir.with_file_name("latency"));
+    let profiles = fs::read_dir(&settings.runtime_dir).into_iter().flatten();
+    for profile in profiles.flatten() {
+        for file in fs::read_dir(profile.path()).into_iter().flatten().flatten() {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("ioswitch-") && name.ends_with(".sh") {
+                let _ = fs::remove_file(file.path());
+            }
+        }
     }
 }
 

@@ -47,9 +47,9 @@ impl Run {
     }
 }
 
-/// 临时目录都放在这里，和档案的内核文件分开
-pub fn root(settings: &Settings) -> PathBuf {
-    settings.runtime_dir.with_file_name("latency")
+/// 测延迟的临时目录都放在这里，和档案的内核文件分开
+fn root(settings: &Settings) -> PathBuf {
+    settings.temp_dir.join("latency")
 }
 
 struct TempDir(PathBuf);

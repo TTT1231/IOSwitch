@@ -479,8 +479,8 @@ impl Core {
         let saved = Saved::load(&profiles_file);
         let resuming = saved.resumable().is_some();
         let ipapi_key = saved.ipapi_key.clone();
-        // 上次测延迟时被强制结束，目录里可能留有凭据
-        let _ = fs::remove_dir_all(latency::root(&settings));
+        // 上次被强制结束时留下的临时文件，可能含有凭据
+        network::clear_temp(&settings);
         let core = Arc::new(Self {
             clash_dir,
             download_timeout: settings.download_timeout,
