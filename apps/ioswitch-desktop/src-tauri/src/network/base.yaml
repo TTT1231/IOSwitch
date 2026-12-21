@@ -1,24 +1,19 @@
-# ioswitch | 未激活模板。无控制接口、无代理入口，档案出口拒绝请求。
-# 生成运行配置时一次性写入两个端口、控制密钥、线路和规则，再启动独立内核。
+# 内核运行配置的模板。端口、密钥和节点由 config.rs 填入，填入前拒绝一切请求。
 mode: rule
 log-level: info
-# 仅限本档案，宿主机 IPv6 设置保持原样。
 ipv6: false
 allow-lan: false
 bind-address: 127.0.0.1
 tun:
     enable: false
 
-# Controller 只供管理进程使用。激活时将空串替换为 127.0.0.1:<控制端口>，
-# 同时在顶层写入本次随机生成的非空 secret。两项缺一就中止激活。
+# 激活时填入控制端口，并在顶层加上随机生成的 secret
 external-controller: ""
 
-# Listener 转发桌面应用和出口实测的流量。激活时替换为唯一的 mixed 入口。
-# 显式指定 users: []，不要求代理账号密码。
+# 激活时填入唯一的 mixed 入口
 listeners: []
 
-# 方案 B：内核需要解析普通目标域名时，通过档案代理访问 DoH。
-# system 读取宿主机 DNS。端口 0 不开放独立 DNS 服务。
+# 内核解析目标域名时经档案代理查 DoH，解析节点域名用系统 DNS
 dns:
     enable: true
     listen: 127.0.0.1:0
@@ -31,34 +26,29 @@ dns:
         - "https://1.1.1.1/dns-query#profile-proxy"
         - "https://8.8.8.8/dns-query#profile-proxy"
 
-# 未激活时用拒绝节点占位，保证 DoH 始终引用已定义的出口。
-# 激活时替换为同名档案节点。该节点和必要的前置节点均使用 ip-version: ipv4。
+# 占位节点，让上面的 DoH 引用始终有效。激活时换成档案节点
 proxies:
     - name: profile-proxy
       type: reject
 
 sub-rules:
     ioswitch-profile:
-        # 1. 拒绝所有已知的 IPv6 目标（含 ::1），不触发域名解析。
+        # 拒绝 IPv6 目标。回连拒绝规则由 config.rs 插在这条后面
         - "IP-CIDR6,::/0,REJECT,no-resolve"
-        # 在本机放行前拒绝已知代理、Listener 自身和 Controller。
-        # 按实际地址生成端口列表，覆盖 localhost 和 IPv4 地址。
 
-        # 2. 拦截约定的四类遥测。只匹配指定的域名模式。
+        # 拦截遥测
         - 'DOMAIN-REGEX,^http-intake\.logs\.([a-z0-9]+\.)?(datadoghq\.(com|eu)|ddog-gov\.com)$,REJECT'
         - 'DOMAIN-REGEX,^([a-z0-9-]+\.)?browser-intake(-[a-z0-9]+)?-(datadoghq\.(com|eu)|ddog-gov\.com)$,REJECT'
         - 'DOMAIN-REGEX,^o[0-9]+\.ingest\.([a-z][a-z]\.)?sentry\.io$,REJECT'
         - "DOMAIN-SUFFIX,cloudflareinsights.com,REJECT"
 
-        # 3. 本机普通通信。仅在上面的禁止项未命中时放行。
+        # 放行本机
         - "DOMAIN,localhost,DIRECT"
         - "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"
 
-        # 4. 当前档案的 IPv4 局域网白名单，默认空。授权时在这里逐条插入。
-        # - 'AND,((NETWORK,TCP),(DST-PORT,9100),(IP-CIDR,192.168.1.100/32,no-resolve)),DIRECT'
 
-        # 5. 默认拒绝未授权的局域网、链路本地、共享地址及组播等目标。
-        # no-resolve 避免为分流主动解析域名。仅凭域名看不到的内网地址需在实际拨号层限制。
+        # 默认拒绝局域网、链路本地和组播等地址，档案授权的内网服务插在这段前面。
+        # no-resolve 避免为了分流去解析域名
         - "DOMAIN-SUFFIX,local,REJECT"
         - "DOMAIN-SUFFIX,home.arpa,REJECT"
         - "IP-CIDR,0.0.0.0/8,REJECT,no-resolve"
@@ -70,9 +60,9 @@ sub-rules:
         - "IP-CIDR,224.0.0.0/4,REJECT,no-resolve"
         - "IP-CIDR,255.255.255.255/32,REJECT,no-resolve"
 
-        # 6. 绑定成功后将下一条替换为 MATCH,profile-proxy，不要追加到 REJECT 后面。
+        # 激活时换成 MATCH,profile-proxy
         - "MATCH,REJECT"
 
-# 未明确绑定子规则的入口一律拒绝。
+# 没有指定子规则的入口一律拒绝
 rules:
     - "MATCH,REJECT"

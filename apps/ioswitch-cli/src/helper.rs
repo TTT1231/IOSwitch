@@ -17,6 +17,7 @@ use std::{
 };
 
 use ioswitch_terminal::{
+    check::EXPIRED,
     env,
     pipe::{self, Wait},
     process,
@@ -33,8 +34,6 @@ fn fail(message: &str) -> ExitCode {
     eprintln!("{message}");
     ExitCode::from(1)
 }
-
-const EXPIRED: &str = "这次终端启动请求已失效";
 
 /// 测试构建允许测试专用的管道名，正式版只接受当前用户的 ioswitch 管道
 fn allowed(name: &str) -> bool {
@@ -102,19 +101,23 @@ pub fn run(args: &[OsString]) -> ExitCode {
         Some(LaunchReply::Deny { message }) => return fail(&message),
         _ => return fail(EXPIRED),
     }
+    // 先复制句柄：恢复之后再失败，丢弃 child 不会结束 Shell
+    let shell = match child.process.try_clone() {
+        Ok(shell) => shell,
+        Err(error) => return fail(&error.to_string()),
+    };
     if guard.cancelled() || child.resume().is_err() {
         return ExitCode::from(1);
     }
     // 启动脚本复核通过、桌面端确认后才放开 Ctrl+C；放行前桌面端消失就结束 Shell
     let released = Arc::new(AtomicBool::new(false));
-    let watcher = {
+    {
         let released = released.clone();
-        let shell = child.process.raw() as usize;
         thread::spawn(move || match pipe.receive::<LaunchReply>(Wait::FOREVER) {
             Ok(LaunchReply::Released) => released.store(true, Ordering::SeqCst),
-            _ => process::terminate(shell as _, 1),
-        })
-    };
+            _ => shell.kill(1),
+        });
+    }
     let code = loop {
         match child.process.wait(Some(Duration::from_millis(100))) {
             Ok(Some(code)) => break code,
@@ -125,7 +128,6 @@ pub fn run(args: &[OsString]) -> ExitCode {
             guard.release();
         }
     };
-    drop(watcher);
     ExitCode::from(code.min(255) as u8)
 }
 

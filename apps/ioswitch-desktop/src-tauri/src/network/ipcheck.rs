@@ -167,8 +167,7 @@ impl DnsReply {
         }
     }
 
-    /// 同一个地址的几次尝试合在一起。每次返回里能判定的服务器都算，重试不会丢掉第一次看到的；
-    /// 问题只看最后一次，重试有效就不再缺证据。
+    /// 同一个地址的几次尝试合在一起：看到过的服务器都算，问题只看最后一次
     pub fn merge(replies: impl IntoIterator<Item = DnsReply>) -> Self {
         let mut merged = Self::failed("没有返回");
         for reply in replies {
@@ -435,8 +434,6 @@ pub fn parse_more_dns(
     Some(found)
 }
 
-// ---------- 激活后的检查 ----------
-
 /// 补充的 DNS 检测网站
 #[derive(Clone, Debug)]
 pub struct MoreDns {
@@ -613,7 +610,7 @@ impl SecurityPart {
     }
 }
 
-/// 只用 ipapi.is 查一次出口，填好密钥后用，不重跑整个检查
+/// 填好密钥后只查 ipapi.is，不重跑整个检查
 pub fn check_security(plan: &Plan, exit: Ipv4Addr, get: &Get<'_>) -> SecurityPart {
     match &plan.ipapi_key {
         Some(key) => {

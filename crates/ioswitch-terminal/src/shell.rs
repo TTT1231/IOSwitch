@@ -115,10 +115,10 @@ pub fn cmd_line(port: u16, badge: bool) -> String {
     format!("/k {}", parts.join(" & "))
 }
 
-/// Git Bash 的启动文件。提示符标识加在输入命令的那一行：Git Bash 默认的 PS1 用 `\n`
-/// 转义分成几行，标识放在最后一个 `\n` 后面。按 Bash 登录顺序读用户配置：`/etc/profile` 之后只读第一个
-/// 可读的登录文件，一个都没有才读 `.bashrc`。Git 可能在读 `/etc/profile` 时生成
-/// `.bash_profile`，所以读完它再判断
+/// Git Bash 的启动文件。
+/// 按 Bash 登录顺序读用户配置：`/etc/profile`，再读第一个可读的登录文件，都没有才读 `.bashrc`。
+/// Git 可能在读 `/etc/profile` 时才生成 `.bash_profile`。
+/// 默认的 PS1 用 `\n` 分成几行，标识加在最后一行，也就是输入命令的那行
 pub fn bash_rc(port: u16) -> String {
     let exports = env::targets(port)
         .into_iter()

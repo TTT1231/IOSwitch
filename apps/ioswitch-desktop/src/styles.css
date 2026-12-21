@@ -868,7 +868,7 @@ h3 {
     color: var(--muted);
 }
 
-/* 档案页，布局沿用原型 */
+/* 档案页 */
 .s-pass {
     display: flex;
     color: var(--ok);

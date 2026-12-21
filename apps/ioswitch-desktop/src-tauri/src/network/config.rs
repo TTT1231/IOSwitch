@@ -137,7 +137,7 @@ pub(super) fn provider_path(index: usize) -> String {
     format!("./providers/{}.yaml", provider_id(index))
 }
 
-/// 在受保护的目录只写入选中的节点。保留来源时间，切档不能令更新计时重新开始。
+/// 只写选中的节点，并沿用来源缓存的修改时间，免得切档后更新周期重新计时
 pub(super) fn seed_providers(dir: &Path, chain: &[Hop]) -> Result<(), Error> {
     for (index, hop) in chain.iter().enumerate() {
         if hop.managed() {

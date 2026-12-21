@@ -7,6 +7,8 @@ use crate::{
 
 /// 修正后仍有冲突时的提示
 pub const CONFLICT: &str = "代理设置冲突，未能连接。请检查启动脚本和代理设置后重试";
+/// 启动请求对不上或已经用过
+pub const EXPIRED: &str = "这次终端启动请求已失效";
 
 /// 第一次复核只提醒，随后由 Shell 自己修正；第二次复核必须和档案代理完全一致
 pub fn review(stage: Stage, env: &[(String, String)], port: u16) -> LaunchReply {

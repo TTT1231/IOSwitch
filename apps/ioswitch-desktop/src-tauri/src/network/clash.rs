@@ -83,7 +83,7 @@ pub(super) struct Download {
 }
 
 impl Download {
-    /// 可独立下载的缓存已超过更新周期。激活时先等内核刷新，下载失败才沿用旧节点。
+    /// 直连订阅的缓存过期了。激活时先等内核刷新，失败才沿用旧节点
     pub fn expired(&self) -> bool {
         self.proxy == "DIRECT"
             && self
@@ -114,7 +114,7 @@ impl Download {
         let url = text(provider, "url")
             .filter(|url| is_web(url))
             .ok_or_else(|| Error::Config("自动更新订阅缺少有效的 HTTP(S) 地址".into()))?;
-        // DIRECT 只对明确指定它的下载器生效；没有指定时沿用档案出口，不能擅自改成直连。
+        // 只有订阅自己写了 DIRECT 才直连下载，没写的走档案出口
         let proxy = match text(provider, "proxy") {
             Some("DIRECT") => "DIRECT",
             None | Some("" | "profile-proxy") if modified.is_some() => "profile-proxy",
@@ -625,7 +625,7 @@ impl ClashConfig {
                 .and_then(|all| all.get(id))
                 .ok_or_else(|| Error::Config(format!("找不到订阅“{id}”")))?;
             let Some((cache, modified)) = self.cache(provider)? else {
-                // 没有缓存时只允许精确指定的节点。首次下载由激活后的独立内核完成。
+                // 没有缓存时只允许精确指定的节点，首次下载交给激活后的内核
                 let download = Download::parse(provider, None)?
                     .ok_or_else(|| Error::Config(format!("找不到订阅“{id}”的缓存")))?;
                 let name = exact_filter(group).ok_or_else(|| {
@@ -699,7 +699,7 @@ impl ClashConfig {
     }
 }
 
-/// 无缓存时不能猜测宽泛正则会选中哪个节点。
+/// 没有缓存时只认精确名称，宽泛的正则猜不出会选中谁
 fn exact_filter(group: &Value) -> Option<&str> {
     let name = text(group, "filter")?
         .strip_prefix('^')?

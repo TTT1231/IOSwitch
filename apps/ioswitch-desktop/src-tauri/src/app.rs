@@ -37,7 +37,7 @@ pub struct AppEntry {
     pub reason: Option<String>,
 }
 
-/// 档案有自己的名字和身份。节点只是它当前的网络出口，可以随时更换。
+/// 档案的名字和编号固定，节点可以随时换
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedProfile {
     pub id: String,
@@ -518,7 +518,7 @@ impl Core {
         core
     }
 
-    /// 原生调用方可以在同一档案的受管环境中执行命令，不向 WebView 暴露此接口。
+    /// 内核管理器。不经 Tauri 命令暴露给界面
     pub fn network(&self) -> &Manager {
         &self.manager
     }
@@ -576,14 +576,13 @@ impl Core {
 
     pub fn set_confirm_quit(&self, on: bool) -> Result<(), String> {
         let mut inner = lock(&self.inner);
-        if inner.saved.quiet_quit != on {
+        if inner.saved.quiet_quit == !on {
             return Ok(());
         }
-        let mut saved = inner.saved.clone();
-        saved.quiet_quit = !on;
-        saved.save(&self.profiles_file)?;
-        inner.saved = saved;
-        Ok(())
+        inner.edit(&self.profiles_file, |saved| {
+            saved.quiet_quit = !on;
+            Ok(())
+        })
     }
 
     /// 保存 ipapi.is 密钥。档案正在运行时马上用新密钥查风险标记
@@ -609,13 +608,10 @@ impl Core {
     }
 
     fn store_ipapi_key(&self, key: Option<String>) -> Result<(), String> {
-        {
-            let mut inner = lock(&self.inner);
-            let mut saved = inner.saved.clone();
+        lock(&self.inner).edit(&self.profiles_file, |saved| {
             saved.ipapi_key = key.clone();
-            saved.save(&self.profiles_file)?;
-            inner.saved = saved;
-        }
+            Ok(())
+        })?;
         self.manager.set_ipapi_key(key);
         // 只补查风险标记，别的结果不动
         self.manager.recheck_security();
@@ -684,11 +680,10 @@ impl Core {
             }
             choice.window = Some(window);
         }
-        let mut saved = inner.saved.clone();
-        *saved.shell_mut(patch.shell) = choice;
-        saved.save(&self.profiles_file)?;
-        inner.saved = saved;
-        Ok(())
+        inner.edit(&self.profiles_file, |saved| {
+            *saved.shell_mut(patch.shell) = choice;
+            Ok(())
+        })
     }
 
     /// 按设置打开受管终端。`cwd` 是 CLI 发起命令时的目录，桌面菜单打开时用用户目录
@@ -742,13 +737,9 @@ impl Core {
                 })
             }
         };
-        if let Some(cwd) = cwd {
-            app.cwd = Some(cwd);
-        }
-        // 桌面菜单打开时在用户目录
-        if app.cwd.is_none() {
-            app.cwd = std::env::var_os("USERPROFILE").map(PathBuf::from);
-        }
+        app.cwd = cwd
+            .or(app.cwd.take())
+            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
         self.manager
             .launch_terminal(
                 &app,
@@ -765,21 +756,21 @@ impl Core {
         let (id, source) = {
             let mut inner = lock(&self.inner);
             let source = inner.find_node(proxy, node)?;
-            let mut saved = inner.saved.clone();
             let id = new_record_id();
-            let name = saved.check_name(name, None)?;
-            saved.profiles.push(SavedProfile {
-                id: id.clone(),
-                name,
-                proxy: proxy.into(),
-                node: node.into(),
-                activated: false,
-            });
-            if !running {
-                saved.current = Some(id.clone());
-            }
-            saved.save(&self.profiles_file)?;
-            inner.saved = saved;
+            inner.edit(&self.profiles_file, |saved| {
+                let name = saved.check_name(name, None)?;
+                saved.profiles.push(SavedProfile {
+                    id: id.clone(),
+                    name,
+                    proxy: proxy.into(),
+                    node: node.into(),
+                    activated: false,
+                });
+                if !running {
+                    saved.current = Some(id.clone());
+                }
+                Ok(())
+            })?;
             (id, source)
         };
         self.save_base(&id, &source, node);
@@ -787,13 +778,11 @@ impl Core {
     }
 
     pub fn rename_profile(&self, id: &str, name: &str) -> Result<(), String> {
-        let mut inner = lock(&self.inner);
-        let mut saved = inner.saved.clone();
-        let name = saved.check_name(name, Some(id))?;
-        saved.find_mut(id)?.name = name;
-        saved.save(&self.profiles_file)?;
-        inner.saved = saved;
-        Ok(())
+        lock(&self.inner).edit(&self.profiles_file, |saved| {
+            let name = saved.check_name(name, Some(id))?;
+            saved.find_mut(id)?.name = name;
+            Ok(())
+        })
     }
 
     /// 删除正在使用的档案时先停止它
@@ -806,14 +795,13 @@ impl Core {
         if current {
             self.stop()?;
         }
-        let mut inner = lock(&self.inner);
-        let mut saved = inner.saved.clone();
-        saved.profiles.retain(|profile| profile.id != id);
-        if current {
-            saved.current = None;
-        }
-        saved.save(&self.profiles_file)?;
-        inner.saved = saved;
+        lock(&self.inner).edit(&self.profiles_file, |saved| {
+            saved.profiles.retain(|profile| profile.id != id);
+            if current {
+                saved.current = None;
+            }
+            Ok(())
+        })?;
         self.manager.forget(id);
         Ok(())
     }
@@ -838,12 +826,12 @@ impl Core {
         let source = {
             let mut inner = lock(&self.inner);
             let source = inner.find_node(proxy, node)?;
-            let mut saved = inner.saved.clone();
-            let target = saved.find_mut(id)?;
-            target.proxy = proxy.into();
-            target.node = node.into();
-            saved.save(&self.profiles_file)?;
-            inner.saved = saved;
+            inner.edit(&self.profiles_file, |saved| {
+                let target = saved.find_mut(id)?;
+                target.proxy = proxy.into();
+                target.node = node.into();
+                Ok(())
+            })?;
             source
         };
         self.manager.reset_line(id);
@@ -912,15 +900,15 @@ impl Core {
         self.update_known_proxies();
         {
             let mut inner = lock(&self.inner);
-            let mut saved = inner.saved.clone();
-            // 解析期间代理可能刚被删掉
-            saved.proxy(&target.proxy)?;
-            let profile = saved.find_mut(id)?;
-            profile.proxy = target.proxy.clone();
-            profile.node = target.node.clone();
-            saved.current = Some(id.into());
-            saved.save(&self.profiles_file)?;
-            inner.saved = saved;
+            inner.edit(&self.profiles_file, |saved| {
+                // 解析期间代理可能刚被删掉
+                saved.proxy(&target.proxy)?;
+                let profile = saved.find_mut(id)?;
+                profile.proxy = target.proxy.clone();
+                profile.node = target.node.clone();
+                saved.current = Some(id.into());
+                Ok(())
+            })?;
             inner.active = None;
         }
         let key = Line::of(&target).key();
@@ -1048,6 +1036,19 @@ pub(crate) fn new_record_id() -> String {
 }
 
 impl Inner {
+    /// 改一份副本，写盘成功才换进内存
+    pub(crate) fn edit<T>(
+        &mut self,
+        file: &Path,
+        change: impl FnOnce(&mut Saved) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut saved = self.saved.clone();
+        let result = change(&mut saved)?;
+        saved.save(file)?;
+        self.saved = saved;
+        Ok(result)
+    }
+
     /// 确认代理里有这个节点，返回代理
     fn find_node(&self, proxy: &str, node: &str) -> Result<Proxy, String> {
         let found = self.saved.proxy(proxy)?;
@@ -1139,7 +1140,7 @@ fn app_targets() -> Vec<AppTarget> {
             None => AppTarget::missing(id, name, missing),
         });
     }
-    // 桌面客户端的界面流量通常不读取代理环境变量，完成接入和实测前不提供启动入口。
+    // 桌面客户端的界面请求通常不读代理变量，验证通过前不提供启动入口
     for (id, name) in [
         ("chatgpt", "ChatGPT"),
         ("codex", "Codex"),
@@ -1434,7 +1435,7 @@ pub fn set_confirm_quit(core: State<'_, Arc<Core>>, on: bool) -> Result<(), Stri
     core.set_confirm_quit(on)
 }
 
-/// 保存后马上用新密钥重新检查，结果从快照里读取
+/// 保存后马上用新密钥查风险标记，结果从快照里读取
 #[tauri::command]
 pub fn set_ipapi_key(core: State<'_, Arc<Core>>, key: String) -> Result<(), String> {
     core.set_ipapi_key(&key)
@@ -1448,7 +1449,7 @@ pub fn clear_ipapi_key(core: State<'_, Arc<Core>>) -> Result<(), String> {
 /// 用系统浏览器打开 ipapi.is 的注册页。地址写死，界面传不进别的
 #[tauri::command]
 pub fn open_ipapi_signup() -> Result<(), String> {
-    std::process::Command::new("explorer.exe")
+    Command::new("explorer.exe")
         .arg("https://ipapi.is/app/signup")
         .spawn()
         .map(|_| ())

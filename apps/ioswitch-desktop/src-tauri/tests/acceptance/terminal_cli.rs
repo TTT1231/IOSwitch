@@ -4,7 +4,6 @@
 //! 需要 IOSWITCH_CLI 指向本轮构建的 ioswitch.exe，`pnpm test:rust` 会先构建它。
 
 use std::{
-    ffi::c_void,
     os::windows::{io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -212,7 +211,7 @@ fn type_into(pid: u32, line: &str) {
     // SAFETY: 句柄是控制台输入，记录数组在调用期间有效
     let ok = unsafe {
         WriteConsoleInputW(
-            input.as_raw_handle() as *mut c_void,
+            input.as_raw_handle(),
             records.as_ptr(),
             records.len() as u32,
             &mut written,
@@ -272,7 +271,7 @@ fn press_ctrl_c(pid: u32) {
     // SAFETY: 句柄是控制台输入，记录数组在调用期间有效
     let ok = unsafe {
         WriteConsoleInputW(
-            input.as_raw_handle() as *mut c_void,
+            input.as_raw_handle(),
             records.as_ptr(),
             records.len() as u32,
             &mut written,
@@ -443,7 +442,8 @@ fn terminal_cli_managed_terminals_are_protected_and_close_on_switch() {
     // Cmd 按控制台代码页输出中文路径，改用目录里的标记文件确认工作目录
     fs::write(work.join("here.txt"), "in-work-dir\n").unwrap();
     let cli = desktop.cli.display().to_string();
-    let cases: [(Shell, App, Box<dyn Fn(&Path, &Path) -> String>); 3] = [
+    type Script<'a> = Box<dyn Fn(&Path, &Path) -> String + 'a>;
+    let cases: [(Shell, App, Script<'_>); 3] = [
         (
             Shell::Cmd,
             shell_app("Cmd", cmd(), &work),
@@ -601,8 +601,7 @@ fn terminal_cli_failed_startup_leaves_nothing_behind() {
             None,
             None,
         )
-        .err()
-        .expect("启动脚本提前退出时不能算打开");
+        .expect_err("启动脚本提前退出时不能算打开");
     assert!(
         error.to_string().contains("启动脚本执行完之前退出"),
         "{error}"
@@ -640,8 +639,7 @@ fn terminal_cli_store_powershell_is_refused_before_any_script() {
             None,
             None,
         )
-        .err()
-        .expect("商店版 PowerShell 不能作为受管终端");
+        .expect_err("商店版 PowerShell 不能作为受管终端");
     assert!(
         error
             .to_string()
@@ -1304,8 +1302,7 @@ fn elevation_admin_window_is_refused() {
             Some(&host),
             None,
         )
-        .err()
-        .expect("管理员权限的窗口不能接管");
+        .expect_err("管理员权限的窗口不能接管");
     assert!(error.to_string().contains("权限不同"), "{error}");
     assert!(desktop.core.network().state().apps.is_empty());
     let new_cmd: Vec<u32> = processes()

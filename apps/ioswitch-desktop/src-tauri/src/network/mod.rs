@@ -18,7 +18,7 @@ use std::{
     fmt, fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     net::{IpAddr, Ipv4Addr, TcpListener, TcpStream},
-    os::windows::process::CommandExt,
+    os::windows::{io::AsHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -119,7 +119,7 @@ pub struct Settings {
     pub exit_interval: Duration,
     /// 出口探测诊断日志：保留首次失败和重试结果，不含密钥
     pub probe_log_file: PathBuf,
-    /// 内核日志级别；生产默认 info，需要观察内部解析线路的诊断可设为 debug
+    /// 内核日志级别。默认 info，排查内部解析线路时用 debug
     pub log_level: String,
     /// ioswitch 下载订阅的总超时
     pub download_timeout: Duration,
@@ -163,7 +163,7 @@ impl Settings {
     }
 }
 
-/// 回连拒绝覆盖的端口：配置里的代理端口、系统代理和本机正在运行的代理程序
+/// 禁止回连的端口：配置里的代理端口、系统代理和本机其他代理程序
 pub fn known_proxy_ports(config_ports: &[u16]) -> Vec<u16> {
     let mut ports = config_ports.to_vec();
     ports.extend(system::system_proxy_ports());
@@ -190,7 +190,7 @@ pub struct Endpoint {
     pub core_pid: u32,
 }
 
-/// 测试注入的 Controller 健康检查；生产路径使用真实 `/version` 请求
+/// 测试用：替换管理接口的健康检查
 pub type ControllerProbe = Arc<dyn Fn(Endpoint, &str) -> Result<(), String> + Send + Sync>;
 
 #[derive(Clone, Debug, Serialize)]
@@ -241,7 +241,7 @@ pub struct Exit {
     pub print: String,
 }
 
-/// 订阅更新后，运行中的线路怎么处理的
+/// 订阅更新对运行中线路的影响
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Applied {
     /// 当前没有运行这个档案，或线路里没有由 ioswitch 更新的节点
@@ -281,6 +281,8 @@ impl fmt::Display for Error {
 pub type Stopper = Box<dyn Fn() -> Vec<u32> + Send + Sync>;
 
 const START_ATTEMPTS: usize = 3;
+/// 订阅下载请求的最长等待
+const DOWNLOAD_WAIT: Duration = Duration::from_secs(30);
 /// 内核日志写到这么大就换新文件
 const LOG_LIMIT: u64 = 10 * 1024 * 1024;
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
@@ -296,7 +298,7 @@ struct Shared {
     settings: Settings,
     stopper: Option<Stopper>,
     controller_probe: Option<ControllerProbe>,
-    /// 当前回连拒绝端口。更换配置来源后由调用方更新
+    /// 禁止回连的端口，换配置来源后由调用方更新
     known_proxies: Mutex<Vec<u16>>,
     /// 用户填的 ipapi.is 密钥。每次检查开始时读取
     ipapi_key: Mutex<Option<String>>,
@@ -313,17 +315,17 @@ struct Inner {
     state: State,
     /// 第几次出口检查。重新检查或换了会话后，旧的检查结果不再写入
     check_run: u64,
-    /// 本次检查之后单独补查的 ipapi.is 结果，整个检查后写回的结果也用它
+    /// 单独补查的 ipapi.is 结果，整轮检查之后再写回时用它覆盖
     security: Option<ipcheck::SecurityPart>,
-    /// 第几次单独补查 ipapi.is，密钥又换了时旧结果不再写入
+    /// 单独补查的次数。密钥再次更换后旧结果丢弃
     security_run: u64,
-    /// 线路每次从连不上恢复就加一，之前的提前更新结果不再写入
+    /// 线路每恢复一次加一，用来丢弃过期的提前更新结果
     outage: u64,
 }
 
 /// 一次激活的全部资源。丢弃时结束内核和应用，磁盘上的配置留给下次启动。
 struct Session {
-    /// 本次运行的编号。重启、切回、换线路都会换号，旧实例和旧请求凭它识别
+    /// 本次运行的编号，每次启动都换新，用来识别过期请求
     run_id: String,
     apps: Apps,
     children: Vec<RunningApp>,
@@ -453,7 +455,7 @@ impl Manager {
         Self::build(settings, Some(stopper), None)
     }
 
-    /// 测试用：用注入的检查替代真实 Controller 请求，以验证运行期失联处理
+    /// 测试用：替换管理接口的健康检查
     pub fn with_controller_probe(settings: Settings, probe: ControllerProbe) -> Self {
         Self::build(settings, None, Some(probe))
     }
@@ -495,7 +497,7 @@ impl Manager {
         *lock(&self.0.ipapi_key) = key;
     }
 
-    /// 更新回连拒绝端口。下一次生成配置和取端口时生效。
+    /// 更新禁止回连的端口，下次生成配置时生效
     pub fn update_known_proxies(&self, ports: Vec<u16>) {
         let mut known = lock(&self.0.known_proxies);
         *known = ports;
@@ -583,7 +585,7 @@ impl Manager {
             let inner = lock(&self.0.inner);
             match (&inner.session, inner.state.status, inner.state.exit_ip) {
                 (Some(session), Status::Running, Some(exit)) => (session.endpoint, exit),
-                _ => return Err(Error::Command("当前没有激活的档案".into())),
+                _ => return Err(not_active()),
             }
         };
         self.0.check(endpoint, exit);
@@ -649,7 +651,7 @@ impl Manager {
             session.children.iter().any(|app| {
                 app.kind == Kind::Terminal
                     && app.stage == Stage::Running
-                    && process.in_job(app.job.raw()).unwrap_or(false)
+                    && process.in_job(app.job.as_handle()).unwrap_or(false)
             })
         })
     }
@@ -824,13 +826,9 @@ impl Manager {
 
     /// 让内核立即更新当前线路里由它下载的订阅。不重启内核，也不影响正在运行的应用
     pub fn refresh_subscriptions(&self) -> Result<(), Error> {
-        const DOWNLOAD_WAIT: Duration = Duration::from_secs(30);
         let (at, secret, recorder, indexes) = {
             let inner = lock(&self.0.inner);
-            let session = inner
-                .session
-                .as_ref()
-                .ok_or_else(|| Error::Command("当前没有激活的档案".into()))?;
+            let session = inner.session.as_ref().ok_or_else(not_active)?;
             let indexes: Vec<_> = session
                 .subscriptions
                 .iter()
@@ -873,14 +871,12 @@ impl Manager {
     ) -> Result<CommandOutput, Error> {
         let at = {
             let inner = lock(&self.0.inner);
-            if inner.state.status != Status::Running {
-                return Err(Error::Command("当前没有激活的档案".into()));
-            }
             inner
                 .session
                 .as_ref()
+                .filter(|_| inner.state.status == Status::Running)
                 .map(|session| session.endpoint)
-                .ok_or_else(|| Error::Command("当前没有激活的档案".into()))?
+                .ok_or_else(not_active)?
         };
         let mut command = Command::new(program);
         command.args(args);
@@ -917,8 +913,7 @@ impl Manager {
             .map(str::to_owned)
     }
 
-    /// 通过当前内核的 Controller 查询 DNS。只接受 A/AAAA 和合法域名，
-    /// 仅供 DoH 诊断，不暴露任意 Controller 路径或密钥。
+    /// DoH 诊断用：让内核解析一个域名
     pub fn dns_query(&self, name: &str, qtype: &str) -> Result<DnsQueryResult, Error> {
         if name.is_empty()
             || name.len() > 253
@@ -935,12 +930,9 @@ impl Manager {
         let (at, secret) = {
             let inner = lock(&self.0.inner);
             if inner.state.status != Status::Running {
-                return Err(Error::Command("当前没有激活的档案".into()));
+                return Err(not_active());
             }
-            let session = inner
-                .session
-                .as_ref()
-                .ok_or_else(|| Error::Command("当前没有激活的档案".into()))?;
+            let session = inner.session.as_ref().ok_or_else(not_active)?;
             (session.endpoint, session.secret.clone())
         };
         let path = format!("/dns/query?name={}&type={qtype}", percent_encode(name));
@@ -1039,9 +1031,9 @@ pub fn run_observed(
         }
         thread::sleep(SAMPLE_INTERVAL);
     };
-    // 成功路径也收纳脱离作业的子进程，避免测试命令留下后台残留。
+    // 脱离作业的子进程也要结束
     let _ = job.track_children();
-    // 退出后统一终止作业内/已跟踪的作业外后代；成功路径的主命令已退出。
+    job.stop();
     job.stop();
     if outcome.is_err() {
         let _ = child.wait();
@@ -1092,7 +1084,7 @@ impl State {
 }
 
 impl Inner {
-    /// 移除已经退出的应用，保证界面拿到的是当前仍在运行的列表
+    /// 移除已经退出的应用
     fn refresh_apps(&mut self) {
         let mut running = vec![];
         if let Some(session) = &mut self.session {
@@ -1113,9 +1105,9 @@ impl Inner {
 }
 
 impl Shared {
-    /// 清理当前会话。先作废运行（会话从这里拿走，未完成的终端启动随即取消），
-    /// 立即结束受管应用，再停内核。不先请求管理接口：它可能正卡着，端口也可能已被
-    /// 别的程序接替，不能等它，也不能把密钥发过去。应用没有全部退出时仍会停掉内核，让残留进程断网。
+    /// 清理当前会话：先拿走会话（未完成的终端启动随即取消），结束受管应用，再停内核。
+    /// 全程不请求管理接口：它可能正卡着，端口也可能已被别的程序占用，会把密钥发给对方。
+    /// 即使有应用没退出也照样停内核，让残留进程断网
     fn clean(&self) -> Result<(), Error> {
         let Some(session) = lock(&self.inner).session.take() else {
             return Ok(());
@@ -1157,7 +1149,6 @@ impl Shared {
     /// 线路连不上、分段测出是机场节点的问题时，提前更新一次订阅。
     /// 订阅里这个节点换了参数就会自动恢复，不提示；下载失败或节点没变才提示连不上
     fn update_early(self: &Arc<Self>, endpoint: Endpoint, run: String, index: usize, outage: u64) {
-        const DOWNLOAD_WAIT: Duration = Duration::from_secs(30);
         let shared = Arc::downgrade(self);
         thread::spawn(move || {
             let Some(shared) = shared.upgrade() else {
@@ -1266,11 +1257,7 @@ impl Shared {
                 Some(shared) => agent(&shared.settings, endpoint.proxy_port, true).ok(),
                 None => return,
             };
-            let get = |url: &str| {
-                agent
-                    .as_ref()
-                    .map_or_else(ipcheck::Reply::default, |agent| check_reply(agent, url))
-            };
+            let get = check_get(agent);
             let stop = || {
                 shared
                     .upgrade()
@@ -1324,11 +1311,7 @@ impl Shared {
                 Some(shared) => agent(&shared.settings, endpoint.proxy_port, true).ok(),
                 None => return,
             };
-            let get = |url: &str| {
-                agent
-                    .as_ref()
-                    .map_or_else(ipcheck::Reply::default, |agent| check_reply(agent, url))
-            };
+            let get = check_get(agent);
             let part = ipcheck::check_security(&plan, exit, &get);
             let Some(shared) = shared.upgrade() else {
                 return;
@@ -1408,8 +1391,7 @@ impl Shared {
                     (controller, proxy, (self.settings.make_secret)())
                 }
             };
-            // 回连拒绝端口可能因配置来源、系统代理或本机代理进程变化而改变，
-            // 每次生成配置都使用当前值，而不是启动时的快照。
+            // 禁止回连的端口会随时变化，每次生成配置都取当前值
             let mut settings = self.settings.clone();
             settings.known_proxies = lock(&self.known_proxies).clone();
             let text = render(&settings, profile, controller_port, proxy_port, &secret)?;
@@ -1619,7 +1601,7 @@ fn core_command(core: &Path) -> Command {
     command
 }
 
-// 错误原文可能含完整的 URL、认证信息或订阅正文。仅输出固定类别。
+/// 错误原文可能带订阅地址、认证信息或正文，只返回固定类别
 fn provider_error_class(line: &str) -> &'static str {
     line.split_once(" pull error: ")
         .map_or("unknown", |(_, message)| error_class(message))
@@ -1726,7 +1708,6 @@ fn provider_index(line: &str) -> Option<usize> {
 }
 
 fn apply_proxy_env(command: &mut Command, at: Endpoint) {
-    // 测试命令、桌面应用、交互终端共用同一份环境。
     command.env_clear().envs(profile_env(at));
 }
 
@@ -1835,8 +1816,7 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
             let Some(shared) = shared.upgrade() else {
                 return;
             };
-            // 只读取当前会话的凭据做一次 Controller 检查；请求在 flow 锁之外进行，
-            // 避免 Controller 卡住时阻塞停止/切档。随后在 flow 锁内核对会话未变。
+            // 管理接口请求不持 flow 锁，卡住时不挡停止和切档
             let current = {
                 let inner = lock(&shared.inner);
                 inner
@@ -2024,8 +2004,8 @@ fn owns_ports(at: Endpoint) -> std::io::Result<bool> {
         && owned.iter().all(|x| x.ip == Ipv4Addr::LOCALHOST))
 }
 
-/// 把配置里的节点类型和 Mihomo `/proxies` 返回的类型归一到同一个名字。
-/// 不认识的类型一律视为不可验证，不能用“只排除 Reject”来放行直连节点。
+/// 把配置和 `/proxies` 里的节点类型归一到同一个名字。不认识的类型返回 None，
+/// 只排除 Reject 会放行直连节点
 fn canonical_proxy_type(kind: &str) -> Option<&'static str> {
     match kind.to_ascii_lowercase().as_str() {
         "socks5" | "socks" => Some("socks5"),
@@ -2245,7 +2225,7 @@ fn forwards(proxy_port: u16) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// 记录出口探测诊断。写入失败不影响激活，但正常的首次失败/重试结果会保留。
+/// 记出口探测日志，写不进去不影响激活
 fn record_probe(settings: &Settings, stage: &str, attempt: &str, message: &str) {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2288,6 +2268,15 @@ fn agent(
         .new_agent())
 }
 
+/// 出口检查用的请求函数。没有客户端时所有请求都算失败
+fn check_get(agent: Option<ureq::Agent>) -> impl Fn(&str) -> ipcheck::Reply {
+    move |url| {
+        agent
+            .as_ref()
+            .map_or_else(ipcheck::Reply::default, |agent| check_reply(agent, url))
+    }
+}
+
 /// 出口检查的一次请求。正文没读完就不能用，只保留限流：收到 429 响应头就算限流
 fn check_reply(agent: &ureq::Agent, url: &str) -> ipcheck::Reply {
     let Ok(mut response) = agent.get(url).call() else {
@@ -2308,8 +2297,7 @@ fn check_reply(agent: &ureq::Agent, url: &str) -> ipcheck::Reply {
     }
 }
 
-/// 经 Listener 访问 HTTPS 服务，返回对方看到的 IPv4 地址。
-/// 首次失败即使被重试成功也会记录，避免丢失间歇性激活失败的诊断信息。
+/// 经档案入口查出口的 IPv4 地址，失败重试一次。首次失败也记日志，便于排查偶发的激活失败
 fn probe_exit(settings: &Settings, proxy_port: u16, stage: &str) -> Result<Ipv4Addr, Error> {
     let fail = |e: ureq::Error| Error::Exit(format!("无法通过档案线路访问检测服务：{e}"));
     let agent = agent(settings, proxy_port, false).map_err(fail)?;
@@ -2400,6 +2388,10 @@ fn random_secret() -> String {
 
 fn core_error(error: std::io::Error) -> Error {
     Error::Core(error.to_string())
+}
+
+fn not_active() -> Error {
+    Error::Command("当前没有激活的档案".into())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

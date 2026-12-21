@@ -1,8 +1,5 @@
-//! Windows DNS 缓存和 Mihomo 线路日志观测。
-//!
-//! 这里只读取本机缓存，不安装常驻监控、不改变系统设置，也不发起 DNS 查询。
-//! DNS 缓存不是完整查询日志：它只能证明某个名字在本机解析过并仍在缓存中，
-//! 不能单独证明由哪个进程发起；进程归属仍需 TCP/UDP 连接、Mihomo 日志或 ETW 配合。
+//! 验收用：读本机 DNS 缓存，从内核日志里找请求走的线路。
+//! DNS 缓存只能说明名字解析过，分不出是哪个进程查的。
 
 use std::{os::windows::process::CommandExt, path::Path, process::Command};
 
@@ -19,7 +16,7 @@ pub struct DnsCacheEntry {
     pub data: Vec<String>,
 }
 
-/// 读取当前 Windows DNS Client 缓存。失败时返回原因，调用方应将对应观测标为未执行。
+/// 读取 Windows DNS 缓存，失败时返回原因
 pub fn dns_cache_snapshot(powershell: &Path) -> Result<Vec<DnsCacheEntry>, String> {
     let script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8\n\
 $ErrorActionPreference = 'Stop'\n\
@@ -84,7 +81,7 @@ fn parse_dns_cache(text: &str) -> Result<Vec<DnsCacheEntry>, String> {
     Ok(entries)
 }
 
-/// 直接绑定订阅节点时，Mihomo 在线路名后附加方括号包围的当前成员。
+/// 绑定订阅节点时，Mihomo 在线路名后面加方括号写出当前节点
 pub fn is_profile_proxy(route: &str) -> bool {
     if route == "profile-proxy" {
         return true;
@@ -100,7 +97,7 @@ pub fn is_profile_proxy(route: &str) -> bool {
         && !member.contains("] using ")
 }
 
-/// 后台出口探测和其他应用也会访问相同域名，必须按本次命令进程树的源端口归属。
+/// 后台出口探测和别的应用也访问同样的域名，所以按本次命令进程树的源端口认
 pub fn profile_request<'a>(
     log: &'a str,
     target: &str,

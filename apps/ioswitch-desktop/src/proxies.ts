@@ -244,11 +244,12 @@ function drawEdit() {
     );
 }
 
+const field = (id: string) => dialog.querySelector<HTMLInputElement>(`#${id}`);
+
 async function submitEdit() {
     const task = editing;
     const proxy = findProxy(host.snapshot(), task?.id);
     if (!task || !proxy || task.busy) return;
-    const field = (id: string) => dialog.querySelector<HTMLInputElement>(`#${id}`);
     const name = field("proxy-name")?.value.trim() ?? "";
     const auto = field("proxy-auto")?.checked ?? proxy.auto_update;
     const minutes = Number(field("proxy-minutes")?.value || (auto ? 0 : proxy.interval_minutes));
@@ -283,7 +284,6 @@ async function submitEdit() {
 /** 先确认再删除。输入到一半的内容先记下，取消后还在 */
 function confirmDelete() {
     if (!editing || editing.busy) return;
-    const field = (id: string) => dialog.querySelector<HTMLInputElement>(`#${id}`);
     editing.name = field("proxy-name")?.value ?? editing.name;
     editing.minutes = field("proxy-minutes")?.value || editing.minutes;
     editing.typed = editing.minutes;
@@ -355,7 +355,10 @@ function yamlLine(line: string) {
     return `${prefix}<span class="yaml-${kind}">${esc(value)}</span>`;
 }
 
-/** serde_yaml 允许列表的短横线和父键同列。按层级和同级序号记住折叠，避免脱敏改变行号。 */
+/**
+ * 按 YAML 的缩进生成可折叠的树。serde_yaml 的列表短横线和父键同列，所以短横线行的层级要再深一点。
+ * 折叠状态按同级序号记，显示或隐藏敏感字段时行号会变，序号不变。
+ */
 function yamlTree(text: string, folded: Set<string>) {
     const lines = text.replace(/\n$/, "").split(/\r?\n/);
     const levels = lines.map(line => line.search(/\S/) * 2 + Number(/^\s*-(?: |$)/.test(line)));

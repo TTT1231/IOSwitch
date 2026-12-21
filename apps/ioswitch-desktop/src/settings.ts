@@ -63,21 +63,15 @@ function ipapiRow(snapshot: Snapshot): string {
     return `<div class="key-pref" data-key="ipapi"><span class="key-name">ipapi.is 密钥</span>${right}</div>`;
 }
 
-async function setIpapiKey(key: string | null) {
-    if (!host || saving) return;
-    saving = true;
-    host.draw();
-    let problem = "";
-    try {
-        await invoke(key === null ? "clear_ipapi_key" : "set_ipapi_key", key === null ? {} : { key });
-    } catch (error) {
-        problem = String(error);
-    }
-    await host.refresh();
-    saving = false;
-    if (!problem) editingKey = false;
-    host.draw();
-    toast(problem || (key === null ? "已删除密钥" : "已保存密钥"), Boolean(problem));
+function setIpapiKey(key: string | null) {
+    if (saving) return;
+    const [command, args, done] =
+        key === null
+            ? (["clear_ipapi_key", {}, "已删除密钥"] as const)
+            : (["set_ipapi_key", { key }, "已保存密钥"] as const);
+    void commit(command, args, done, ok => {
+        if (ok) editingKey = false;
+    });
 }
 
 /** `menuShell` 是窗口菜单正打开的那种终端 */
@@ -120,23 +114,27 @@ interface Host {
 
 let host: Host | null = null;
 
-/** 保存某个终端的一部分设置 */
-async function save(shell: ShellId, patch: Patch, done: string) {
+/** 调后端保存设置，期间锁住设置页。`settle` 在重画前收尾 */
+async function commit(command: string, args: Record<string, unknown>, done: string, settle?: (ok: boolean) => void) {
     if (!host) return;
     saving = true;
     host.draw();
     let problem = "";
     try {
-        await invoke("set_shell", { patch: { shell, ...patch } });
+        await invoke(command, args);
     } catch (error) {
         problem = String(error);
     }
     await host.refresh();
     saving = false;
-    pending = null;
+    settle?.(!problem);
     host.draw();
     toast(problem || done, Boolean(problem));
 }
+
+/** 保存某个终端的一部分设置 */
+const save = (shell: ShellId, patch: Patch, done: string) =>
+    commit("set_shell", { patch: { shell, ...patch } }, done, () => (pending = null));
 
 async function pickProgram(): Promise<string | null> {
     try {
@@ -171,38 +169,21 @@ export function chooseWindow(id: string, value: string) {
     void save(shell.id, { window: item.id }, done);
 }
 
-async function setConfirmQuit(on: boolean) {
-    if (!host) return;
-    saving = true;
-    host.draw();
-    let problem = "";
-    try {
-        await invoke("set_confirm_quit", { on });
-    } catch (error) {
-        problem = String(error);
-    }
-    await host.refresh();
-    saving = false;
-    host.draw();
-    toast(problem || (on ? "退出前会先确认" : "退出时不再确认"), Boolean(problem));
-}
-
 export function bindSettings(next: Host) {
     host = next;
     document.addEventListener("click", event => {
         const target = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>("button[data-action]");
         if (!target || target.disabled || saving) return;
-        const { action: keyAction } = target.dataset;
-        if (keyAction === "key-change" || keyAction === "key-cancel") {
-            editingKey = keyAction === "key-change";
+        const { action } = target.dataset;
+        if (action === "key-change" || action === "key-cancel") {
+            editingKey = action === "key-change";
             host?.draw();
             if (editingKey) document.querySelector<HTMLInputElement>("#ipapi-key-settings input")?.focus();
             return;
         }
-        if (keyAction === "key-clear") return void setIpapiKey(null);
+        if (action === "key-clear") return setIpapiKey(null);
         const shell = findShell(target.dataset.shell);
         if (!shell) return;
-        const { action } = target.dataset;
         if (action === "settings-shell")
             void pickThen(shell.id, program => ({ program }), `已换成选择的${spaced(shell.name)}`);
         else if (action === "settings-terminal")
@@ -217,12 +198,15 @@ export function bindSettings(next: Host) {
             form.querySelector("input")?.focus();
             return toast("先填入密钥", true);
         }
-        void setIpapiKey(key);
+        setIpapiKey(key);
     });
     // 改完参数，回车或移开焦点时保存
     document.addEventListener("change", event => {
         const input = event.target;
-        if (input instanceof HTMLInputElement && input.id === "confirm-quit") return void setConfirmQuit(input.checked);
+        if (input instanceof HTMLInputElement && input.id === "confirm-quit") {
+            const on = input.checked;
+            return void commit("set_confirm_quit", { on }, on ? "退出前会先确认" : "退出时不再确认");
+        }
         if (!(input instanceof HTMLInputElement) || input.name !== "terminal-args") return;
         const shell = findShell(input.dataset.shell);
         if (shell && input.value.trim() !== shell.terminal_args)

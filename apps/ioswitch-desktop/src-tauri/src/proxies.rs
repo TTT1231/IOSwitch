@@ -24,10 +24,10 @@ use crate::{
 };
 
 const NAME_LIMIT: usize = 30;
-/// 每分钟检查一次。系统校准时钟会让两次检查略少于一分钟，不留余量就会漏掉一轮（毫秒）
+/// 定时器每分钟查一次，时钟校准可能让间隔略短于一分钟，留余量免得漏掉一轮（毫秒）
 const CLOCK_SLACK: u64 = 5_000;
-const MINUTES: u32 = 1440;
-const MINUTES_LIMIT: u32 = 999_999;
+const DEFAULT_INTERVAL: u32 = 1440;
+const INTERVAL_LIMIT: u32 = 999_999;
 const MINUTE: u64 = 60_000;
 /// 下载失败后隔多久再试。更新间隔更短时按间隔
 const RETRY: u64 = 30 * MINUTE;
@@ -269,7 +269,7 @@ impl Draft {
                 name: name.into(),
                 source,
                 auto_update: true,
-                interval_minutes: MINUTES,
+                interval_minutes: DEFAULT_INTERVAL,
                 updated: None,
                 usage: None,
                 failure: None,
@@ -289,7 +289,7 @@ fn read_text(file: &Path) -> Result<String, String> {
     fs::read_to_string(file).map_err(|_| format!("无法读取 {name}"))
 }
 
-/// 默认按字段脱敏，兼容行内映射、引号和多行值。
+/// 按字段名脱敏。改的是解析后的结构，行内映射、引号和多行值都盖得住
 fn mask_config(value: &mut Value) {
     const MASK: &str = "••••••";
     match value {
@@ -779,23 +779,21 @@ impl Core {
         {
             return Err("代理名需要 1 到 30 个字符".into());
         }
-        if !(1..=MINUTES_LIMIT).contains(&interval_minutes) {
+        if !(1..=INTERVAL_LIMIT).contains(&interval_minutes) {
             return Err("更新间隔需要 1 到 999999 分钟".into());
         }
-        let mut inner = lock(&self.inner);
-        let mut saved = inner.saved.clone();
-        if taken(&saved.proxies, name, Some(id)) {
-            return Err("已有同名代理".into());
-        }
-        let proxy = saved.proxy_mut(id)?;
-        proxy.name = name.into();
-        if proxy.is_url() {
-            proxy.auto_update = auto_update;
-            proxy.interval_minutes = interval_minutes;
-        }
-        saved.save(&self.profiles_file)?;
-        inner.saved = saved;
-        Ok(())
+        lock(&self.inner).edit(&self.profiles_file, |saved| {
+            if taken(&saved.proxies, name, Some(id)) {
+                return Err("已有同名代理".into());
+            }
+            let proxy = saved.proxy_mut(id)?;
+            proxy.name = name.into();
+            if proxy.is_url() {
+                proxy.auto_update = auto_update;
+                proxy.interval_minutes = interval_minutes;
+            }
+            Ok(())
+        })
     }
 
     pub fn proxy_file(&self, id: &str, reveal: bool) -> Result<String, String> {
@@ -814,17 +812,17 @@ impl Core {
     /// 有档案在用时拒绝删除
     pub fn delete_proxy(&self, id: &str) -> Result<(), String> {
         let mut inner = lock(&self.inner);
-        let mut saved = inner.saved.clone();
-        saved.proxy(id)?;
-        let users = saved.profiles.iter().filter(|it| it.proxy == id).count();
-        if users > 0 {
-            return Err(format!("{users} 个档案正在使用这个代理"));
-        }
-        saved.proxies.retain(|proxy| proxy.id != id);
-        let prefix = format!("{id}/");
-        saved.exits.retain(|key, _| !key.starts_with(&prefix));
-        saved.save(&self.profiles_file)?;
-        inner.saved = saved;
+        inner.edit(&self.profiles_file, |saved| {
+            saved.proxy(id)?;
+            let users = saved.profiles.iter().filter(|it| it.proxy == id).count();
+            if users > 0 {
+                return Err(format!("{users} 个档案正在使用这个代理"));
+            }
+            saved.proxies.retain(|proxy| proxy.id != id);
+            let prefix = format!("{id}/");
+            saved.exits.retain(|key, _| !key.starts_with(&prefix));
+            Ok(())
+        })?;
         inner.loaded.remove(id);
         inner.delays.remove(id);
         if let Some(measuring) = inner.measuring.get(id) {

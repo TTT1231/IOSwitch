@@ -6,7 +6,7 @@ use std::{
     mem::{size_of, zeroed},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
     ptr,
@@ -106,6 +106,14 @@ impl Process {
         self.handle.as_raw_handle()
     }
 
+    /// 复制一份句柄，交给另一个线程用
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            handle: self.handle.try_clone()?,
+            pid: self.pid,
+        })
+    }
+
     /// 实际运行的程序文件
     pub fn image(&self) -> io::Result<PathBuf> {
         let mut buffer = vec![0u16; 32768];
@@ -138,14 +146,11 @@ impl Process {
         elevated(self.raw())
     }
 
-    /// 是否在这个作业里。`job` 不能为空，否则只能说明它属于某个作业
-    pub fn in_job(&self, job: HANDLE) -> io::Result<bool> {
-        if job.is_null() {
-            return Err(io::Error::other("没有指定作业"));
-        }
+    /// 是否在这个作业里
+    pub fn in_job(&self, job: BorrowedHandle<'_>) -> io::Result<bool> {
         let mut result = 0;
         // SAFETY: 两个句柄在调用期间有效
-        if unsafe { IsProcessInJob(self.raw(), job, &mut result) } == 0 {
+        if unsafe { IsProcessInJob(self.raw(), job.as_raw_handle(), &mut result) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(result != 0)
@@ -275,26 +280,12 @@ pub fn user_sid() -> io::Result<String> {
     }
 }
 
-/// 进程快照里的父进程号。只在识别发起命令的 Shell 时用，不作为受管判定的依据
+/// 父进程号。只用来识别发起命令的 Shell，不能作为受管判定的依据
 pub fn parent_of(pid: u32) -> io::Result<Option<u32>> {
-    // SAFETY: 快照句柄交给 OwnedHandle 关闭；结构体大小如实填写
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot.is_null() || snapshot as isize == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        let snapshot = OwnedHandle::from_raw_handle(snapshot);
-        let mut entry: PROCESSENTRY32W = zeroed();
-        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        let mut ok = Process32FirstW(snapshot.as_raw_handle(), &mut entry);
-        while ok != 0 {
-            if entry.th32ProcessID == pid {
-                return Ok(Some(entry.th32ParentProcessID));
-            }
-            ok = Process32NextW(snapshot.as_raw_handle(), &mut entry);
-        }
-    }
-    Ok(None)
+    Ok(snapshot()?
+        .into_iter()
+        .find(|entry| entry.pid == pid)
+        .map(|entry| entry.parent))
 }
 
 /// 进程快照里的一项
@@ -363,6 +354,12 @@ pub struct Job(OwnedHandle);
 // SAFETY: 作业句柄可以在任意线程使用
 unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
+
+impl AsHandle for Job {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.0.as_handle()
+    }
+}
 
 impl Job {
     pub fn new() -> io::Result<Self> {
@@ -590,12 +587,6 @@ pub fn spawn_suspended(
     }
 }
 
-/// 按句柄结束进程，用在另一个线程持有 [`Process`] 的时候
-pub fn terminate(handle: HANDLE, code: u32) {
-    // SAFETY: 调用方保证句柄仍然有效；进程已退出时调用无效果
-    unsafe { TerminateProcess(handle, code) };
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,9 +632,9 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(!child.process.in_job(job.raw()).unwrap());
+        assert!(!child.process.in_job(job.as_handle()).unwrap());
         job.assign(&child.process).unwrap();
-        assert!(child.process.in_job(job.raw()).unwrap());
+        assert!(child.process.in_job(job.as_handle()).unwrap());
         child.resume().unwrap();
         assert_eq!(
             child.process.wait(Some(Duration::from_secs(10))).unwrap(),
@@ -711,7 +702,7 @@ mod tests {
             powershell.display()
         );
         let mut child = spawn_suspended(&comspec, &[], Some(&raw), &env, None, Some(&job)).unwrap();
-        assert!(child.process.in_job(job.raw()).unwrap());
+        assert!(child.process.in_job(job.as_handle()).unwrap());
         child.resume().unwrap();
         let end = std::time::Instant::now() + Duration::from_secs(30);
         let pid = loop {
@@ -725,7 +716,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         };
         let grandchild = Process::open_query(pid).unwrap();
-        assert!(grandchild.in_job(job.raw()).unwrap(), "孙进程不在作业里");
+        assert!(
+            grandchild.in_job(job.as_handle()).unwrap(),
+            "孙进程不在作业里"
+        );
         job.terminate(1);
         assert!(
             grandchild

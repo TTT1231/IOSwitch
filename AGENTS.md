@@ -12,7 +12,6 @@ apps/ioswitch-desktop/               桌面端，Tauri
 │   ├── settings.ts                  设置页：终端程序和窗口
 │   ├── accounts.ts                  账号列表，后端还没接
 │   ├── errors.ts                    后端报错转成人话
-│   └── demo.ts                      开发时看界面用的演示账号
 └── src-tauri/
     ├── src/
     │   ├── app.rs                   档案、代理和出口记录，前端调用的命令

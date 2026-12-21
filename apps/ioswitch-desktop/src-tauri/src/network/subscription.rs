@@ -64,7 +64,7 @@ impl Recorder {
         self.write(at, index, "更新成功");
     }
 
-    /// 内核日志在每次激活时覆盖，这份记录追加保存
+    /// 内核日志写满会被换掉，订阅记录单独追加保存
     fn write(&self, at: u64, index: usize, message: &str) {
         if let Ok(mut file) = fs::OpenOptions::new()
             .create(true)

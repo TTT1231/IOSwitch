@@ -8,7 +8,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::windows::ffi::OsStrExt,
     os::windows::{
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
     path::Path,
@@ -72,6 +72,13 @@ struct TrackedProcess {
 unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
 
+impl AsHandle for Job {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        // SAFETY: 句柄非空，在 Job 存活期间有效
+        unsafe { BorrowedHandle::borrow_raw(self.0) }
+    }
+}
+
 impl Job {
     pub fn new() -> io::Result<Self> {
         // SAFETY: 参数均为空或指向有效的局部变量，长度与类型一致
@@ -120,20 +127,16 @@ impl Job {
         }
     }
 
-    pub fn raw(&self) -> HANDLE {
-        self.0
-    }
-
     /// 把别的程序替我们打开的窗口助手放进作业。必须真的进了作业才算成功，
     /// 不能退回只保留句柄：IOSwitch 被强制结束时只有作业能保证关掉它
     pub fn enroll(&self, process: &ioswitch_terminal::process::Process) -> io::Result<()> {
-        if !process.in_job(self.0)? {
+        if !process.in_job(self.as_handle())? {
             // SAFETY: 两个句柄在调用期间都有效
             if unsafe { AssignProcessToJobObject(self.0, process.raw()) } == 0 {
                 return Err(io::Error::last_os_error());
             }
         }
-        if !process.in_job(self.0)? {
+        if !process.in_job(self.as_handle())? {
             return Err(io::Error::other("进程没有进入作业"));
         }
         Ok(())
@@ -245,15 +248,12 @@ impl Job {
         })
     }
 
-    /// 商店版 PowerShell 的部分子进程没有继承作业，或在嵌套作业环境中无法再次
-    /// 加入本作业。核实父子关系和创建时间后，能加入的加入作业；不能加入的保留
-    /// 进程句柄，在停止时按句柄终止。只处理受管进程树中的进程，不对快照 PID 盲杀。
+    /// 有些子进程不在作业里（商店版 PowerShell、嵌套作业）。顺着进程树找出来，
+    /// 能加入的加入作业，不能的留下句柄，停止时按句柄结束
     pub fn track_children(&self) -> io::Result<Vec<u32>> {
         let mut missing = Vec::new();
-        if !self.pids().is_empty() || !self.extra().is_empty() {
-            let mut extra = self.extra();
-            extra.retain(|tracked| handle_alive(tracked.handle.as_raw_handle() as HANDLE));
-        }
+        self.extra()
+            .retain(|tracked| handle_alive(tracked.handle.as_raw_handle() as HANDLE));
         let mut members = self.pids();
         for tracked in self.extra().iter() {
             if !members.contains(&tracked.pid) {
@@ -305,12 +305,10 @@ impl Job {
         if managed != 0 {
             return Ok(true);
         }
-        // 某些 Store 应用/嵌套作业场景不允许再次 Assign；此时保留句柄，
-        // 由 stop()/Drop 按句柄终止，并继续遍历它的后代。
-        let assigned = unsafe { AssignProcessToJobObject(self.0, c.as_raw_handle()) };
-        if assigned == 0 {
+        // 有些 Store 应用不允许再次加入作业，改为保留句柄，停止时单独结束
+        // SAFETY: 两个句柄在调用期间由 c 和 self 持有
+        if unsafe { AssignProcessToJobObject(self.0, c.as_raw_handle()) } == 0 {
             self.remember_extra(child, child_created, c);
-            return Ok(true);
         }
         Ok(true)
     }
@@ -377,11 +375,7 @@ impl Job {
 impl Drop for Job {
     fn drop(&mut self) {
         // 作业外但已核实的子进程不会随作业句柄关闭而退出，Drop 也必须终止。
-        let extra = self
-            .1
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for tracked in extra.iter() {
+        for tracked in self.extra().iter() {
             // SAFETY: handle 在 self 存活期间有效
             unsafe { TerminateProcess(tracked.handle.as_raw_handle() as HANDLE, 1) };
         }
@@ -577,26 +571,17 @@ pub struct Listener {
     pub pid: u32,
 }
 
-fn tcp_table(family: u16, class: TCP_TABLE_CLASS) -> io::Result<Vec<u32>> {
+/// 读系统的网络表。`query` 按给定的缓冲区和长度调用一次系统接口
+fn ip_table(query: impl Fn(*mut c_void, &mut u32) -> u32) -> io::Result<Vec<u32>> {
     let mut size = 0u32;
     let mut buffer: Vec<u32> = vec![];
     loop {
-        // SAFETY: size 与缓冲区字节数一致，首次传空指针只查询所需大小
-        let code = unsafe {
-            GetExtendedTcpTable(
-                if buffer.is_empty() {
-                    ptr::null_mut()
-                } else {
-                    buffer.as_mut_ptr().cast()
-                },
-                &mut size,
-                0,
-                family as u32,
-                class,
-                0,
-            )
+        let data = if buffer.is_empty() {
+            ptr::null_mut()
+        } else {
+            buffer.as_mut_ptr().cast()
         };
-        match code {
+        match query(data, &mut size) {
             0 if !buffer.is_empty() => return Ok(buffer),
             0 | ERROR_INSUFFICIENT_BUFFER => {
                 // 表可能在两次调用之间变大，多留一些空间
@@ -606,6 +591,11 @@ fn tcp_table(family: u16, class: TCP_TABLE_CLASS) -> io::Result<Vec<u32>> {
             code => return Err(io::Error::from_raw_os_error(code as i32)),
         }
     }
+}
+
+fn tcp_table(family: u16, class: TCP_TABLE_CLASS) -> io::Result<Vec<u32>> {
+    // SAFETY: data 为空时只查询所需大小，否则 size 与缓冲区字节数一致
+    ip_table(|data, size| unsafe { GetExtendedTcpTable(data, size, 0, family.into(), class, 0) })
 }
 
 /// 当前所有 IPv4 TCP 监听及其进程
@@ -631,8 +621,7 @@ pub struct Connection {
     pub peer: SocketAddr,
 }
 
-/// 临时观测到的 UDP 本地端点。UDP 无连接，本表不含远端目标；
-/// 远端地址必须依赖抓包/ETW 等额外观测。
+/// UDP 本地端点。系统的表里没有远端地址
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UdpEndpoint {
     pub pid: u32,
@@ -696,7 +685,7 @@ fn processes() -> io::Result<Vec<Process>> {
     }
 }
 
-/// 返回当前父子进程号，不获取命令行和环境。
+/// 当前全部的（父进程号，子进程号）
 fn process_tree() -> io::Result<Vec<(u32, u32)>> {
     Ok(tree(&processes()?))
 }
@@ -729,7 +718,7 @@ fn include_descendants(pids: &mut Vec<u32>) -> io::Result<()> {
     Ok(())
 }
 
-/// 只保留本次命令进程树的 TCP 连接，含正在建立的连接。短于采样间隔的连接可能无法观测。
+/// 进程树的 TCP 连接，含正在建立的。比采样间隔短的连接可能漏掉
 pub fn connections(mut pids: Vec<u32>) -> io::Result<Vec<Connection>> {
     include_descendants(&mut pids)?;
     let mut found = vec![];
@@ -767,37 +756,13 @@ pub fn connections(mut pids: Vec<u32>) -> io::Result<Vec<Connection>> {
 }
 
 fn udp_table(family: u16) -> io::Result<Vec<u32>> {
-    let mut size = 0u32;
-    let mut buffer: Vec<u32> = vec![];
-    loop {
-        // SAFETY: size 与缓冲区字节数一致，首次传空指针只查询所需大小
-        let code = unsafe {
-            GetExtendedUdpTable(
-                if buffer.is_empty() {
-                    ptr::null_mut()
-                } else {
-                    buffer.as_mut_ptr().cast()
-                },
-                &mut size,
-                0,
-                family as u32,
-                UDP_TABLE_OWNER_PID,
-                0,
-            )
-        };
-        match code {
-            0 if !buffer.is_empty() => return Ok(buffer),
-            0 | ERROR_INSUFFICIENT_BUFFER => {
-                size = size.div_ceil(4) * 4 + 1024;
-                buffer = vec![0; size as usize / 4];
-            }
-            code => return Err(io::Error::from_raw_os_error(code as i32)),
-        }
-    }
+    // SAFETY: data 为空时只查询所需大小，否则 size 与缓冲区字节数一致
+    ip_table(|data, size| unsafe {
+        GetExtendedUdpTable(data, size, 0, family.into(), UDP_TABLE_OWNER_PID, 0)
+    })
 }
 
-/// 当前进程树拥有的 UDP 本地端点。只表示进程打开了哪些本地 UDP 端口，
-/// 不代表远端目标；完整 UDP/QUIC 观察需要 packet capture 或 ETW。
+/// 进程树打开的 UDP 本地端口，看不到发往哪里
 pub fn udp_endpoints(mut pids: Vec<u32>) -> io::Result<Vec<UdpEndpoint>> {
     include_descendants(&mut pids)?;
     let mut found = vec![];

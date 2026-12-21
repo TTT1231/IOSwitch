@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use tauri::Manager as _;
 
-/// 本地管道和桌面进程同生共死。退出时先停止接单，再停档
+/// 本地管道的句柄，退出时先停它接单，再停档
 struct Pipe(Mutex<Option<ipc::Server>>);
 
 /// 打开 `ioswitch` 命令用的本地管道。缺少 ioswitch.exe 或管道名被占用时只是用不了命令行

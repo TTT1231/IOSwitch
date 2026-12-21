@@ -12,7 +12,7 @@
 use std::{
     ffi::OsString,
     fs, io,
-    os::windows::process::CommandExt,
+    os::windows::{io::AsHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -27,7 +27,7 @@ use super::{
     next_instance, process::Job, protect,
 };
 use ioswitch_terminal::{
-    check,
+    check::{self, EXPIRED},
     pipe::{self, Listener, Pipe, Wait},
     process::{self as terminal_process, Process},
     protocol::{self, Launch, LaunchReply, Shell, Stage, StartPlan},
@@ -37,11 +37,10 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 /// 窗口第一次打开要初始化，慢的机器上需要十几秒
 const HELLO: Duration = Duration::from_secs(20);
-/// 用户启动脚本的最长执行时间。只回收卡住的启动，不靠它挡住提前出现的提示符
+/// 用户启动脚本最多执行这么久，超时按卡住处理
 const SCRIPTS: Duration = Duration::from_secs(120);
 const REPLY: Duration = Duration::from_secs(10);
 
-const EXPIRED: &str = "这次终端启动请求已失效";
 const CHANGED: &str = "档案已停止或切换，终端没有打开，请重试";
 
 /// 现在的时间，和进程创建时间一样用 FILETIME：1601 年起的 100 纳秒数
@@ -346,7 +345,9 @@ impl Shared {
                 .flatten()
                 == Some(helper_pid)
             && shell_process.created().unwrap_or(0) >= helper_created
-            && shell_process.in_job(ticket.job.raw()).unwrap_or(false);
+            && shell_process
+                .in_job(ticket.job.as_handle())
+                .unwrap_or(false);
         if !genuine {
             return Err(deny(&format!(
                 "{}：无法确认终端在 IOSwitch 管理下",
@@ -420,7 +421,7 @@ impl Shared {
                 .is_ok_and(|peer| {
                     peer.image()
                         .is_ok_and(|image| terminal_process::same_file(&image, cli))
-                        && peer.in_job(ticket.job.raw()).unwrap_or(false)
+                        && peer.in_job(ticket.job.as_handle()).unwrap_or(false)
                 });
             if !trusted {
                 continue;

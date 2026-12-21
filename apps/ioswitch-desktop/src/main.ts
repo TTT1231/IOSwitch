@@ -120,7 +120,7 @@ function chipsRow(snapshot: Snapshot, profile: Profile): string {
 
 const isOffline = (snapshot: Snapshot) => snapshot.manager.subscriptions.some(sub => sub.missing);
 
-/** 节点没了就等于断网，线路一直连不上也一样。直接写在页面上，旁边就能换，不用先点开再看。平时收起，出现和消失都展开收拢 */
+/** 节点没了或线路一直连不上时，直接在页面上提示，旁边就能换节点。出现和消失都有展开收拢动画 */
 function offlineCard(snapshot: Snapshot): string {
     const missing = isOffline(snapshot);
     const stalled = missing ? null : snapshot.manager.stalled;
@@ -129,7 +129,6 @@ function offlineCard(snapshot: Snapshot): string {
     const busy = S.action === "subscription";
     // 提前更新订阅也失败了，重试比换节点更直接
     const failure = stalled === "node" && snapshot.manager.subscriptions.some(sub => sub.failure);
-    // 一眼就要看懂：标题说出了什么事，必要时补一个原因，不写解释
     const text = missing
         ? "<h2>网络已断开</h2>"
         : stalled === "exit"
@@ -171,7 +170,7 @@ function readySection(snapshot: Snapshot, profile: Profile): string {
         : profile.activated
           ? "未运行"
           : "未激活";
-    // 失败的原因就写在档案名下面，旁边的按钮已经说了怎么办，原因里不再重复
+    // 旁边的按钮已经说明了怎么办，原因里就不再重复
     const status = failed
         ? `<p class="reason" ${manager.error ? `data-tip="${esc(manager.error)}"` : ""}>${esc(withoutNextStep(plainError(manager.error ?? "档案启动失败")))}</p>`
         : `<p class="muted">${text}</p>`;
@@ -182,7 +181,7 @@ function readySection(snapshot: Snapshot, profile: Profile): string {
     </section>`;
 }
 
-/** 只留出了什么事：去掉“已停止使用”这类结果和“请重试”这类做法，状态和按钮已经说明了 */
+/** 去掉报错里“已停止使用”“请重试”这类后半句，页面上的状态和按钮已经说明了 */
 function withoutNextStep(text: string): string {
     return text
         .replace(/，(可以重试或换一个节点|请换一个节点|换一个或稍后重试|请重试)$/, "")
@@ -672,10 +671,7 @@ function openChecks(snapshot: Snapshot) {
     const checking = check.status === "checking";
     openDialog(
         CHECKS_TITLE,
-        `<div class="dbody check-list">${check.items
-            .filter(item => item.name !== "ChatGPT")
-            .map(item => checkSection(check, item))
-            .join("")}</div>`,
+        `<div class="dbody check-list">${check.items.map(item => checkSection(check, item)).join("")}</div>`,
         `<button type="button" class="btn" data-action="recheck" ${checking ? "disabled" : ""}>${icon("sync", checking ? "spin" : "")}${checking ? "正在检查" : "重新检查"}</button>`,
         "check-dialog",
     );
@@ -708,10 +704,10 @@ async function saveIpapiKey(form: HTMLFormElement) {
     await refresh(true);
 }
 
-/** 用系统浏览器打开注册页 */
-async function openIpapiSignup() {
+/** 调后端命令，出错时提示 */
+async function attempt(command: string) {
     try {
-        await invoke("open_ipapi_signup");
+        await invoke(command);
     } catch (error) {
         toast(String(error), true);
     }
@@ -738,23 +734,9 @@ async function copyIp(snapshot: Snapshot) {
     toast("已复制 IP");
 }
 
-/** 只重查风险标记，那一行马上变成“正在查” */
-async function retrySecurity() {
-    try {
-        await invoke("recheck_security");
-    } catch (error) {
-        toast(String(error), true);
-    }
-    await refresh(true);
-}
-
-/** 重新检查不影响应用。打开着的结果马上变成“正在检查”，查完一项显示一项 */
-async function recheck() {
-    try {
-        await invoke("recheck");
-    } catch (error) {
-        toast(String(error), true);
-    }
+/** 重新检查全部，或只重查风险标记，不影响应用。打开着的结果马上变成正在查 */
+async function recheck(command: "recheck" | "recheck_security") {
+    await attempt(command);
     await refresh(true);
 }
 
@@ -1013,9 +995,9 @@ function bindEvents() {
         else if (action === "delete") requestDelete(snapshot, id);
         else if (action === "confirm-delete") void deleteProfile(id);
         else if (action === "checks") openChecks(snapshot);
-        else if (action === "recheck") void recheck();
-        else if (action === "ipapi-signup") void openIpapiSignup();
-        else if (action === "security-retry") void retrySecurity();
+        else if (action === "recheck") void recheck("recheck");
+        else if (action === "ipapi-signup") void attempt("open_ipapi_signup");
+        else if (action === "security-retry") void recheck("recheck_security");
         else if (action === "toggle-ip") {
             ipHidden = !ipHidden;
             openChecks(snapshot);
