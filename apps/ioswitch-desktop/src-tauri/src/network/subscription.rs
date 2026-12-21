@@ -78,7 +78,7 @@ impl Recorder {
 
 pub(super) struct Tracked {
     pub index: usize,
-    name: String,
+    pub name: String,
     interval: u32,
     source: Option<SystemTime>,
     seen: Option<SystemTime>,
@@ -86,28 +86,44 @@ pub(super) struct Tracked {
     recheck: u8,
     pub missing: bool,
     pub managed: bool,
+    /// 由 ioswitch 下载时，最后一次写入的节点文件指纹和写入后看到的修改时间、大小
+    pub written: Option<String>,
+    stamp: Option<(Option<SystemTime>, u64)>,
+    /// 由内核下载时，订阅文件里这个节点的参数指纹
+    print: Option<String>,
+    /// 内核下载的新节点换了参数，等它换上后断开旧连接
+    moved: bool,
 }
 
-pub(super) fn track(profile: &Profile) -> Vec<Tracked> {
-    profile
-        .chain
-        .iter()
-        .enumerate()
-        .filter_map(|(index, hop)| {
-            hop.subscription.as_ref()?;
-            let modified = hop.download().and_then(|sub| sub.modified);
-            Some(Tracked {
-                index,
-                name: hop.name().into(),
-                interval: hop.download().map_or(0, |sub| sub.interval),
-                source: modified,
-                seen: modified,
-                recheck: 0,
-                missing: false,
-                managed: hop.managed(),
-            })
-        })
-        .collect()
+pub(super) fn track(profile: &Profile) -> Result<Vec<Tracked>, super::Error> {
+    let mut all = vec![];
+    for (index, hop) in profile.chain.iter().enumerate() {
+        if hop.subscription.is_none() {
+            continue;
+        }
+        let modified = hop.download().and_then(|sub| sub.modified);
+        // 激活时由 ioswitch 写入的就是这个节点
+        let written = hop
+            .managed()
+            .then(|| config::provider_text(&hop.node))
+            .transpose()?
+            .map(|text| config::file_print(text.as_bytes()));
+        all.push(Tracked {
+            index,
+            name: hop.name().into(),
+            interval: hop.download().map_or(0, |sub| sub.interval),
+            source: modified,
+            seen: modified,
+            recheck: 0,
+            missing: false,
+            managed: hop.managed(),
+            written,
+            stamp: None,
+            print: None,
+            moved: false,
+        });
+    }
+    Ok(all)
 }
 
 impl Tracked {
@@ -115,6 +131,13 @@ impl Tracked {
         fs::metadata(dir.join(config::provider_path(self.index)))
             .and_then(|meta| meta.modified())
             .ok()
+    }
+
+    /// 内核开始转发后记下它正在用的节点参数，之后的更新和它比
+    pub fn settle(&mut self, dir: &Path) {
+        if !self.managed {
+            self.print = config::provider_node_print(dir, self.index, &self.name);
+        }
     }
 
     /// 发现新下载的订阅时记录成功，返回是否需要核对固定节点
@@ -127,17 +150,63 @@ impl Tracked {
             self.seen = modified;
             self.recheck = 3;
             recorder.success(self.index, modified.map_or(0, millis));
+            // 节点不在了由核对固定节点处理，这里只看参数
+            let print = config::provider_node_print(dir, self.index, &self.name);
+            if print.is_some() && print != self.print {
+                self.moved |= self.print.is_some();
+                self.print = print;
+            }
         }
         let due = self.recheck > 0;
         self.recheck = self.recheck.saturating_sub(1);
         due
     }
 
-    pub fn check(&mut self, at: Endpoint, secret: &str) {
-        let path = format!("/proxies/{}", config::hop_name(self.index));
-        if let Ok(group) = controller::request(at, Some(secret), "GET", &path) {
-            self.missing = group.body["now"] != self.name.as_str();
+    /// 内核已经换上参数变了的节点，返回是否该断开旧连接。只返回一次
+    pub fn take_moved(&mut self) -> bool {
+        let moved = self.moved && self.recheck == 0;
+        if moved {
+            self.moved = false;
         }
+        moved
+    }
+
+    /// 核对固定节点还在不在，返回是不是刚刚没了
+    pub fn check(&mut self, at: Endpoint, secret: &str) -> bool {
+        let path = format!("/proxies/{}", config::hop_name(self.index));
+        let Ok(group) = controller::request(at, Some(secret), "GET", &path) else {
+            return false;
+        };
+        let was = self.missing;
+        self.missing = group.body["now"] != self.name.as_str();
+        self.missing && !was
+    }
+
+    /// 由 ioswitch 写入的节点文件被别人改过或删掉。先比修改时间和大小，变了才读内容
+    pub fn tampered(&mut self, dir: &Path) -> bool {
+        let Some(written) = &self.written else {
+            return false;
+        };
+        let path = dir.join(config::provider_path(self.index));
+        let stamp = fs::metadata(&path)
+            .ok()
+            .map(|meta| (meta.modified().ok(), meta.len()));
+        if stamp.is_some() && stamp == self.stamp {
+            return false;
+        }
+        match fs::read(&path) {
+            Ok(data) if config::file_print(&data) == *written => {
+                self.stamp = stamp;
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// ioswitch 刚写过节点文件，之后以这次的内容为准
+    pub fn wrote(&mut self, print: String) {
+        self.written = Some(print);
+        self.stamp = None;
     }
 
     pub fn status(&self, dir: &Path, recorder: &Recorder) -> SubscriptionStatus {

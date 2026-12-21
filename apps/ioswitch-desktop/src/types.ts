@@ -97,6 +97,8 @@ export interface ManagerState {
     ip_check: IpCheck | null;
     apps: string[];
     subscriptions: Subscription[];
+    /** 线路连续连不上：机场节点连不上，或者机场节点通、出口节点连不上 */
+    stalled: "node" | "exit" | null;
     error: string | null;
 }
 

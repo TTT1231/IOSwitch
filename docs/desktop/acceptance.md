@@ -44,10 +44,13 @@
 | 订阅直连下载，失败保留旧节点，按时更新和重试               | `proxies_download_*`、`proxies_update_only_when_due`                                     |
 | 订阅地址的参数、中文和跳转正确，报错和日志不含地址         | `proxies_address_keeps_*`、`proxies_address_follows_redirects`                           |
 | 拒绝访问、证书无效、下载中断时不留残余，保留旧节点         | `proxies_address_failures_*`                                                             |
-| 更新后原地换节点，节点消失时拒绝请求                       | `proxies_update_running_line_in_place`、`proxies_file_replacement_*`                     |
+| 更新后原地换节点，线路节点变了或没了时断开旧连接           | `proxies_update_running_line_in_place`                                                   |
+| 机场换了密钥，更新后旧连接和 DoH 通道立即断开              | `proxies_key_change_closes_old_connections`                                              |
+| ioswitch 写入的节点文件被改，全部关闭                      | `proxies_file_tampering_stops_line`                                                      |
+| 线路连续连不上时分段测，机场节点不通提前更新一次           | `proxies_stalled_line_updates_early_once`                                                |
 | 出口参数变了才接受新 IP                                    | `proxies_exit_*`、`subscription_exit_*`                                                  |
 | 测延迟不影响运行中的档案，不留进程和目录                   | `proxies_latency_*`                                                                      |
-| 连续使用 2 分钟，定时更新两次，请求、长连接和终端都不断    | `line_stays_up_for_two_minutes`                                                          |
+| 连续使用 2 分钟，定时更新两次，长连接只在中转换了时断开    | `line_stays_up_for_two_minutes`                                                          |
 | 模拟睡眠 65 秒，醒来后断网时不直连，联网后恢复并补上更新   | `line_recovers_after_simulated_sleep`                                                    |
 | 激活一次后自动启动，端口和密钥不变                         | `only_activated_profile_resumes_on_open`、`reopening_keeps_ports_and_secret`             |
 | 换节点不换档案                                             | `profile_keeps_identity_when_node_changes`                                               |
@@ -142,7 +145,7 @@ pnpm test:e2e
 
 ### 订阅和线路故障
 
-`test:e2e:subscription` 只在内存里把内核 HTTP provider 的更新周期缩短至 20 秒。完成首次业务请求后以缓存时间为基线，持续发起请求，等待下一次定时刷新，再次核对出口、内核 PID、端口和终端。每次请求都记录证据。采样结果只能说明被观察的请求是否成功。ioswitch 自行下载订阅地址的定时机制及长连接继续使用旧节点的行为由本机自动化覆盖。
+`test:e2e:subscription` 只在内存里把内核 HTTP provider 的更新周期缩短至 20 秒。完成首次业务请求后以缓存时间为基线，持续发起请求，等待下一次定时刷新，再次核对出口、内核 PID、端口和终端。每次请求都记录证据。采样结果只能说明被观察的请求是否成功。ioswitch 自行下载订阅地址的定时机制，以及线路节点变了时断开旧连接的行为由本机自动化覆盖。
 
 `test:e2e:failure` 在本机回环地址为本次测试单独建立 TCP 转发，目标仅为所选中转。断开转发后应观察到连接尝试、请求报错和对应源端口的内核失败记录。恢复后新请求必须重新经档案出口成功。不会禁用系统网卡或停止其他应用。
 
