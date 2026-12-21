@@ -2402,10 +2402,26 @@ fn proxies_latency_uses_a_separate_core() {
         node("解析不了", "socks5", socks).replace('}', ", dialer-proxy: 没有}"),
     ]);
     fs::write(&file, body).unwrap();
-    let left = world.dir.join("latency/left");
-    fs::create_dir_all(&left).unwrap();
+    // 上次留下的临时文件，包括旧版本放在 latency/ 和档案目录里的
+    let latency = world.settings.temp_dir.join("latency");
+    let profile = world.settings.runtime_dir.join("old");
+    let left = [
+        latency.join("left"),
+        world.settings.temp_dir.join("terminal/ioswitch-left.sh"),
+        world.dir.join("latency/left"),
+        profile.join("ioswitch-left.sh"),
+    ];
+    for path in &left {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+    fs::write(profile.join("config.yaml"), "").unwrap();
     let core = world.open();
-    assert!(!left.exists(), "没有清理上次残留的目录");
+    for path in &left {
+        assert!(!path.exists(), "没有清理上次留下的 {}", path.display());
+    }
+    assert!(!world.dir.join("latency").exists());
+    assert!(profile.join("config.yaml").exists(), "删掉了档案的内核文件");
     let id = import_file(&core, &file);
     let work = core.create_profile("工作", &id, "正常").unwrap();
     core.activate(&work).unwrap();
@@ -2436,7 +2452,7 @@ fn proxies_latency_uses_a_separate_core() {
         assert_eq!(delays[name], Some(0), "{name}：{delays:?}");
     }
     assert!(world.saw("relay", &format!("a 127.0.0.1:{socks}")));
-    let clean = || fs::read_dir(world.dir.join("latency")).map_or(0, Iterator::count) == 0;
+    let clean = || fs::read_dir(&latency).map_or(0, Iterator::count) == 0;
     assert!(clean(), "留下了目录");
     assert_eq!(cores(), mine, "留下了进程或影响了运行中的档案");
     assert_eq!(via(at, "http://still.biz.test/").0, "200");
@@ -4243,7 +4259,7 @@ fn windows_terminal_shell_is_managed() {
         }
     }
     assert_eq!(manager.state().apps, names);
-    let leftovers: Vec<_> = fs::read_dir(world.run_dir())
+    let leftovers: Vec<_> = fs::read_dir(world.settings.temp_dir.join("terminal"))
         .into_iter()
         .flatten()
         .flatten()

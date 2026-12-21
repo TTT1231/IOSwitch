@@ -522,7 +522,10 @@ fn terminal_cli_managed_terminals_are_protected_and_close_on_switch() {
     }
     let running = core.network().state().apps;
     assert_eq!(running, ["Cmd", "Git Bash", "Windows PowerShell"]);
-    let leftovers: Vec<_> = fs::read_dir(world.run_dir())
+    // Git Bash 的启动脚本写在临时目录里，读完自删
+    let temp = world.settings.temp_dir.join("terminal");
+    assert!(temp.is_dir(), "启动脚本没有写在临时目录");
+    let leftovers: Vec<_> = fs::read_dir(&temp)
         .unwrap()
         .flatten()
         .filter(|entry| entry.file_name().to_string_lossy().ends_with(".sh"))
