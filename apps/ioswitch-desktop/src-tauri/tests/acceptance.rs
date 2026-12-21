@@ -2159,7 +2159,8 @@ fn ipapi_key_is_saved_and_used_after_reopening() {
 }
 
 /// 先让旧密钥的补查到达模拟服务，等新状态生效后才放行。只有旧结果带 VPN 标记。
-fn with_late_ipapi(change: impl FnOnce(&World, &Core, &str)) {
+/// `kept` 为 false 时，换完以后旧补查的连接应该已经被断开
+fn with_late_ipapi(kept: bool, change: impl FnOnce(&World, &Core, &str)) {
     let mut world = World::new();
     world.settings.ip_check = Some(check_plan());
     world.settings.exit_interval = Duration::from_secs(1);
@@ -2183,15 +2184,23 @@ fn with_late_ipapi(change: impl FnOnce(&World, &Core, &str)) {
     assert!(world.saw("check", &format!("/ipapi/{EXIT}/old")));
     change(&world, &core, &proxy);
     let expected = core.network().state().ip_check.unwrap();
-    assert_eq!(
-        world.control("ipapi=release")["ipapi"],
-        "waiting",
-        "旧补查提前结束"
-    );
-    assert!(
-        wait(|| world.control("")["ipapi"] == "done"),
-        "旧补查没有完整返回"
-    );
+    if kept {
+        assert_eq!(
+            world.control("ipapi=release")["ipapi"],
+            "waiting",
+            "旧补查提前结束"
+        );
+        assert!(
+            wait(|| world.control("")["ipapi"] == "done"),
+            "旧补查没有完整返回"
+        );
+    } else {
+        assert!(
+            wait(|| world.control("")["ipapi"] == "aborted"),
+            "换了节点，旧补查的连接还挂着"
+        );
+        world.control("ipapi=release");
+    }
     assert_eq!(
         core.network().state().ip_check,
         Some(expected),
@@ -2202,7 +2211,7 @@ fn with_late_ipapi(change: impl FnOnce(&World, &Core, &str)) {
 
 #[test]
 fn ipapi_late_reply_after_key_change() {
-    with_late_ipapi(|world, core, _| {
+    with_late_ipapi(true, |world, core, _| {
         core.set_ipapi_key("new").unwrap();
         let check = security_settled(core.network());
         assert!(world.saw("check", &format!("/ipapi/{EXIT}/new")));
@@ -2212,7 +2221,7 @@ fn ipapi_late_reply_after_key_change() {
 
 #[test]
 fn ipapi_late_reply_after_key_removal() {
-    with_late_ipapi(|_, core, _| {
+    with_late_ipapi(true, |_, core, _| {
         core.clear_ipapi_key().unwrap();
         let check = core.network().state().ip_check.unwrap();
         assert_eq!(check.security_key, Some("missing"));
@@ -2225,8 +2234,8 @@ fn ipapi_late_reply_after_node_change() {
     let next = World::new();
     let exit = "198.51.100.7";
     next.control(&format!("exit={exit}"));
-    with_late_ipapi(|world, core, proxy| {
-        // 订阅原地换节点，旧连接仍能返回。手动换节点会停掉旧内核，测不到晚到的有效响应。
+    with_late_ipapi(false, |world, core, proxy| {
+        // 订阅原地换了出口节点的参数，经过线路的旧连接都会断开，旧补查也跟着结束，不会晚到
         let at = core.network().state().endpoint.unwrap();
         world.airport(&proxies(&[node("出口", "socks5", next.port("socks"))]));
         core.update_proxy(proxy).unwrap();
