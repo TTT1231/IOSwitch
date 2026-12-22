@@ -429,15 +429,17 @@ fn windows_terminal_copies_and_restarts_are_not_managed() {
     assert!(manager.state().apps.is_empty(), "重启出了受管终端");
 
     manager.stop().unwrap();
-    // 关掉测试开的标签页：只往这个窗口发 Ctrl+Shift+W
-    for _ in 0..6 {
-        if !window.exists() {
-            break;
-        }
-        window.chord(&[CTRL, SHIFT], 'w');
-        thread::sleep(Duration::from_millis(700));
+    // 关掉测试开的标签页。Ctrl+Shift+W 可能被别的软件占成全局快捷键，不用它：
+    // 已退出的标签页按 Ctrl+D，复制出来的普通 Cmd 输入 exit
+    window.chord(&[CTRL], 'd');
+    thread::sleep(Duration::from_millis(700));
+    if window.exists() {
+        window.type_line("exit");
     }
-    assert!(!window.exists(), "测试开的 Windows Terminal 窗口没有关掉");
+    assert!(
+        wait(|| !window.exists()),
+        "测试开的 Windows Terminal 窗口没有关掉"
+    );
 }
 
 /// 设置里把「其他」终端程序选成 Git 自带的 mintty：受管 Git Bash 能打开、带档案代理；
