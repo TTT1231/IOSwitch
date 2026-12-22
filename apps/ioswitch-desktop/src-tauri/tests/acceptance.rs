@@ -5653,6 +5653,9 @@ mod browser;
 #[path = "support/direct.rs"]
 mod direct;
 
+#[path = "support/poll.rs"]
+mod poll;
+
 #[path = "acceptance/dual_core.rs"]
 mod dual_core;
 

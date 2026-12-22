@@ -10,7 +10,7 @@ use ioswitch_desktop_lib::{
 };
 use ioswitch_terminal::webrtc::Policy;
 
-use super::{direct::Direct, *};
+use super::{direct::Direct, poll::Poll, *};
 
 const LINES: [(&str, &str, &str); 2] = [("出口", "socks5", "socks"), ("备用", "http", "http")];
 
@@ -152,51 +152,11 @@ impl Drop for Web {
     }
 }
 
-/// 一个不停请求 poll.test 的本机页面，成功和失败的次数交回本机
-struct Poll {
-    url: String,
-    counts: Arc<Mutex<(u32, u32)>>,
-}
-
-impl Poll {
-    fn start() -> Self {
-        const PAGE: &str = "<script>
-            let ok = 0, failed = 0;
-            const report = () => fetch('/' + ok + '/' + failed).catch(() => {});
-            setInterval(() => fetch('https://poll.test/', { mode: 'no-cors', cache: 'no-store' })
-                .then(() => ok++, () => failed++).then(report), 200);
-        </script>";
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap());
-        let counts = Arc::new(Mutex::new((0, 0)));
-        let shared = counts.clone();
-        thread::spawn(move || {
-            for mut stream in listener.incoming().map_while(Result::ok) {
-                let shared = shared.clone();
-                // 浏览器会预先建立用不上的连接，不能让它挡住后面的
-                thread::spawn(move || {
-                    let mut line = String::new();
-                    let _ = BufReader::new(&stream).read_line(&mut line);
-                    let path = line.split(' ').nth(1).unwrap_or_default();
-                    let found = path[path.len().min(1)..].split_once('/');
-                    if let Some((Ok(ok), Ok(failed))) = found.map(|(a, b)| (a.parse(), b.parse())) {
-                        *shared.lock().unwrap() = (ok, failed);
-                    }
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
-                         Connection: close\r\n\r\n{PAGE}",
-                        PAGE.len()
-                    );
-                });
-            }
-        });
-        Self { url, counts }
-    }
-
-    fn counts(&self) -> (u32, u32) {
-        *self.counts.lock().unwrap()
-    }
+/// 页面请求成功和失败的次数
+fn counts(poll: &Poll) -> (usize, usize) {
+    let results = poll.results();
+    let ok = results.iter().flatten().count();
+    (ok, results.len() - ok)
 }
 
 /// 一个进程和它的全部子进程
@@ -460,10 +420,10 @@ fn web_never_goes_direct_while_the_line_is_down() {
     let core = web.core_pid();
     let polls = [Browser::Edge, Browser::Chrome].map(|browser| {
         let id = web.open(browser);
-        let poll = Poll::start();
+        let poll = Poll::start("https://poll.test/", "no-cors");
         web.visit(&id, browser, &poll.url);
         assert!(
-            wait_long(|| poll.counts().0 > 2),
+            wait_long(|| counts(&poll).0 > 2),
             "{browser:?} 对照请求没有成功"
         );
         (browser, id, poll)
@@ -472,13 +432,13 @@ fn web_never_goes_direct_while_the_line_is_down() {
     web.world.control("socks=off");
     let offset = web.core.network().log_offset();
     for (browser, id, poll) in &polls {
-        let (ok, failed) = poll.counts();
+        let (ok, failed) = counts(poll);
         assert!(
-            wait_long(|| poll.counts().1 > failed + 5),
+            wait_long(|| counts(poll).1 > failed + 1),
             "{browser:?} 没有报错"
         );
-        // 断开的瞬间可能还有一两个已经成功的结果没交回来
-        assert!(poll.counts().0 <= ok + 2, "{browser:?} 断线后仍能访问");
+        // 页面一次只发一个请求，断开的瞬间可能有一个已经成功的结果没交回来
+        assert!(counts(poll).0 <= ok + 1, "{browser:?} 断线后仍能访问");
         assert!(web.is_open(id), "{browser:?} 不该关掉");
     }
     let log = web.core.network().log_since(offset);
@@ -497,9 +457,9 @@ fn web_never_goes_direct_while_the_line_is_down() {
 
     web.world.control("socks=on");
     for (browser, _, poll) in &polls {
-        let (ok, _) = poll.counts();
+        let (ok, _) = counts(poll);
         assert!(
-            wait_long(|| poll.counts().0 > ok + 2),
+            wait_long(|| counts(poll).0 > ok + 2),
             "{browser:?} 没有恢复"
         );
     }
