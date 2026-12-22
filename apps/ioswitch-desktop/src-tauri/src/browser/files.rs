@@ -18,6 +18,14 @@ const ASIDE: &str = "Sessions.ioswitch";
 const LANGUAGE: &str = "/intl/selected_languages";
 const PLACEMENT: &str = "/browser/window_placement";
 
+/// 新账号收藏夹栏里的网址，用来自己查出口
+const BOOKMARKS: [(&str, &str); 4] = [
+    ("IPPure", "https://ippure.com/"),
+    ("CleanIP", "https://cleanip.io/"),
+    ("ping0.cc", "https://ping0.cc/"),
+    ("ip.net.coffee", "https://ip.net.coffee/"),
+];
+
 /// 语言的归属。现在的值和 `last` 不同，就是用户自己改过，不再覆盖
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Record {
@@ -132,6 +140,31 @@ impl UserData {
         write(&file, &serde_json::to_string(&state)?)
     }
 
+    /// 全新目录的默认设置：收藏夹栏始终显示，里面放几个查 IP 的网站。
+    /// 只写这一次，之后用户怎么改都不再动
+    fn set_defaults(&self, prefs: &mut Value) -> io::Result<()> {
+        // Edge 和 Chrome 用同一项，Chrome 会自己换成新版的“一律显示”
+        object(prefs, "bookmark_bar").insert("show_on_all_tabs".into(), true.into());
+        let file = self.profile().join("Bookmarks");
+        if file.exists() {
+            return Ok(());
+        }
+        let folder = |id: &str, children: Vec<Value>| json!({"type": "folder", "id": id, "name": "", "children": children});
+        let sites = BOOKMARKS.iter().zip(4..).map(|((name, url), id)| {
+            json!({"type": "url", "id": id.to_string(), "name": name, "url": url})
+        });
+        // 三个文件夹缺一个浏览器就不认。编号和校验值由浏览器自己补
+        let bookmarks = json!({
+            "version": 1,
+            "roots": {
+                "bookmark_bar": folder("1", sites.collect()),
+                "other": folder("2", vec![]),
+                "synced": folder("3", vec![]),
+            },
+        });
+        write(&file, &serde_json::to_string(&bookmarks)?)
+    }
+
     fn save(&self, value: &Value) -> io::Result<()> {
         write(
             &self.profile().join("Preferences"),
@@ -188,6 +221,9 @@ impl UserData {
             .flatten()
             .and_then(|list| list.split(',').next().map(str::to_owned))
             .filter(|first| !first.is_empty());
+        if fresh {
+            self.set_defaults(&mut prefs)?;
+        }
         if self.browser == Browser::Edge {
             object(&mut prefs, "profile").insert("name".into(), label.into());
             let edge = object(&mut prefs, "edge");
@@ -445,6 +481,37 @@ mod tests {
         assert_eq!(checked(), (Some(true), Some(7)));
         assert_eq!(read(&file).unwrap()["other"], 1);
         assert_eq!(browser_time(UNIX_EPOCH), 11_644_473_600_000_000);
+    }
+
+    #[test]
+    fn new_accounts_get_default_bookmarks_only_once() {
+        for browser in Browser::ALL {
+            let temp = Temp::new(&format!("bookmarks-{}", browser.folder()));
+            let data = UserData::new(&temp.0, browser);
+            let file = data.profile().join("Bookmarks");
+            let shown = || {
+                let prefs = data.preferences().unwrap();
+                prefs["bookmark_bar"]["show_on_all_tabs"].as_bool()
+            };
+            round(&data, Language::Unknown);
+            assert_eq!(shown(), Some(true));
+            let saved = read(&file).unwrap();
+            let urls: Vec<_> = saved["roots"]["bookmark_bar"]["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["url"].as_str().unwrap())
+                .collect();
+            assert_eq!(urls, BOOKMARKS.map(|(_, url)| url));
+            // 用户隐藏了收藏夹栏、删光了收藏，下次打开不再加回来
+            change(&data, |prefs| {
+                prefs["bookmark_bar"]["show_on_all_tabs"] = false.into();
+            });
+            fs::remove_file(&file).unwrap();
+            round(&data, Language::Unknown);
+            assert_eq!(shown(), Some(false));
+            assert!(!file.exists());
+        }
     }
 
     #[test]
