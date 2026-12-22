@@ -163,6 +163,19 @@ fn web_opens_each_account_in_its_own_browser() {
             "Normal",
             "{browser}"
         );
+        // 新账号的默认收藏，浏览器认得并重新保存过，补上了校验值
+        assert_eq!(
+            preferences(&dir)["bookmark_bar"]["show_on_all_tabs"],
+            true,
+            "{browser}"
+        );
+        let saved: Json =
+            serde_json::from_slice(&fs::read(dir.join("Default/Bookmarks")).unwrap()).unwrap();
+        let sites = saved["roots"]["bookmark_bar"]["children"]
+            .as_array()
+            .unwrap();
+        assert_eq!(sites.len(), 4, "{browser}");
+        assert!(saved["checksum"].is_string(), "{browser} 没有读收藏");
     }
     assert_eq!(
         preferences(&web.dir(&gpt).join("edge"))["profile"]["name"],

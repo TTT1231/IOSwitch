@@ -73,6 +73,7 @@
 - QUIC 不会绕过代理：在真实节点上打开 ChatGPT、Claude 和 Google，网站都提示可以用 QUIC，网络日志里没有 QUIC 连接，也没有直接发往外网的数据；`--disable-quic` 是多一层保险。DNS 由代理解析，但 Edge 的安全 DNS 会直接向本机 DNS 服务器查 `dns.google`，所以每次打开前把 `Local State` 的 `dns_over_https.mode` 写成 `off`。
 - 新的数据目录第一次启动时，浏览器会用空密码登录一次 Windows，看账户有没有设密码。设了密码就记一次输错，Windows 常见的设置是 10 分钟内满 10 次就锁定账户，连着开几个新账号或跑一遍自动化测试就会触发。所以每次打开前在 `Local State` 的 `password_manager` 写好“刚查过、有密码”，浏览器就不再试；它自己查出没有密码的不动。
 - 字体跟着菜单语言变，不用另外设：没指定字体、`sans-serif`、`serif` 和等宽都换成那个地区的。`system-ui` 例外，它是 Windows 的界面字体，启动参数、`Preferences` 和 `@font-face` 都改不了。实测日本节点上没登录的 ChatGPT 首页，日文全部用微软雅黑（Microsoft YaHei UI）；Claude 登录页是网站自带字体、微软雅黑和 Yu Gothic 混用。
+- 新目录启动前写一次默认收藏：`Bookmarks` 放四个查 IP 的网站，`Preferences` 的 `bookmark_bar.show_on_all_tabs` 设为真。Edge 和 Chrome 都认这一项，Chrome 159 会自己换成新的 `visibility_state`。
 - 时区没有启动参数，`TZ` 环境变量也无效，只核对不修改。
 
 关闭分两种。用户主动停档、切档、换线路、换浏览器、删除账号时，向作业里每个顶层窗口发一次 `WM_CLOSE`，最多等 5 秒再结束作业；只发一次，重复发会把刚弹出的保存确认框也关掉。运行监视发现问题时直接结束作业。换线路前记下开着的账号，只放在内存里，新线路成功后逐个重新打开。
