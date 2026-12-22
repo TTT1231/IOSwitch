@@ -22,7 +22,9 @@ use tauri_plugin_dialog::DialogExt;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::{
+    accounts::{Account, BrowserEntry, Reopen, WebFailure},
     badge,
+    browser::files,
     network::{
         self, App, Host, Manager, Profile, Settings, State as NetworkState, Status, clash, latency,
     },
@@ -48,6 +50,15 @@ pub struct SavedProfile {
     /// 激活成功过。之后打开软件时自动启动，不再要求激活
     #[serde(default)]
     pub activated: bool,
+    #[serde(default)]
+    pub accounts: Vec<Account>,
+    /// 网页版的语言跟随出口地区
+    #[serde(default = "on")]
+    pub follow_language: bool,
+}
+
+fn on() -> bool {
+    true
 }
 
 #[derive(Clone, Serialize)]
@@ -69,6 +80,13 @@ pub struct Snapshot {
     pub confirm_quit: bool,
     /// 填过 ipapi.is 密钥时是它的后四位，供核对；短于 8 位时为空字符串。没填是 None
     pub ipapi_key_tail: Option<String>,
+    /// 网页版可以用的浏览器
+    pub browsers: Vec<BrowserEntry>,
+    pub webrtc_guard: bool,
+    /// 当前出口对应的网页语言和时区，还没查到地区时为空
+    pub environment: Option<network::Environment>,
+    /// 换线路后没能重新打开的网页版
+    pub web_failures: Vec<WebFailure>,
 }
 
 struct AppTarget {
@@ -135,6 +153,9 @@ pub(crate) struct Inner {
     /// 正在测延迟的代理
     pub measuring: HashMap<String, Measuring>,
     pub resuming: bool,
+    pub reopen: Reopen,
+    pub web_failures: Vec<WebFailure>,
+    pub web_seq: u64,
 }
 
 /// `all` 为假时只在测档案正在用的那个节点
@@ -197,6 +218,9 @@ pub(crate) struct Saved {
     /// 出口检查查 VPN、代理等标记用的 ipapi.is 密钥。不进快照
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipapi_key: Option<String>,
+    /// 关掉了网页版的 WebRTC 防护
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub webrtc_off: bool,
 }
 
 /// 设置页和“终端”菜单里的终端
@@ -324,7 +348,7 @@ impl Saved {
             .map_err(|error| format!("无法保存档案：{error}"))
     }
 
-    fn find(&self, id: &str) -> Result<&SavedProfile, String> {
+    pub fn find(&self, id: &str) -> Result<&SavedProfile, String> {
         self.profiles
             .iter()
             .find(|profile| profile.id == id)
@@ -347,7 +371,7 @@ impl Saved {
         }
     }
 
-    fn find_mut(&mut self, id: &str) -> Result<&mut SavedProfile, String> {
+    pub fn find_mut(&mut self, id: &str) -> Result<&mut SavedProfile, String> {
         self.profiles
             .iter_mut()
             .find(|profile| profile.id == id)
@@ -500,10 +524,14 @@ impl Core {
                 delays: HashMap::new(),
                 measuring: HashMap::new(),
                 resuming,
+                reopen: Reopen::default(),
+                web_failures: vec![],
+                web_seq: 0,
             }),
             manager: Manager::new(settings),
         });
         core.manager.set_ipapi_key(ipapi_key);
+        core.sweep_accounts();
         {
             let mut inner = lock(&core.inner);
             let proxies = inner.saved.proxies.clone();
@@ -541,7 +569,12 @@ impl Core {
                 sub.failure = proxy.failure.clone();
             }
         }
+        let environment = manager
+            .ip_check
+            .as_ref()
+            .and_then(|check| network::Environment::of(check, manager.exit_ip?));
         Snapshot {
+            environment,
             manager,
             proxies: self.proxy_infos(&inner),
             importable: Self::importable(&inner),
@@ -567,6 +600,9 @@ impl Core {
                     String::new()
                 }
             }),
+            browsers: Self::browser_entries(),
+            webrtc_guard: !inner.saved.webrtc_off,
+            web_failures: inner.web_failures.clone(),
         }
     }
 
@@ -765,6 +801,8 @@ impl Core {
                     proxy: proxy.into(),
                     node: node.into(),
                     activated: false,
+                    accounts: vec![],
+                    follow_language: true,
                 });
                 if !running {
                     saved.current = Some(id.clone());
@@ -785,7 +823,7 @@ impl Core {
         })
     }
 
-    /// 删除正在使用的档案时先停止它
+    /// 删除正在使用的档案时先停止它。它下面账号的浏览器数据一起删除
     pub fn delete_profile(&self, id: &str) -> Result<(), String> {
         let current = {
             let inner = lock(&self.inner);
@@ -795,14 +833,23 @@ impl Core {
         if current {
             self.stop()?;
         }
-        lock(&self.inner).edit(&self.profiles_file, |saved| {
+        let gone = self.retire_accounts(id)?;
+        let removed = lock(&self.inner).edit(&self.profiles_file, |saved| {
             saved.profiles.retain(|profile| profile.id != id);
             if current {
                 saved.current = None;
             }
             Ok(())
-        })?;
+        });
+        if let Err(error) = removed {
+            gone.iter().for_each(|dir| files::unretire(dir));
+            return Err(error);
+        }
         self.manager.forget(id);
+        for dir in gone {
+            // 没删完的下次打开软件时接着删
+            let _ = fs::remove_dir_all(dir);
+        }
         Ok(())
     }
 
@@ -814,7 +861,7 @@ impl Core {
     }
 
     /// 更换档案的代理和节点。档案正在使用时会停掉应用，用新线路重新启动内核
-    pub fn set_line(&self, id: &str, proxy: &str, node: &str) -> Result<(), String> {
+    pub fn set_line(self: &Arc<Self>, id: &str, proxy: &str, node: &str) -> Result<(), String> {
         let live = matches!(
             self.manager.state().status,
             Status::Running | Status::Failed
@@ -840,12 +887,12 @@ impl Core {
     }
 
     /// 激活档案，使用它当前选择的节点
-    pub fn activate(&self, id: &str) -> Result<(), String> {
+    pub fn activate(self: &Arc<Self>, id: &str) -> Result<(), String> {
         self.start(id, None)
     }
 
     /// 打开软件后启动上次使用的档案。只启动激活过的，失败时页面显示原因并可重试
-    pub fn resume(&self) {
+    pub fn resume(self: &Arc<Self>) {
         let target = lock(&self.inner).saved.resumable().cloned();
         if let Some(profile) = target
             && let Err(error) = self.start(&profile.id, None)
@@ -870,7 +917,7 @@ impl Core {
         )
     }
 
-    fn start(&self, id: &str, line: Option<(&str, &str)>) -> Result<(), String> {
+    fn start(self: &Arc<Self>, id: &str, line: Option<(&str, &str)>) -> Result<(), String> {
         let _line = lock(&self.line);
         self.sync_proxies();
         self.record_exit();
@@ -925,6 +972,7 @@ impl Core {
                 .map(|exit| exit.ip),
             lan: vec![],
         };
+        self.note_open_web(id, line.is_some(), saved.current.as_deref() == Some(id));
         self.manager
             .activate(&profile, &[])
             .map_err(|e| e.to_string())?;
@@ -943,6 +991,8 @@ impl Core {
             profile.activated = true;
         }
         let _ = inner.saved.save(&self.profiles_file);
+        drop(inner);
+        self.reopen_web();
         Ok(())
     }
 
@@ -993,6 +1043,7 @@ impl Core {
 
     pub fn stop(&self) -> Result<(), String> {
         self.record_exit();
+        self.forget_open_web();
         let result = self.manager.stop().map_err(|error| error.to_string());
         lock(&self.inner).active = None;
         result
@@ -1323,9 +1374,9 @@ pub fn snapshot(core: State<'_, Arc<Core>>) -> Snapshot {
     core.snapshot()
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     core: State<'_, Arc<Core>>,
-    run: impl FnOnce(&Core) -> Result<T, String> + Send + 'static,
+    run: impl FnOnce(&Arc<Core>) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let core = core.inner().clone();
     tauri::async_runtime::spawn_blocking(move || run(&core))
@@ -1483,7 +1534,7 @@ pub fn recheck_security(core: State<'_, Arc<Core>>) {
 
 #[tauri::command]
 pub async fn refresh_subscription(core: State<'_, Arc<Core>>) -> Result<(), String> {
-    blocking(core, Core::refresh_subscription).await
+    blocking(core, |core| core.refresh_subscription()).await
 }
 
 #[tauri::command]

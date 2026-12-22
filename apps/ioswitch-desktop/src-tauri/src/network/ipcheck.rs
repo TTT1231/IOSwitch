@@ -5,6 +5,7 @@
 //! 后两家自带位置，其余的在 IPLeak 查。出口的质量系数和住宅、广播属性来自 IPPure，
 //! VPN、代理、Tor、爬虫、滥用标记来自 ipapi.is（要用户的密钥），都只给人看。
 
+use crate::browser::locale;
 use serde::Serialize;
 use std::{
     net::{IpAddr, Ipv4Addr},
@@ -227,6 +228,8 @@ pub struct Geo {
     pub place: Option<String>,
     pub isp: Option<String>,
     pub asn: Option<u32>,
+    /// 例如 Asia/Taipei
+    pub timezone: Option<String>,
 }
 
 impl Geo {
@@ -236,6 +239,7 @@ impl Geo {
             place: None,
             isp: None,
             asn: None,
+            timezone: None,
         })
     }
 }
@@ -248,6 +252,11 @@ fn text(value: &serde_json::Value) -> Option<String> {
 
 fn first_text(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|key| text(&value[*key]))
+}
+
+/// 时区名。网站没给或写法不对时为空
+fn zone(value: &serde_json::Value) -> Option<String> {
+    first_text(value, &["time_zone", "timezone"]).filter(|name| locale::valid_timezone(name))
 }
 
 /// 数字或 `AS15169` 这样的写法都认
@@ -275,6 +284,7 @@ pub fn parse_geo(status: u16, body: &str, ip: IpAddr) -> Option<Geo> {
         place: first_text(&value, &["city_name", "region_name"]),
         isp: first_text(&value, &["isp_name", "isp", "org"]),
         asn: asn(&value["as_number"]),
+        timezone: zone(&value),
     })
 }
 
@@ -312,6 +322,7 @@ pub fn parse_quality(status: u16, body: &str) -> Option<(Quality, Option<Geo>)> 
             place: first_text(&value, &["city", "region"]),
             isp: text(&value["asOrganization"]),
             asn: asn(&value["asn"]),
+            timezone: zone(&value),
             ..geo
         });
     Some((quality, geo))
@@ -666,6 +677,9 @@ pub struct Host {
     pub place: Option<String>,
     pub isp: Option<String>,
     pub asn: Option<u32>,
+    /// 只在后端用来核对网页版的时区
+    #[serde(skip)]
+    pub timezone: Option<String>,
     /// 看到它的网站，例如 claude.ai、browserleaks
     pub seen_by: Vec<String>,
     /// 在不在 Claude 支持的地区，查不到或分不出时为空
@@ -680,6 +694,7 @@ impl Host {
             place: None,
             isp: None,
             asn: None,
+            timezone: None,
             seen_by: vec![],
             supported: None,
         }
@@ -690,6 +705,9 @@ impl Host {
         let country = self.country.get_or_insert_with(|| geo.country.clone());
         if *country == geo.country && self.place.is_none() {
             self.place.clone_from(&geo.place);
+        }
+        if *country == geo.country && self.timezone.is_none() {
+            self.timezone.clone_from(&geo.timezone);
         }
         if self.isp.is_none() {
             self.isp.clone_from(&geo.isp);
@@ -1330,6 +1348,7 @@ mod tests {
                 place: Some("Taipei".into()),
                 isp: Some("Example".into()),
                 asn: Some(64500),
+                timezone: None,
             })
         );
         assert_eq!(
@@ -1864,6 +1883,7 @@ mod tests {
                 place: Some("Taipei".into()),
                 isp: Some("Example".into()),
                 asn: Some(64500),
+                timezone: None,
             })
         );
         assert_eq!(parse_quality(200, &body.replace("fraudScore", "x")), None);
@@ -1890,6 +1910,7 @@ mod tests {
                 place: Some("Taipei".into()),
                 isp: Some("Google LLC".into()),
                 asn: None,
+                timezone: None,
             })
         );
         assert_eq!(geo_of("2404:6800::1"), None);

@@ -7,6 +7,7 @@
 // 出口和 DNS 检查：check_loc=<网站看到的地区>、check_trace=ok|limit、check_delay=<毫秒>、
 //   check_dns=<逗号分开的 DNS 服务器>、check_geo=<IP>=<地区>,…（没列的按 check_loc）、
 //   check_more=on|off（browserleaks 和 surfshark 打不开）。ipapi.is 的密钥是 bad 时按无效处理。
+// 网页版的核对页用 JSONP 问出口：web_exit=<IP> 只改它看到的出口，web_hang=<次数> 不回应。
 //   ipapi=hold 暂扣下一次补查，ipapi=release 放行。只有暂扣的那次返回 VPN 标记。
 import dgram from "node:dgram";
 import { readFileSync } from "node:fs";
@@ -31,6 +32,7 @@ const events = {
     airport_requests: [],
     exit_failures: 0,
     check: [],
+    web_exit: 0,
 };
 const mode = {
     socks: "on",
@@ -188,6 +190,18 @@ const tls = https.createServer(tlsOptions, async (req, res) => {
     const url = new URL(req.url, "https://mock");
     if (/^\/(trace|dnsdetection|json|browserleaks|surfshark|ipapi)\/|^\/ippure$/.test(url.pathname))
         return ipCheck(url, res);
+    const callback = url.searchParams.get("callback");
+    if (url.pathname === "/ip" && callback) {
+        events.web_exit += 1;
+        const hang = Number(mode.web_hang || 0);
+        if (hang > 0) {
+            mode.web_hang = String(hang - 1);
+            return;
+        }
+        if (mode.exit === "none") return req.socket.destroy();
+        res.setHeader("content-type", "application/javascript");
+        return res.end(`${callback}(${JSON.stringify({ ip: mode.web_exit || mode.exit })});`);
+    }
     if (url.pathname === "/ip") {
         const remaining = Number(mode.exit_failures || 0);
         if (remaining > 0) {

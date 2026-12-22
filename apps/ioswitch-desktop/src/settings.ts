@@ -86,6 +86,10 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
             <div class="row group-head" data-key="head">${icon("shield")}<h2>出口检查</h2></div>
             ${ipapiRow(snapshot)}
         </section>
+        <section class="card group" data-key="browser">
+            <div class="row group-head" data-key="head">${icon("globe")}<h2>浏览器</h2></div>
+            <label class="row pref" data-key="webrtc">WebRTC 防护<input type="checkbox" role="switch" class="switch" id="webrtc-guard" ${snapshot.webrtc_guard ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
+        </section>
         <section class="card group" data-key="quit">
             <label class="row pref" data-key="confirm">退出前确认<input type="checkbox" role="switch" class="switch" id="confirm-quit" ${snapshot.confirm_quit ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
         </section>
@@ -169,6 +173,14 @@ export function chooseWindow(id: string, value: string) {
     void save(shell.id, { window: item.id }, done);
 }
 
+/** 开关类设置：没存成功就回到原来的位置 */
+function setSwitch(input: HTMLInputElement, command: string, done: string) {
+    const on = input.checked;
+    void commit(command, { on }, done, ok => {
+        if (!ok) input.checked = !on;
+    });
+}
+
 export function bindSettings(next: Host) {
     host = next;
     document.addEventListener("click", event => {
@@ -203,11 +215,17 @@ export function bindSettings(next: Host) {
     // 改完参数，回车或移开焦点时保存
     document.addEventListener("change", event => {
         const input = event.target;
-        if (input instanceof HTMLInputElement && input.id === "confirm-quit") {
-            const on = input.checked;
-            return void commit("set_confirm_quit", { on }, on ? "退出前会先确认" : "退出时不再确认");
-        }
-        if (!(input instanceof HTMLInputElement) || input.name !== "terminal-args") return;
+        if (!(input instanceof HTMLInputElement)) return;
+        const on = input.checked;
+        if (input.id === "confirm-quit")
+            return setSwitch(input, "set_confirm_quit", on ? "退出前会先确认" : "退出时不再确认");
+        if (input.id === "webrtc-guard")
+            return setSwitch(
+                input,
+                "set_webrtc_guard",
+                on ? "WebRTC 防护已开启，下次打开网页版时生效" : "WebRTC 防护已关闭，下次打开网页版时生效",
+            );
+        if (input.name !== "terminal-args") return;
         const shell = findShell(input.dataset.shell);
         if (shell && input.value.trim() !== shell.terminal_args)
             void save(shell.id, { terminal_args: input.value }, "参数已保存");

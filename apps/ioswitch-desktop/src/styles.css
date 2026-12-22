@@ -1353,6 +1353,12 @@ button.chip:is(.warn, .bad):hover:enabled {
     width: 44px;
     padding: 0;
 }
+/* 网页版已经打开 */
+.open.on {
+    border-color: transparent;
+    background: var(--ok-soft);
+    color: var(--ok);
+}
 /* 执行中变灰转圈，完成后才能再点 */
 .open[aria-busy] {
     border-color: transparent;
@@ -1494,6 +1500,125 @@ button.field:hover {
 }
 button.field svg {
     color: var(--muted);
+}
+/* 浏览器单选，两项并排 */
+.browsers {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+}
+.browser {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 40px;
+    padding: 0 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r);
+    cursor: pointer;
+    transition:
+        border-color var(--fast),
+        background var(--fast);
+}
+.browser:hover {
+    background: var(--side);
+}
+.browser input {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    opacity: 0;
+    cursor: inherit;
+}
+.browser svg {
+    flex: none;
+    width: 20px;
+    height: 20px;
+}
+.browser .tick {
+    width: 16px;
+    height: 16px;
+    opacity: 0;
+    transition: opacity var(--fast);
+}
+.browser:has(:checked) {
+    border-color: var(--text);
+    box-shadow: inset 0 0 0 1px var(--text);
+}
+.browser:has(:checked) .tick {
+    opacity: 1;
+}
+.browser:has(:focus-visible) {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+}
+.browser:has(:disabled) {
+    background: var(--soft);
+    color: var(--muted);
+    cursor: default;
+}
+.browser:has(:disabled) svg {
+    opacity: 0.4;
+}
+.browser small {
+    font-size: 12px;
+}
+.browser-entry {
+    margin-bottom: 0;
+}
+.browser-note {
+    min-height: 20px;
+    margin: 10px 0 0;
+    font-size: 13px;
+    color: var(--warn);
+}
+/* 检查结果里的浏览器环境 */
+.environment label.qrow {
+    grid-template-columns: 15em minmax(0, 1fr) auto;
+    cursor: pointer;
+}
+.env-list {
+    margin: 6px 0 0;
+    padding: 0;
+    list-style: none;
+    border: 1px solid var(--line);
+    border-radius: var(--r);
+    overflow: hidden;
+}
+.env-list li + li {
+    border-top: 1px solid var(--line);
+}
+.env-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    height: 42px;
+    padding: 0 12px;
+    border: 0;
+    background: none;
+    text-align: left;
+}
+.env-row:hover {
+    background: var(--side);
+}
+.env-row svg {
+    flex: none;
+    width: 18px;
+    height: 18px;
+}
+.env-row > svg:last-child {
+    width: 14px;
+    height: 14px;
+    color: var(--muted);
+    transition: rotate var(--fast);
+}
+.env-row[aria-expanded="true"] > svg:last-child {
+    rotate: 180deg;
+}
+.env-list .fold .qrow {
+    padding-inline: 40px 12px;
 }
 #setup .list-head {
     margin-top: 12px;
@@ -1847,6 +1972,9 @@ dialog.edit {
 }
 #menu:is([data-kind="terminal"], [data-kind="account"]) {
     width: 190px;
+}
+#menu[data-kind="account"] {
+    width: 260px;
 }
 #menu[data-kind="window"] {
     width: 220px;

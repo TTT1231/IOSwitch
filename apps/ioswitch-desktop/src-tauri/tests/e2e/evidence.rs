@@ -592,6 +592,7 @@ mod ip_dns {
             place: None,
             isp: Some("Example".into()),
             asn: None,
+            timezone: None,
         })
     }
 

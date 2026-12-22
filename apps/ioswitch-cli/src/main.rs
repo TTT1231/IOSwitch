@@ -29,6 +29,13 @@ fn main() -> ExitCode {
         Some("__check") => return check::run(&args[1..]),
         Some("__path") => return path::run(&args[1..]),
         Some("__inuse") => return inuse::run(&args[1..]),
+        // 卸载时删掉 IOSwitch 给 Chrome 写的 WebRTC 策略
+        Some("__policy") if args.len() == 2 && args[1] == "remove" => {
+            return match ioswitch_terminal::webrtc::Policy::default().disable() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::from(1),
+            };
+        }
         _ => {}
     }
     match args::parse(&args) {

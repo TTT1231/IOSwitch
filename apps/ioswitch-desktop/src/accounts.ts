@@ -1,3 +1,7 @@
+import { invoke } from "@tauri-apps/api/core";
+
+import { browserName, browserPicker, defaultBrowser } from "./browsers";
+import type { BrowserId, Platform, Profile, SavedAccount, Snapshot, WebState } from "./types";
 import {
     closeDialog,
     errorLine,
@@ -11,9 +15,9 @@ import {
     usageLevel,
 } from "./ui";
 
-const KINDS = ["GPT", "Claude", "Gemini"] as const;
+type Kind = Platform;
 
-type Kind = (typeof KINDS)[number];
+const KINDS: readonly Kind[] = ["GPT", "Claude", "Gemini"];
 
 /** 订阅档位。Pro 后面的倍数是用量 */
 type Plan = "Free" | "Plus" | "Pro" | "Pro 10x" | "Pro 20x" | "Pro 50x" | "Max" | "Ultra";
@@ -24,10 +28,7 @@ const planBadge = (kind: Kind, plan: Plan) =>
 
 type Usage = [used: number, reset: number | null];
 
-interface Account {
-    id: string;
-    kind: Kind;
-    name: string;
+interface Account extends SavedAccount {
     /** 登录后才有 */
     email: string | null;
     plan: Plan;
@@ -36,12 +37,9 @@ interface Account {
     hours: Usage;
     week: Usage;
     running: boolean;
-    /** 正在启动或停止、正在打开网页版 */
+    /** 正在启动或停止 */
     moving: boolean;
-    opening: boolean;
 }
-
-type AccountInit = Pick<Account, "kind" | "name"> & Partial<Account>;
 
 const LOGO: Record<Kind, string> = {
     GPT: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z"/></svg>',
@@ -51,68 +49,66 @@ const LOGO: Record<Kind, string> = {
 
 const UNUSED: Usage = [0, null];
 
-// 后端还没有账号，先按档案放在内存里，重开后清空
-const accounts = new Map<string, Account[]>();
-let nextId = 1;
+/** 启动和停止应用还没接上后端，只记在内存里 */
+const states = new Map<string, Pick<Account, "running" | "moving">>();
+/** 刚点了打开网页版，快照里还没有 */
+const opening = new Set<string>();
 let tab: Kind = "GPT";
 /** 最近一次切换是不是往右，决定列表从哪边滑入 */
 let forward = false;
 let masked = false;
 
-const create = (init: AccountInit): Account => ({
-    id: String(nextId++),
-    email: null,
-    plan: "Free",
-    hours: UNUSED,
-    week: UNUSED,
-    running: false,
-    moving: false,
-    opening: false,
-    ...init,
-});
-
-function accountsOf(profile: string): Account[] {
-    let list = accounts.get(profile);
-    if (!list) {
-        list = [];
-        accounts.set(profile, list);
-    }
-    return list;
+function stateOf(id: string) {
+    let state = states.get(id);
+    if (!state) states.set(id, (state = { running: false, moving: false }));
+    return state;
 }
+
+/** 登录信息和用量还没接上，先按没登录显示 */
+const accountsOf = (profile: Profile | undefined): Account[] =>
+    (profile?.accounts ?? []).map(saved => ({
+        ...saved,
+        email: null,
+        plan: "Free",
+        hours: UNUSED,
+        week: UNUSED,
+        ...stateOf(saved.id),
+    }));
 
 /** 后端还没接上，先用固定时长代替真实的等待 */
 const wait = () => new Promise(resolve => window.setTimeout(resolve, 1800));
 
-const findAccount = (profile: string, id: string) => accountsOf(profile).find(item => item.id === id);
+const findAccount = (profile: Profile | undefined, id: string) => accountsOf(profile).find(item => item.id === id);
 
 /** 一个档案里，每一类账号只能运行一个 */
-const sameKind = (profile: string, account: Account) =>
-    accountsOf(profile).filter(item => item !== account && item.kind === account.kind);
+const sameKind = (profile: Profile, account: Account) =>
+    accountsOf(profile).filter(item => item.id !== account.id && item.kind === account.kind);
 
-async function toggle(profile: string, account: Account, draw: () => void) {
+async function toggle(profile: Profile, account: Account) {
     const others = sameKind(profile, account);
     if (account.moving || others.some(item => item.moving)) return;
     const previous = account.running ? undefined : others.find(item => item.running);
-    account.moving = true;
+    const state = stateOf(account.id);
+    state.moving = true;
     if (previous) {
-        previous.moving = true;
-        draw();
+        stateOf(previous.id).moving = true;
+        host?.draw();
         await wait();
-        previous.running = previous.moving = false;
+        states.delete(previous.id);
     }
-    draw();
+    host?.draw();
     await wait();
-    account.moving = false;
+    state.moving = false;
     // 正式版不能显示成已启动，实际上什么都没运行
-    if (import.meta.env.DEV) account.running = !account.running;
+    if (import.meta.env.DEV) state.running = !state.running;
     else toast("暂未支持");
-    draw();
+    host?.draw();
 }
 
 /** 同类账号已有一个在运行时，先说明它会被关闭 */
-function requestRun(profile: string, account: Account, draw: () => void) {
+function requestRun(profile: Profile, account: Account) {
     const previous = account.running ? undefined : sameKind(profile, account).find(item => item.running);
-    if (!previous) return void toggle(profile, account, draw);
+    if (!previous) return void toggle(profile, account);
     openDialog(
         `启动“${account.name}”？`,
         `<div class="dbody"><p>正在运行的 <strong>${esc(previous.name)}</strong> 会关闭</p></div>`,
@@ -120,26 +116,58 @@ function requestRun(profile: string, account: Account, draw: () => void) {
     );
 }
 
-async function openWeb(account: Account, draw: () => void) {
-    if (account.opening) return;
-    account.opening = true;
-    draw();
-    await wait();
-    account.opening = false;
-    draw();
-    toast("暂未支持");
+/** 后台核对通过才会出现窗口。已经打开时只唤起原来的窗口 */
+async function openWeb(account: Account) {
+    if (opening.has(account.id)) return;
+    opening.add(account.id);
+    host?.draw();
+    let problem = "";
+    try {
+        await invoke("open_web", { id: account.id });
+    } catch (error) {
+        problem = String(error);
+    }
+    await host?.refresh();
+    opening.delete(account.id);
+    host?.draw();
+    if (problem) toast(problem, true);
+}
+
+/** 换线路后自动重新打开时没通过的，逐个提示一次 */
+let failureSeen = 0;
+
+export function reportFailures(snapshot: Snapshot) {
+    const fresh = snapshot.web_failures.filter(item => item.seq > failureSeen);
+    if (!fresh.length) return;
+    failureSeen = Math.max(...fresh.map(item => item.seq));
+    const accounts = snapshot.profiles.flatMap(profile => profile.accounts);
+    const lines = fresh.map(item => {
+        const account = accounts.find(found => found.id === item.account);
+        return `${account ? `${account.kind} · ${masked ? "****" : account.name}` : "网页版"} 没有重新打开，${item.message}`;
+    });
+    toast(lines.join("；"), true);
 }
 
 /** `locked` 表示同类的另一个账号正在启动或停止。断网时不能启动，只能停止 */
-function card(account: Account, menuOpen: boolean, locked: boolean, offline: boolean): string {
-    const { id, name, running, moving, opening } = account;
+function card(
+    account: Account,
+    web: WebState | undefined,
+    menuOpen: boolean,
+    locked: boolean,
+    offline: boolean,
+): string {
+    const { id, name, running, moving } = account;
+    const browser = browserName(account.browser);
+    // 换线路后自动重新打开时，没有点按钮也在转
+    const busy = opening.has(id) || web?.open === false;
+    const shown = web?.open === true && !busy;
     const meter = (label: string, [used, reset]: Usage, format: (ms: number) => string) => {
         const [level, note] = usageLevel(used);
         return `<span class="muted">${label}</span><span class="meter ${level}" role="img" aria-label="${label} ${used}%${note}"><i style="width:${Math.min(used, 100)}%"></i></span><span class="used ${level}">${used}%</span><span class="muted">${reset === null ? "" : format(reset)}</span>`;
     };
     const act = running ? "停止" : "启动";
-    const button = (action: string, label: string, tip: string, mark: string, busy: boolean, off = false) =>
-        `<button class="btn open" data-key="${action}" data-action="${action}" data-id="${id}" data-tip="${tip}" aria-label="${esc(label)}" ${busy ? 'aria-busy="true"' : ""} ${busy || off ? "disabled" : ""}>${busy ? icon("run", "spin") : icon(mark)}</button>`;
+    const button = (action: string, label: string, tip: string, mark: string, busy: boolean, off = false, on = false) =>
+        `<button class="btn open ${on ? "on" : ""}" data-key="${action}" data-action="${action}" data-id="${id}" data-tip="${tip}" aria-label="${esc(label)}" ${busy ? 'aria-busy="true"' : ""} ${busy || off ? "disabled" : ""}>${busy ? icon("run", "spin") : icon(mark)}</button>`;
     return `<article class="card account ${running && !offline ? "live" : ""}" data-key="${id}">
         <div class="logo">${LOGO[account.kind]}</div>
         <div class="who">
@@ -149,7 +177,7 @@ function card(account: Account, menuOpen: boolean, locked: boolean, offline: boo
         <div class="usage">${meter("5小时", account.hours, formatReset)}${meter("1周", account.week, formatDay)}</div>
         <div class="acts">
             ${button("account-run", `${act} ${name}`, moving ? `正在${act}` : act, running ? "stop" : "play", moving, locked || (offline && !running))}
-            ${button("account-web", `打开 ${name} 网页版`, opening ? "正在打开" : "打开网页版", "globe", opening)}
+            ${button("account-web", `${shown ? "查看" : "打开"} ${name} 网页版`, busy ? "正在打开" : `${shown ? "查看" : "打开"}网页版 · ${browser}`, "globe", busy, offline && !shown, shown)}
             <button class="icon" data-action="pick-account" data-id="${id}" data-tip="更多" aria-label="${esc(name)} 更多操作" aria-haspopup="listbox" aria-expanded="${menuOpen}">${icon("more")}</button>
         </div>
     </article>`;
@@ -163,7 +191,7 @@ interface SectionState {
     waiting: boolean;
 }
 
-export function accountsSection(profile: string, { menu, offline, waiting }: SectionState): string {
+export function accountsSection(profile: Profile, web: WebState[], { menu, offline, waiting }: SectionState): string {
     const all = accountsOf(profile);
     const list = all.filter(item => item.kind === tab);
     const tabs = KINDS.map(
@@ -171,7 +199,15 @@ export function accountsSection(profile: string, { menu, offline, waiting }: Sec
             `<button data-key="${kind}" data-action="account-tab" data-id="${kind}" aria-pressed="${kind === tab}">${LOGO[kind]}${kind}</button>`,
     );
     const busy = (item: Account) => list.some(other => other !== item && other.moving);
-    const cards = list.map(item => card(item, item.id === menu, busy(item), offline));
+    const cards = list.map(item =>
+        card(
+            item,
+            web.find(found => found.account === item.id),
+            item.id === menu,
+            busy(item),
+            offline,
+        ),
+    );
     return `<section class="accounts enter ${waiting ? "waiting" : ""}" data-key="accounts" ${waiting ? "inert" : ""}>
         <div class="row bar">
             <div class="tabs" style="--at: ${KINDS.indexOf(tab)}" role="group" aria-label="账号类型">${tabs.join("")}</div>
@@ -184,81 +220,195 @@ export function accountsSection(profile: string, { menu, offline, waiting }: Sec
 }
 
 /** “更多”里的操作 */
-export function accountMenu(profile: string, id: string) {
-    return findAccount(profile, id) ? [{ value: "remove", name: "删除", icon: "trash", used: false }] : [];
+export function accountMenu(profile: Profile, id: string) {
+    const account = findAccount(profile, id);
+    if (!account) return [];
+    return [
+        { value: "browser", name: "浏览器设置", icon: "gear", note: browserName(account.browser), used: false },
+        { value: "remove", name: "删除", icon: "trash", used: false, divided: true },
+    ];
 }
 
-export function pickAccountMenu(profile: string, id: string, value: string) {
+export function pickAccountMenu(profile: Profile | undefined, id: string, value: string) {
     const account = findAccount(profile, id);
-    if (!account || value !== "remove") return;
+    if (!account) return;
+    if (value === "browser") return void openBrowser(account);
+    if (value !== "remove") return;
     openDialog(
         "删除账号",
-        `<div class="dbody"><p>删除“${esc(account.name)}”后无法恢复。</p></div>`,
+        `<div class="dbody"><p>会一起删除“${esc(account.name)}”在 Edge 和 Chrome 里的登录和数据，无法恢复。</p></div>`,
         `<button type="button" class="btn" autofocus data-action="close-dialog">取消</button><button class="btn danger" data-action="account-remove" data-id="${id}">删除账号</button>`,
     );
 }
 
-function openAdd(error = "") {
+/** 弹窗里正在选的浏览器。`used` 是这个账号用过的，换到没用过的要重新登录 */
+let chosen: BrowserId = "edge";
+let editing: { account: Account; used: BrowserId[] } | null = null;
+/** 正在保存，弹窗里的按钮不能再点 */
+let saving = false;
+
+async function openBrowser(account: Account) {
+    let used: BrowserId[] = [];
+    try {
+        used = await invoke<BrowserId[]>("used_browsers", { id: account.id });
+    } catch (error) {
+        return toast(String(error), true);
+    }
+    chosen = account.browser;
+    editing = { account, used };
+    drawBrowser();
+}
+
+function drawBrowser() {
+    const snapshot = host?.snapshot();
+    if (!snapshot || !editing) return;
+    const { account, used } = editing;
+    const changed = chosen !== account.browser;
+    const running = snapshot.manager.web.some(web => web.account === account.id);
+    const notes = [
+        changed && running ? `会关闭正在运行的 ${browserName(account.browser)}` : "",
+        // 一次都没打开过的账号，在哪个浏览器里都要登录，不用提醒
+        changed && used.length && !used.includes(chosen) ? `${browserName(chosen)} 里需要重新登录` : "",
+    ].filter(Boolean);
     openDialog(
-        `添加 ${tab} 账号`,
-        `<form id="account-form" novalidate><div class="dbody">
-            <div class="entry"><label for="account-name">名称</label><input class="field" id="account-name" name="name" maxlength="30" autocomplete="off" autofocus /></div>${errorLine(error)}
-        </div><div class="dfoot"><button class="btn primary">添加</button></div></form>`,
+        "浏览器设置",
+        `<form id="account-browser" novalidate><div class="dbody">
+            <p class="caption">${esc(`${account.kind} · ${account.name}`)}</p>
+            ${browserPicker(snapshot, chosen)}
+            <p class="browser-note" data-key="note">${notes.join("，")}</p>
+        </div><div class="dfoot"><button type="button" class="btn" data-action="close-dialog">取消</button><button class="btn primary" ${changed && !saving ? "" : "disabled"}>${saving ? icon("run", "spin") : ""}保存</button></div></form>`,
         "",
         "form",
     );
 }
 
-/** `profile` 返回当前档案的编号 */
-export function bindAccounts(profile: () => string | null | undefined, draw: () => void) {
+function openAdd(error = "") {
+    const snapshot = host?.snapshot();
+    if (!snapshot) return;
+    const none = snapshot.browsers.every(item => !item.available);
+    openDialog(
+        `添加 ${tab} 账号`,
+        `<form id="account-form" novalidate><div class="dbody">
+            <div class="entry"><label for="account-name">名称</label><input class="field" id="account-name" name="name" maxlength="30" autocomplete="off" autofocus /></div>
+            <div class="entry browser-entry"><span>浏览器</span><div>${browserPicker(snapshot, chosen)}</div></div>${errorLine(error)}
+        </div><div class="dfoot"><button class="btn primary" ${none || saving ? "disabled" : ""}>添加</button></div></form>`,
+        "",
+        "form",
+    );
+}
+
+interface Host {
+    snapshot: () => Snapshot | null;
+    draw: () => void;
+    refresh: () => Promise<void>;
+}
+
+let host: Host | null = null;
+
+const currentProfile = () => {
+    const snapshot = host?.snapshot();
+    return snapshot?.profiles.find(profile => profile.id === snapshot.current);
+};
+
+/** 保存后读回新的快照，返回报错，成功时为空 */
+async function call(command: string, args: Record<string, unknown>): Promise<string> {
+    saving = true;
+    let problem = "";
+    try {
+        await invoke(command, args);
+    } catch (error) {
+        problem = String(error);
+    }
+    await host?.refresh();
+    saving = false;
+    host?.draw();
+    return problem;
+}
+
+async function add(profile: Profile, name: string) {
+    if (saving) return;
+    if (!name) return openAdd("请输入名称");
+    const kind = tab;
+    // 每一类分开显示，各自不重名就行。大小写不同也算重名
+    const taken = profile.accounts.some(item => item.kind === kind && item.name.toLowerCase() === name.toLowerCase());
+    if (taken) return openAdd(`已经有叫“${name}”的 ${kind} 账号了，换个名字`);
+    const before = new Set(profile.accounts.map(item => item.id));
+    const problem = await call("add_account", { profile: profile.id, kind, name, browser: chosen });
+    if (problem) return openAdd(problem);
+    closeDialog();
+    toast(`已添加“${name}”`);
+    // 账号多时新卡片在最后，可能在屏幕外
+    const created = currentProfile()?.accounts.find(item => !before.has(item.id));
+    if (created) document.querySelector(`.account[data-key="${created.id}"]`)?.scrollIntoView({ block: "nearest" });
+}
+
+async function saveBrowser(profile: Profile) {
+    if (!editing || saving || chosen === editing.account.browser) return;
+    const { id, name } = editing.account;
+    const request = call("set_account_browser", { profile: profile.id, id, browser: chosen });
+    // 正在运行时要先等它关闭
+    drawBrowser();
+    const problem = await request;
+    if (problem) {
+        drawBrowser();
+        return toast(problem, true);
+    }
+    closeDialog();
+    toast(`“${name}”以后用 ${browserName(chosen)} 打开`);
+}
+
+async function remove(profile: Profile, account: Account, button: HTMLElement) {
+    if (saving) return;
+    button.innerHTML = `${icon("run", "spin")}正在删除`;
+    document.querySelectorAll<HTMLButtonElement>("#dialog button").forEach(item => (item.disabled = true));
+    const problem = await call("remove_account", { profile: profile.id, id: account.id });
+    closeDialog();
+    states.delete(account.id);
+    toast(problem || `已删除“${account.name}”`, Boolean(problem));
+}
+
+export const isMasked = () => masked;
+
+export function bindAccounts(next: Host) {
+    host = next;
     document.addEventListener("click", event => {
         const button = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-action]") : null;
         const action = button?.dataset.action;
-        const current = profile();
-        if (!button || !action?.startsWith("account-") || !current) return;
+        const profile = currentProfile();
+        if (!button || !action?.startsWith("account-") || !profile) return;
         const id = button.dataset.id ?? "";
-        const account = findAccount(current, id);
+        const account = findAccount(profile, id);
         if (action === "account-tab") {
-            const next = KINDS.find(kind => kind === id) ?? tab;
-            if (next !== tab) forward = KINDS.indexOf(next) > KINDS.indexOf(tab);
-            tab = next;
+            const target = KINDS.find(kind => kind === id) ?? tab;
+            if (target !== tab) forward = KINDS.indexOf(target) > KINDS.indexOf(tab);
+            tab = target;
         } else if (action === "account-mask") masked = !masked;
-        else if (action === "account-add") openAdd();
-        else if (action === "account-web" && account) void openWeb(account, draw);
-        else if (action === "account-run" && account) requestRun(current, account, draw);
+        else if (action === "account-add") {
+            const snapshot = next.snapshot();
+            if (snapshot) chosen = defaultBrowser(snapshot);
+            openAdd();
+        } else if (action === "account-web" && account) void openWeb(account);
+        else if (action === "account-run" && account) requestRun(profile, account);
         else if (action === "account-switch" && account) {
             closeDialog();
-            void toggle(current, account, draw);
-        } else if (action === "account-remove" && account) {
-            accounts.set(
-                current,
-                accountsOf(current).filter(item => item !== account),
-            );
-            closeDialog();
-            toast(`已删除“${account.name}”`);
-        }
-        draw();
+            void toggle(profile, account);
+        } else if (action === "account-remove" && account) void remove(profile, account, button);
+        next.draw();
     });
     document.addEventListener("input", event => {
         if (event.target instanceof HTMLInputElement && event.target.id === "account-name") openAdd();
     });
+    document.addEventListener("change", event => {
+        const input = event.target;
+        if (!(input instanceof HTMLInputElement) || input.name !== "browser") return;
+        chosen = input.value === "chrome" ? "chrome" : "edge";
+        if (input.form?.id === "account-browser") drawBrowser();
+    });
     document.addEventListener("submit", event => {
         const form = event.target;
-        const current = profile();
-        if (!(form instanceof HTMLFormElement) || form.id !== "account-form" || !current) return;
-        const data = new FormData(form);
-        const name = String(data.get("name")).trim();
-        if (!name) return openAdd("请输入名称");
-        const list = accountsOf(current);
-        // 每一类分开显示，各自不重名就行。大小写不同也算重名
-        const taken = list.some(item => item.kind === tab && item.name.toLowerCase() === name.toLowerCase());
-        if (taken) return openAdd(`已经有叫“${name}”的 ${tab} 账号了，换个名字`);
-        const account = create({ kind: tab, name });
-        list.push(account);
-        closeDialog();
-        draw();
-        toast(`已添加“${name}”`);
-        // 账号多时新卡片在最后，可能在屏幕外
-        document.querySelector(`.account[data-key="${account.id}"]`)?.scrollIntoView({ block: "nearest" });
+        const profile = currentProfile();
+        if (!(form instanceof HTMLFormElement) || !profile) return;
+        if (form.id === "account-form") void add(profile, String(new FormData(form).get("name")).trim());
+        else if (form.id === "account-browser") void saveBrowser(profile);
     });
 }

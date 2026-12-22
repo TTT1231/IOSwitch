@@ -9,3 +9,5 @@ pub mod pipe;
 pub mod process;
 pub mod protocol;
 pub mod shell;
+#[cfg(windows)]
+pub mod webrtc;

@@ -34,11 +34,16 @@
   !insertmacro IOSWITCH_WAIT_FOR_CLI ioswitch_uninstall_retry ioswitch_uninstall_silent
 !macroend
 
-; 文件删除后用维护副本删掉安装时加的那一项。升级时新版安装完会重新加上
+; 文件删除后用维护副本删掉安装时加的那一项。升级时新版安装完会重新加上。
+; IOSwitch 给 Chrome 写过策略时也删掉，要管理员确认；没写过不弹，升级时保留
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} ${FileExists} "$PLUGINSDIR\ioswitch-maint.exe"
   ${AndIfNot} ${FileExists} "$INSTDIR\cli\ioswitch.exe"
     nsExec::ExecToLog '"$PLUGINSDIR\ioswitch-maint.exe" __path remove'
     Pop $0
+    ${If} $UpdateMode <> 1
+      nsExec::ExecToLog '"$PLUGINSDIR\ioswitch-maint.exe" __policy remove'
+      Pop $0
+    ${EndIf}
   ${EndIf}
 !macroend

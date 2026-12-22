@@ -1,0 +1,529 @@
+//! 受管浏览器数据目录里 IOSwitch 会改的几处：语言、账号名称，以及核对前后要还原的内容。
+//! 只在这个目录没有浏览器运行时读写。
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{Browser, locale};
+
+/// 核对时先挪开的标签页记录
+const ASIDE: &str = "Sessions.ioswitch";
+const LANGUAGE: &str = "/intl/selected_languages";
+const PLACEMENT: &str = "/browser/window_placement";
+
+/// 语言的归属。现在的值和 `last` 不同，就是用户自己改过，不再覆盖
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Record {
+    /// 现在的值是 IOSwitch 写的
+    #[serde(default)]
+    wrote: bool,
+    /// 第一次写之前的值，关掉跟随时换回来
+    #[serde(default)]
+    original: Option<String>,
+    #[serde(default)]
+    last: Option<String>,
+    /// 关掉了 Edge 的地区共享
+    #[serde(default)]
+    region: bool,
+    /// 自带扩展换过几次位置
+    #[serde(default)]
+    extension: u32,
+}
+
+/// 网站语言和浏览器菜单怎么处理
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    /// 关了跟随，换回浏览器原来的
+    Own,
+    /// 跟随，但还不知道出口地区，保持现状
+    Unknown,
+    Follow(&'static str),
+}
+
+/// 一个账号在一个浏览器里的数据目录
+pub struct UserData {
+    browser: Browser,
+    dir: PathBuf,
+    record: PathBuf,
+}
+
+/// 核对前记下的内容，核对的浏览器退出后还原
+pub struct Before {
+    placement: Option<Value>,
+    record: Record,
+    /// 语言不是用户自己改的
+    pub untouched: bool,
+    /// 浏览器菜单用的语言，和网站读到的首选语言一样。网页能读出菜单语言，两边要对得上。
+    /// 为空时跟随 Windows
+    pub menu: Option<String>,
+    /// 全新的目录
+    pub fresh: bool,
+}
+
+impl UserData {
+    /// `account` 是账号自己的目录，里面按浏览器分开
+    pub fn new(account: &Path, browser: Browser) -> Self {
+        Self {
+            browser,
+            dir: account.join(browser.folder()),
+            record: account.join(format!("{}.json", browser.folder())),
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn profile(&self) -> PathBuf {
+        self.dir.join("Default")
+    }
+
+    fn record(&self) -> Record {
+        fs::read_to_string(&self.record)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// 自带扩展放在账号自己的目录里
+    pub fn extension(&self) -> PathBuf {
+        self.dir
+            .with_file_name(format!("webrtc-extension-{}", self.record().extension))
+    }
+
+    /// 用户可能在 Edge 里关掉了扩展，它会一直记着。Edge 按位置认扩展，下次换个位置就是新的
+    pub fn renew_extension(&self) -> io::Result<()> {
+        let _ = fs::remove_dir_all(self.extension());
+        let mut record = self.record();
+        record.extension += 1;
+        write(&self.record, &serde_json::to_string(&record)?)
+    }
+
+    fn preferences(&self) -> io::Result<Value> {
+        read(&self.profile().join("Preferences"))
+    }
+
+    /// 关掉浏览器自己的安全 DNS。网站域名都交给代理解析，用不上它；
+    /// 开着时 Edge 会绕过代理，直接向本机的 DNS 服务器查 dns.google
+    fn disable_dns(&self) -> io::Result<()> {
+        let file = self.dir.join("Local State");
+        let mut state = read(&file)?;
+        let dns = object(&mut state, "dns_over_https");
+        if dns.get("mode").and_then(Value::as_str) != Some("off") {
+            dns.insert("mode".into(), "off".into());
+            write(&file, &serde_json::to_string(&state)?)?;
+        }
+        Ok(())
+    }
+
+    fn save(&self, value: &Value) -> io::Result<()> {
+        write(
+            &self.profile().join("Preferences"),
+            &serde_json::to_string(value)?,
+        )
+    }
+
+    /// 上次核对到一半被强制结束时，挪开的标签页记录还没放回来
+    fn restore_tabs(&self) -> io::Result<()> {
+        let (tabs, aside) = (self.profile().join("Sessions"), self.profile().join(ASIDE));
+        if aside.exists() {
+            if tabs.exists() {
+                fs::remove_dir_all(&tabs)?;
+            }
+            fs::rename(aside, tabs)?;
+        }
+        Ok(())
+    }
+
+    /// 启动核对前：写语言和账号名称，关掉安全 DNS，记下窗口位置，挪开上次的标签页。
+    /// 用户开了「继续浏览上次打开的网页」时，不挪开就会在核对通过前打开账号网站
+    pub fn before_check(&self, label: &str, language: Language) -> io::Result<Before> {
+        fs::create_dir_all(self.profile())?;
+        self.restore_tabs()?;
+        let fresh = !self.profile().join("Preferences").exists();
+        let mut prefs = self.preferences()?;
+        let mut record = self.record();
+        let current = text(&prefs, LANGUAGE);
+        let untouched = fresh || current == record.last;
+        if untouched {
+            match language {
+                Language::Follow(language) => {
+                    let list = locale::list(language);
+                    if current.as_deref() != Some(&list) {
+                        if !record.wrote {
+                            record.original = current;
+                        }
+                        set_language(&mut prefs, Some(&list));
+                        record.wrote = true;
+                    }
+                }
+                Language::Own if record.wrote => {
+                    set_language(&mut prefs, record.original.take().as_deref());
+                    record.wrote = false;
+                }
+                Language::Own | Language::Unknown => {}
+            }
+        } else {
+            record.wrote = false;
+        }
+        // 用户自己改过首选语言时，菜单跟着用户改的
+        let menu = (language != Language::Own && (record.wrote || !untouched))
+            .then(|| text(&prefs, LANGUAGE))
+            .flatten()
+            .and_then(|list| list.split(',').next().map(str::to_owned))
+            .filter(|first| !first.is_empty());
+        if self.browser == Browser::Edge {
+            object(&mut prefs, "profile").insert("name".into(), label.into());
+            let edge = object(&mut prefs, "edge");
+            // Edge 会把 Windows 的地区告诉网站，菜单是繁体时网站仍读到 zh-CN。2 是从不
+            if menu.is_some() {
+                edge.insert("os_region_locale".into(), json!({"share_pref": 2}));
+                record.region = true;
+            } else if record.region {
+                edge.remove("os_region_locale");
+                record.region = false;
+            }
+        }
+        self.save(&prefs)?;
+        self.disable_dns()?;
+        let tabs = self.profile().join("Sessions");
+        if tabs.exists() {
+            fs::rename(tabs, self.profile().join(ASIDE))?;
+        }
+        Ok(Before {
+            placement: prefs.pointer(PLACEMENT).cloned(),
+            record,
+            untouched,
+            menu,
+            fresh,
+        })
+    }
+
+    /// 核对的浏览器退出后：放回标签页和窗口位置，记下语言现在的值
+    pub fn after_check(&self, before: Before) -> io::Result<()> {
+        self.restore_tabs()?;
+        let mut prefs = self.preferences()?;
+        if prefs.pointer(PLACEMENT) != before.placement.as_ref() {
+            let browser = object(&mut prefs, "browser");
+            match before.placement {
+                Some(placement) => browser.insert("window_placement".into(), placement),
+                None => browser.remove("window_placement"),
+            };
+            self.save(&prefs)?;
+        }
+        let mut record = before.record;
+        if before.untouched {
+            record.last = text(&prefs, LANGUAGE);
+        }
+        write(&self.record, &serde_json::to_string(&record)?)
+    }
+
+    /// Edge 里有没有登录微软账号。只看有没有，不读是谁
+    pub fn signed_in(&self) -> bool {
+        self.browser == Browser::Edge
+            && self.preferences().is_ok_and(|prefs| {
+                prefs["account_info"]
+                    .as_array()
+                    .is_some_and(|accounts| !accounts.is_empty())
+            })
+    }
+
+    /// 清掉这个浏览器的目录，只用于刚建的新目录
+    pub fn clear(&self) -> io::Result<()> {
+        let _ = fs::remove_file(&self.record);
+        fs::remove_dir_all(&self.dir)
+    }
+}
+
+/// 没有这个文件时为空对象。读不懂就停下，不能覆盖掉用户的设置
+fn read(file: &Path) -> io::Result<Value> {
+    match fs::read_to_string(file) {
+        Ok(text) => {
+            let value: Value = serde_json::from_str(&text)?;
+            if value.is_object() {
+                Ok(value)
+            } else {
+                Err(io::Error::other("浏览器设置的格式不对"))
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(json!({})),
+        Err(error) => Err(error),
+    }
+}
+
+fn text(value: &Value, path: &str) -> Option<String> {
+    value.pointer(path)?.as_str().map(str::to_owned)
+}
+
+fn object<'a>(value: &'a mut Value, key: &str) -> &'a mut serde_json::Map<String, Value> {
+    let slot = &mut value[key];
+    if !slot.is_object() {
+        *slot = json!({});
+    }
+    slot.as_object_mut().expect("刚设成对象")
+}
+
+fn set_language(prefs: &mut Value, list: Option<&str>) {
+    let intl = object(prefs, "intl");
+    for key in ["selected_languages", "accept_languages"] {
+        match list {
+            Some(list) => intl.insert(key.into(), list.into()),
+            None => intl.remove(key),
+        };
+    }
+}
+
+/// 先写临时文件再替换，中途断电不会留下半个文件
+fn write(file: &Path, text: &str) -> io::Result<()> {
+    let temp = file.with_extension("ioswitch.tmp");
+    fs::write(&temp, text)?;
+    fs::rename(temp, file)
+}
+
+/// 删除账号数据时先改成这个后缀，改名成功说明没有程序在用
+const DELETING: &str = "deleting";
+const RELEASE: Duration = Duration::from_secs(3);
+
+/// 账号目录的名字就是账号编号，只认 IOSwitch 生成的格式，避免拼出别的路径
+pub fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 准备删除一个账号的全部浏览器数据。还有文件被占用时整体失败，什么都不删
+pub fn retire(root: &Path, id: &str) -> io::Result<Option<PathBuf>> {
+    if !valid_id(id) {
+        return Err(io::Error::other("账号编号不对"));
+    }
+    let dir = root.join(id);
+    match fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        // 目录被换成了指向别处的链接，不跟过去删
+        Ok(meta) if !meta.is_dir() => return Err(io::Error::other("账号目录不是普通文件夹")),
+        Ok(_) => {}
+    }
+    let gone = dir.with_extension(DELETING);
+    // 浏览器刚退出时，系统和杀毒软件可能还占着文件，稍等再试
+    let end = Instant::now() + RELEASE;
+    loop {
+        match fs::rename(&dir, &gone) {
+            Ok(()) => return Ok(Some(gone)),
+            Err(error) if Instant::now() >= end => return Err(error),
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// 把 `retire` 改过名的目录放回去
+pub fn unretire(gone: &Path) {
+    let _ = fs::rename(gone, gone.with_extension(""));
+}
+
+/// 上次没删完的，打开软件时接着删
+pub fn sweep(root: &Path) {
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let id = path.file_stem().unwrap_or_default().to_string_lossy();
+        if path.extension().is_some_and(|ext| ext == DELETING) && valid_id(&id) {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("ioswitch-browser-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn change(data: &UserData, edit: impl FnOnce(&mut Value)) {
+        let mut prefs = data.preferences().unwrap();
+        edit(&mut prefs);
+        data.save(&prefs).unwrap();
+    }
+
+    fn language(data: &UserData) -> Option<String> {
+        text(&data.preferences().unwrap(), LANGUAGE)
+    }
+
+    fn round(data: &UserData, language: Language) -> bool {
+        let before = data.before_check("GPT · 主账号", language).unwrap();
+        let untouched = before.untouched;
+        data.after_check(before).unwrap();
+        untouched
+    }
+
+    #[test]
+    fn language_follows_until_the_user_changes_it() {
+        let temp = Temp::new("language");
+        let data = UserData::new(&temp.0, Browser::Edge);
+        assert!(round(&data, Language::Follow("zh-TW")));
+        assert_eq!(language(&data).as_deref(), Some("zh-TW,zh,en-US,en"));
+        assert_eq!(
+            text(&data.preferences().unwrap(), "/profile/name").as_deref(),
+            Some("GPT · 主账号")
+        );
+        assert!(round(&data, Language::Follow("ja-JP")));
+        assert_eq!(language(&data).as_deref(), Some("ja-JP,ja,en-US,en"));
+        // 不知道地区时保持现状
+        assert!(round(&data, Language::Unknown));
+        assert_eq!(language(&data).as_deref(), Some("ja-JP,ja,en-US,en"));
+        change(&data, |prefs| set_language(prefs, Some("fr")));
+        assert!(!round(&data, Language::Follow("ko-KR")));
+        assert!(!round(&data, Language::Own));
+        assert_eq!(language(&data).as_deref(), Some("fr"));
+    }
+
+    #[test]
+    fn menu_uses_the_same_language_as_websites() {
+        let temp = Temp::new("menu");
+        let data = UserData::new(&temp.0, Browser::Edge);
+        let menu = |language| {
+            let before = data.before_check("x", language).unwrap();
+            let menu = before.menu.clone();
+            data.after_check(before).unwrap();
+            let shared = data
+                .preferences()
+                .unwrap()
+                .pointer("/edge/os_region_locale/share_pref")
+                .cloned();
+            (menu, shared)
+        };
+        // 还不知道地区，跟随 Windows
+        assert_eq!(menu(Language::Unknown), (None, None));
+        let on = |language: &str| (Some(language.to_owned()), Some(json!(2)));
+        assert_eq!(menu(Language::Follow("ja-JP")), on("ja-JP"));
+        // 地区暂时查不到时，菜单和还留着的网站语言保持一致
+        assert_eq!(menu(Language::Unknown), on("ja-JP"));
+        change(&data, |prefs| set_language(prefs, Some("fr,en")));
+        assert_eq!(menu(Language::Follow("ko-KR")), on("fr"));
+        assert_eq!(menu(Language::Own), (None, None));
+    }
+
+    #[test]
+    fn turning_off_following_brings_back_the_original_language() {
+        let temp = Temp::new("original");
+        let data = UserData::new(&temp.0, Browser::Chrome);
+        // 第一次打开时没有跟随，浏览器写下了自己的默认值
+        let before = data.before_check("x", Language::Own).unwrap();
+        assert!(before.fresh);
+        change(&data, |prefs| set_language(prefs, Some("zh-CN,zh")));
+        data.after_check(before).unwrap();
+        assert!(round(&data, Language::Follow("ja-JP")));
+        assert!(round(&data, Language::Follow("ko-KR")));
+        assert!(round(&data, Language::Own));
+        assert_eq!(language(&data).as_deref(), Some("zh-CN,zh"));
+    }
+
+    #[test]
+    fn check_leaves_tabs_and_window_position_alone() {
+        let temp = Temp::new("tabs");
+        let data = UserData::new(&temp.0, Browser::Chrome);
+        round(&data, Language::Unknown);
+        let place = json!({"left": 10, "right": 900});
+        change(&data, |prefs| {
+            prefs["browser"] = json!({"window_placement": place});
+        });
+        let tabs = data.profile().join("Sessions");
+        fs::create_dir_all(&tabs).unwrap();
+        fs::write(tabs.join("Tabs_1"), "old").unwrap();
+        let before = data.before_check("x", Language::Unknown).unwrap();
+        assert!(!tabs.exists());
+        // 核对的浏览器留下自己的记录和窗口大小
+        let spoil = || {
+            fs::create_dir_all(&tabs).unwrap();
+            fs::write(tabs.join("Tabs_2"), "check").unwrap();
+            change(&data, |prefs| {
+                prefs["browser"]["window_placement"]["right"] = 800.into();
+            });
+        };
+        spoil();
+        data.after_check(before).unwrap();
+        let names = || {
+            fs::read_dir(&tabs)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(), ["Tabs_1"]);
+        assert_eq!(data.preferences().unwrap().pointer(PLACEMENT), Some(&place));
+        // 核对到一半被强制结束，下次打开前先放回来
+        let _ = data.before_check("x", Language::Unknown).unwrap();
+        fs::create_dir_all(&tabs).unwrap();
+        fs::write(tabs.join("Tabs_3"), "check").unwrap();
+        round(&data, Language::Unknown);
+        assert_eq!(names(), ["Tabs_1"]);
+    }
+
+    #[test]
+    fn extension_moves_after_it_was_turned_off() {
+        let temp = Temp::new("extension");
+        let data = UserData::new(&temp.0, Browser::Edge);
+        round(&data, Language::Follow("ja-JP"));
+        let old = data.extension();
+        fs::create_dir_all(&old).unwrap();
+        data.renew_extension().unwrap();
+        assert!(!old.exists() && data.extension() != old);
+        // 语言的记录还在，不会当成用户改过
+        assert!(round(&data, Language::Follow("ko-KR")));
+        assert_ne!(data.extension(), old);
+    }
+
+    #[test]
+    fn broken_preferences_are_not_overwritten() {
+        let temp = Temp::new("broken");
+        let data = UserData::new(&temp.0, Browser::Edge);
+        fs::create_dir_all(data.profile()).unwrap();
+        let file = data.profile().join("Preferences");
+        fs::write(&file, "{broken").unwrap();
+        assert!(data.before_check("x", Language::Own).is_err());
+        assert_eq!(fs::read_to_string(file).unwrap(), "{broken");
+    }
+
+    #[test]
+    fn retire_is_all_or_nothing() {
+        let temp = Temp::new("retire");
+        let id = "0123456789abcdef0123456789abcdef";
+        assert!(retire(&temp.0, "..").is_err());
+        assert_eq!(retire(&temp.0, id).unwrap(), None);
+        fs::create_dir_all(temp.0.join(id).join("edge")).unwrap();
+        let file = temp.0.join(id).join("edge").join("Cookies");
+        fs::write(&file, "x").unwrap();
+        let held = fs::File::open(&file).unwrap();
+        // 有文件开着时 Windows 不让改目录名
+        assert!(retire(&temp.0, id).is_err());
+        assert!(file.exists());
+        drop(held);
+        let gone = retire(&temp.0, id).unwrap().unwrap();
+        assert!(!temp.0.join(id).exists());
+        unretire(&gone);
+        assert!(file.exists());
+        retire(&temp.0, id).unwrap();
+        fs::create_dir_all(temp.0.join("other.deleting")).unwrap();
+        sweep(&temp.0);
+        assert!(!gone.exists() && temp.0.join("other.deleting").exists());
+    }
+}

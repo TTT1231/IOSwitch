@@ -1404,6 +1404,7 @@ mod tests {
                 place: None,
                 isp: None,
                 asn: None,
+                timezone: None,
             })
         };
         let valid = |r: &Fetched| evidence::dns_reply(r, S).problem.is_none();

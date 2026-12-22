@@ -1,0 +1,94 @@
+<!doctype html>
+<meta charset="utf-8" />
+<meta name="referrer" content="no-referrer" />
+<title>IOSwitch</title>
+<script>
+    // 核对页：查出口、网页语言、时区和 WebRTC，结果交回 IOSwitch 后自己关闭
+    const C = __CONFIG__;
+    const sleep = ms => new Promise(ok => setTimeout(ok, ms));
+
+    let sequence = 0;
+    /** 用 JSONP 问出口检测服务。超时作废后，迟到的回答不再理会 */
+    const ask = () =>
+        new Promise(ok => {
+            const name = `ioswitch${++sequence}`;
+            const script = document.createElement("script");
+            const end = result => {
+                clearTimeout(timer);
+                window[name] = () => {};
+                script.remove();
+                ok(result);
+            };
+            const timer = setTimeout(() => end({ problem: "timeout" }), C.request);
+            window[name] = value => end({ ip: String(value?.ip ?? "") });
+            script.onerror = () => end({ problem: "error" });
+            script.onload = () => setTimeout(() => end({ problem: "error" }), 0);
+            script.src = `${C.exit}${C.exit.includes("?") ? "&" : "?"}format=jsonp&callback=${name}`;
+            document.head.append(script);
+        });
+
+    async function exit() {
+        const first = await ask();
+        return first.problem === "timeout" ? ask() : first;
+    }
+
+    /** Edge 刚打开时先读到旧的语言，几秒内才更新 */
+    async function language() {
+        const end = performance.now() + 3000;
+        while (C.language && navigator.languages[0] !== C.language && performance.now() < end) await sleep(100);
+        const request = await (await fetch("language", { cache: "no-store" })).text();
+        // 这里读到的是浏览器菜单的语言
+        const menu = Intl.DateTimeFormat().resolvedOptions().locale;
+        return { languages: [...navigator.languages], request, menu };
+    }
+
+    const zoneName = zone => new Intl.DateTimeFormat("en", { timeZone: zone }).resolvedOptions().timeZone;
+
+    /** 同一个时区可能有两个名字，都换成浏览器的写法再比 */
+    function timezone() {
+        const actual = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        try {
+            return { actual, expected: C.timezone && zoneName(C.timezone) };
+        } catch {
+            return { actual, expected: null };
+        }
+    }
+
+    const packets = async () => Number(await (await fetch("packets", { cache: "no-store" })).text());
+
+    /** 收集完还没有 UDP 候选、本机端口也没收到包，才算没有直连 */
+    async function quiet() {
+        if (!window.RTCPeerConnection) return true;
+        const before = await packets();
+        const peer = new RTCPeerConnection({ iceServers: [{ urls: `stun:127.0.0.1:${C.stun}` }] });
+        let udp = false;
+        peer.onicecandidate = event => (udp ||= event.candidate?.protocol === "udp");
+        peer.createDataChannel("check");
+        await peer.setLocalDescription(await peer.createOffer());
+        const end = performance.now() + 2000;
+        while (peer.iceGatheringState !== "complete" && !udp && performance.now() < end) await sleep(20);
+        const complete = peer.iceGatheringState === "complete";
+        peer.close();
+        return complete && !udp && (await packets()) === before;
+    }
+
+    /** 自带的扩展有时比核对页晚生效，隔一会儿再测 */
+    async function webrtc() {
+        if (!C.stun) return null;
+        const end = C.webrtc;
+        while (performance.now() < end) {
+            if (await quiet()) return true;
+            await sleep(150);
+        }
+        return false;
+    }
+
+    const quietly = promise => promise.catch(() => null);
+
+    (async () => {
+        const [found, words, guarded] = await Promise.all([exit(), quietly(language()), quietly(webrtc())]);
+        const body = JSON.stringify({ exit: found, language: words, timezone: timezone(), guarded });
+        await fetch("report", { method: "POST", body });
+        window.close();
+    })();
+</script>
