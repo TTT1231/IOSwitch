@@ -65,6 +65,57 @@ for (const [i, url] of process.argv.slice(2).entries()) {
 console.log(JSON.stringify(out));
 '@
 
+$pythonGet = @'
+import json, sys, time
+import urllib.error, urllib.request
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+opener = urllib.request.build_opener(NoRedirect)
+out = []
+for i, url in enumerate(sys.argv[1:]):
+    if i:
+        time.sleep(1)
+    start = time.monotonic()
+    attempt = {"status": 0, "ms": 0}
+    body = ""
+    try:
+        try:
+            res = opener.open(url, timeout=15)
+        except urllib.error.HTTPError as e:
+            res = e
+        attempt["status"] = res.status
+        body = res.read().decode("utf-8", "replace")[:4096]
+    except Exception as e:
+        attempt["error"] = type(e).__name__
+    attempt["ms"] = int((time.monotonic() - start) * 1000)
+    out.append({"url": url, "attempts": [attempt], "body": body})
+print(json.dumps(out))
+'@
+
+# 用 PowerShell 自己的网络请求访问，输出格式和上面相同。正文中断时拿不到状态码，记 0。
+function Get-UrlsByPowerShell {
+    $results = @()
+    foreach ($url in $extra -split ' ') {
+        if ($results) { Start-Sleep -Seconds 1 }
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $attempt = [ordered]@{ status = 0; ms = 0 }
+        $body = ''
+        try {
+            # 不跟随跳转时，跳转响应会附带一条非终止错误，响应照样返回。
+            $res = Invoke-WebRequest $url -TimeoutSec 15 -MaximumRedirection 0 -SkipHttpErrorCheck -ErrorAction SilentlyContinue
+            $attempt.status = [int]$res.StatusCode
+            $body = if ($res.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($res.Content) } else { [string]$res.Content }
+        } catch { $attempt.error = $_.Exception.GetType().Name }
+        $attempt.ms = $watch.ElapsedMilliseconds
+        if ($body.Length -gt 4096) { $body = $body.Substring(0, 4096) }
+        $results += [ordered]@{ url = $url; attempts = @($attempt); body = $body }
+    }
+    ConvertTo-Json -InputObject @($results) -Depth 5 -Compress
+}
+
 Set-Location -LiteralPath $work
 # 即使入口在两次命令间发生了变化，也先核对本次 PowerShell 实际继承的环境。
 if ($env:http_proxy -ne $listener -or $env:https_proxy -ne $listener -or
@@ -175,6 +226,14 @@ switch ($case) {
         Test-Tool node
         Set-Content -LiteralPath get.mjs -Value $nodeGet
         node get.mjs @($extra -split ' ')
+    }
+    'get-python' {
+        Test-Tool python
+        Set-Content -LiteralPath get.py -Value $pythonGet
+        python get.py @($extra -split ' ')
+    }
+    'get-powershell' {
+        Get-UrlsByPowerShell
     }
     'dns-cache' {
         # 只读：不清空缓存，不改系统设置。Get-DnsClientCache -Entry 查不到时会抛异常，所以用 CIM 定向查询。

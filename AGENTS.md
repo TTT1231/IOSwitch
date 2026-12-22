@@ -1,6 +1,6 @@
 # ioswitch
 
-Windows 桌面端 IOSwitch 和命令行 `ioswitch`。每个档案起一个 Mihomo 内核，给从 IOSwitch 打开的受管终端设好代理，里面的程序按代理设置联网时走档案选定的节点。不改系统网络，其他程序照常联网。
+Windows 桌面端 IOSwitch 和命令行 `ioswitch`。每个档案起一个 Mihomo 内核，给从 IOSwitch 打开的受管终端和账号网页版设好代理，里面的程序按代理设置联网时走档案选定的节点。不改系统网络，其他程序照常联网。
 
 ## 项目目录
 
@@ -9,10 +9,13 @@ apps/ioswitch-desktop/               桌面端，Tauri
 ├── src/                             界面
 │   ├── main.ts                      档案页：激活、换节点、切档、终端菜单
 │   ├── proxies.ts                   代理页：导入、编辑、更新
-│   ├── settings.ts                  设置页：终端程序和窗口
+│   ├── settings.ts                  设置页：终端程序和窗口、出口检查密钥、WebRTC 防护
 │   ├── accounts.ts                  账号列表：添加、换浏览器、打开网页版。启动应用的后端还没接
 │   ├── browsers.ts                  浏览器单选和检查结果里的浏览器环境
 │   ├── errors.ts                    后端报错转成人话
+│   ├── types.ts                     后端快照的结构
+│   ├── ui.ts                        图标、弹窗、提示和时间格式
+│   └── dom.ts                       局部更新页面、悬停提示和菜单位置
 └── src-tauri/
     ├── src/
     │   ├── app.rs                   档案、代理和出口记录，前端调用的命令
@@ -24,6 +27,7 @@ apps/ioswitch-desktop/               桌面端，Tauri
     │   │   ├── locale.rs            地区对应的语言和时区
     │   │   └── window.rs            唤起和正常关闭窗口
     │   ├── proxies.rs               代理的导入、改名、更新、定时和测延迟
+    │   ├── badge.rs                 受管终端的标识：国家代码和节点编号
     │   ├── tray.rs                  托盘、单实例和退出确认
     │   ├── ipc.rs                   给 ioswitch 命令的本地管道：状态、连接、打开受管终端
     │   └── network/                 内核和受管应用
@@ -54,6 +58,10 @@ apps/ioswitch-desktop/               桌面端，Tauri
 apps/ioswitch-cli/                   命令行 ioswitch.exe，和桌面端同版安装
 ├── src/
 │   ├── main.rs                      公开命令和内部入口
+│   ├── args.rs                      公开命令的参数
+│   ├── client.rs                    连接桌面端并核对对方
+│   ├── detect.rs                    找出发起命令的 Shell
+│   ├── ctrl.rs                      启动期间的 Ctrl+C 和关闭窗口
 │   ├── connect.rs                   ioswitch -c：普通子 Shell 和受管连接
 │   ├── status.rs                    ioswitch -s 的输出
 │   ├── helper.rs                    受管终端的窗口助手

@@ -257,6 +257,7 @@ fn workflow(
         for case in EXTRA {
             report.check(&session, "开发工具", case);
         }
+        report.local_dns(&session, "主节点");
     }
     report.check(&session, "下载后", "curl");
     if !full {

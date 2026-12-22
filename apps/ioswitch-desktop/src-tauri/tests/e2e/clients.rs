@@ -483,6 +483,8 @@ fn read_log(path: &Path, offset: u64) -> std::io::Result<String> {
 // ---------- IP 和 DNS 检测 ----------
 
 const CLIENTS: [(&str, &str); 2] = [("curl", "get-curl"), ("Node", "get-node")];
+/// 只查有没有在本机解析域名。看到的 DNS 服务器取决于节点，和用哪个程序无关，不重复查地区。
+const LOCAL_ONLY: [(&str, &str); 2] = [("Python", "get-python"), ("PowerShell", "get-powershell")];
 
 /// 一轮请求收齐的证据：命令输出、进程树连接和内核日志。中途出错也照样返回。
 #[derive(Default)]
@@ -665,7 +667,7 @@ impl Report {
         merge(first, second, &retry, urls)
     }
 
-    /// 只读查询本机 DNS 缓存里有没有这两个随机域名。
+    /// 只读查询本机 DNS 缓存里有没有这些随机域名。
     fn cache(&mut self, shell: &Shell<'_>, domains: &[String]) -> Cache {
         let Some(dir) = self.scratch() else {
             return Cache::Unusable("无法创建临时工作目录".into());
@@ -681,6 +683,44 @@ impl Report {
             Ok(out) if out.code == Some(0) => evidence::parse_cache(&out.stdout, domains),
             _ => Cache::Unusable("缓存查询出错".into()),
         }
+    }
+
+    /// Python 和 PowerShell 各访问一个随机域名，查本机有没有解析过它。模拟线路下不跑。
+    /// 只要请求经过档案线路就有证据，检测网站返回什么不影响结果。
+    pub fn local_dns(&mut self, shell: &Shell<'_>, phase: &str) {
+        if self.simulated {
+            return;
+        }
+        let mut caches = vec![];
+        let mut problems = vec![];
+        let mut requests = vec![];
+        for (client, case) in LOCAL_ONLY {
+            let domains = [format!("{}-{}.ipleak.net", token(40), token(10))];
+            let urls = domains
+                .clone()
+                .map(|d| format!("https://{d}/dnsdetection/"));
+            let fetch = self.fetch(shell, case, &urls, &|r| r.status() != 0);
+            let cache = self.cache(shell, &domains);
+            problems.extend(labeled(client, &fetch.problems));
+            problems.extend(fetch.absent.iter().map(|url| {
+                (
+                    Unexecuted,
+                    format!("{client}：{url} 缺少 profile-proxy 日志"),
+                )
+            }));
+            requests.push(json!({
+                "client": client, "requests": fetch.rows, "routes": fetch.routes, "cache": format!("{cache:?}")
+            }));
+            caches.push((client, cache));
+        }
+        let (verdict, reason) = settle(evidence::judge_local(&caches, &[]), &problems);
+        self.record_in(
+            Part::Dns,
+            &format!("{phase}/DNS 检测/本机 DNS（Python、PowerShell）"),
+            verdict,
+            &reason,
+            json!({ "requests": requests }),
+        );
     }
 
     /// 档案出口地区、网站出口地区、DNS 地区、本机 DNS 四项。模拟线路下不跑。
@@ -989,7 +1029,7 @@ impl Round {
                 }
             }
             Some(2) => {
-                self.unexecuted.push("缺少 curl 或 Node".into());
+                self.unexecuted.push("缺少命令".into());
                 self.final_ = true;
             }
             Some(3) => {
@@ -1560,7 +1600,7 @@ mod tests {
         (port, hits)
     }
 
-    /// 用真实的 client.ps1、curl 和 Node 访问回环服务。回环地址在 no_proxy 里，不经代理。
+    /// 用真实的 client.ps1 和各客户端访问回环服务。回环地址在 no_proxy 里，不经代理。
     #[test]
     fn client_script_keeps_status_transport_errors_and_empty_bodies() {
         let pwsh = ioswitch_desktop_lib::app::powershell().expect("需要 PowerShell 7");
@@ -1568,7 +1608,7 @@ mod tests {
         let urls: Vec<String> = ["/ok", "/trunc", "/limit", "/moved"]
             .map(|p| format!("http://127.0.0.1:{port}{p}"))
             .to_vec();
-        for case in ["get-curl", "get-node"] {
+        for case in ["get-curl", "get-node", "get-python", "get-powershell"] {
             hits.lock().unwrap().clear();
             let dir = std::env::temp_dir()
                 .join(format!("ioswitch-loopback-{:x}", getrandom::u64().unwrap()));
@@ -1627,7 +1667,11 @@ mod tests {
                 "{case}: 正文不完整要记下传输错误"
             );
             assert_eq!(rows[1].status(), 0, "{case}");
-            assert!(rows[2].limited(), "{case}: 429 后正文中断仍算限流");
+            if case == "get-powershell" {
+                assert_eq!(rows[2].status(), 0, "PowerShell 正文中断时没有状态码");
+            } else {
+                assert!(rows[2].limited(), "{case}: 429 后正文中断仍算限流");
+            }
             assert_eq!(rows[3].status(), 302, "{case}: 不跟随跳转");
             assert_eq!(rows[3].body(), "", "{case}: 空正文是空字符串");
             let hits = hits.lock().unwrap().clone();

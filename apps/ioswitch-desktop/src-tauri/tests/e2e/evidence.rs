@@ -485,7 +485,7 @@ pub fn ip_notes(
     if !v6.is_empty() {
         notes.push(format!("这些网站看到的是 IPv6：{}", v6.join("、")));
     }
-    notes.push("ECS 未检测；DNS 只有 IPLeak 一个来源；只代表 curl 和 Node 这一次的结果".into());
+    notes.push("DNS 只有 IPLeak 一个来源；只代表 curl 和 Node 这一次的结果".into());
     notes
 }
 
@@ -831,7 +831,7 @@ mod ip_dns {
                 .any(|n| n.contains("出口地址不一致") && n.contains("Node claude.com"))
         );
         assert!(notes.iter().any(|n| n.contains("IPv6：Node claude.com")));
-        assert!(notes.last().unwrap().contains("ECS 未检测"));
+        assert!(notes.last().unwrap().contains("DNS 只有 IPLeak 一个来源"));
         let quiet = ip_notes(exit, Some("TW"), &sites[..1], &[], &[]);
         assert_eq!(quiet.len(), 1);
     }
