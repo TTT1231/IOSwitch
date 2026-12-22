@@ -1,7 +1,7 @@
 import chromeLogo from "./assets/chrome.svg";
 import edgeLogo from "./assets/edge.svg";
 import type { BrowserId, CheckedItem, Snapshot, WebState } from "./types";
-import { esc, icon } from "./ui";
+import { esc, icon, MISSING } from "./ui";
 
 /** 两家的正式图标。用图片引入，同一页放几个也不会串用渐变 */
 const logo = (src: string) => `<img class="browser-logo" src="${src}" alt="" />`;
@@ -42,9 +42,11 @@ const ITEMS = [
 const RESULT: Record<CheckedItem["result"], string> = {
     same: "一致",
     different: "不一致",
-    unknown: "未能检查",
+    unknown: MISSING,
     own: "沿用浏览器设置",
 };
+
+const TONE: Partial<Record<CheckedItem["result"], string>> = { different: "warn", unknown: "failed" };
 
 /** 先说已经确认的差异，其次是没查到的，全部相符才算一致 */
 function verdict(check: NonNullable<WebState["check"]>): [text: string, tone: string] {
@@ -52,7 +54,7 @@ function verdict(check: NonNullable<WebState["check"]>): [text: string, tone: st
         ITEMS.filter(([key]) => check[key].result === result).map(([, name]) => name);
     const different = found("different");
     if (different.length) return [`${different.join("、")}不一致`, "s-warn"];
-    if (found("unknown").length) return ["检查未完成", "s-warn"];
+    if (found("unknown").length) return [MISSING, "s-bad"];
     return ["一致", "s-pass"];
 }
 
@@ -75,7 +77,7 @@ export function environmentSection(snapshot: Snapshot, showIp: (ip: string) => s
         const name = masked ? account.kind : `${account.kind} · ${account.name}`;
         const lines = ITEMS.map(
             ([key, label]) =>
-                `<div class="qrow"><span class="qname">${label}</span><span class="qvalue ${check[key].result === "different" ? "warn" : ""}">${detail(check[key], key === "exit" ? showIp : value => value)}</span></div>`,
+                `<div class="qrow"><span class="qname">${label}</span><span class="qvalue ${TONE[check[key].result] ?? ""}">${detail(check[key], key === "exit" ? showIp : value => value)}</span></div>`,
         );
         return [
             `<li data-key="${web.account}">

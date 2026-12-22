@@ -415,7 +415,7 @@ impl Ui {
             || {
                 self.control(self.main, UIA_ButtonControlTypeId, profile)?;
                 self.search(self.main, UIA_ButtonControlTypeId, |v| {
-                    ["检查通过", "检查未完成"].contains(&v) || v.ends_with("地区不支持")
+                    ["检查通过", "检查失败"].contains(&v) || v.ends_with("地区不支持")
                 })
             },
         )?;

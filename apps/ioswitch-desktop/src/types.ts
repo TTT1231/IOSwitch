@@ -58,6 +58,23 @@ export interface Security {
     company_abuse: string | null;
 }
 
+/** 一个 Google 页面投的票，两项都空是还在查 */
+export interface GoogleVote {
+    /** 例如 accounts.google.com */
+    site: string;
+    /** 问的是哪一页，例如登录页 */
+    page: string;
+    country: string | null;
+    problem: string | null;
+}
+
+/** Google 把出口认成哪里，按票数定，不参与判定。`split` 是票数一样多，`unknown` 是一票都没有 */
+export interface Google {
+    status: "checking" | "decided" | "split" | "unknown";
+    country: string | null;
+    votes: GoogleVote[];
+}
+
 export interface IpCheck {
     /** 三项都查完之前是 `checking`，查完一项先显示一项 */
     status: CheckStatus;
@@ -69,6 +86,8 @@ export interface IpCheck {
     security_problem: string | null;
     /** 密钥有问题时请用户重新填：missing 没填，invalid 无效 */
     security_key: "missing" | "invalid" | null;
+    /** 可能比 `status` 晚一点查完 */
+    google: Google;
 }
 
 export interface Endpoint {

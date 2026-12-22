@@ -3,7 +3,8 @@
 //! 档案激活后由 ioswitch 经档案线路跑一次，结果显示在档案页。验收脚本用同一份名单和解析。
 //! 出口地区来自 Cloudflare 的 `/cdn-cgi/trace`。DNS 服务器来自 IPLeak、browserleaks 和 surfshark，
 //! 后两家自带位置，其余的在 IPLeak 查。出口的质量系数和住宅、广播属性来自 IPPure，
-//! VPN、代理、Tor、爬虫、滥用标记来自 ipapi.is（要用户的密钥），都只给人看。
+//! VPN、代理、Tor、爬虫、滥用标记来自 ipapi.is（要用户的密钥），Google 认成的地区读它自己的页面，
+//! 都只给人看。
 
 use crate::browser::locale;
 use serde::Serialize;
@@ -392,6 +393,177 @@ pub fn parse_security(status: u16, body: &str, ip: IpAddr) -> Result<Security, &
     }
 }
 
+/// 服务条款页写的是英文国名。没列的认不出来，当作没查到
+const COUNTRY_NAMES: &[(&str, &str)] = &[
+    ("AE", "United Arab Emirates"),
+    ("AL", "Albania"),
+    ("AM", "Armenia"),
+    ("AR", "Argentina"),
+    ("AT", "Austria"),
+    ("AU", "Australia"),
+    ("AZ", "Azerbaijan"),
+    ("BA", "Bosnia and Herzegovina"),
+    ("BA", "Bosnia & Herzegovina"),
+    ("BD", "Bangladesh"),
+    ("BE", "Belgium"),
+    ("BG", "Bulgaria"),
+    ("BH", "Bahrain"),
+    ("BO", "Bolivia"),
+    ("BR", "Brazil"),
+    ("BY", "Belarus"),
+    ("CA", "Canada"),
+    ("CH", "Switzerland"),
+    ("CL", "Chile"),
+    ("CN", "China"),
+    ("CO", "Colombia"),
+    ("CR", "Costa Rica"),
+    ("CY", "Cyprus"),
+    ("CZ", "Czechia"),
+    ("CZ", "Czech Republic"),
+    ("DE", "Germany"),
+    ("DK", "Denmark"),
+    ("DO", "Dominican Republic"),
+    ("DZ", "Algeria"),
+    ("EC", "Ecuador"),
+    ("EE", "Estonia"),
+    ("EG", "Egypt"),
+    ("ES", "Spain"),
+    ("FI", "Finland"),
+    ("FR", "France"),
+    ("GB", "United Kingdom"),
+    ("GE", "Georgia"),
+    ("GH", "Ghana"),
+    ("GR", "Greece"),
+    ("GT", "Guatemala"),
+    ("HK", "Hong Kong"),
+    ("HR", "Croatia"),
+    ("HU", "Hungary"),
+    ("ID", "Indonesia"),
+    ("IE", "Ireland"),
+    ("IL", "Israel"),
+    ("IN", "India"),
+    ("IQ", "Iraq"),
+    ("IR", "Iran"),
+    ("IS", "Iceland"),
+    ("IT", "Italy"),
+    ("JO", "Jordan"),
+    ("JP", "Japan"),
+    ("KE", "Kenya"),
+    ("KG", "Kyrgyzstan"),
+    ("KH", "Cambodia"),
+    ("KR", "South Korea"),
+    ("KW", "Kuwait"),
+    ("KZ", "Kazakhstan"),
+    ("LA", "Laos"),
+    ("LB", "Lebanon"),
+    ("LK", "Sri Lanka"),
+    ("LT", "Lithuania"),
+    ("LU", "Luxembourg"),
+    ("LV", "Latvia"),
+    ("MA", "Morocco"),
+    ("MD", "Moldova"),
+    ("ME", "Montenegro"),
+    ("MK", "North Macedonia"),
+    ("MM", "Myanmar (Burma)"),
+    ("MN", "Mongolia"),
+    ("MO", "Macao"),
+    ("MO", "Macau"),
+    ("MT", "Malta"),
+    ("MX", "Mexico"),
+    ("MY", "Malaysia"),
+    ("NG", "Nigeria"),
+    ("NL", "Netherlands"),
+    ("NO", "Norway"),
+    ("NP", "Nepal"),
+    ("NZ", "New Zealand"),
+    ("OM", "Oman"),
+    ("PA", "Panama"),
+    ("PE", "Peru"),
+    ("PH", "Philippines"),
+    ("PK", "Pakistan"),
+    ("PL", "Poland"),
+    ("PR", "Puerto Rico"),
+    ("PT", "Portugal"),
+    ("PY", "Paraguay"),
+    ("QA", "Qatar"),
+    ("RO", "Romania"),
+    ("RS", "Serbia"),
+    ("RU", "Russia"),
+    ("SA", "Saudi Arabia"),
+    ("SE", "Sweden"),
+    ("SG", "Singapore"),
+    ("SI", "Slovenia"),
+    ("SK", "Slovakia"),
+    ("TH", "Thailand"),
+    ("TN", "Tunisia"),
+    ("TR", "Turkey"),
+    ("TR", "Türkiye"),
+    ("TW", "Taiwan"),
+    ("UA", "Ukraine"),
+    ("US", "United States"),
+    ("UY", "Uruguay"),
+    ("UZ", "Uzbekistan"),
+    ("VE", "Venezuela"),
+    ("VN", "Vietnam"),
+    ("ZA", "South Africa"),
+];
+
+/// 从哪个 Google 页面读地区
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoogleFormat {
+    /// 登录页底部的条款链接：`…/TOS?loc=TW&…`
+    Login,
+    /// 服务条款页的 `Country version: Taiwan`
+    Terms,
+    /// YouTube `sw.js_data` 的 `)]}'` 后面是 JSON，里面有语言、地区和看到的地址
+    YouTube,
+}
+
+/// Google 把来源地址认成哪个国家或地区。这些都不是公开接口，读不出来就算没查到
+pub fn parse_google(format: GoogleFormat, status: u16, body: &str) -> Option<String> {
+    if status != 200 {
+        return None;
+    }
+    match format {
+        GoogleFormat::Login => country_code(body.split_once("TOS?loc=")?.1.get(..2)?),
+        GoogleFormat::Terms => {
+            let mut rest = body.split_once("Country version:")?.1.trim_start();
+            while let Some(tag) = rest.strip_prefix('<') {
+                rest = tag.split_once('>')?.1.trim_start();
+            }
+            let name = rest.split('<').next()?.trim();
+            COUNTRY_NAMES
+                .iter()
+                .find(|(_, found)| *found == name)
+                .map(|(code, _)| (*code).into())
+        }
+        GoogleFormat::YouTube => {
+            let json = body.trim_start().trim_start_matches(")]}'");
+            let value: serde_json::Value = serde_json::from_str(json).ok()?;
+            country_code(value[0][2][0][0][1].as_str()?)
+        }
+    }
+}
+
+/// 问地区的一个 Google 页面
+#[derive(Clone, Debug)]
+pub struct GooglePage {
+    /// 是哪一页，例如登录页
+    pub name: &'static str,
+    pub url: String,
+    pub format: GoogleFormat,
+}
+
+impl GooglePage {
+    fn site(&self) -> &str {
+        let rest = self
+            .url
+            .split_once("://")
+            .map_or(&*self.url, |(_, rest)| rest);
+        rest.split('/').next().unwrap_or(rest)
+    }
+}
+
 /// 补充 DNS 检测网站的返回格式
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DnsFormat {
@@ -477,6 +649,8 @@ pub struct Plan {
     pub ipapi_key: Option<String>,
     /// 补充的 DNS 检测网站，排在前面的位置优先。看到的服务器一起判定，没拿到结果不算缺证据
     pub more_dns: Vec<MoreDns>,
+    /// 问 Google 把出口认成哪里，按票数定。只给人看，不参与判定
+    pub google: Vec<GooglePage>,
     /// 两次 IPLeak 请求之间的间隔
     pub gap: Duration,
 }
@@ -488,6 +662,11 @@ impl Default for Plan {
             name,
             url: url.into(),
             times,
+            format,
+        };
+        let page = |name, url: &str, format| GooglePage {
+            name,
+            url: url.into(),
             format,
         };
         Self {
@@ -518,6 +697,24 @@ impl Default for Plan {
                     "https://{label}.ipv4.surfsharkdns.com/",
                     5,
                     DnsFormat::Surfshark,
+                ),
+            ],
+            google: vec![
+                page(
+                    "登录页",
+                    // 直接到最后一步，省一次跳转
+                    "https://accounts.google.com/v3/signin/identifier?flowName=GlifWebSignIn&flowEntry=ServiceLogin",
+                    GoogleFormat::Login,
+                ),
+                page(
+                    "服务条款",
+                    "https://policies.google.com/terms?hl=en",
+                    GoogleFormat::Terms,
+                ),
+                page(
+                    "首页",
+                    "https://www.youtube.com/sw.js_data",
+                    GoogleFormat::YouTube,
                 ),
             ],
             gap: Duration::from_secs(1),
@@ -554,6 +751,79 @@ impl Status {
 
 const NAMES: [&str; 3] = ["出口", "Claude", "DNS"];
 
+/// 一个 Google 页面投的票。两项都空是还在查
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Vote {
+    /// 例如 accounts.google.com
+    pub site: String,
+    /// 问的是哪一页
+    pub page: &'static str,
+    /// 国家或地区代码
+    pub country: Option<String>,
+    /// 没查到的原因
+    pub problem: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Poll {
+    Checking,
+    /// 有了结果，写在 `country`
+    Decided,
+    /// 票数一样多，定不下来
+    Split,
+    /// 一票都没有
+    Unknown,
+}
+
+/// Google 把出口认成哪里
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Google {
+    pub status: Poll,
+    pub country: Option<String>,
+    pub votes: Vec<Vote>,
+}
+
+impl Google {
+    /// 票数过半就定，不等剩下的；都查完时票多的赢，一样多算不一致
+    fn count(pages: &[GooglePage], found: &[Option<Result<String, &'static str>>]) -> Self {
+        let votes: Vec<Vote> = pages
+            .iter()
+            .zip(found)
+            .map(|(page, found)| Vote {
+                site: page.site().into(),
+                page: page.name,
+                country: found.clone().and_then(Result::ok),
+                problem: match found {
+                    Some(Err(reason)) => Some((*reason).into()),
+                    _ => None,
+                },
+            })
+            .collect();
+        let mut tally: Vec<(&String, usize)> = vec![];
+        for code in votes.iter().filter_map(|vote| vote.country.as_ref()) {
+            match tally.iter_mut().find(|(known, _)| *known == code) {
+                Some((_, count)) => *count += 1,
+                None => tally.push((code, 1)),
+            }
+        }
+        tally.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let done = found.iter().all(Option::is_some);
+        let (status, country) = match tally[..] {
+            [(code, count), ..] if count * 2 > votes.len() => (Poll::Decided, Some(code.clone())),
+            _ if !done => (Poll::Checking, None),
+            [] => (Poll::Unknown, None),
+            [(_, first), (_, second), ..] if first == second => (Poll::Split, None),
+            [(code, _), ..] => (Poll::Decided, Some(code.clone())),
+        };
+        Self {
+            status,
+            country,
+            votes,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IpCheck {
     /// 三项都查完之前是 `Checking`，查完一项就先显示一项
@@ -572,6 +842,8 @@ pub struct IpCheck {
     pub security_problem: Option<String>,
     /// 密钥有问题时界面请用户重新填：`missing` 没填，`invalid` 无效
     pub security_key: Option<&'static str>,
+    /// Google 认成的地区，不参与判定，也不影响 `status` 什么时候查完
+    pub google: Google,
 }
 
 /// 结果里 ipapi.is 的三项。填好或删掉密钥后只换这三项，别的结果不动
@@ -664,6 +936,7 @@ impl IpCheck {
             security: None,
             security_problem: None,
             security_key: plan.ipapi_key.is_none().then_some("missing"),
+            google: Google::count(&plan.google, &vec![None; plan.google.len()]),
         }
     }
 }
@@ -750,7 +1023,7 @@ impl Reply {
 pub type Get<'a> = dyn Fn(&str) -> Reply + Sync + 'a;
 
 const LIMITED: &str = "检测网站限流了";
-const NO_RESULT: &str = "没拿到结果";
+const NO_RESULT: &str = "检测网站没有给出结果";
 const NO_REGION: &str = "查不到地区";
 /// IPLeak 看到的 DNS 服务器在结果里的名字
 const IPLEAK: &str = "ipleak";
@@ -815,6 +1088,15 @@ fn security(plan: &Plan, get: &Get<'_>, ip: IpAddr, key: &str) -> Result<Securit
 fn quality(get: &Get<'_>, url: &str) -> Result<(Quality, Option<Geo>), &'static str> {
     let parse = |r: &Reply| parse_quality(r.status, &r.body);
     last(&fetch(get, url, |r| parse(r).is_some()), parse, NO_RESULT)
+}
+
+fn google(get: &Get<'_>, page: &GooglePage) -> Result<String, &'static str> {
+    let parse = |r: &Reply| parse_google(page.format, r.status, &r.body);
+    last(
+        &fetch(get, &page.url, |r| parse(r).is_some()),
+        parse,
+        NO_RESULT,
+    )
 }
 
 /// 用同一个会话先后请求两个随机域名，第二次是为了收到晚到的查询。
@@ -936,6 +1218,8 @@ struct Progress {
     ipleak: Option<Vec<(DnsReply, bool)>>,
     /// 在 IPLeak 查的地区
     geo: Vec<(IpAddr, Result<Geo, &'static str>)>,
+    /// Google 各页面认成的地区
+    google: Vec<Option<Result<String, &'static str>>>,
     finished: bool,
 }
 
@@ -1037,7 +1321,7 @@ fn snapshot(plan: &Plan, exit: Ipv4Addr, p: &Progress) -> IpCheck {
                     let message = if *reason == LIMITED {
                         "限流了"
                     } else {
-                        reason
+                        "没有给出结果"
                     };
                     errors.push(format!("{domain} {message}"));
                 }
@@ -1095,7 +1379,7 @@ fn snapshot(plan: &Plan, exit: Ipv4Addr, p: &Progress) -> IpCheck {
         dns_seen.push(Err(NO_RESULT));
     }
     if p.finished && servers.is_empty() {
-        dns_seen.push(Err("没拿到 DNS 服务器"));
+        dns_seen.push(Err("没有找到 DNS 服务器"));
     }
 
     let exit_pending = exit_seen.is_none();
@@ -1128,6 +1412,7 @@ fn snapshot(plan: &Plan, exit: Ipv4Addr, p: &Progress) -> IpCheck {
         security: None,
         security_problem: None,
         security_key: None,
+        google: Google::count(&plan.google, &p.google),
     }
     .with_security(&SecurityPart::new(
         plan.ipapi_key.is_some(),
@@ -1169,12 +1454,29 @@ pub fn run(
         exit,
         progress: Mutex::new(Progress {
             sites: vec![None; plan.claude.len()],
+            google: vec![None; plan.google.len()],
             ..Progress::default()
         }),
         report,
     };
     board.update(|_| {});
     let board = &board;
+    // Google 只给人看，和其他检查一起开始，但不让它们等
+    thread::scope(|scope| {
+        for (index, page) in plan.google.iter().enumerate() {
+            scope.spawn(move || {
+                let found = google(get, page);
+                board.update(|p| p.google[index] = Some(found));
+            });
+        }
+        judge(board, get, stop);
+    });
+    board.update(|_| {})
+}
+
+/// 出口、Claude、DNS 三项，以及 IPPure 和 ipapi.is
+fn judge(board: &Board<'_>, get: &Get<'_>, stop: &(dyn Fn() -> bool + Sync)) {
+    let (plan, exit) = (board.plan, board.exit);
     // 网站、IPPure、各家 DNS 检测互不依赖，同时查。IPLeak 的两次请求按顺序来
     thread::scope(|scope| {
         let mut waits = vec![];
@@ -1245,7 +1547,7 @@ pub fn run(
         let found = locate(plan, get, ip);
         board.update(|p| p.geo.push((ip, found)));
     }
-    board.update(|p| p.finished = true)
+    board.update(|p| p.finished = true);
 }
 
 fn token(len: usize) -> String {
@@ -1432,6 +1734,7 @@ mod tests {
             security: vec!["security/{ip}/{key}".into(), "security2/{ip}/{key}".into()],
             ipapi_key: None,
             more_dns: vec![],
+            google: vec![],
             gap: Duration::ZERO,
         }
     }
@@ -1788,6 +2091,91 @@ mod tests {
         assert_eq!(result.security_problem.as_deref(), Some(NO_RESULT));
     }
 
+    #[test]
+    fn google_region_is_read_from_its_pages() {
+        let read = |format, body: &str| parse_google(format, 200, body);
+        let login =
+            r#"<a href="https://accounts.google.com/TOS?loc=US&amp;hl=en-US&amp;privacy=true""#;
+        assert_eq!(read(GoogleFormat::Login, login).as_deref(), Some("US"));
+        let terms =
+            r#"role="button">Country version:</a> United States</p><h2 id="whats-covered">"#;
+        assert_eq!(read(GoogleFormat::Terms, terms).as_deref(), Some("US"));
+        let youtube = ")]}'\n[[\"yt.sw.adr\",null,[[[\"en\",\"TW\",null,\"203.0.113.7\"]]]]]";
+        assert_eq!(read(GoogleFormat::YouTube, youtube).as_deref(), Some("TW"));
+        // 改版、认不出的国名、验证页和错误状态都算没查到
+        for (format, body) in [
+            (GoogleFormat::Login, "<a href=\"/TOS\">"),
+            (GoogleFormat::Login, "TOS?loc="),
+            (GoogleFormat::Terms, "Country version:</a> Nowhere</p>"),
+            (GoogleFormat::Terms, "Country version:<a"),
+            (GoogleFormat::YouTube, ")]}'\n[]"),
+            (GoogleFormat::YouTube, "<html>unusual traffic</html>"),
+        ] {
+            assert_eq!(read(format, body), None, "{body}");
+        }
+        assert_eq!(parse_google(GoogleFormat::Login, 429, login), None);
+        assert!(
+            COUNTRY_NAMES
+                .iter()
+                .all(|(code, _)| country_code(code).as_deref() == Some(code))
+        );
+    }
+
+    #[test]
+    fn google_result_goes_to_the_majority() {
+        let pages = Plan::default().google;
+        let count = |votes: [&str; 3]| {
+            let found = votes.map(|vote| match vote {
+                "" => None,
+                "-" => Some(Err(NO_RESULT)),
+                code => Some(Ok(code.to_string())),
+            });
+            let result = Google::count(&pages, &found);
+            (result.status, result.country)
+        };
+        let decided = |code: &str| (Poll::Decided, Some(code.to_string()));
+        assert_eq!(count(["", "", ""]), (Poll::Checking, None));
+        assert_eq!(count(["TW", "", ""]), (Poll::Checking, None));
+        assert_eq!(count(["TW", "", "TW"]), decided("TW"), "过半就不等了");
+        assert_eq!(count(["CN", "CN", "US"]), decided("CN"));
+        assert_eq!(count(["TW", "US", ""]), (Poll::Checking, None));
+        assert_eq!(count(["TW", "US", "JP"]), (Poll::Split, None));
+        assert_eq!(count(["-", "US", "JP"]), (Poll::Split, None));
+        assert_eq!(count(["-", "US", "-"]), decided("US"));
+        assert_eq!(count(["-", "-", "-"]), (Poll::Unknown, None));
+        let sites: Vec<_> = pages.iter().map(GooglePage::site).collect();
+        assert_eq!(
+            sites,
+            [
+                "accounts.google.com",
+                "policies.google.com",
+                "www.youtube.com"
+            ]
+        );
+    }
+
+    #[test]
+    fn slow_google_does_not_hold_back_the_check() {
+        let plan = Plan {
+            google: Plan::default().google,
+            ..plan()
+        };
+        let (result, _, reports) = check_with(&plan, |url, n| {
+            if url.contains("google") || url.contains("youtube") {
+                thread::sleep(Duration::from_millis(300));
+                return Reply::default();
+            }
+            normal(url, n)
+        });
+        assert!(
+            reports.iter().any(
+                |check| check.status == Status::Passed && check.google.status == Poll::Checking
+            )
+        );
+        assert_eq!(result.google.status, Poll::Unknown);
+        assert_eq!(result.status, Status::Passed, "没查到也不影响判定");
+    }
+
     fn more_plan() -> Plan {
         let more = |name, url: &str, times, format| MoreDns {
             name,
@@ -1990,7 +2378,7 @@ mod tests {
         assert_eq!(claude.status, Status::Failed);
         assert_eq!(
             claude.problem.as_deref(),
-            Some("api.anthropic.com 没拿到结果")
+            Some("api.anthropic.com 没有给出结果")
         );
         assert_eq!(result.status, Status::Failed);
     }
@@ -2027,7 +2415,7 @@ mod tests {
                 .count(),
             2
         );
-        assert_eq!(claude.problem.as_deref(), Some("claude.com 没拿到结果"));
+        assert_eq!(claude.problem.as_deref(), Some("claude.com 没有给出结果"));
         assert_eq!(claude.hosts[0].seen_by, ["claude.ai", "api.anthropic.com"]);
         assert_eq!(result.status, Status::Unexecuted);
     }

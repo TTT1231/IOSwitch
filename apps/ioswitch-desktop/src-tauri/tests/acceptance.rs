@@ -437,6 +437,17 @@ fn check_plan() -> ipcheck::Plan {
             more("browserleaks", ipcheck::DnsFormat::Browserleaks),
             more("surfshark", ipcheck::DnsFormat::Surfshark),
         ],
+        google: [
+            ("登录页", "login", ipcheck::GoogleFormat::Login),
+            ("服务条款", "terms", ipcheck::GoogleFormat::Terms),
+            ("首页", "youtube", ipcheck::GoogleFormat::YouTube),
+        ]
+        .map(|(name, page, format)| ipcheck::GooglePage {
+            name,
+            url: format!("https://check.test/google/{page}"),
+            format,
+        })
+        .into(),
         gap: Duration::ZERO,
     }
 }
@@ -2012,6 +2023,42 @@ fn ip_check_runs_after_activation_without_blocking_it() {
     let json = serde_json::to_value(manager.state()).unwrap();
     assert_eq!(json["ip_check"]["status"], "passed");
     assert!(json.get("checks").is_none());
+    manager.stop().unwrap();
+}
+
+/// 三个 Google 页面同时问，按票数定。和节点地区不同也不影响检查通过
+#[test]
+fn ip_check_asks_google_where_the_exit_is() {
+    let mut world = World::new();
+    world.settings.ip_check = Some(check_plan());
+    world.control("check_google=US,US,JP");
+    let manager = Manager::new(world.settings.clone());
+    activate(&manager, &world.profile("A"), &[]);
+    let google = || {
+        let mut found = None;
+        wait(|| {
+            found = manager.state().ip_check.map(|check| check.google);
+            found.as_ref().is_some_and(|g| {
+                g.votes
+                    .iter()
+                    .all(|v| v.country.is_some() || v.problem.is_some())
+            })
+        });
+        found.unwrap()
+    };
+    let found = google();
+    assert_eq!(found.status, ipcheck::Poll::Decided, "{found:?}");
+    assert_eq!(found.country.as_deref(), Some("US"));
+    let votes: Vec<_> = found.votes.iter().map(|v| v.country.as_deref()).collect();
+    assert_eq!(votes, [Some("US"), Some("US"), Some("JP")]);
+    assert_eq!(settled(&manager).status, ipcheck::Status::Passed);
+
+    world.control("check_google=-,US,JP");
+    manager.recheck().unwrap();
+    let found = google();
+    assert_eq!(found.status, ipcheck::Poll::Split, "{found:?}");
+    assert!(found.votes[0].problem.is_some());
+    assert_eq!(settled(&manager).status, ipcheck::Status::Passed);
     manager.stop().unwrap();
 }
 

@@ -362,7 +362,7 @@ fn web_reopens_after_changing_the_line() {
     assert!(web.states().is_empty(), "切档后不该自动打开");
 }
 
-/// 网站语言和浏览器菜单都跟随出口地区。时区只核对，不改
+/// 网站语言、浏览器菜单和 Edge 的地区都跟随出口地区。时区只核对，不改
 #[test]
 fn web_language_follows_the_exit_region() {
     let web = Web::with(|settings| settings.ip_check = Some(check_plan()));
@@ -384,6 +384,9 @@ fn web_language_follows_the_exit_region() {
         assert_eq!(check.timezone.expected.as_deref(), Some("Asia/Taipei"));
         assert_ne!(check.timezone.result, Match::Unknown);
     }
+    // Edge 认得写好的地区，没有按 Windows 的改回去
+    let country = || preferences(&web.dir(&ids[0].1).join("edge"))["countryid_at_install"].clone();
+    assert_eq!(country(), 0x5457);
     // 关掉跟随，下次打开换回浏览器自己的
     web.core.set_follow_language(false).unwrap();
     let (_, id) = &ids[0];
@@ -398,6 +401,7 @@ fn web_language_follows_the_exit_region() {
     let check = language(id);
     assert_eq!(check.language.result, Match::Own);
     assert_ne!(check.language.actual.as_deref(), Some("zh-TW"));
+    assert_ne!(country(), 0x5457);
 }
 
 /// 关掉最后一个窗口后清理；账号、浏览器选择重开后还在；删除连数据一起删

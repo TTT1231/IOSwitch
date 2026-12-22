@@ -15,7 +15,9 @@
             {
                 "title": "IOSwitch",
                 "width": 1000,
-                "height": 700
+                "height": 700,
+                "minWidth": 900,
+                "minHeight": 560
             }
         ],
         "security": {

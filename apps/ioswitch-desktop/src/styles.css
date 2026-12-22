@@ -432,7 +432,7 @@ h3 {
 .check-item[data-status="failed"] .value {
     color: var(--bad);
 }
-.check-item[data-status="unexecuted"] .value {
+.check-item[data-status="warn"] .value {
     color: var(--warn);
 }
 .check-item .mark {
@@ -450,7 +450,7 @@ h3 {
 .check-item[data-status="failed"] .mark {
     color: var(--bad);
 }
-.check-item[data-status="unexecuted"] .mark {
+.check-item[data-status="warn"] .mark {
     color: var(--warn);
 }
 .hosts {
@@ -704,7 +704,7 @@ h3 {
 .qvalue.failed {
     align-items: center;
     gap: 6px;
-    color: var(--warn);
+    color: var(--bad);
 }
 /* 原因后面的重试，和原因隔开 */
 .qvalue.failed .link {
@@ -941,6 +941,20 @@ button.chip:is(.warn, .bad):hover:enabled {
 }
 .s-warn {
     color: var(--warn);
+}
+.s-bad {
+    color: var(--bad);
+}
+/* Google 认成的地区：图标加国旗 */
+.chip.google img {
+    width: 16px;
+    height: 16px;
+}
+.chip.google .flag {
+    font-size: 17px;
+    line-height: 1;
+    /* 国旗字体偏高，和图标对齐 */
+    translate: 0 0.6px;
 }
 /* 代理和节点合成一个胶囊 */
 .line {
