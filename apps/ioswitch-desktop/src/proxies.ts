@@ -95,7 +95,7 @@ function card(proxy: Proxy, used: boolean): string {
             : "";
     return `<article class="proxy ${proxy.kind} ${used ? "live" : ""}" data-key="${esc(proxy.id)}">
         <button type="button" class="face" data-action="edit-proxy" data-id="${esc(proxy.id)}">
-            <span class="face-top">${icon(proxy.kind)}<span class="cut" data-tip="${esc(proxy.name)}" data-tip-cut>${esc(proxy.name)}</span>${used ? liveTag("使用中") : ""}</span>
+            <span class="face-top">${icon("plane")}<span class="cut" data-tip="${esc(proxy.name)}" data-tip-cut>${esc(proxy.name)}</span>${used ? liveTag("使用中") : ""}</span>
             <span class="pair" data-key="from">${proxy.host ? `<span class="cut" data-key="host">${esc(proxy.host)}</span>` : ""}${time}</span>${traffic}
         </button>${sync}
     </article>`;
@@ -105,7 +105,7 @@ export function proxiesPage(snapshot: Snapshot): string {
     const current = snapshot.profiles.find(profile => profile.id === snapshot.current);
     const add = `<button class="btn" data-action="import">${icon("plus")}导入</button>`;
     if (!snapshot.proxies.length) {
-        return `<div class="wrap enter" data-key="proxies"><div class="row title"><h1 class="grow">代理</h1></div><div class="empty blank" data-key="blank"><div class="logo">${icon("route")}</div><h2>还没有代理</h2><button class="btn primary" data-action="import">${icon("plus")}导入</button></div></div>`;
+        return `<div class="wrap enter" data-key="proxies"><div class="row title"><h1 class="grow">代理</h1></div><div class="empty blank" data-key="blank"><div class="logo">${icon("plane")}</div><h2>还没有代理</h2><button class="btn primary" data-action="import">${icon("plus")}导入</button></div></div>`;
     }
     const cards = snapshot.proxies.map(proxy => card(proxy, proxy.id === current?.proxy));
     return `<div class="wrap enter" data-key="proxies"><div class="row title"><h1 class="grow">代理</h1>${add}</div><div class="proxies" data-key="list">${cards.join("")}</div></div>`;
@@ -124,7 +124,7 @@ function drawImport() {
     const { busy, error } = importing;
     const rows = snapshot.importable.map(
         (item, index) =>
-            `<label class="choice" data-key="${esc(item.uid)}"><input type="checkbox" name="uid" value="${esc(item.uid)}" ${index ? "" : "autofocus"} />${icon(item.kind)}<span class="grow cut">${esc(item.name)}</span></label>`,
+            `<label class="choice" data-key="${esc(item.uid)}"><input type="checkbox" name="uid" value="${esc(item.uid)}" ${index ? "" : "autofocus"} />${icon("plane")}<span class="grow cut">${esc(item.name)}</span></label>`,
     );
     const verge = rows.length
         ? `<p class="caption" data-key="verge">Clash Verge</p><div class="pick-list" data-key="list">${rows.join("")}</div><hr />`
@@ -162,7 +162,7 @@ async function submitImport(form: HTMLFormElement) {
     const open = importing === task;
     if (task.error) return open ? drawImport() : toast(task.error, true);
     const names = ids.map(id => findProxy(host.snapshot(), id)?.name).filter(Boolean);
-    toast(names.length === 1 ? `已导入“${names[0]}”` : `已导入 ${ids.length} 个代理`);
+    toast(names.length === 1 ? `已导入 ${names[0]}` : `已导入 ${ids.length} 个代理`);
     if (!open) return;
     closeDialog();
     const last = ids.at(-1);
@@ -213,9 +213,9 @@ function drawEdit() {
         const { busy } = editing;
         const off = busy ? "disabled" : "";
         return openDialog(
-            "删除代理",
-            `<div class="dbody"><p>删除“${esc(proxy.name)}”后无法恢复。</p></div>`,
-            `<button type="button" class="btn" autofocus data-action="cancel-delete-proxy" ${off}>取消</button><button type="button" class="btn danger" data-action="confirm-delete-proxy" ${off}>${busy ? icon("run", "spin") : ""}删除代理</button>`,
+            `删除代理 ${proxy.name}`,
+            '<div class="dbody"><p>删除后<strong>无法恢复</strong></p></div>',
+            `<button type="button" class="btn" autofocus data-action="cancel-delete-proxy" ${off}>取消</button><button type="button" class="btn danger" data-action="confirm-delete-proxy" ${off}>${busy ? icon("run", "spin") : ""}删除</button>`,
         );
     }
     const users = snapshot.profiles.filter(profile => profile.proxy === proxy.id);
@@ -278,7 +278,7 @@ async function submitEdit() {
     const open = editing === task;
     if (problem) return open ? fail(problem, "proxy-name") : toast(problem, true);
     if (open) closeDialog();
-    toast(`已保存“${name}”`);
+    toast(`已保存 ${name}`);
 }
 
 /** 先确认再删除。输入到一半的内容先记下，取消后还在 */
@@ -316,7 +316,7 @@ async function deleteProxy() {
     const open = editing === task;
     if (!problem) {
         if (open) closeDialog();
-        toast(`已删除“${name}”`);
+        toast(`已删除 ${name}`);
     } else if (open) {
         // 回到编辑弹窗，原因写在里面
         task.error = problem;
@@ -337,7 +337,7 @@ async function updateProxy(id: string) {
         problem = String(error);
     }
     await host.refresh();
-    toast(problem || `已更新“${findProxy(host.snapshot(), id)?.name ?? ""}”`, Boolean(problem));
+    toast(problem || `已更新 ${findProxy(host.snapshot(), id)?.name ?? ""}`, Boolean(problem));
 }
 
 /** 快照更新后重画打开着的弹窗，正在输入的内容不变 */

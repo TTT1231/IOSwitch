@@ -385,7 +385,7 @@ fn web_language_follows_the_exit_region() {
         assert_ne!(check.timezone.result, Match::Unknown);
     }
     // 关掉跟随，下次打开换回浏览器自己的
-    web.core.set_follow_language(&web.profile, false).unwrap();
+    web.core.set_follow_language(false).unwrap();
     let (_, id) = &ids[0];
     web.core
         .set_account_browser(&web.profile, id, Browser::Chrome)
@@ -447,6 +447,80 @@ fn accounts_are_kept_and_removed_with_their_data() {
     assert!(!web.dir(&second).exists() && web.dir(&kept).exists());
 }
 
+/// 换存放位置：开着的先关掉，登录跟着搬过去。位置不见了不新建空的，能换回默认位置
+#[test]
+fn web_data_moves_to_the_chosen_place_and_back() {
+    let web = Web::new();
+    let core = &web.core;
+    let id = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    core.open_web(&id).unwrap();
+    let keep = |root: &Path| root.join("edge/Default/keep.txt");
+    fs::write(keep(&web.dir(&id)), "登录").unwrap();
+    let running = web.roots(&id);
+    let disk = web.world.dir.join("disk");
+    fs::create_dir_all(&disk).unwrap();
+
+    core.set_browsers_dir(Some(&disk)).unwrap();
+    assert!(running.iter().all(|pid| !alive(*pid)) && web.states().is_empty());
+    let place = disk.join("IOSwitch Browsers");
+    let moved = place.join(&id);
+    assert!(keep(&moved).exists() && !web.dir(&id).exists());
+    let snapshot = core.snapshot();
+    assert!(snapshot.browsers_moved);
+    assert_eq!(snapshot.browsers_dir, place.display().to_string());
+    // 再选同一个文件夹不会一层套一层，也不能搬进自己里面
+    core.set_browsers_dir(Some(&place)).unwrap();
+    assert!(core.set_browsers_dir(Some(&moved)).is_err());
+    assert!(
+        core.set_browsers_dir(Some(Path::new(r"\\server\share")))
+            .is_err()
+    );
+    // 受管浏览器在新位置照样打得开，用的是搬过去的数据
+    core.open_web(&id).unwrap();
+    assert!(web.is_open(&id) && keep(&moved).exists() && !web.dir(&id).exists());
+    core.network().close_browser(&id);
+
+    let gone = web.world.dir.join("unplugged");
+    assert!(wait_long(|| fs::rename(&disk, &gone).is_ok()));
+    for error in [
+        core.open_web(&id).unwrap_err(),
+        core.remove_account(&web.profile, &id).unwrap_err(),
+    ] {
+        assert!(error.contains("找不到浏览器数据的存放位置"), "{error}");
+    }
+    assert!(!disk.exists(), "悄悄新建了一份空的");
+    fs::rename(&gone, &disk).unwrap();
+    core.set_browsers_dir(None).unwrap();
+    assert!(keep(&web.dir(&id)).exists() && !place.exists() && disk.exists());
+    assert!(!core.snapshot().browsers_moved);
+}
+
+/// 可以自己选浏览器程序，只认正确的文件名；选的程序没了就用自动找到的
+#[test]
+fn browser_program_can_be_chosen() {
+    let world = World::new();
+    let core = world.open();
+    let used = || {
+        let entries = core.snapshot().browsers;
+        let edge = entries.iter().find(|entry| entry.id == Browser::Edge);
+        edge.unwrap().program.clone()
+    };
+    let found = used();
+    let other = world.dir.join("msedge.exe");
+    fs::write(&other, "").unwrap();
+    let wrong = world.dir.join("notepad.exe");
+    fs::write(&wrong, "").unwrap();
+    for bad in [&wrong, &world.dir.join("没有").join("msedge.exe")] {
+        let error = core.set_browser_program(Browser::Edge, bad).unwrap_err();
+        assert!(error.contains("msedge.exe"), "{error}");
+    }
+    assert_eq!(used(), found);
+    core.set_browser_program(Browser::Edge, &other).unwrap();
+    assert_eq!(used(), other.display().to_string());
+    fs::remove_file(&other).unwrap();
+    assert_eq!(used(), found);
+}
+
 /// 旧版本的档案没有账号，照常打开，默认跟随语言、开启防护
 #[test]
 fn accounts_are_empty_in_old_profiles() {
@@ -455,7 +529,7 @@ fn accounts_are_empty_in_old_profiles() {
     fs::write(world.dir.join("profiles.json"), text).unwrap();
     let snapshot = world.open().snapshot();
     assert!(snapshot.profiles[0].accounts.is_empty());
-    assert!(snapshot.profiles[0].follow_language && snapshot.webrtc_guard);
+    assert!(snapshot.follow_language && snapshot.webrtc_guard);
 }
 
 /// 一个进程的全部可见窗口的标题，包括弹窗

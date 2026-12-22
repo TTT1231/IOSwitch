@@ -119,6 +119,10 @@ export interface BrowserEntry {
     id: BrowserId;
     name: string;
     available: boolean;
+    /** 正在用的程序，没装时为空 */
+    program: string;
+    /** 电脑上装了的几个版本 */
+    versions: { name: string; program: string }[];
 }
 
 export interface ManagerState {
@@ -143,8 +147,6 @@ export interface Profile {
     node: string;
     activated: boolean;
     accounts: SavedAccount[];
-    /** 网页版的语言跟随出口地区 */
-    follow_language: boolean;
 }
 
 export interface Node {
@@ -195,6 +197,10 @@ export interface ShellSettings {
     id: ShellId;
     name: string;
     program: string;
+    /** 微软商店版的 PowerShell，不能用作受管终端 */
+    store: boolean;
+    /** 电脑上找到的几个版本，只有 PowerShell 有 */
+    versions: { name: string; program: string; store: boolean }[];
     window: Window;
     windows_terminal: boolean;
     terminal: string;
@@ -217,8 +223,11 @@ export interface Snapshot {
     ipapi_key_tail: string | null;
     browsers: BrowserEntry[];
     webrtc_guard: boolean;
-    /** 当前出口对应的网页语言和时区，还没查到地区时为 null */
-    environment: { language: string | null; timezone: string | null } | null;
+    /** 网页版的语言跟随出口地区 */
+    follow_language: boolean;
+    /** 浏览器数据的存放位置，`browsers_moved` 是用户自己选的 */
+    browsers_dir: string;
+    browsers_moved: boolean;
     /** 换线路后没能重新打开的网页版，`seq` 递增 */
     web_failures: { seq: number; account: string; message: string }[];
 }

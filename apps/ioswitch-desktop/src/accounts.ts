@@ -9,6 +9,7 @@ import {
     formatDay,
     formatReset,
     icon,
+    iconButton,
     liveTag,
     openDialog,
     toast,
@@ -110,7 +111,7 @@ function requestRun(profile: Profile, account: Account) {
     const previous = account.running ? undefined : sameKind(profile, account).find(item => item.running);
     if (!previous) return void toggle(profile, account);
     openDialog(
-        `启动“${account.name}”？`,
+        `启动 ${account.name}`,
         `<div class="dbody"><p>正在运行的 <strong>${esc(previous.name)}</strong> 会关闭</p></div>`,
         `<button type="button" class="btn" data-action="close-dialog">取消</button><button class="btn primary" autofocus data-action="account-switch" data-id="${account.id}">启动</button>`,
     );
@@ -212,7 +213,7 @@ export function accountsSection(profile: Profile, web: WebState[], { menu, offli
         <div class="row bar">
             <div class="tabs" style="--at: ${KINDS.indexOf(tab)}" role="group" aria-label="账号类型">${tabs.join("")}</div>
             <span class="grow"></span>
-            <label class="row">信息保护<input type="checkbox" role="switch" class="switch" data-action="account-mask" ${masked ? "checked" : ""} /></label>
+            ${iconButton(masked ? "eyeOff" : "eye", masked ? "显示邮箱" : "隐藏邮箱", "account-mask")}
             <button class="btn primary" data-action="account-add">${icon("plus")}账号</button>
         </div>
         <div class="slide" data-key="${tab}" data-from="${forward ? "right" : "left"}">${cards.join("") || `<div class="empty" data-key="empty">还没有 ${tab} 账号</div>`}</div>
@@ -235,9 +236,9 @@ export function pickAccountMenu(profile: Profile | undefined, id: string, value:
     if (value === "browser") return void openBrowser(account);
     if (value !== "remove") return;
     openDialog(
-        "删除账号",
-        `<div class="dbody"><p>会一起删除“${esc(account.name)}”在 Edge 和 Chrome 里的登录和数据，无法恢复。</p></div>`,
-        `<button type="button" class="btn" autofocus data-action="close-dialog">取消</button><button class="btn danger" data-action="account-remove" data-id="${id}">删除账号</button>`,
+        `删除账号 ${account.name}`,
+        '<div class="dbody"><p>登录状态也会清除，<strong>无法恢复</strong></p></div>',
+        `<button type="button" class="btn" autofocus data-action="close-dialog">取消</button><button class="btn danger" data-action="account-remove" data-id="${id}">删除</button>`,
     );
 }
 
@@ -273,7 +274,6 @@ function drawBrowser() {
     openDialog(
         "浏览器设置",
         `<form id="account-browser" novalidate><div class="dbody">
-            <p class="caption">${esc(`${account.kind} · ${account.name}`)}</p>
             ${browserPicker(snapshot, chosen)}
             <p class="browser-note" data-key="note">${notes.join("，")}</p>
         </div><div class="dfoot"><button type="button" class="btn" data-action="close-dialog">取消</button><button class="btn primary" ${changed && !saving ? "" : "disabled"}>${saving ? icon("run", "spin") : ""}保存</button></div></form>`,
@@ -331,12 +331,12 @@ async function add(profile: Profile, name: string) {
     const kind = tab;
     // 每一类分开显示，各自不重名就行。大小写不同也算重名
     const taken = profile.accounts.some(item => item.kind === kind && item.name.toLowerCase() === name.toLowerCase());
-    if (taken) return openAdd(`已经有叫“${name}”的 ${kind} 账号了，换个名字`);
+    if (taken) return openAdd("已经有这个名称了，换一个");
     const before = new Set(profile.accounts.map(item => item.id));
     const problem = await call("add_account", { profile: profile.id, kind, name, browser: chosen });
     if (problem) return openAdd(problem);
     closeDialog();
-    toast(`已添加“${name}”`);
+    toast(`已添加 ${name}`);
     // 账号多时新卡片在最后，可能在屏幕外
     const created = currentProfile()?.accounts.find(item => !before.has(item.id));
     if (created) document.querySelector(`.account[data-key="${created.id}"]`)?.scrollIntoView({ block: "nearest" });
@@ -354,7 +354,7 @@ async function saveBrowser(profile: Profile) {
         return toast(problem, true);
     }
     closeDialog();
-    toast(`“${name}”以后用 ${browserName(chosen)} 打开`);
+    toast(`以后用 ${browserName(chosen)} 打开 ${name}`);
 }
 
 async function remove(profile: Profile, account: Account, button: HTMLElement) {
@@ -364,7 +364,7 @@ async function remove(profile: Profile, account: Account, button: HTMLElement) {
     const problem = await call("remove_account", { profile: profile.id, id: account.id });
     closeDialog();
     states.delete(account.id);
-    toast(problem || `已删除“${account.name}”`, Boolean(problem));
+    toast(problem || `已删除 ${account.name}`, Boolean(problem));
 }
 
 export const isMasked = () => masked;

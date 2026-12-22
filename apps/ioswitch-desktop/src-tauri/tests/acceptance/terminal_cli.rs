@@ -643,7 +643,7 @@ fn terminal_cli_store_powershell_is_refused_before_any_script() {
     assert!(
         error
             .to_string()
-            .contains("请在设置里选择独立安装或解压的 PowerShell 7"),
+            .contains("请在设置里换成系统自带的 PowerShell"),
         "{error}"
     );
     assert!(desktop.core.network().state().apps.is_empty());

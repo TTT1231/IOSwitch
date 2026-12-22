@@ -59,6 +59,8 @@
 | 网页版让档案重查新出口；出口意外变化时全部关闭，不自动打开 | `browser::web_asks_the_profile_to_recheck_a_new_exit`                                    |
 | 换线路后重新打开原来开着的网页版，切档后不打开             | `browser::web_reopens_after_changing_the_line`                                           |
 | 网站语言和浏览器菜单跟随出口地区，关掉后换回原来的         | `browser::web_language_follows_the_exit_region`                                          |
+| 换存放位置时登录跟着搬，位置不见了不新建空的             | `browser::web_data_moves_to_the_chosen_place_and_back`                                   |
+| 自己选浏览器程序，选的没了用自动找到的                     | `browser::browser_program_can_be_chosen`                                                 |
 | 账号的保存、换浏览器和删除，数据被占用时不删               | `browser::accounts_*`                                                                    |
 | 激活一次后自动启动，端口和密钥不变                         | `only_activated_profile_resumes_on_open`、`reopening_keeps_ports_and_secret`             |
 | 换节点不换档案                                             | `profile_keeps_identity_when_node_changes`                                               |

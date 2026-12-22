@@ -31,7 +31,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-pub use browser::{Environment, Launch as BrowserLaunch, WebState};
+pub use browser::{Launch as BrowserLaunch, WebState};
 use clash::Download;
 pub use config::render;
 pub use ioswitch_terminal::protocol::Shell;

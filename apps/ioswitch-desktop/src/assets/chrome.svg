@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+    <defs>
+        <linearGradient id="r" x1="24" y1="0" x2="24" y2="30" gradientUnits="userSpaceOnUse"><stop stop-color="#ee4638" /><stop offset="1" stop-color="#d93025" /></linearGradient>
+        <linearGradient id="y" x1="24" y1="12" x2="24" y2="48" gradientUnits="userSpaceOnUse"><stop stop-color="#fcca3a" /><stop offset="1" stop-color="#fbbb03" /></linearGradient>
+        <linearGradient id="g" x1="24" y1="12" x2="24" y2="48" gradientUnits="userSpaceOnUse"><stop stop-color="#34a853" /><stop offset="1" stop-color="#1e8a3c" /></linearGradient>
+        <linearGradient id="b" x1="24" y1="14.5" x2="24" y2="33.5" gradientUnits="userSpaceOnUse"><stop stop-color="#3f86f5" /><stop offset="1" stop-color="#2475ea" /></linearGradient>
+    </defs>
+    <circle cx="24" cy="24" r="12" fill="#fff" />
+    <path d="M24 12h20.78a24 24 0 0 0-41.56 0l10.39 18A12 12 0 0 1 24 12z" fill="url(#r)" />
+    <path d="M34.39 30 24 48a24 24 0 0 0 20.78-36H24a12 12 0 0 1 10.39 18z" fill="url(#y)" />
+    <path d="M13.61 30 3.22 12A24 24 0 0 0 24 48l10.39-18a12 12 0 0 1-20.78 0z" fill="url(#g)" />
+    <circle cx="24" cy="24" r="9.7" fill="url(#b)" />
+</svg>

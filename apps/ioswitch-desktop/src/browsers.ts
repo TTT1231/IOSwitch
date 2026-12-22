@@ -1,12 +1,13 @@
-import { invoke } from "@tauri-apps/api/core";
-
+import chromeLogo from "./assets/chrome.svg";
+import edgeLogo from "./assets/edge.svg";
 import type { BrowserId, CheckedItem, Snapshot, WebState } from "./types";
-import { esc, icon, toast } from "./ui";
+import { esc, icon } from "./ui";
 
-const LOGO: Record<BrowserId, string> = {
-    edge: '<svg viewBox="0 0 24 24" aria-hidden="true"><defs><linearGradient id="edge-sea" x1="3" y1="20" x2="21" y2="8" gradientUnits="userSpaceOnUse"><stop stop-color="#0c59a4"/><stop offset="1" stop-color="#1b9de2"/></linearGradient><linearGradient id="edge-wave" x1="2" y1="10" x2="22" y2="8" gradientUnits="userSpaceOnUse"><stop stop-color="#1f8fd6"/><stop offset=".5" stop-color="#2dc3c0"/><stop offset="1" stop-color="#5fd651"/></linearGradient></defs><path fill="url(#edge-sea)" d="M20.6 17.4A10 10 0 1 1 2 12c1-4 5-5.500 8-4.500-2 1.200-3 3.200-3 5.300 0 3.700 3.200 6.700 7.300 6.700 2.300 0 4.600-.8 6.300-2.100z"/><path fill="url(#edge-wave)" d="M2 12C2.200 6.300 6.700 2 12.200 2 18 2 22 6.200 22 10.700c0 3-2.300 5-5.200 5-2.200 0-3.600-.8-3.600-1.700 0-.7.8-1 .8-2.500 0-2.300-2.200-4.200-5-4.200C5.700 7.300 2.900 9 2 12z"/></svg>',
-    chrome: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#ea4335" d="M12 2a10 10 0 0 1 8.660 5H12a5 5 0 0 0-4.330 2.500L3.340 7A10 10 0 0 1 12 2z"/><path fill="#fbbc05" d="M20.660 7A10 10 0 0 1 12 22l4.330-7.500A5 5 0 0 0 12 7z"/><path fill="#34a853" d="M12 22A10 10 0 0 1 3.340 7l4.330 7.500A5 5 0 0 0 16.330 14.500z"/><circle cx="12" cy="12" r="5" fill="#fff"/><circle cx="12" cy="12" r="3.900" fill="#4285f4"/></svg>',
-};
+/** 两家的正式图标。用图片引入，同一页放几个也不会串用渐变 */
+const logo = (src: string) => `<img class="browser-logo" src="${src}" alt="" />`;
+const LOGO: Record<BrowserId, string> = { edge: logo(edgeLogo), chrome: logo(chromeLogo) };
+
+export const browserLogo = (id: BrowserId) => LOGO[id];
 
 export const browserName = (id: BrowserId) => (id === "edge" ? "Edge" : "Chrome");
 
@@ -31,7 +32,6 @@ export function browserPicker(snapshot: Snapshot, chosen: BrowserId): string {
 
 /** 展开着的那个网页版 */
 let expanded = "";
-let saving = false;
 
 const ITEMS = [
     ["exit", "出口"],
@@ -62,12 +62,10 @@ function detail(item: CheckedItem, show: (text: string) => string): string {
     return [actual, RESULT[item.result]].filter(Boolean).join(" · ");
 }
 
-/** `showIp` 沿用出口 IP 的隐藏规则，`masked` 是账号的信息保护 */
+/** 打开着的网页版和出口一不一致，一个都没开时不显示。`showIp` 沿用出口 IP 的隐藏规则，`masked` 是账号列表的眼睛关着 */
 export function environmentSection(snapshot: Snapshot, showIp: (ip: string) => string, masked: boolean): string {
     const profile = snapshot.profiles.find(item => item.id === snapshot.current);
     if (!profile) return "";
-    const target = snapshot.environment;
-    const waiting = snapshot.manager.ip_check?.items[0]?.status === "checking" ? "正在查" : "查不到地区";
     const rows = snapshot.manager.web.flatMap(web => {
         const account = profile.accounts.find(item => item.id === web.account);
         if (!account || !web.open || !web.check) return [];
@@ -88,48 +86,20 @@ export function environmentSection(snapshot: Snapshot, showIp: (ip: string) => s
             </li>`,
         ];
     });
+    if (!rows.length) return "";
     return `<section class="check-item" data-key="environment">
         <div class="head"><span class="name">浏览器环境</span></div>
-        <div class="environment">
-            <label class="qrow"><span class="qname">语言跟随出口</span><span class="qvalue">${esc(target ? (target.language ?? "没有对应的语言") : waiting)}</span><input type="checkbox" role="switch" class="switch" id="follow-language" ${profile.follow_language ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
-            <div class="qrow"><span class="qname">出口地区的时区</span><span class="qvalue">${esc(target ? (target.timezone ?? "有多个时区，不能确定") : waiting)}</span></div>
-            ${rows.length ? `<ul class="env-list">${rows.join("")}</ul>` : ""}
-        </div>
+        <ul class="env-list">${rows.join("")}</ul>
     </section>`;
 }
 
-interface Host {
-    snapshot: () => Snapshot | null;
-    refresh: () => Promise<void>;
-    redraw: () => void;
-}
-
-export function bindEnvironment(host: Host) {
+export function bindEnvironment(redraw: () => void) {
     document.addEventListener("click", event => {
         const button =
             event.target instanceof Element ? event.target.closest<HTMLElement>('[data-action="environment"]') : null;
         if (!button) return;
         const id = button.dataset.id ?? "";
         expanded = expanded === id ? "" : id;
-        host.redraw();
-    });
-    document.addEventListener("change", async event => {
-        const input = event.target;
-        const profile = host.snapshot()?.current;
-        if (!(input instanceof HTMLInputElement) || input.id !== "follow-language" || !profile) return;
-        const on = input.checked;
-        saving = true;
-        host.redraw();
-        let problem = "";
-        try {
-            await invoke("set_follow_language", { profile, on });
-        } catch (error) {
-            problem = String(error);
-            input.checked = !on;
-        }
-        saving = false;
-        await host.refresh();
-        host.redraw();
-        toast(problem || "下次打开网页版时生效", Boolean(problem));
+        redraw();
     });
 }

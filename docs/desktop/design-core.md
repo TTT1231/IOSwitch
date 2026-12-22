@@ -40,7 +40,7 @@
 - 路径、节点标识和请求编号经 `IOSWITCH_CHECK`、`IOSWITCH_REPORT`、`IOSWITCH_TICKET`、`IOSWITCH_BADGE`、`IOSWITCH_CWD`、`IOSWITCH_RC` 传给脚本，脚本里只有固定指令和端口号。放行后这些变量从 Shell 里删掉。
 - 助手和普通连接的 CLI 在恢复 Shell 前注册控制台事件回调，放行前收到 Ctrl+C、Ctrl+Break 或关闭窗口就结束本次进程；回调前先撤销从父进程继承的“忽略 Ctrl+C”。助手放行前和桌面端断开也结束 Shell。
 - 带 `-Command`、`/c`、`-c` 的 Shell 只执行一条命令，不加引导脚本，Shell 恢复后就做最终确认。
-- **商店版 PowerShell 不用作受管终端**：实测它本身能进作业，但它启动的程序不在作业里，强制结束 IOSwitch 时关不掉。程序是执行别名或在 WindowsApps 包目录里时，在执行用户配置前拒绝。默认优先找独立安装的 pwsh.exe。
+- **商店版 PowerShell 不用作受管终端**：实测它本身能进作业，但它启动的程序不在作业里，强制结束 IOSwitch 时关不掉。程序是执行别名或在 WindowsApps 包目录里时，在执行用户配置前拒绝。默认用独立安装或解压的 pwsh.exe，没有就用系统自带的 powershell.exe。
 - Windows Terminal 1.25 实测：复制标签页按原配置的命令新开普通页，不重放助手；进程退出后按 Enter 重启、恢复旧会话会重跑原来的命令，请求编号已用过，助手提示「这次终端启动请求已失效」后退出，不创建 Shell。正在启动时重放也一样被拒，不影响原来的启动。
 - 提示符标识只在有节点标识时加：Cmd 用带引号的 `set "PROMPT=..."`，`prompt` 命令会把 `&` 前的空格也算进去；Git Bash 加在 PS1 最后一个 `\n` 转义之后。
 
@@ -62,6 +62,7 @@
 - 不用隐藏窗口加 `--window-position`：这个参数对之后每个新窗口都生效。
 - 核对前把 `Default/Sessions` 改名挪开，之后放回。用户开了「继续浏览上次打开的网页」时，无窗口模式也会恢复旧标签页，没通过就访问了账号网站，核对页关了浏览器也不退出。核对到一半被强制结束的，下次打开前先放回。
 - 无窗口模式会改 `browser.window_placement`，核对后还原。
+- 换存放位置时先关掉全部网页版，拿到 `web_data` 的写锁再搬；打开网页版、删除账号和档案拿读锁。同一个盘直接改名，不同的盘先复制成 `.deleting` 再改名，保存设置后才删原来的，中途失败全部退回。自己选的位置用 `protect` 限制成只有当前用户能读。
 - `Preferences` 或 `Local State` 损坏时，和浏览器自己的做法一样，改名成 `.bad` 留着，从默认设置重新开始。只是被占用、暂时读不了的不动。`Local State` 里有解密登录信息的密钥，它坏了网站要重新登录。有过 `.bad` 的不算新目录，不会因为登录了微软账号被清掉。
 - 核对和正式打开各用一个作业：强制结束过进程的作业，有时再放新进程会报拒绝访问。结束作业时拿着进程句柄等到真正退出，进程离开作业列表时文件可能还占着。
 - Edge 的 WebRTC 用自带扩展设置 `webRTCIPHandlingPolicy`，启动参数和 `Preferences` 都无效。扩展在核对页打开后约一秒才生效，所以没通过时隔一会儿重测。Chrome 不加载 `--load-extension`，只能写策略 `WebRtcIPHandling`。
@@ -73,7 +74,7 @@
 - QUIC 不会绕过代理：在真实节点上打开 ChatGPT、Claude 和 Google，网站都提示可以用 QUIC，网络日志里没有 QUIC 连接，也没有直接发往外网的数据；`--disable-quic` 是多一层保险。DNS 由代理解析，但 Edge 的安全 DNS 会直接向本机 DNS 服务器查 `dns.google`，所以每次打开前把 `Local State` 的 `dns_over_https.mode` 写成 `off`。
 - 新的数据目录第一次启动时，浏览器会用空密码登录一次 Windows，看账户有没有设密码。设了密码就记一次输错，Windows 常见的设置是 10 分钟内满 10 次就锁定账户，连着开几个新账号或跑一遍自动化测试就会触发。所以每次打开前在 `Local State` 的 `password_manager` 写好“刚查过、有密码”，浏览器就不再试；它自己查出没有密码的不动。
 - 字体跟着菜单语言变，不用另外设：没指定字体、`sans-serif`、`serif` 和等宽都换成那个地区的。`system-ui` 例外，它是 Windows 的界面字体，启动参数、`Preferences` 和 `@font-face` 都改不了。实测日本节点上没登录的 ChatGPT 首页，日文全部用微软雅黑（Microsoft YaHei UI）；Claude 登录页是网站自带字体、微软雅黑和 Yu Gothic 混用。
-- 新目录启动前写一次默认收藏：`Bookmarks` 放四个查 IP 的网站，`Preferences` 的 `bookmark_bar.show_on_all_tabs` 设为真。Edge 和 Chrome 都认这一项，Chrome 159 会自己换成新的 `visibility_state`。
+- 新目录启动前写一次默认收藏：`Bookmarks` 放四个查 IP 的网站，`Preferences` 的 `bookmark_bar.show_on_all_tabs` 设为真。Edge 和 Chrome 都认这一项，Chrome 159 会自己换成新的 `visibility_state`。Edge 另外把 `lightning.import_button_dismissed` 设为真，去掉“导入收藏夹”按钮。
 - 时区没有启动参数，`TZ` 环境变量也无效，只核对不修改。
 
 关闭分两种。用户主动停档、切档、换线路、换浏览器、删除账号时，向作业里每个顶层窗口发一次 `WM_CLOSE`，最多等 5 秒再结束作业；只发一次，重复发会把刚弹出的保存确认框也关掉。运行监视发现问题时直接结束作业。换线路前记下开着的账号，只放在内存里，新线路成功后逐个重新打开。
@@ -285,7 +286,7 @@ Chrome 策略用系统的 `reg.exe` 提权写到 `HKEY_USERS\<SID>`，因为确�
 | `mihomo/`                                               | 各档案的内核文件，见[每个档案的内核文件](#每个档案的内核文件)                                                        | 删除档案时                                               |
 | `profiles.json`                                         | 档案和下面的账号、代理（含订阅地址）、当前档案，以及每个代理的每个节点对应的出口 IP 和参数指纹。出口 IP 记录目前只能手动从这里删 | 不清理。文件损坏时另存为 `profiles.json.bad`             |
 | `proxies/<代理编号>/`                                   | `source.yaml` 是代理的完整内容，`overlay.yaml` 是在 Clash Verge 里另外加的部分                                       | 删除代理时                                               |
-| `browsers/<账号编号>/{edge,chrome}/`                    | 账号网页版的浏览器数据，由浏览器自己写。旁边的 `edge.json`、`chrome.json` 记着语言是不是 IOSwitch 写的，`webrtc-extension-*` 是给受管 Edge 加载的扩展 | 删除账号或档案时                                         |
+| `browsers/<账号编号>/{edge,chrome}/`                    | 账号网页版的浏览器数据，由浏览器自己写。可以在设置里换到别处。旁边的 `edge.json`、`chrome.json` 记着语言是不是 IOSwitch 写的，`webrtc-extension-*` 是给受管 Edge 加载的扩展 | 删除账号或档案时                                         |
 | `logs/mihomo.log`                                       | 内核日志，订阅地址已隐藏                                                                                             | 持续追加，满 10 MB 换新文件，旧的留一份 `mihomo.log.old` |
 | `logs/subscription.log`                                 | 订阅更新的成功和失败记录，不含订阅地址                                                                               | 不清理，持续追加                                         |
 | `logs/exit-probe.log`                                   | 出口核对的失败和重试，网页版核对没通过的原因                                                                                                 | 不清理，持续追加                                         |

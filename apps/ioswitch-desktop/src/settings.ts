@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 
-import type { ShellId, ShellSettings, Snapshot, Window } from "./types";
-import { esc, icon, toast } from "./ui";
+import { browserLogo, browserName } from "./browsers";
+import type { BrowserEntry, ShellId, ShellSettings, Snapshot, Window } from "./types";
+import { closeDialog, esc, icon, openDialog, toast } from "./ui";
 
 const WINDOWS: { id: Window; name: string }[] = [
     { id: "windows-terminal", name: "Windows Terminal" },
@@ -20,9 +21,9 @@ const spaced = (name: string) => (/^[\x20-\x7e]+$/.test(name) ? ` ${name} ` : na
 
 const windowName = (id: Window) => WINDOWS.find(item => item.id === id)?.name ?? "";
 
-/** 路径后面跟一个“更改”，没有路径时是“选择” */
-const pathLine = (shell: ShellId, path: string, action: string, missing: string) =>
-    `<span class="cut ${path ? "" : "s-warn"}" data-tip="${esc(path)}" data-tip-cut>${esc(path || missing)}</span><button type="button" class="link" data-action="${action}" data-shell="${shell}" ${saving ? "disabled" : ""}>${path ? "更改" : "选择"}</button>`;
+/** 路径后面跟一个“更改”，没有路径时是“选择”。`menu` 是点了弹出菜单，不直接选文件 */
+const pathLine = (shell: ShellId, path: string, action: string, missing: string, menu = false) =>
+    `<span class="cut ${path ? "" : "s-warn"}" data-tip="${esc(path)}" data-tip-cut>${esc(path || missing)}</span><button type="button" class="link" data-action="${action}" data-shell="${shell}" ${menu ? 'aria-haspopup="listbox"' : ""} ${saving ? "disabled" : ""}>${path ? "更改" : "选择"}</button>`;
 
 /** 一种终端一行：左边名字和程序位置，右边选窗口。选“其他”时下面展开终端程序和参数 */
 function shellRow(shell: ShellSettings, menuOpen: boolean): string {
@@ -32,7 +33,8 @@ function shellRow(shell: ShellSettings, menuOpen: boolean): string {
         <div class="shell-main" data-key="main">
             <div class="shell-text">
                 <div class="shell-name">${esc(shell.name)}</div>
-                <div class="shell-path">${pathLine(shell.id, shell.program, "settings-shell", "没有找到")}</div>
+                <div class="shell-path">${pathLine(shell.id, shell.program, shell.versions.length ? "pick-program" : "settings-shell", "没有找到", shell.versions.length > 0)}</div>
+                ${shell.store ? '<div class="shell-note s-warn" data-key="store">商店版不能用，请换一个</div>' : ""}
             </div>
             <button class="chip select" data-action="pick-window" data-shell="${shell.id}" aria-haspopup="listbox" aria-expanded="${menuOpen}" aria-label="${esc(shell.name)}的窗口" ${saving ? "disabled" : ""}><span class="grow">${windowName(window)}</span>${icon("down")}</button>
         </div>
@@ -74,6 +76,43 @@ function setIpapiKey(key: string | null) {
     });
 }
 
+/** Edge 和 Chrome 用哪个程序。自动找到的直接用，装了几个版本或装在别处时可以换 */
+function browserRow({ id, name, program }: BrowserEntry): string {
+    return `<div class="key-pref" data-key="${id}"><span class="key-name with-logo">${browserLogo(id)}${name}</span><div class="key-actions"><span class="place cut" data-tip="${esc(program)}" data-tip-cut>${esc(program || "未安装")}</span><button type="button" class="link" data-action="pick-program" data-shell="${id}" aria-haspopup="listbox" ${saving ? "disabled" : ""}>${program ? "更改" : "选择"}</button></div></div>`;
+}
+
+/** 正在搬浏览器数据，可能要一会儿 */
+let moving = false;
+
+function placeRow(snapshot: Snapshot): string {
+    const off = saving ? "disabled" : "";
+    const right = moving
+        ? `<span class="place" role="status">${icon("run", "spin")}正在移动</span>`
+        : `<span class="place cut" data-tip="${esc(snapshot.browsers_dir)}" data-tip-cut>${esc(snapshot.browsers_dir)}</span><button type="button" class="link" data-action="place-change" ${off}>更改</button>${snapshot.browsers_moved ? `<button type="button" class="link" data-action="place-reset" ${off}>恢复默认</button>` : ""}`;
+    return `<div class="key-pref" data-key="place"><span class="key-name">数据存放位置</span><div class="key-actions">${right}</div></div>`;
+}
+
+/** 还没确认的新位置，空着是默认位置 */
+let place: string | null = null;
+
+/** 开着的网页版要先关掉，问过再动 */
+function askMove(next: string | null) {
+    const web = host?.snapshot()?.manager.web ?? [];
+    place = next;
+    if (!web.length) return movePlace();
+    const names = [...new Set(web.map(item => browserName(item.browser)))].join("、");
+    openDialog(
+        "更改数据存放位置",
+        `<div class="dbody"><p>正在运行的 <strong>${names}</strong> 会关闭</p></div>`,
+        '<button type="button" class="btn" data-action="close-dialog">取消</button><button type="button" class="btn primary" autofocus data-action="place-move">更改</button>',
+    );
+}
+
+function movePlace() {
+    moving = true;
+    void commit("set_browsers_dir", { dir: place }, "已更改数据存放位置", () => (moving = false));
+}
+
 /** `menuShell` 是窗口菜单正打开的那种终端 */
 export function settingsPage(snapshot: Snapshot, menuShell: string | null): string {
     return `<div class="wrap enter" data-key="settings">
@@ -83,12 +122,15 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
             <div class="shells" data-key="shells">${snapshot.shells.map(shell => shellRow(shell, shell.id === menuShell)).join("")}</div>
         </section>
         <section class="card group" data-key="check">
-            <div class="row group-head" data-key="head">${icon("shield")}<h2>出口检查</h2></div>
+            <div class="row group-head" data-key="head">${icon("search")}<h2>出口检查</h2></div>
             ${ipapiRow(snapshot)}
         </section>
         <section class="card group" data-key="browser">
             <div class="row group-head" data-key="head">${icon("globe")}<h2>浏览器</h2></div>
+            ${snapshot.browsers.map(browserRow).join("")}
+            <label class="row pref" data-key="language">语言跟随出口<input type="checkbox" role="switch" class="switch" id="follow-language" ${snapshot.follow_language ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
             <label class="row pref" data-key="webrtc">WebRTC 防护<input type="checkbox" role="switch" class="switch" id="webrtc-guard" ${snapshot.webrtc_guard ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
+            ${placeRow(snapshot)}
         </section>
         <section class="card group" data-key="quit">
             <label class="row pref" data-key="confirm">退出前确认<input type="checkbox" role="switch" class="switch" id="confirm-quit" ${snapshot.confirm_quit ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
@@ -106,6 +148,48 @@ export function windowChoices(snapshot: Snapshot, id: string) {
         used: item.id === current,
         note: item.id === "windows-terminal" && shell && !shell.windows_terminal ? "未安装" : undefined,
     }));
+}
+
+/** 程序菜单里的“选择文件”，不会和路径重复 */
+const BROWSE = "browse";
+
+const browse = (divided: boolean) => ({ value: BROWSE, name: "选择文件", used: false, note: undefined, divided });
+
+const samePath = (one: string, other: string) => one.toLowerCase() === other.toLowerCase();
+
+function browserChoices({ program, versions }: BrowserEntry) {
+    // 同一个版本装了两份时，写出路径才分得清
+    const twice = (name: string) => versions.filter(item => item.name === name).length > 1;
+    const items = versions.map(item => ({
+        value: item.program,
+        name: item.name,
+        used: samePath(item.program, program),
+        note: twice(item.name) ? item.program : undefined,
+        divided: false,
+    }));
+    return [...items, browse(items.length > 0)];
+}
+
+async function chooseBrowser(browser: BrowserEntry, value: string) {
+    const program = value === BROWSE ? await pick("pick_program") : value;
+    if (!program || samePath(program, browser.program)) return;
+    const name = browser.versions.find(item => samePath(item.program, program))?.name ?? `选择的 ${browser.name}`;
+    await commit("set_browser_program", { browser: browser.id, program }, `已换成 ${name}，下次打开网页版时生效`);
+}
+
+/** 电脑上找到的几个版本，最后可以自己选文件 */
+export function programChoices(snapshot: Snapshot, id: string) {
+    const browser = snapshot.browsers.find(item => item.id === id);
+    if (browser) return browserChoices(browser);
+    const shell = snapshot.shells.find(item => item.id === id);
+    const items = (shell?.versions ?? []).map(({ name, program, store }) => ({
+        value: program,
+        name,
+        used: store ? shell?.store === true : samePath(program, shell?.program ?? ""),
+        note: store ? "不能用" : undefined,
+        divided: false,
+    }));
+    return [...items, browse(true)];
 }
 
 type Patch = Partial<Record<"program" | "window" | "terminal" | "terminal_args", string>>;
@@ -140,9 +224,9 @@ async function commit(command: string, args: Record<string, unknown>, done: stri
 const save = (shell: ShellId, patch: Patch, done: string) =>
     commit("set_shell", { patch: { shell, ...patch } }, done, () => (pending = null));
 
-async function pickProgram(): Promise<string | null> {
+async function pick(command: "pick_program" | "pick_folder"): Promise<string | null> {
     try {
-        return await invoke<string | null>("pick_program");
+        return await invoke<string | null>(command);
     } catch (error) {
         toast(String(error), true);
         return null;
@@ -151,11 +235,27 @@ async function pickProgram(): Promise<string | null> {
 
 /** 先选文件，取消就什么都不改 */
 async function pickThen(shell: ShellId, patch: (path: string) => Patch, done: string) {
-    const path = await pickProgram();
+    const path = await pick("pick_program");
     if (path) await save(shell, patch(path), done);
 }
 
 const findShell = (id: string | undefined) => host?.snapshot()?.shells.find(shell => shell.id === id);
+
+const changed = (shell: ShellSettings) => `已换成选择的${spaced(shell.name)}`;
+
+/** 程序菜单里选了一项 */
+export function chooseProgram(id: string, value: string) {
+    const browser = host?.snapshot()?.browsers.find(item => item.id === id);
+    if (browser && !saving) return void chooseBrowser(browser, value);
+    const shell = findShell(id);
+    if (!shell || saving) return;
+    if (value === BROWSE) return void pickThen(shell.id, program => ({ program }), changed(shell));
+    const version = shell.versions.find(item => item.program === value);
+    if (!version) return;
+    if (version.store) return toast("商店版启动的程序没法随档案一起关闭，不能用", true);
+    if (samePath(value, shell.program)) return;
+    void save(shell.id, { program: value }, `已换成 ${version.name}`);
+}
 
 /** 窗口菜单里选了一项 */
 export function chooseWindow(id: string, value: string) {
@@ -194,10 +294,15 @@ export function bindSettings(next: Host) {
             return;
         }
         if (action === "key-clear") return setIpapiKey(null);
+        if (action === "place-change") return void pick("pick_folder").then(dir => dir && askMove(dir));
+        if (action === "place-reset") return askMove(null);
+        if (action === "place-move") {
+            closeDialog();
+            return movePlace();
+        }
         const shell = findShell(target.dataset.shell);
         if (!shell) return;
-        if (action === "settings-shell")
-            void pickThen(shell.id, program => ({ program }), `已换成选择的${spaced(shell.name)}`);
+        if (action === "settings-shell") void pickThen(shell.id, program => ({ program }), changed(shell));
         else if (action === "settings-terminal")
             void pickThen(shell.id, terminal => ({ terminal, window: "custom" }), "已换成选择的终端程序");
     });
@@ -219,6 +324,12 @@ export function bindSettings(next: Host) {
         const on = input.checked;
         if (input.id === "confirm-quit")
             return setSwitch(input, "set_confirm_quit", on ? "退出前会先确认" : "退出时不再确认");
+        if (input.id === "follow-language")
+            return setSwitch(
+                input,
+                "set_follow_language",
+                on ? "语言会跟随出口，下次打开网页版时生效" : "语言不再跟随出口，下次打开网页版时生效",
+            );
         if (input.id === "webrtc-guard")
             return setSwitch(
                 input,

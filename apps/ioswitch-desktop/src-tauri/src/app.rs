@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -24,6 +24,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use crate::{
     accounts::{Account, BrowserEntry, Reopen, WebFailure},
     badge,
+    browser::Browser,
     browser::files,
     network::{
         self, App, Host, Manager, Profile, Settings, State as NetworkState, Status, clash, latency,
@@ -52,13 +53,6 @@ pub struct SavedProfile {
     pub activated: bool,
     #[serde(default)]
     pub accounts: Vec<Account>,
-    /// 网页版的语言跟随出口地区
-    #[serde(default = "on")]
-    pub follow_language: bool,
-}
-
-fn on() -> bool {
-    true
 }
 
 #[derive(Clone, Serialize)]
@@ -83,8 +77,11 @@ pub struct Snapshot {
     /// 网页版可以用的浏览器
     pub browsers: Vec<BrowserEntry>,
     pub webrtc_guard: bool,
-    /// 当前出口对应的网页语言和时区，还没查到地区时为空
-    pub environment: Option<network::Environment>,
+    /// 网页版的语言跟随出口地区
+    pub follow_language: bool,
+    /// 浏览器数据的存放位置，`browsers_moved` 是用户自己选的
+    pub browsers_dir: String,
+    pub browsers_moved: bool,
     /// 换线路后没能重新打开的网页版
     pub web_failures: Vec<WebFailure>,
 }
@@ -136,8 +133,12 @@ pub struct Core {
     apps: Vec<AppTarget>,
     /// Windows Terminal 的 wt.exe
     windows_terminal: Option<PathBuf>,
+    /// 电脑上找到的 PowerShell，能用的在前
+    powershells: Vec<ShellVersion>,
     /// 启动档案和更新它的节点互斥。需要同时持有时先锁它，再锁 `inner`
     pub(crate) line: Mutex<()>,
+    /// 用到浏览器数据时拿读锁，换存放位置时拿写锁
+    pub(crate) web_data: RwLock<()>,
     pub(crate) inner: Mutex<Inner>,
 }
 
@@ -221,6 +222,17 @@ pub(crate) struct Saved {
     /// 关掉了网页版的 WebRTC 防护
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub webrtc_off: bool,
+    /// 网页版的语言不跟随出口地区
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub language_off: bool,
+    /// 用户选的浏览器数据位置，没选过时放在 IOSwitch 自己的目录里
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browsers_dir: Option<PathBuf>,
+    /// 用户选的浏览器程序，没选过时自动找
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chrome: Option<PathBuf>,
 }
 
 /// 设置页和“终端”菜单里的终端
@@ -304,6 +316,15 @@ impl ShellChoice {
     }
 }
 
+/// 电脑上找到的一个 PowerShell
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ShellVersion {
+    pub name: &'static str,
+    pub program: PathBuf,
+    /// 微软商店版，列出来但不能选
+    pub store: bool,
+}
+
 /// 界面上显示的设置，没设过的项是自动选的结果
 #[derive(Clone, Serialize)]
 pub struct ShellSettings {
@@ -311,6 +332,10 @@ pub struct ShellSettings {
     pub name: &'static str,
     /// 找不到时为空
     pub program: String,
+    /// 微软商店版的 PowerShell，不能用作受管终端
+    pub store: bool,
+    /// 电脑上找到的几个版本，点“更改”时列出来。只有 PowerShell 有
+    pub versions: Vec<ShellVersion>,
     pub window: Window,
     /// 找到了 Windows Terminal
     pub windows_terminal: bool,
@@ -353,6 +378,22 @@ impl Saved {
             .iter()
             .find(|profile| profile.id == id)
             .ok_or_else(|| "这个档案已经不存在".into())
+    }
+
+    /// 选过的程序卸载或删掉了就不算，改用自动找到的
+    pub fn browser_program(&self, browser: Browser) -> Option<PathBuf> {
+        let chosen = match browser {
+            Browser::Edge => &self.edge,
+            Browser::Chrome => &self.chrome,
+        };
+        chosen.clone().filter(|path| path.is_file())
+    }
+
+    pub fn browser_slot(&mut self, browser: Browser) -> &mut Option<PathBuf> {
+        match browser {
+            Browser::Edge => &mut self.edge,
+            Browser::Chrome => &mut self.chrome,
+        }
     }
 
     fn shell(&self, shell: ShellId) -> &ShellChoice {
@@ -503,6 +544,7 @@ impl Core {
         let saved = Saved::load(&profiles_file);
         let resuming = saved.resumable().is_some();
         let ipapi_key = saved.ipapi_key.clone();
+        let powershells = powershells();
         // 上次被强制结束时留下的临时文件，可能含有凭据
         network::clear_temp(&settings);
         let core = Arc::new(Self {
@@ -512,9 +554,11 @@ impl Core {
             core_file: settings.core.clone(),
             log_file,
             data_dir,
-            apps: app_targets(),
+            apps: app_targets(&powershells),
             windows_terminal: windows_terminal(),
+            powershells,
             line: Mutex::new(()),
+            web_data: RwLock::new(()),
             inner: Mutex::new(Inner {
                 saved,
                 loaded: HashMap::new(),
@@ -569,12 +613,7 @@ impl Core {
                 sub.failure = proxy.failure.clone();
             }
         }
-        let environment = manager
-            .ip_check
-            .as_ref()
-            .and_then(|check| network::Environment::of(check, manager.exit_ip?));
         Snapshot {
-            environment,
             manager,
             proxies: self.proxy_infos(&inner),
             importable: Self::importable(&inner),
@@ -600,8 +639,11 @@ impl Core {
                     String::new()
                 }
             }),
-            browsers: Self::browser_entries(),
+            browsers: Self::browser_entries(&inner.saved),
             webrtc_guard: !inner.saved.webrtc_off,
+            follow_language: !inner.saved.language_off,
+            browsers_dir: self.browsers_root(&inner.saved).display().to_string(),
+            browsers_moved: inner.saved.browsers_dir.is_some(),
             web_failures: inner.web_failures.clone(),
         }
     }
@@ -684,10 +726,19 @@ impl Core {
 
     fn shell_settings(&self, shell: ShellId, choice: &ShellChoice) -> ShellSettings {
         let shown = |path: Option<&PathBuf>| path.map(|path| path.display().to_string());
+        let program = self.shell_program(shell, choice);
         ShellSettings {
             id: shell,
             name: shell.title(),
-            program: shown(self.shell_program(shell, choice).as_ref()).unwrap_or_default(),
+            store: shell == ShellId::Powershell
+                && program
+                    .as_deref()
+                    .is_some_and(ioswitch_terminal::process::packaged),
+            program: shown(program.as_ref()).unwrap_or_default(),
+            versions: match shell {
+                ShellId::Powershell => self.powershells.clone(),
+                _ => vec![],
+            },
             window: self.window(choice),
             windows_terminal: self.windows_terminal.is_some(),
             terminal: shown(choice.terminal.as_ref()).unwrap_or_default(),
@@ -802,7 +853,6 @@ impl Core {
                     node: node.into(),
                     activated: false,
                     accounts: vec![],
-                    follow_language: true,
                 });
                 if !running {
                     saved.current = Some(id.clone());
@@ -833,6 +883,7 @@ impl Core {
         if current {
             self.stop()?;
         }
+        let _data = self.use_web_data();
         let gone = self.retire_accounts(id)?;
         let removed = lock(&self.inner).edit(&self.profiles_file, |saved| {
             saved.profiles.retain(|profile| profile.id != id);
@@ -1132,8 +1183,8 @@ fn find_core() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("mihomo.exe"))
 }
 
-/// 桌面和命令行验收共用同一个 PowerShell 安装。独立安装或解压的 pwsh.exe 优先：
-/// 商店版启动的程序会离开作业，不能用作受管终端
+/// 验收跑业务命令用的 PowerShell 7。独立安装或解压的优先，没有时用商店版。
+/// 受管终端用哪个见 [`powershells`]
 pub fn powershell() -> Option<&'static Path> {
     static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     PATH.get_or_init(|| {
@@ -1155,6 +1206,35 @@ fn standalone_powershell() -> Option<PathBuf> {
         .find(|path| path.is_file() && !ioswitch_terminal::process::packaged(path))
 }
 
+/// 电脑上找到的 PowerShell，能用的在前，默认用第一个
+fn powershells() -> Vec<ShellVersion> {
+    let system =
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    // 执行别名不能当普通文件读，只核对它存在
+    let store = std::env::var_os("LOCALAPPDATA")
+        .map(|dir| PathBuf::from(dir).join(r"Microsoft\WindowsApps\pwsh.exe"))
+        .filter(|path| fs::symlink_metadata(path).is_ok());
+    [
+        ("PowerShell 7", standalone_powershell(), false),
+        (
+            "Windows PowerShell",
+            Some(system).filter(|path| path.is_file()),
+            false,
+        ),
+        ("PowerShell 7 商店版", store, true),
+    ]
+    .into_iter()
+    .filter_map(|(name, program, store)| {
+        program.map(|program| ShellVersion {
+            name,
+            program,
+            store,
+        })
+    })
+    .collect()
+}
+
 /// 同版的 ioswitch.exe，在桌面程序旁边的 cli 目录里
 fn find_cli() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -1162,14 +1242,19 @@ fn find_cli() -> Option<PathBuf> {
     cli.is_file().then_some(cli)
 }
 
-fn app_targets() -> Vec<AppTarget> {
+fn app_targets(powershells: &[ShellVersion]) -> Vec<AppTarget> {
+    // 商店版不能用作受管终端，自动选的时候跳过
+    let powershell = powershells
+        .iter()
+        .find(|version| !version.store)
+        .map(|version| version.program.clone());
     let mut targets = vec![];
     let shells: [(ShellId, &str, Option<PathBuf>, &str); 3] = [
         (
             ShellId::Powershell,
-            "PowerShell 7",
-            powershell().map(Path::to_owned),
-            "找不到 pwsh",
+            "PowerShell",
+            powershell,
+            "找不到 PowerShell",
         ),
         (ShellId::Cmd, "Cmd", cmd(), "找不到 cmd"),
         (ShellId::GitBash, "Git Bash", git_bash(), "找不到 Git Bash"),
@@ -1440,6 +1525,20 @@ pub async fn pick_file(window: WebviewWindow) -> Result<Option<String>, String> 
 }
 
 #[tauri::command]
+pub async fn pick_folder(window: WebviewWindow) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let folder = window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .blocking_pick_folder()?;
+        Some(folder.into_path().ok()?.display().to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn save_proxy(
     core: State<'_, Arc<Core>>,
     id: String,
@@ -1573,7 +1672,36 @@ pub async fn pick_program(window: WebviewWindow) -> Result<Option<String>, Strin
 mod tests {
     use std::path::Path;
 
-    use super::{ShellId, split_args, terminal_args};
+    use super::{ShellId, ShellVersion, app_targets, powershells, split_args, terminal_args};
+
+    #[test]
+    fn default_powershell_is_never_the_store_version() {
+        let version = |name, program: &str, store| ShellVersion {
+            name,
+            program: program.into(),
+            store,
+        };
+        let chosen = |versions: &[ShellVersion]| {
+            let targets = app_targets(versions);
+            let target = targets.iter().find(|target| target.id == "powershell");
+            target.unwrap().app.as_ref().map(|app| app.program.clone())
+        };
+        let store = version("PowerShell 7 商店版", r"C:\WindowsApps\pwsh.exe", true);
+        let system = version("Windows PowerShell", r"C:\Windows\powershell.exe", false);
+        assert_eq!(
+            chosen(&[system.clone(), store.clone()]),
+            Some(system.program.clone())
+        );
+        assert_eq!(chosen(&[store]), None);
+        // 每台 Windows 都有系统自带的，排在商店版前面
+        let found = powershells();
+        assert!(
+            found
+                .iter()
+                .any(|version| version.name == "Windows PowerShell")
+        );
+        assert!(found.iter().take_while(|version| !version.store).count() > 0);
+    }
 
     #[test]
     fn windows_terminal_uses_its_own_profiles() {
