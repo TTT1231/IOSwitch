@@ -70,6 +70,7 @@
 - Edge 默认把 Windows 的地区告诉网站：菜单和 Windows 同是中文时，`--lang=zh-TW` 读到的仍是 `zh-CN`。跟随时把 `edge.os_region_locale.share_pref` 设成 2（从不）。
 - Edge 传 `--disable-features=msImplicitSignin`，否则新目录一打开就登录 Windows 里的微软账号。这个参数没有公开文档，所以新目录核对后还要看有没有登录账号。
 - QUIC 不会绕过代理：在真实节点上打开 ChatGPT、Claude 和 Google，网站都提示可以用 QUIC，网络日志里没有 QUIC 连接，也没有直接发往外网的数据；`--disable-quic` 是多一层保险。DNS 由代理解析，但 Edge 的安全 DNS 会直接向本机 DNS 服务器查 `dns.google`，所以每次打开前把 `Local State` 的 `dns_over_https.mode` 写成 `off`。
+- 新的数据目录第一次启动时，浏览器会用空密码登录一次 Windows，看账户有没有设密码。设了密码就记一次输错，Windows 常见的设置是 10 分钟内满 10 次就锁定账户，连着开几个新账号或跑一遍自动化测试就会触发。所以每次打开前在 `Local State` 的 `password_manager` 写好“刚查过、有密码”，浏览器就不再试；它自己查出没有密码的不动。
 - 字体跟着菜单语言变，不用另外设：没指定字体、`sans-serif`、`serif` 和等宽都换成那个地区的。`system-ui` 例外，它是 Windows 的界面字体，启动参数、`Preferences` 和 `@font-face` 都改不了。实测日本节点上没登录的 ChatGPT 首页，日文全部用微软雅黑（Microsoft YaHei UI）；Claude 登录页是网站自带字体、微软雅黑和 Yu Gothic 混用。
 - 时区没有启动参数，`TZ` 环境变量也无效，只核对不修改。
 

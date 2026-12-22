@@ -5,7 +5,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -110,17 +110,26 @@ impl UserData {
         read(&self.profile().join("Preferences"))
     }
 
-    /// 关掉浏览器自己的安全 DNS。网站域名都交给代理解析，用不上它；
-    /// 开着时 Edge 会绕过代理，直接向本机的 DNS 服务器查 dns.google
-    fn disable_dns(&self) -> io::Result<()> {
+    /// 启动浏览器前写好整个目录共用的设置
+    fn prepare_state(&self) -> io::Result<()> {
         let file = self.dir.join("Local State");
         let mut state = read(&file)?;
-        let dns = object(&mut state, "dns_over_https");
-        if dns.get("mode").and_then(Value::as_str) != Some("off") {
-            dns.insert("mode".into(), "off".into());
-            write(&file, &serde_json::to_string(&state)?)?;
+        // 关掉浏览器自己的安全 DNS。网站域名都交给代理解析，用不上它；
+        // 开着时 Edge 会绕过代理，直接向本机的 DNS 服务器查 dns.google
+        object(&mut state, "dns_over_https").insert("mode".into(), "off".into());
+        // 新目录第一次启动时，浏览器会用空密码登录一次 Windows，看账户有没有设密码。
+        // 设了密码就记一次输错，短时间内开几个新账号会把 Windows 账户锁住。
+        // 写成刚查过、有密码，它就不再试。已经查出没有密码的不动
+        let password = object(&mut state, "password_manager");
+        if password.get("os_password_blank") != Some(&Value::Bool(true)) {
+            password.insert("os_password_blank".into(), false.into());
+            // 浏览器把 64 位整数存成字符串
+            password.insert(
+                "os_password_last_changed".into(),
+                browser_time(SystemTime::now()).to_string().into(),
+            );
         }
-        Ok(())
+        write(&file, &serde_json::to_string(&state)?)
     }
 
     fn save(&self, value: &Value) -> io::Result<()> {
@@ -192,7 +201,7 @@ impl UserData {
             }
         }
         self.save(&prefs)?;
-        self.disable_dns()?;
+        self.prepare_state()?;
         let tabs = self.profile().join("Sessions");
         if tabs.exists() {
             fs::rename(tabs, self.profile().join(ASIDE))?;
@@ -268,6 +277,13 @@ fn object<'a>(value: &'a mut Value, key: &str) -> &'a mut serde_json::Map<String
         *slot = json!({});
     }
     slot.as_object_mut().expect("刚设成对象")
+}
+
+/// 浏览器记时间的方式：从 1601 年起的微秒数
+fn browser_time(time: SystemTime) -> u64 {
+    const TO_UNIX: Duration = Duration::from_secs(11_644_473_600);
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default() + TO_UNIX;
+    since.as_micros() as u64
 }
 
 fn set_language(prefs: &mut Value, list: Option<&str>) {
@@ -395,6 +411,40 @@ mod tests {
         assert!(!round(&data, Language::Follow("ko-KR")));
         assert!(!round(&data, Language::Own));
         assert_eq!(language(&data).as_deref(), Some("fr"));
+    }
+
+    #[test]
+    fn browser_never_tries_the_windows_password() {
+        let temp = Temp::new("password");
+        let data = UserData::new(&temp.0, Browser::Chrome);
+        let file = data.dir().join("Local State");
+        let checked = || {
+            round(&data, Language::Unknown);
+            let state = read(&file).unwrap();
+            assert_eq!(state["dns_over_https"]["mode"], "off");
+            let password = &state["password_manager"];
+            let time = password["os_password_last_changed"].as_str();
+            (
+                password["os_password_blank"].as_bool(),
+                time.and_then(|time| time.parse::<u64>().ok()),
+            )
+        };
+        let start = browser_time(SystemTime::now());
+        let (blank, first) = checked();
+        assert_eq!(blank, Some(false));
+        assert!(first.unwrap() >= start);
+        // 每次打开都更新，改过 Windows 密码也不会再试
+        thread::sleep(Duration::from_millis(5));
+        assert!(checked().1 > first);
+        // 浏览器查出没有密码的，留给它自己判断；别的设置不动
+        let own = json!({
+            "password_manager": {"os_password_blank": true, "os_password_last_changed": "7"},
+            "other": 1,
+        });
+        write(&file, &own.to_string()).unwrap();
+        assert_eq!(checked(), (Some(true), Some(7)));
+        assert_eq!(read(&file).unwrap()["other"], 1);
+        assert_eq!(browser_time(UNIX_EPOCH), 11_644_473_600_000_000);
     }
 
     #[test]
