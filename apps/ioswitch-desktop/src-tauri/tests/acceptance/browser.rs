@@ -102,6 +102,41 @@ impl Web {
         self.world.saw("socks", site) || self.world.saw("http", site)
     }
 
+    fn core_pid(&self) -> u32 {
+        self.core.snapshot().manager.endpoint.unwrap().core_pid
+    }
+
+    /// 新建账号并打开，等到窗口出来。Chrome 的 WebRTC 策略要管理员才能写，先关掉防护
+    fn open(&self, browser: Browser) -> String {
+        self.core.set_webrtc_guard(false).unwrap();
+        let id = self.add(Platform::Gpt, browser.name(), browser);
+        self.core.open_web(&id).unwrap();
+        let root = self.roots(&id)[0];
+        assert!(
+            wait_long(|| !titles(root).is_empty()),
+            "{browser:?} 没有窗口"
+        );
+        id
+    }
+
+    /// 在已经开着的浏览器里新开一个标签页：同一个目录再启动一次，浏览器会转交给它
+    fn visit(&self, account: &str, browser: Browser, url: &str) {
+        let entries = self.core.snapshot().browsers;
+        let entry = entries.iter().find(|entry| entry.id == browser).unwrap();
+        let mut dir = OsString::from("--user-data-dir=");
+        dir.push(self.dir(account).join(browser.folder()));
+        let opened = Command::new(&entry.program)
+            .arg(dir)
+            // 万一没有转交，自己打开了，也连不出去
+            .arg("--proxy-server=http://127.0.0.1:9")
+            .arg(url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(opened.success());
+    }
+
     fn assert_blocked(&self, account: &str, message: &str) {
         let error = self.core.open_web(account).unwrap_err();
         assert!(error.contains(message), "{error}");
@@ -115,6 +150,96 @@ impl Drop for Web {
     fn drop(&mut self) {
         let _ = self.core.stop();
     }
+}
+
+/// 一个不停请求 poll.test 的本机页面，成功和失败的次数交回本机
+struct Poll {
+    url: String,
+    counts: Arc<Mutex<(u32, u32)>>,
+}
+
+impl Poll {
+    fn start() -> Self {
+        const PAGE: &str = "<script>
+            let ok = 0, failed = 0;
+            const report = () => fetch('/' + ok + '/' + failed).catch(() => {});
+            setInterval(() => fetch('https://poll.test/', { mode: 'no-cors', cache: 'no-store' })
+                .then(() => ok++, () => failed++).then(report), 200);
+        </script>";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let counts = Arc::new(Mutex::new((0, 0)));
+        let shared = counts.clone();
+        thread::spawn(move || {
+            for mut stream in listener.incoming().map_while(Result::ok) {
+                let shared = shared.clone();
+                // 浏览器会预先建立用不上的连接，不能让它挡住后面的
+                thread::spawn(move || {
+                    let mut line = String::new();
+                    let _ = BufReader::new(&stream).read_line(&mut line);
+                    let path = line.split(' ').nth(1).unwrap_or_default();
+                    let found = path[path.len().min(1)..].split_once('/');
+                    if let Some((Ok(ok), Ok(failed))) = found.map(|(a, b)| (a.parse(), b.parse())) {
+                        *shared.lock().unwrap() = (ok, failed);
+                    }
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{PAGE}",
+                        PAGE.len()
+                    );
+                });
+            }
+        });
+        Self { url, counts }
+    }
+
+    fn counts(&self) -> (u32, u32) {
+        *self.counts.lock().unwrap()
+    }
+}
+
+/// 一个进程和它的全部子进程
+fn tree(root: u32) -> Vec<u32> {
+    let system = processes();
+    let started = |pid: u32| system.process(Pid::from_u32(pid)).map(|it| it.start_time());
+    let mut found = vec![root];
+    let mut next = 0;
+    while let Some(&parent) = found.get(next) {
+        next += 1;
+        for process in system.processes().values() {
+            let pid = process.pid().as_u32();
+            // 进程号会重用：比父进程还早启动的，父进程其实是另一个已经退出的
+            if process.parent() == Some(Pid::from_u32(parent))
+                && Some(process.start_time()) >= started(parent)
+                && !found.contains(&pid)
+            {
+                found.push(pid);
+            }
+        }
+    }
+    found.retain(|pid| alive(*pid));
+    found
+}
+
+/// 还没退出的进程的名字和参数，写进失败信息
+fn still_running(pids: &[u32]) -> Vec<String> {
+    let system = processes();
+    pids.iter()
+        .filter(|pid| alive(**pid))
+        .map(|pid| match system.process(Pid::from_u32(*pid)) {
+            Some(process) => format!("{pid} {:?}", process.cmd()),
+            None => pid.to_string(),
+        })
+        .collect()
+}
+
+fn kill(pid: u32) {
+    let out = Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "没能结束进程 {pid}");
 }
 
 fn preferences(dir: &Path) -> Json {
@@ -281,6 +406,163 @@ fn web_opening_is_cancelled_when_the_profile_stops() {
     });
     assert_eq!(web.roots(&id), NONE);
     assert!(!web.visited("chatgpt.com"));
+}
+
+/// 核对过程中内核退出，这次启动取消，不访问账号网站
+#[test]
+fn web_opening_is_cancelled_when_the_core_exits() {
+    let web = Web::with(|settings| settings.browser.request = Duration::from_secs(8));
+    let id = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    web.world.control("web_hang=5");
+    thread::scope(|scope| {
+        let opening = scope.spawn(|| web.core.open_web(&id));
+        assert!(wait(|| web.world.control("")["web_exit"] != 0));
+        kill(web.core_pid());
+        assert!(opening.join().unwrap().is_err());
+    });
+    assert_eq!(web.roots(&id), NONE);
+    assert!(!web.visited("chatgpt.com"));
+}
+
+/// 线路断开时窗口留着，网页的请求只会失败，不直连；恢复后不用重开。断线时新开的打不开
+#[test]
+fn web_never_goes_direct_while_the_line_is_down() {
+    // 浏览器自己解析这个域名就会连到这里。走代理时域名交给内核，这里收不到连接
+    let direct = TcpListener::bind("127.0.0.1:0").unwrap();
+    direct.set_nonblocking(true).unwrap();
+    let port = direct.local_addr().unwrap().port();
+    let web = Web::with(|settings| {
+        settings.exit_interval = Duration::from_secs(2);
+        let rule = format!("--host-resolver-rules=MAP poll.test 127.0.0.1:{port}");
+        settings.browser.args.push(rule.into());
+    });
+    let core = web.core_pid();
+    let polls = [Browser::Edge, Browser::Chrome].map(|browser| {
+        let id = web.open(browser);
+        let poll = Poll::start();
+        web.visit(&id, browser, &poll.url);
+        assert!(
+            wait_long(|| poll.counts().0 > 2),
+            "{browser:?} 对照请求没有成功"
+        );
+        (browser, id, poll)
+    });
+
+    web.world.control("socks=off");
+    let offset = web.core.network().log_offset();
+    for (browser, id, poll) in &polls {
+        let (ok, failed) = poll.counts();
+        assert!(
+            wait_long(|| poll.counts().1 > failed + 5),
+            "{browser:?} 没有报错"
+        );
+        // 断开的瞬间可能还有一两个已经成功的结果没交回来
+        assert!(poll.counts().0 <= ok + 2, "{browser:?} 断线后仍能访问");
+        assert!(web.is_open(id), "{browser:?} 不该关掉");
+    }
+    let log = web.core.network().log_since(offset);
+    let mut lines = log
+        .lines()
+        .filter(|line| line.contains("poll.test:443"))
+        .peekable();
+    assert!(lines.peek().is_some(), "请求没有经过内核");
+    assert!(lines.all(|line| line.contains("profile-proxy")), "{log}");
+    let stalled = || web.core.snapshot().manager.stalled.is_some();
+    assert!(wait_long(stalled), "没有提示连不上");
+    let late = web.add(Platform::Claude, "断线时", Browser::Edge);
+    let error = web.core.open_web(&late).unwrap_err();
+    assert!(error.contains("查不到出口 IP"), "{error}");
+    assert_eq!(web.roots(&late), NONE);
+
+    web.world.control("socks=on");
+    for (browser, _, poll) in &polls {
+        let (ok, _) = poll.counts();
+        assert!(
+            wait_long(|| poll.counts().0 > ok + 2),
+            "{browser:?} 没有恢复"
+        );
+    }
+    assert!(wait_long(|| !stalled()), "恢复后提示还在");
+    assert_eq!(web.core_pid(), core);
+    assert!(direct.accept().is_err(), "浏览器绕过了代理");
+}
+
+/// 内核退出或卡死时关掉全部浏览器进程，停掉后打不开；重试恢复后不自动打开，可以自己再开
+fn assert_closed_without_core(stop: impl FnOnce(u32)) {
+    let web = Web::new();
+    let ids = [Browser::Edge, Browser::Chrome].map(|browser| web.open(browser));
+    let pids: Vec<_> = ids.iter().flat_map(|id| tree(web.roots(id)[0])).collect();
+    let core = web.core_pid();
+    stop(core);
+    assert!(
+        wait_long(|| !pids.iter().any(|pid| alive(*pid))),
+        "浏览器还在运行：{:?}",
+        still_running(&pids)
+    );
+    assert!(wait(|| web.core.snapshot().manager.status == Status::Failed));
+    assert!(web.states().is_empty() && !alive(core));
+    assert!(web.core.open_web(&ids[0]).is_err());
+    assert_eq!(web.roots(&ids[0]), NONE);
+
+    web.core.activate(&web.profile).unwrap();
+    thread::sleep(Duration::from_secs(2));
+    assert!(web.states().is_empty(), "被强制关掉的不该自动打开");
+    web.core.open_web(&ids[0]).unwrap();
+    assert!(web.is_open(&ids[0]));
+}
+
+#[test]
+fn web_closes_when_the_core_exits() {
+    assert_closed_without_core(kill);
+}
+
+#[test]
+fn web_closes_when_the_core_hangs() {
+    assert_closed_without_core(|pid| freeze(pid, true));
+}
+
+/// IOSwitch 被强制结束时来不及清理，浏览器和内核也不能留在后台
+#[test]
+fn web_closes_when_ioswitch_is_killed() {
+    const CHILD: &str = "IOSWITCH_TEST_WEB_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        // 由下面的父进程启动，扮演 IOSwitch，打开网页版后等着被结束
+        let web = Web::new();
+        let ids = [Browser::Edge, Browser::Chrome].map(|browser| web.open(browser));
+        let mut pids = vec![web.world.mock.id(), web.core_pid()];
+        pids.extend(ids.iter().flat_map(|id| tree(web.roots(id)[0])));
+        let ready = serde_json::json!({ "pids": pids, "dir": web.world.dir });
+        println!("\nREADY {ready}");
+        thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    let mut host = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "browser::web_closes_when_ioswitch_is_killed",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = BufReader::new(host.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| serde_json::from_str::<Json>(line.strip_prefix("READY ")?).ok())
+        .expect("子进程没有打开网页版");
+    let pids: Vec<u32> = serde_json::from_value(ready["pids"].clone()).unwrap();
+    let (mock, pids) = pids.split_first().unwrap();
+    assert!(pids.iter().all(|pid| alive(*pid)));
+
+    host.kill().unwrap();
+    host.wait().unwrap();
+    let stopped = wait(|| !pids.iter().any(|pid| alive(*pid)));
+    let left = still_running(pids);
+    // 模拟服务不归 IOSwitch 管，由测试自己收尾
+    kill(*mock);
+    assert!(stopped, "IOSwitch 被结束后仍有进程：{left:?}");
+    remove(Path::new(ready["dir"].as_str().unwrap()));
 }
 
 /// 订阅刚换了出口、档案还没确认时，打开网页版会让它立即重查。
