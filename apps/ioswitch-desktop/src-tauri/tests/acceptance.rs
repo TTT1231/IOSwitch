@@ -5600,6 +5600,9 @@ fn node_change_rebuilds_core() {
     assert!(second.saw("socks", "exit.test:443"));
 }
 
+#[path = "acceptance/browser.rs"]
+mod browser;
+
 #[path = "acceptance/dual_core.rs"]
 mod dual_core;
 

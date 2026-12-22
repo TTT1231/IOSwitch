@@ -1,0 +1,7 @@
+{
+    "manifest_version": 3,
+    "name": "IOSwitch WebRTC 防护",
+    "version": "1",
+    "permissions": ["privacy"],
+    "background": { "service_worker": "background.js" }
+}

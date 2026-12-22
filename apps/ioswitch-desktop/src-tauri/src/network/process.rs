@@ -341,6 +341,12 @@ impl Job {
 
     /// `code` 是被结束进程的退出码
     fn stop_with(&self, code: u32) -> Vec<u32> {
+        // 进程离开作业的列表时还没有完全退出，文件也还占着。拿着句柄等到真正退出
+        let ending: Vec<(u32, OwnedHandle)> = self
+            .pids()
+            .into_iter()
+            .filter_map(|pid| Some((pid, open_process(pid, PROCESS_SYNCHRONIZE).ok()?)))
+            .collect();
         // SAFETY: 句柄在 self 存活期间有效
         unsafe { TerminateJobObject(self.0, code) };
         {
@@ -353,6 +359,11 @@ impl Job {
         let end = Instant::now() + Duration::from_secs(5);
         loop {
             let mut left = self.pids();
+            for (pid, handle) in &ending {
+                if handle_alive(handle.as_raw_handle() as HANDLE) && !left.contains(pid) {
+                    left.push(*pid);
+                }
+            }
             {
                 let extra = self.extra();
                 for tracked in extra.iter() {

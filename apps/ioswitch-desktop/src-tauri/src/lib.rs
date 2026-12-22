@@ -1,5 +1,7 @@
+pub mod accounts;
 pub mod app;
 mod badge;
+pub mod browser;
 pub mod ipc;
 pub mod network;
 pub mod proxies;
@@ -71,6 +73,13 @@ pub fn run() {
             app::set_ipapi_key,
             app::clear_ipapi_key,
             app::open_ipapi_signup,
+            accounts::add_account,
+            accounts::remove_account,
+            accounts::set_account_browser,
+            accounts::set_follow_language,
+            accounts::set_webrtc_guard,
+            accounts::open_web,
+            accounts::used_browsers,
         ])
         .build(context)
         .expect("启动 Tauri 应用失败");

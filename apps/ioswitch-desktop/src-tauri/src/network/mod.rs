@@ -1,9 +1,11 @@
 //! 单档案网络：生成 Mihomo 配置、管理内核和受管应用。
 
+mod browser;
 pub mod clash;
 mod config;
 mod controller;
 pub mod download;
+mod instance;
 pub mod ipcheck;
 pub mod latency;
 pub mod observe;
@@ -29,6 +31,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub use browser::{Environment, Launch as BrowserLaunch, WebState};
 use clash::Download;
 pub use config::render;
 pub use ioswitch_terminal::protocol::Shell;
@@ -130,6 +133,8 @@ pub struct Settings {
     pub ip_check: Option<ipcheck::Plan>,
     /// 同版的 ioswitch.exe：受管终端的窗口助手和启动脚本里的检查程序
     pub cli: Option<PathBuf>,
+    /// 账号网页版的浏览器
+    pub browser: crate::browser::Options,
 }
 
 impl Settings {
@@ -159,6 +164,7 @@ impl Settings {
             latency_timeout: Duration::from_secs(5),
             ip_check: Some(ipcheck::Plan::default()),
             cli: None,
+            browser: crate::browser::Options::default(),
         }
     }
 }
@@ -211,6 +217,8 @@ pub struct State {
     /// 激活后在后台检查出口和 DNS 地区，没开检查时为空
     pub ip_check: Option<ipcheck::IpCheck>,
     pub apps: Vec<String>,
+    /// 正在核对或已经打开的账号网页版
+    pub web: Vec<WebState>,
     /// 当前线路依赖的订阅。没有自动更新时为空
     pub subscriptions: Vec<SubscriptionStatus>,
     /// 线路连续连不上时查出的原因。恢复后为空
@@ -321,6 +329,16 @@ struct Inner {
     security_run: u64,
     /// 线路每恢复一次加一，用来丢弃过期的提前更新结果
     outage: u64,
+    probe: Probe,
+}
+
+/// 打开网页版时请运行监视立即重查一次出口。`done` 追上 `asked` 就是查完了
+#[derive(Clone, Copy, Default)]
+struct Probe {
+    asked: u64,
+    done: u64,
+    /// 最近一次查到了出口
+    ok: bool,
 }
 
 /// 一次激活的全部资源。丢弃时结束内核和应用，磁盘上的配置留给下次启动。
@@ -345,7 +363,7 @@ struct Session {
     exit_print: String,
 }
 
-/// 登记的受管实例：直接启动的应用或受管终端，各有自己的作业
+/// 登记的受管实例：直接启动的应用、受管终端或账号网页版，各有自己的作业
 struct RunningApp {
     id: u64,
     name: String,
@@ -354,12 +372,15 @@ struct RunningApp {
     /// 根进程。受管终端是窗口助手，报到前为空
     child: Option<ManagedChild>,
     job: Arc<process::Job>,
+    /// 账号网页版才有
+    web: Option<browser::Web>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     App,
     Terminal,
+    Browser,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -474,6 +495,7 @@ impl Manager {
             security: None,
             security_run: 0,
             outage: 0,
+            probe: Probe::default(),
         };
         Self(Arc::new(Shared {
             settings,
@@ -549,7 +571,7 @@ impl Manager {
     pub fn activate(&self, profile: &Profile, apps: &[App]) -> Result<Endpoint, Error> {
         let shared = &self.0;
         let _flow = lock(&shared.flow);
-        let result = shared.clean().and_then(|()| {
+        let result = shared.clean(true).and_then(|()| {
             let mut state = State::empty(Status::Starting);
             state.profile = Some(profile.name.clone());
             lock(&shared.inner).state = state;
@@ -631,6 +653,16 @@ impl Manager {
         self.0.launch_terminal(app, shell, host, badge)
     }
 
+    /// 打开账号的网页版。先在后台核对出口，一致才打开窗口。已经打开时只唤起原窗口
+    pub fn open_browser(&self, launch: &BrowserLaunch) -> Result<(), Error> {
+        self.0.open_browser(launch)
+    }
+
+    /// 正常关闭一个账号的网页版，没打开时什么也不做
+    pub fn close_browser(&self, account: &str) {
+        self.0.close_browser(account);
+    }
+
     /// 正在运行的档案。启动中、失败或停止时为空
     pub fn run(&self) -> Option<Run> {
         let inner = lock(&self.0.inner);
@@ -658,7 +690,7 @@ impl Manager {
 
     pub fn stop(&self) -> Result<(), Error> {
         let _flow = lock(&self.0.flow);
-        match self.0.clean() {
+        match self.0.clean(true) {
             Ok(()) => {
                 lock(&self.0.inner).state = State::empty(Status::Stopped);
                 Ok(())
@@ -674,7 +706,7 @@ impl Manager {
     pub fn shutdown(&self) {
         loop {
             if let Ok(_flow) = self.0.flow.try_lock() {
-                let _ = self.0.clean();
+                let _ = self.0.clean(true);
                 return;
             }
             if lock(&self.0.inner).state.status == Status::Starting {
@@ -1076,6 +1108,7 @@ impl State {
             checks: vec![],
             ip_check: None,
             apps: vec![],
+            web: vec![],
             subscriptions: vec![],
             stalled: None,
             error: None,
@@ -1087,10 +1120,12 @@ impl Inner {
     /// 移除已经退出的应用
     fn refresh_apps(&mut self) {
         let mut running = vec![];
+        let mut web = vec![];
         if let Some(session) = &mut self.session {
-            // 还在启动的终端没有根进程，先留着
+            // 还在启动的终端没有根进程，先留着。浏览器可能自己重启换进程，由它的监视移除
             session.children.retain_mut(|app| {
                 app.stage == Stage::Starting
+                    || app.kind == Kind::Browser
                     || app.child.as_mut().is_some_and(ManagedChild::is_running)
             });
             running = session
@@ -1099,8 +1134,22 @@ impl Inner {
                 .filter(|app| app.stage == Stage::Running)
                 .map(|app| app.name.clone())
                 .collect();
+            web = session
+                .children
+                .iter()
+                .filter_map(|app| {
+                    let found = app.web.as_ref()?;
+                    Some(WebState {
+                        account: found.account.clone(),
+                        browser: found.browser,
+                        open: app.stage == Stage::Running,
+                        check: found.check.clone(),
+                    })
+                })
+                .collect();
         }
         self.state.apps = running;
+        self.state.web = web;
     }
 }
 
@@ -1108,10 +1157,24 @@ impl Shared {
     /// 清理当前会话：先拿走会话（未完成的终端启动随即取消），结束受管应用，再停内核。
     /// 全程不请求管理接口：它可能正卡着，端口也可能已被别的程序占用，会把密钥发给对方。
     /// 即使有应用没退出也照样停内核，让残留进程断网
-    fn clean(&self) -> Result<(), Error> {
+    /// 用户主动停档、切档、换线路时（`gentle`），先让网页版的浏览器保存好数据自己退出
+    fn clean(&self, gentle: bool) -> Result<(), Error> {
         let Some(session) = lock(&self.inner).session.take() else {
             return Ok(());
         };
+        if gentle {
+            let (web, other): (Vec<_>, Vec<_>) = session
+                .children
+                .iter()
+                .partition(|app| app.kind == Kind::Browser && app.stage == Stage::Running);
+            if !web.is_empty() {
+                for app in other {
+                    app.job.stop();
+                }
+                let jobs: Vec<_> = web.iter().map(|app| app.job.clone()).collect();
+                browser::close(&jobs, self.settings.browser.close);
+            }
+        }
         let left = match &self.stopper {
             Some(stop) => stop(),
             None => {
@@ -1584,6 +1647,7 @@ impl Shared {
             stage: Stage::Running,
             child: Some(child),
             job,
+            web: None,
         });
         inner.refresh_apps();
         Ok(pid)
@@ -1823,16 +1887,18 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                     .session
                     .as_ref()
                     .filter(|session| session.endpoint == endpoint)
-                    .map(|session| (session.endpoint, session.secret.clone()))
+                    .map(|session| (session.endpoint, session.secret.clone(), inner.probe))
             };
-            let Some((at, secret)) = current else {
+            let Some((at, secret, asked)) = current else {
                 return;
             };
             let mut changed = None;
             let mut accepted = None;
             let mut recovered = false;
             let mut diagnosis = None;
-            if Instant::now() > next_exit {
+            // 打开网页版时出口对不上，会请这里提前查一次
+            let mut answer = None;
+            if Instant::now() > next_exit || asked.asked != asked.done {
                 let known = lock(&shared.inner).state.exit_ip;
                 let prints = || {
                     let inner = lock(&shared.inner);
@@ -1845,6 +1911,7 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                         probe_exit(&shared.settings, endpoint.proxy_port, "运行期"),
                     )
                 });
+                answer = Some(matches!(probe, Some((_, Ok(_)))));
                 match probe {
                     Some((known, Ok(exit))) => {
                         recovered = diagnosed;
@@ -1973,6 +2040,10 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                     moved = Some(exit);
                 }
             }
+            if let Some(ok) = answer {
+                inner.probe.done = asked.asked;
+                inner.probe.ok = ok;
+            }
             drop(inner);
             if let Some(exit) = moved.filter(|_| problem.is_none()) {
                 shared.check(endpoint, exit);
@@ -1981,7 +2052,7 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                 shared.update_early(endpoint, run.clone(), index, outage);
             }
             if let Some(problem) = problem {
-                shared.fail(match shared.clean() {
+                shared.fail(match shared.clean(false) {
                     Ok(()) => format!("{problem}，已停止受管应用"),
                     Err(error) => format!("{problem}，{error}"),
                 });

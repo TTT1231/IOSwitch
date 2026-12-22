@@ -1,0 +1,473 @@
+//! 账号网页版。用本机真实的 Edge 和 Chrome、真实内核和模拟线路，窗口放在屏幕外。
+//! 数据目录都是临时的，账号网站由模拟线路回答，不访问外网，也不碰日常浏览器和真正的策略。
+
+use std::ffi::OsString;
+
+use ioswitch_desktop_lib::{
+    accounts::Platform,
+    browser::{Browser, check::Match},
+    network::WebState,
+};
+use ioswitch_terminal::webrtc::Policy;
+
+use super::*;
+
+const LINES: [(&str, &str, &str); 2] = [("出口", "socks5", "socks"), ("备用", "http", "http")];
+
+struct Web {
+    // 先停内核和浏览器，再删临时目录
+    core: Arc<Core>,
+    profile: String,
+    proxy: String,
+    world: World,
+}
+
+impl Web {
+    fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    fn with(change: impl FnOnce(&mut Settings)) -> Self {
+        let mut world = World::new();
+        let browser = &mut world.settings.browser;
+        browser.args = [
+            // 模拟的网站和出口检测用自签证书
+            "--ignore-certificate-errors",
+            "--window-position=-32000,-32000",
+        ]
+        .map(OsString::from)
+        .into();
+        browser.request = Duration::from_secs(2);
+        browser.policy =
+            Policy::testing(&format!(r"Software\IOSwitch-test-{}", std::process::id()));
+        change(&mut world.settings);
+        let core = world.open();
+        let file = world.dir.join("airport.yaml");
+        fs::write(
+            &file,
+            proxies(&LINES.map(|(name, kind, port)| node(name, kind, world.port(port)))),
+        )
+        .unwrap();
+        let proxy = import_file(&core, &file);
+        let profile = core.create_profile("工作", &proxy, "出口").unwrap();
+        core.activate(&profile).unwrap();
+        Self {
+            core,
+            profile,
+            proxy,
+            world,
+        }
+    }
+
+    fn add(&self, kind: Platform, name: &str, browser: Browser) -> String {
+        self.core
+            .add_account(&self.profile, kind, name, browser)
+            .unwrap()
+    }
+
+    fn states(&self) -> Vec<WebState> {
+        self.core.snapshot().manager.web
+    }
+
+    fn is_open(&self, account: &str) -> bool {
+        self.states()
+            .iter()
+            .any(|web| web.account == account && web.open)
+    }
+
+    fn dir(&self, account: &str) -> PathBuf {
+        self.world.dir.join("browsers").join(account)
+    }
+
+    /// 用这个账号目录的浏览器主进程
+    fn roots(&self, account: &str) -> Vec<u32> {
+        let mark = format!("--user-data-dir={}", self.dir(account).display());
+        processes()
+            .processes()
+            .values()
+            .filter(|process| {
+                let args: Vec<_> = process
+                    .cmd()
+                    .iter()
+                    .map(|arg| arg.to_string_lossy())
+                    .collect();
+                args.iter().any(|arg| arg.starts_with(&mark))
+                    && !args.iter().any(|arg| arg.starts_with("--type="))
+            })
+            .filter(|process| alive(process.pid().as_u32()))
+            .map(|process| process.pid().as_u32())
+            .collect()
+    }
+
+    fn visited(&self, site: &str) -> bool {
+        self.world.saw("socks", site) || self.world.saw("http", site)
+    }
+
+    fn assert_blocked(&self, account: &str, message: &str) {
+        let error = self.core.open_web(account).unwrap_err();
+        assert!(error.contains(message), "{error}");
+        assert!(self.states().is_empty());
+        assert!(!self.visited("chatgpt.com"), "没通过却访问了账号网站");
+        assert_eq!(self.roots(account), NONE);
+    }
+}
+
+impl Drop for Web {
+    fn drop(&mut self) {
+        let _ = self.core.stop();
+    }
+}
+
+fn preferences(dir: &Path) -> Json {
+    serde_json::from_slice(&fs::read(dir.join("Default/Preferences")).unwrap()).unwrap()
+}
+
+/// 同一档案里 Edge 和 Chrome 一起开：核对通过才访问网站，重复点不多开，停档时自己退出
+#[test]
+fn web_opens_each_account_in_its_own_browser() {
+    let web = Web::new();
+    // 真正的 Chrome 策略要管理员才能写，这里只测 Edge 的防护
+    web.core.set_webrtc_guard(false).unwrap();
+    let gpt = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    let claude = web.add(Platform::Claude, "工作", Browser::Chrome);
+    thread::scope(|scope| {
+        for id in [&gpt, &claude] {
+            scope.spawn(|| web.core.open_web(id).unwrap());
+        }
+    });
+    assert!(web.is_open(&gpt) && web.is_open(&claude));
+    assert!(wait(
+        || web.visited("chatgpt.com:443") && web.visited("claude.ai:443")
+    ));
+    let mut apps = web.core.running_apps();
+    apps.sort();
+    assert_eq!(apps, ["Claude · 工作 网页版", "GPT · 主账号 网页版"]);
+    for web in web.states() {
+        let check = web.check.unwrap();
+        assert_eq!(check.exit.result, Match::Same);
+        assert_eq!(check.exit.actual.as_deref(), Some(EXIT));
+    }
+    let root = web.roots(&gpt);
+    assert_eq!(root.len(), 1);
+    web.core.open_web(&gpt).unwrap();
+    assert_eq!(web.roots(&gpt), root, "重复点又开了一个");
+
+    // 等窗口出来再关，和用户的操作一样
+    thread::sleep(Duration::from_secs(2));
+    web.core.stop().unwrap();
+    assert_eq!(web.roots(&gpt), NONE);
+    assert_eq!(web.roots(&claude), NONE);
+    for (id, browser) in [(&gpt, "edge"), (&claude, "chrome")] {
+        let dir = web.dir(id).join(browser);
+        assert_eq!(
+            preferences(&dir)["profile"]["exit_type"],
+            "Normal",
+            "{browser}"
+        );
+    }
+    assert_eq!(
+        preferences(&web.dir(&gpt).join("edge"))["profile"]["name"],
+        "GPT · 主账号"
+    );
+}
+
+/// 出口对不上、一直查不到时不打开，不访问账号网站，也不留进程。第一次超时会重试
+#[test]
+fn web_stays_closed_unless_the_exit_matches() {
+    let web = Web::with(|settings| {
+        let log = settings.log_file.with_file_name("net.json");
+        let mut arg = OsString::from("--log-net-log=");
+        arg.push(log);
+        settings.browser.args.push(arg);
+    });
+    let id = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    web.world.control("web_exit=198.51.100.9");
+    web.assert_blocked(&id, "出口 IP 与档案不一致");
+    web.world.control("web_exit=&web_hang=2");
+    let before = web.world.control("")["web_exit"].as_u64().unwrap();
+    web.assert_blocked(&id, "查不到出口 IP");
+    assert_eq!(
+        web.world.control("")["web_exit"].as_u64().unwrap(),
+        before + 2
+    );
+    web.world.control("web_hang=1");
+    web.core.open_web(&id).unwrap();
+    assert!(web.is_open(&id));
+    // Edge 会提示关闭自带的扩展，IOSwitch 替用户关掉，窗口还在
+    let root = web.roots(&id)[0];
+    thread::sleep(Duration::from_secs(8));
+    let titles = titles(root);
+    let notice = ["开发人员模式", "developer mode"];
+    assert!(
+        !titles
+            .iter()
+            .any(|title| notice.iter().any(|text| title.contains(text))),
+        "{titles:?}"
+    );
+    assert!(
+        titles.iter().any(|title| title.contains("GPT · 主账号")),
+        "{titles:?}"
+    );
+    // 浏览器自己的网络日志里没有直接发往 DNS 服务器的 UDP，也没有 QUIC
+    web.core.network().close_browser(&id);
+    let log = fs::read_to_string(web.world.dir.join("net.json")).unwrap();
+    assert!(log.contains("chatgpt.com"), "没有记下网络日志");
+    // 日志里还会列出系统的 DNS 设置，只看真正发出去的
+    let sent = log
+        .lines()
+        .filter(|line| line.contains("\"address\":") && line.contains(":53\""));
+    assert_eq!(sent.count(), 0, "浏览器直接查了本机 DNS");
+    let events = log.split("\"events\":").nth(1).unwrap();
+    assert!(!events.contains("connection_id"), "浏览器用了 QUIC");
+}
+
+/// 核对过程中停档，这次启动取消，不留进程
+#[test]
+fn web_opening_is_cancelled_when_the_profile_stops() {
+    let web = Web::with(|settings| settings.browser.request = Duration::from_secs(8));
+    let id = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    web.world.control("web_hang=5");
+    thread::scope(|scope| {
+        let opening = scope.spawn(|| web.core.open_web(&id));
+        assert!(wait(|| web.world.control("")["web_exit"] != 0));
+        assert!(web.states().iter().all(|state| !state.open));
+        // 正在打开时再点不会多开，也不报错
+        web.core.open_web(&id).unwrap();
+        assert_eq!(web.states().len(), 1);
+        web.core.stop().unwrap();
+        let error = opening.join().unwrap().unwrap_err();
+        assert!(error.contains("档案已停止或切换"), "{error}");
+    });
+    assert_eq!(web.roots(&id), NONE);
+    assert!(!web.visited("chatgpt.com"));
+}
+
+/// 订阅刚换了出口、档案还没确认时，打开网页版会让它立即重查。
+/// 节点参数没变而出口变了，照旧关掉全部应用
+#[test]
+fn web_asks_the_profile_to_recheck_a_new_exit() {
+    let web = Web::new();
+    let exit = |kind: &str, port: &str| proxies(&[node("出口", kind, web.world.port(port))]);
+    web.world.airport(&exit("socks5", "socks"));
+    let proxy = web
+        .core
+        .import_proxies(&[], &web.world.airport_url())
+        .unwrap()
+        .remove(0);
+    web.core.set_line(&web.profile, &proxy, "出口").unwrap();
+    let first = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    let second = web.add(Platform::Gpt, "备用", Browser::Edge);
+    web.core.open_web(&first).unwrap();
+
+    web.world.airport(&exit("http", "http"));
+    web.core.update_proxy(&proxy).unwrap();
+    web.world.control("exit=198.51.100.7");
+    web.core.open_web(&second).unwrap();
+    let state = web.core.snapshot().manager;
+    assert_eq!(state.exit_ip, Some("198.51.100.7".parse().unwrap()));
+    assert!(web.is_open(&first), "订阅更新不关已经打开的网页版");
+
+    web.world.control("exit=198.51.100.8");
+    let third = web.add(Platform::Claude, "工作", Browser::Edge);
+    assert!(web.core.open_web(&third).is_err());
+    assert!(wait(|| web.core.snapshot().manager.status == Status::Failed));
+    assert!(wait(
+        || web.roots(&first).is_empty() && web.roots(&second).is_empty()
+    ));
+    // 被强制关掉的不自动打开
+    web.world.control("exit=198.51.100.7");
+    web.core.activate(&web.profile).unwrap();
+    thread::sleep(Duration::from_secs(2));
+    assert!(web.states().is_empty());
+}
+
+/// 换节点后只重新打开原来开着的。新线路没起来时先留着，重试成功再打开；切档后不打开
+#[test]
+fn web_reopens_after_changing_the_line() {
+    let web = Web::new();
+    let open = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    let closed = web.add(Platform::Gpt, "备用", Browser::Edge);
+    web.core.open_web(&open).unwrap();
+    let old = web.roots(&open);
+    web.world.control("exit=none");
+    assert!(web.core.set_line(&web.profile, &web.proxy, "备用").is_err());
+    assert_eq!(web.roots(&open), NONE);
+    web.world.control(&format!("exit={EXIT}"));
+    web.core.activate(&web.profile).unwrap();
+    assert!(wait_long(|| web.is_open(&open)), "没有重新打开");
+    assert_ne!(web.roots(&open), old);
+    assert!(
+        wait(|| web.world.saw("http", "chatgpt.com:443")),
+        "没有走新线路"
+    );
+    assert!(!web.is_open(&closed));
+
+    // 没通过的写明是哪个账号
+    web.world.control("web_exit=198.51.100.9");
+    web.core.set_line(&web.profile, &web.proxy, "出口").unwrap();
+    assert!(wait_long(|| !web.core.snapshot().web_failures.is_empty()));
+    let failure = web.core.snapshot().web_failures.remove(0);
+    assert_eq!(failure.account, open);
+    web.world.control("web_exit=");
+
+    web.core.open_web(&open).unwrap();
+    let other = web
+        .core
+        .create_profile("另一个", &web.proxy, "出口")
+        .unwrap();
+    web.core.activate(&other).unwrap();
+    web.core.activate(&web.profile).unwrap();
+    thread::sleep(Duration::from_secs(2));
+    assert!(web.states().is_empty(), "切档后不该自动打开");
+}
+
+/// 网站语言和浏览器菜单都跟随出口地区。时区只核对，不改
+#[test]
+fn web_language_follows_the_exit_region() {
+    let web = Web::with(|settings| settings.ip_check = Some(check_plan()));
+    web.core.set_webrtc_guard(false).unwrap();
+    web.world.control("check_loc=TW");
+    web.core.recheck().unwrap();
+    let ids = [Browser::Edge, Browser::Chrome]
+        .map(|browser| (browser, web.add(Platform::Gemini, browser.name(), browser)));
+    let language = |id: &str| {
+        let states = web.states();
+        let state = states.iter().find(|web| web.account == id).unwrap();
+        state.check.clone().unwrap()
+    };
+    for (browser, id) in &ids {
+        web.core.open_web(id).unwrap();
+        let check = language(id);
+        assert_eq!(check.language.result, Match::Same, "{browser:?} {check:?}");
+        assert_eq!(check.language.actual.as_deref(), Some("zh-TW"));
+        assert_eq!(check.timezone.expected.as_deref(), Some("Asia/Taipei"));
+        assert_ne!(check.timezone.result, Match::Unknown);
+    }
+    // 关掉跟随，下次打开换回浏览器自己的
+    web.core.set_follow_language(&web.profile, false).unwrap();
+    let (_, id) = &ids[0];
+    web.core
+        .set_account_browser(&web.profile, id, Browser::Chrome)
+        .unwrap();
+    assert!(!web.is_open(id), "换浏览器要先关掉原来的");
+    web.core
+        .set_account_browser(&web.profile, id, Browser::Edge)
+        .unwrap();
+    web.core.open_web(id).unwrap();
+    let check = language(id);
+    assert_eq!(check.language.result, Match::Own);
+    assert_ne!(check.language.actual.as_deref(), Some("zh-TW"));
+}
+
+/// 关掉最后一个窗口后清理；账号、浏览器选择重开后还在；删除连数据一起删
+#[test]
+fn accounts_are_kept_and_removed_with_their_data() {
+    let web = Web::new();
+    let (core, profile) = (&web.core, &web.profile);
+    let first = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    let second = web.add(Platform::Claude, "主账号", Browser::Chrome);
+    let error = core
+        .add_account(profile, Platform::Gpt, " 主账号 ", Browser::Edge)
+        .unwrap_err();
+    assert!(error.contains("已经有叫"), "{error}");
+    core.open_web(&first).unwrap();
+    let root = web.roots(&first)[0];
+    // 像点 × 一样关闭。窗口刚出现时 Edge 还没准备好，会忽略第一次
+    assert!(wait_long(|| {
+        close_window(root);
+        web.states().is_empty() && web.roots(&first).is_empty()
+    }));
+    assert!(web.dir(&first).join("edge/Default").is_dir());
+
+    core.set_account_browser(profile, &second, Browser::Edge)
+        .unwrap();
+    let saved = web.world.saved()["profiles"][0]["accounts"].clone();
+    assert_eq!(saved[0]["id"], *first);
+    assert_eq!(saved[1]["browser"], "edge");
+
+    // 数据被占用时什么都不删
+    let file = web.dir(&first).join("edge/Local State");
+    let held = fs::File::open(&file).unwrap();
+    assert!(core.remove_account(profile, &first).is_err());
+    assert!(file.exists());
+    drop(held);
+    core.open_web(&first).unwrap();
+    core.remove_account(profile, &first).unwrap();
+    assert!(!web.dir(&first).exists() && web.states().is_empty());
+    assert_eq!(web.roots(&first), NONE);
+
+    fs::create_dir_all(web.dir(&second).join("edge")).unwrap();
+    let other = core.create_profile("另一个", &web.proxy, "出口").unwrap();
+    let kept = core
+        .add_account(&other, Platform::Gpt, "主账号", Browser::Edge)
+        .unwrap();
+    fs::create_dir_all(web.dir(&kept).join("edge")).unwrap();
+    core.delete_profile(profile).unwrap();
+    assert!(!web.dir(&second).exists() && web.dir(&kept).exists());
+}
+
+/// 旧版本的档案没有账号，照常打开，默认跟随语言、开启防护
+#[test]
+fn accounts_are_empty_in_old_profiles() {
+    let world = World::new();
+    let text = r#"{"profiles":[{"id":"1-1","name":"旧档案","proxy":"p","node":"n"}]}"#;
+    fs::write(world.dir.join("profiles.json"), text).unwrap();
+    let snapshot = world.open().snapshot();
+    assert!(snapshot.profiles[0].accounts.is_empty());
+    assert!(snapshot.profiles[0].follow_language && snapshot.webrtc_guard);
+}
+
+/// 一个进程的全部可见窗口的标题，包括弹窗
+fn titles(pid: u32) -> Vec<String> {
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM},
+        UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        },
+    };
+    unsafe extern "system" fn each(hwnd: HWND, data: LPARAM) -> i32 {
+        // SAFETY: data 指向调用方的局部变量，只在枚举期间使用
+        let (wanted, found) = unsafe { &mut *(data as *mut (u32, Vec<String>)) };
+        let (mut pid, mut buffer) = (0, [0u16; 256]);
+        // SAFETY: 只查询窗口，缓冲区长度如实传入
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == *wanted && IsWindowVisible(hwnd) != 0 {
+                let len = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+                found.push(String::from_utf16_lossy(&buffer[..len as usize]));
+            }
+        }
+        1
+    }
+    let mut data = (pid, vec![]);
+    // SAFETY: 回调只在本次调用期间使用 data
+    unsafe { EnumWindows(Some(each), &raw mut data as LPARAM) };
+    data.1
+}
+
+fn close_window(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM},
+        UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+        },
+    };
+    unsafe extern "system" fn each(hwnd: HWND, data: LPARAM) -> i32 {
+        // SAFETY: data 指向调用方的局部变量，只在枚举期间使用
+        let (wanted, sent) = unsafe { &mut *(data as *mut (u32, bool)) };
+        let mut pid = 0;
+        // SAFETY: 只查询窗口，再投递关闭消息
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == *wanted && IsWindowVisible(hwnd) != 0 {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                *sent = true;
+            }
+        }
+        1
+    }
+    let mut data = (pid, false);
+    // SAFETY: 回调只在本次调用期间使用 data
+    unsafe { EnumWindows(Some(each), &raw mut data as LPARAM) };
+    data.1
+}

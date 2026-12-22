@@ -10,16 +10,26 @@ apps/ioswitch-desktop/               桌面端，Tauri
 │   ├── main.ts                      档案页：激活、换节点、切档、终端菜单
 │   ├── proxies.ts                   代理页：导入、编辑、更新
 │   ├── settings.ts                  设置页：终端程序和窗口
-│   ├── accounts.ts                  账号列表，后端还没接
+│   ├── accounts.ts                  账号列表：添加、换浏览器、打开网页版。启动应用的后端还没接
+│   ├── browsers.ts                  浏览器单选和检查结果里的浏览器环境
 │   ├── errors.ts                    后端报错转成人话
 └── src-tauri/
     ├── src/
     │   ├── app.rs                   档案、代理和出口记录，前端调用的命令
+    │   ├── accounts.rs              账号的保存和删除，打开网页版，换线路后重新打开
+    │   ├── browser/                 网页版用的浏览器，不碰会话和内核
+    │   │   ├── mod.rs               找程序、启动参数、自带的 Edge 扩展
+    │   │   ├── check.rs、check.html 后台核对页：出口、语言、时区、WebRTC
+    │   │   ├── files.rs             数据目录：语言、标签页和窗口位置的还原、删除
+    │   │   ├── locale.rs            地区对应的语言和时区
+    │   │   └── window.rs            唤起和正常关闭窗口
     │   ├── proxies.rs               代理的导入、改名、更新、定时和测延迟
     │   ├── tray.rs                  托盘、单实例和退出确认
     │   ├── ipc.rs                   给 ioswitch 命令的本地管道：状态、连接、打开受管终端
     │   └── network/                 内核和受管应用
     │       ├── mod.rs               激活、监视、清理、启动应用，运行编号和实例登记
+    │       ├── instance.rs          正在启动的受管实例：登记、确认、取消
+    │       ├── browser.rs           账号网页版：核对、打开、监视窗口、关闭
     │       ├── terminal.rs          受管终端的启动保护：助手报到、作业、脚本复核、最终确认
     │       ├── config.rs            生成运行配置和线路
     │       ├── base.yaml            规则和 DNS 模板
@@ -38,7 +48,7 @@ apps/ioswitch-desktop/               桌面端，Tauri
     ├── tests/support/               自动化测试用的模拟服务
     ├── tests/e2e/                   真实验收和桌面界面验收
     ├── examples/                    真实验收的入口：terminal、doh-check
-    ├── windows/hooks.nsh            安装包钩子：维护用户 PATH、检查旧命令行是否占用
+    ├── windows/hooks.nsh            安装包钩子：维护用户 PATH、检查旧命令行是否占用、卸载时删 WebRTC 策略
     ├── tauri.bundle.json            打安装包时合并的配置：带上 cli/ioswitch.exe
     └── binaries/                    内置的 Mihomo，不提交
 apps/ioswitch-cli/                   命令行 ioswitch.exe，和桌面端同版安装
@@ -51,7 +61,7 @@ apps/ioswitch-cli/                   命令行 ioswitch.exe，和桌面端同版
 │   ├── path.rs                      安装时维护用户 PATH
 │   └── inuse.rs                     更新和卸载前查询旧命令行是否占用
 └── tests/cli.rs                     真实 ioswitch.exe 的输出、退出码和子 Shell
-crates/ioswitch-terminal/            桌面端和命令行共用：代理环境、协议、命名管道、Shell 启动脚本
+crates/ioswitch-terminal/            桌面端和命令行共用：代理环境、协议、命名管道、Shell 启动脚本、Chrome 的 WebRTC 策略
 docs/
 ├── testing.md                       测试策略：pnpm verify 管不了的部分，结果怎么算
 └── desktop/

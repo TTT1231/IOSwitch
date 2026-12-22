@@ -13,18 +13,14 @@ use std::{
     ffi::OsString,
     fs, io,
     os::windows::{io::AsHandle, process::CommandExt},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
     time::{Duration, Instant},
 };
 
 use super::{
-    App, Error, Host, Kind, ManagedChild, RunningApp, Shared, Stage as AppStage, lock,
-    next_instance, process::Job, protect,
+    App, Error, Host, Kind, RunningApp, Shared, Stage as AppStage, instance::Ticket, lock,
+    next_instance, protect,
 };
 use ioswitch_terminal::{
     check::{self, EXPIRED},
@@ -51,81 +47,6 @@ fn now() -> u64 {
         .unwrap_or_default();
     (since_unix.as_secs() + UNIX_TO_FILETIME) * 10_000_000
         + u64::from(since_unix.subsec_nanos() / 100)
-}
-
-/// 本次启动登记的实例
-struct Ticket<'a> {
-    shared: &'a Shared,
-    run: String,
-    id: u64,
-    job: Arc<Job>,
-    rc: Mutex<Option<PathBuf>>,
-    done: AtomicBool,
-}
-
-impl Ticket<'_> {
-    /// 会话没换、实例还在
-    fn current(&self) -> bool {
-        let inner = lock(&self.shared.inner);
-        inner.session.as_ref().is_some_and(|session| {
-            session.run_id == self.run && session.children.iter().any(|app| app.id == self.id)
-        })
-    }
-
-    fn set_root(&self, root: Process) {
-        let mut inner = lock(&self.shared.inner);
-        if let Some(app) = inner
-            .session
-            .as_mut()
-            .filter(|session| session.run_id == self.run)
-            .and_then(|session| session.children.iter_mut().find(|app| app.id == self.id))
-        {
-            app.child = Some(ManagedChild::Handle(root));
-        }
-    }
-
-    /// 最终确认：在同一把锁里核对运行编号和实例，确认后实例转为运行中
-    fn commit(&self) -> bool {
-        let mut inner = lock(&self.shared.inner);
-        let committed = inner
-            .session
-            .as_mut()
-            .filter(|session| session.run_id == self.run)
-            .and_then(|session| session.children.iter_mut().find(|app| app.id == self.id))
-            .map(|app| app.stage = AppStage::Running)
-            .is_some();
-        if committed {
-            self.done.store(true, Ordering::SeqCst);
-            inner.refresh_apps();
-        }
-        committed
-    }
-}
-
-impl Drop for Ticket<'_> {
-    /// 没有确认成功的启动：只结束本实例的作业，撤销登记，删掉临时文件
-    fn drop(&mut self) {
-        if let Some(rc) = lock(&self.rc).take() {
-            let _ = fs::remove_file(rc);
-        }
-        if self.done.load(Ordering::SeqCst) {
-            return;
-        }
-        let mut inner = lock(&self.shared.inner);
-        match inner
-            .session
-            .as_mut()
-            .filter(|session| session.run_id == self.run)
-        {
-            Some(session) => {
-                session.apps.forget(&self.job);
-                session.children.retain(|app| app.id != self.id);
-            }
-            None => {
-                self.job.stop();
-            }
-        }
-    }
 }
 
 fn verify_peer(pipe: &Pipe, program: &Path, since: u64) -> io::Result<Process> {
@@ -193,15 +114,9 @@ impl Shared {
                 stage: AppStage::Starting,
                 child: None,
                 job: job.clone(),
+                web: None,
             });
-            let ticket = Ticket {
-                shared: self,
-                run: session.run_id.clone(),
-                id,
-                job,
-                rc: Mutex::new(None),
-                done: AtomicBool::new(false),
-            };
+            let ticket = Ticket::new(self, session.run_id.clone(), id, job);
             (ticket, session.endpoint.proxy_port)
         };
         let cancelled = || !ticket.current();
@@ -212,7 +127,7 @@ impl Shared {
             None => {
                 let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
                 ticket
-                    .job
+                    .job()
                     .spawn_console(&cli, &helper_args, &env, None, self.settings.hide_console)
                     .map_err(|error| failed(&format!("打不开终端窗口（{error}）")))?;
                 None
@@ -254,7 +169,7 @@ impl Shared {
         let helper = verify_peer(&helper_pipe, &cli, since)
             .map_err(|error| failed(&format!("无法接管终端窗口：{error}")))?;
         ticket
-            .job
+            .job()
             .enroll(&helper)
             .map_err(|error| failed(&format!("无法接管终端窗口：{error}")))?;
         match helper_pipe.receive::<Launch>(Wait::up_to(REPLY).or_cancel(&cancelled)) {
@@ -346,7 +261,7 @@ impl Shared {
                 == Some(helper_pid)
             && shell_process.created().unwrap_or(0) >= helper_created
             && shell_process
-                .in_job(ticket.job.as_handle())
+                .in_job(ticket.job().as_handle())
                 .unwrap_or(false);
         if !genuine {
             return Err(deny(&format!(
@@ -421,7 +336,7 @@ impl Shared {
                 .is_ok_and(|peer| {
                     peer.image()
                         .is_ok_and(|image| terminal_process::same_file(&image, cli))
-                        && peer.in_job(ticket.job.as_handle()).unwrap_or(false)
+                        && peer.in_job(ticket.job().as_handle()).unwrap_or(false)
                 });
             if !trusted {
                 continue;

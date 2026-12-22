@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
-import { accountMenu, accountsSection, bindAccounts, pickAccountMenu } from "./accounts";
+import { accountMenu, accountsSection, bindAccounts, isMasked, pickAccountMenu, reportFailures } from "./accounts";
+import { bindEnvironment, environmentSection } from "./browsers";
 import { bindTips, morph, placeMenu } from "./dom";
 import { needsNode, plainError } from "./errors";
 import {
@@ -209,7 +210,7 @@ function profilesPage(snapshot: Snapshot): string {
     }
     const body = staysListed(snapshot, profile)
         ? offlineCard(snapshot) +
-          accountsSection(profile.id, {
+          accountsSection(profile, snapshot.manager.web, {
               menu: S.menu?.kind === "account" ? S.menu.owner : undefined,
               offline: isOffline(snapshot),
               waiting: isMoving(snapshot),
@@ -268,6 +269,8 @@ interface MenuItem {
     note?: string;
     /** 延迟 */
     tail?: string;
+    /** 上面有一条分隔线 */
+    divided?: boolean;
 }
 
 /** 选代理列表里的“导入代理”，不会和编号重复 */
@@ -303,7 +306,7 @@ function menuItems(snapshot: Snapshot, menu: NonNullable<UiState["menu"]>): Menu
         }));
     }
     if (menu.kind === "terminal") return TERMINALS.map(item => ({ ...item, icon: "term", used: false }));
-    if (menu.kind === "account") return current ? accountMenu(current.id, menu.owner) : [];
+    if (menu.kind === "account") return current ? accountMenu(current, menu.owner) : [];
     if (menu.kind === "window") return windowChoices(snapshot, menu.owner);
     const chosen = menu.kind === "proxy" ? current?.proxy : S.setup?.proxy;
     const items: MenuItem[] = snapshot.proxies.map(item => ({
@@ -312,7 +315,8 @@ function menuItems(snapshot: Snapshot, menu: NonNullable<UiState["menu"]>): Menu
         icon: item.kind,
         used: item.id === chosen,
     }));
-    if (menu.kind === "setup-proxy") items.push({ value: IMPORT, name: "导入代理", icon: "plus", used: false });
+    if (menu.kind === "setup-proxy")
+        items.push({ value: IMPORT, name: "导入代理", icon: "plus", used: false, divided: items.length > 0 });
     return items;
 }
 
@@ -357,7 +361,7 @@ function drawMenu() {
     menu.active = Math.max(0, Math.min(menu.active, items.length - 1));
     const rows = items.map(
         (item, index) =>
-            `${item.value === IMPORT && index ? "<hr />" : ""}<button class="choice" role="option" tabindex="-1" id="menu-${index}" data-action="pick" data-id="${esc(item.value)}" aria-selected="${item.used}" ${index === menu.active ? "data-active" : ""}>${item.icon ? icon(item.icon) : ""}<span class="name cut grow">${esc(item.name)}</span>${item.note ? `<small class="cut">${esc(item.note)}</small>` : ""}${item.tail ?? ""}${icon("check", "tick")}</button>`,
+            `${item.divided ? "<hr />" : ""}<button class="choice" role="option" tabindex="-1" id="menu-${index}" data-action="pick" data-id="${esc(item.value)}" aria-selected="${item.used}" ${index === menu.active ? "data-active" : ""}>${item.icon ? icon(item.icon) : ""}<span class="name cut grow">${esc(item.name)}</span>${item.note ? `<small class="cut">${esc(item.note)}</small>` : ""}${item.tail ?? ""}${icon("check", "tick")}</button>`,
     );
     const proxy = menu.kind === "node" ? findProxy(snapshot, menu.owner) : undefined;
     const head = proxy
@@ -389,7 +393,7 @@ function pick(snapshot: Snapshot, value: string) {
     if (kind === "terminal") return void openTerminal(value);
     if (kind === "window") return chooseWindow(owner, value);
     if (kind === "account") {
-        pickAccountMenu(snapshot.current ?? "", owner, value);
+        pickAccountMenu(findProfile(snapshot, snapshot.current), owner, value);
         return draw();
     }
     if (used) return;
@@ -671,7 +675,7 @@ function openChecks(snapshot: Snapshot) {
     const checking = check.status === "checking";
     openDialog(
         CHECKS_TITLE,
-        `<div class="dbody check-list">${check.items.map(item => checkSection(check, item)).join("")}</div>`,
+        `<div class="dbody check-list">${check.items.map(item => checkSection(check, item)).join("")}${environmentSection(snapshot, ip => showIp(ip, check), isMasked())}</div>`,
         `<button type="button" class="btn" data-action="recheck" ${checking ? "disabled" : ""}>${icon("sync", checking ? "spin" : "")}${checking ? "正在检查" : "重新检查"}</button>`,
         "check-dialog",
     );
@@ -779,6 +783,7 @@ function applySnapshot(next: Snapshot, force: boolean) {
     drawMenu();
     drawProxyDialogs();
     drawChecks(next);
+    reportFailures(next);
 }
 
 async function refresh(force = false) {
@@ -882,9 +887,10 @@ function requestDelete(snapshot: Snapshot, id: string) {
     if (!profile) return;
     const { status, apps } = snapshot.manager;
     const used = id === snapshot.current && status === "running";
+    const count = profile.accounts.length;
     openDialog(
         "删除档案",
-        `<div class="dbody"><p>删除“${esc(profile.name)}”后无法恢复。</p>${used && apps.length ? closingNote(apps) : ""}</div>`,
+        `<div class="dbody"><p>删除“${esc(profile.name)}”后无法恢复${count ? `，${count} 个账号的浏览器登录和数据会一起删除` : ""}。</p>${used && apps.length ? closingNote(apps) : ""}</div>`,
         `<button type="button" class="btn" autofocus data-action="manage">取消</button><button class="btn danger" data-action="confirm-delete" data-id="${esc(id)}">删除档案</button>`,
     );
 }
@@ -945,7 +951,12 @@ function bindEvents() {
     bindTips(tipEl);
     const icons: Record<Page, string> = { profiles: "layers", proxies: "route", settings: "gear" };
     PAGES.forEach((page, index) => (navs[index]!.innerHTML = icon(icons[page])));
-    bindAccounts(() => S.snapshot?.current, draw);
+    bindAccounts({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
+    bindEnvironment({
+        snapshot: () => S.snapshot,
+        refresh: () => refresh(true),
+        redraw: () => S.snapshot && drawChecks(S.snapshot),
+    });
     bindProxies({ snapshot: () => S.snapshot, refresh: () => refresh(true) });
     bindSettings({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
 
@@ -1109,7 +1120,10 @@ void listen<string[]>("ask-quit", event => askQuit(event.payload));
 async function poll(first = false) {
     await refresh(first);
     // 测延迟时逐个出结果，也读得勤一些
-    const lively = S.action || S.snapshot?.proxies.some(proxy => proxy.testing || proxy.updating);
+    const lively =
+        S.action ||
+        S.snapshot?.manager.web.some(web => !web.open) ||
+        S.snapshot?.proxies.some(proxy => proxy.testing || proxy.updating);
     window.setTimeout(() => void poll(), lively ? 250 : 800);
 }
 void poll(true);

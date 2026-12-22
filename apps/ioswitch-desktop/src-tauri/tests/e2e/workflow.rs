@@ -13,7 +13,9 @@ use crate::{
     verdict::Verdict::*,
 };
 use ioswitch_desktop_lib::{
+    accounts::Platform,
     app::{Core, Snapshot, powershell},
+    browser::{Browser, check::Match},
     network::{Endpoint, Settings, Status, latency, listeners},
 };
 use simulate::Simulation;
@@ -183,9 +185,47 @@ fn verify_switch(
     Ok(())
 }
 
+/// 全新的 Edge 目录经真实线路打开网页版：出口检测、WebRTC 防护都在浏览器里实测。不登录任何账号
+fn web(core: &Arc<Core>, profile: &str, report: &mut Report) {
+    const NAME: &str = "网页版";
+    if Browser::Edge.find().is_none() {
+        return report.step(NAME, Unexecuted, "没有安装 Edge");
+    }
+    let opened = core
+        .add_account(profile, Platform::Gpt, "验收", Browser::Edge)
+        .and_then(|id| core.open_web(&id).map(|()| id));
+    let id = match opened {
+        Ok(id) => id,
+        Err(error) => return report.step(NAME, Failed, &error),
+    };
+    let found = core
+        .network()
+        .state()
+        .web
+        .into_iter()
+        .find_map(|web| web.check);
+    core.network().close_browser(&id);
+    let shown = |item: &ioswitch_desktop_lib::browser::check::Item| {
+        let word = |text: &Option<String>| text.clone().unwrap_or("无".into());
+        format!("预期 {}，实际 {}", word(&item.expected), word(&item.actual))
+    };
+    match found {
+        Some(check) if check.exit.result == Match::Same => report.step(
+            NAME,
+            Passed,
+            &format!(
+                "出口一致，没有直连的 UDP；语言{}；时区{}",
+                shown(&check.language),
+                shown(&check.timezone)
+            ),
+        ),
+        _ => report.step(NAME, Failed, "没有拿到核对结果"),
+    }
+}
+
 /// 只有走到完整验收末尾才返回重开后端要核对的快照。
 fn workflow(
-    core: &Core,
+    core: &Arc<Core>,
     input: &Input,
     proxy: &str,
     mode: &str,
@@ -230,6 +270,7 @@ fn workflow(
         return Err((Failed, "两个受管终端未同时存活"));
     }
     report.step("多终端", Passed, "同一档案的两个受管终端同时运行");
+    web(core, &id, report);
     // 仅测主节点，不遍历用户配置中的其他线路。用激活后已下载的中转缓存。
     let network = core.network();
     let chain = network.line(&id, &input.node, None);
@@ -365,6 +406,7 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
     std::fs::create_dir(&dir).map_err(|_| (Unexecuted, "无法创建临时档案目录"))?;
     let mut settings = Settings::new(exe, dir.join("mihomo"), dir.join("mihomo.log"));
     settings.hide_console = true;
+    settings.browser.args = vec!["--window-position=-32000,-32000".into()];
     // 受管终端的窗口助手：验收命令先把 ioswitch.exe 构建到 target/debug/cli
     settings.cli = env::current_exe()
         .ok()

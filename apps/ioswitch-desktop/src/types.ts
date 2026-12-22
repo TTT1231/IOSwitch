@@ -89,6 +89,38 @@ export interface Subscription {
     missing: boolean;
 }
 
+export type BrowserId = "edge" | "chrome";
+
+export type Platform = "GPT" | "Claude" | "Gemini";
+
+/** `own` 是关了跟随、沿用浏览器设置，`unknown` 是缺少可比的数据 */
+export interface CheckedItem {
+    result: "same" | "different" | "unknown" | "own";
+    expected: string | null;
+    actual: string | null;
+}
+
+/** 一个账号的网页版。`open` 为假时还在后台核对 */
+export interface WebState {
+    account: string;
+    browser: BrowserId;
+    open: boolean;
+    check: { exit: CheckedItem; language: CheckedItem; timezone: CheckedItem } | null;
+}
+
+export interface SavedAccount {
+    id: string;
+    kind: Platform;
+    name: string;
+    browser: BrowserId;
+}
+
+export interface BrowserEntry {
+    id: BrowserId;
+    name: string;
+    available: boolean;
+}
+
 export interface ManagerState {
     status: Status;
     profile: string | null;
@@ -96,6 +128,7 @@ export interface ManagerState {
     exit_ip: string | null;
     ip_check: IpCheck | null;
     apps: string[];
+    web: WebState[];
     subscriptions: Subscription[];
     /** 线路连续连不上：机场节点连不上，或者机场节点通、出口节点连不上 */
     stalled: "node" | "exit" | null;
@@ -109,6 +142,9 @@ export interface Profile {
     proxy: string;
     node: string;
     activated: boolean;
+    accounts: SavedAccount[];
+    /** 网页版的语言跟随出口地区 */
+    follow_language: boolean;
 }
 
 export interface Node {
@@ -179,4 +215,10 @@ export interface Snapshot {
     confirm_quit: boolean;
     /** 填过 ipapi.is 密钥时是它的后四位，太短时为空字符串；没填是 null */
     ipapi_key_tail: string | null;
+    browsers: BrowserEntry[];
+    webrtc_guard: boolean;
+    /** 当前出口对应的网页语言和时区，还没查到地区时为 null */
+    environment: { language: string | null; timezone: string | null } | null;
+    /** 换线路后没能重新打开的网页版，`seq` 递增 */
+    web_failures: { seq: number; account: string; message: string }[];
 }

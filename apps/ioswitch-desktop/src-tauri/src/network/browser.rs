@@ -1,0 +1,540 @@
+//! 账号网页版的受管浏览器。
+//!
+//! 1. 登记实例和作业，用同一个浏览器、同一个目录和同样的代理，在后台打开核对页。
+//! 2. 浏览器自己查出口、语言、时区和 WebRTC，交回结果后退出。
+//! 3. 出口和档案一致才正常打开账号网站。没通过就结束作业，窗口始终不出现。
+//! 4. 最后一个窗口关掉后，结束留下的后台进程和从浏览器里打开的程序。
+//!
+//! 等待期间不持有流程锁。停档、切档会丢掉会话，启动随即取消。
+
+use std::{
+    ffi::OsString,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Weak},
+    thread,
+    time::{Duration, Instant},
+};
+
+use ioswitch_terminal::webrtc;
+use serde::Serialize;
+
+use super::{
+    Error, Kind, ManagedChild, RunningApp, Shared, Stage, Status, apply_proxy_env,
+    instance::Ticket,
+    ipcheck::IpCheck,
+    lock, next_instance,
+    process::{self, Job},
+};
+use crate::browser::{
+    self, Browser,
+    check::{Checked, Page, Plan, Report},
+    files::{Language, UserData},
+    locale, window,
+};
+
+const CHANGED: &str = "档案已停止或切换，网页版没有打开";
+const UNKNOWN_EXIT: &str = "查不到出口 IP";
+const OTHER_EXIT: &str = "出口 IP 与档案不一致";
+const UNGUARDED: &str = "WebRTC 防护未开启";
+/// 核对期间档案的出口又变了，最多重新核对这么多轮
+const ROUNDS: usize = 4;
+/// 核对页交回结果后，浏览器通常一秒内退出
+const EXIT_WAIT: Duration = Duration::from_secs(5);
+const WATCH: Duration = Duration::from_millis(250);
+/// Edge 的扩展提示在窗口出现几秒后弹出，机器忙时更久
+const NOTICE: Duration = Duration::from_secs(30);
+const NOTICE_WATCH: Duration = Duration::from_millis(50);
+/// 这么久看不到窗口才算关了，避开浏览器自己重启的间隙
+const GONE: Duration = Duration::from_secs(1);
+
+/// 要打开的网页版
+pub struct Launch {
+    /// 账号编号，同一个账号只开一个实例
+    pub account: String,
+    /// 窗口上显示的名称，例如「GPT · 主账号」
+    pub label: String,
+    pub browser: Browser,
+    pub program: PathBuf,
+    /// 账号自己的目录
+    pub dir: PathBuf,
+    pub url: String,
+    pub follow_language: bool,
+    pub webrtc: bool,
+}
+
+/// 登记的浏览器实例多出来的内容
+pub(super) struct Web {
+    pub account: String,
+    pub browser: Browser,
+    pub check: Option<Checked>,
+}
+
+/// 界面上看到的一个网页版
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WebState {
+    pub account: String,
+    pub browser: Browser,
+    /// 核对通过、窗口已经打开。否则还在核对
+    pub open: bool,
+    /// 这次打开时的检查结果
+    pub check: Option<Checked>,
+}
+
+/// 菜单语言只能用启动参数指定
+fn with_menu(args: &[OsString], menu: Option<&str>) -> Vec<OsString> {
+    let menu = menu.map(|menu| format!("--lang={menu}").into());
+    args.iter().cloned().chain(menu).collect()
+}
+
+fn problem(message: &str) -> Error {
+    Error::Command(message.into())
+}
+
+/// 作业里的浏览器进程。从浏览器打开的其他程序不算
+fn browser_pids(job: &Job, program: &Path) -> Vec<u32> {
+    let name = program.file_name().map(|name| name.to_string_lossy());
+    let same = |pid: &u32| {
+        process::process_name(*pid)
+            .zip(name.as_deref())
+            .is_some_and(|(found, name)| found.eq_ignore_ascii_case(name))
+    };
+    job.pids().into_iter().filter(same).collect()
+}
+
+/// 请作业里的窗口自己关闭，到时间还没退出的直接结束
+pub(super) fn close(jobs: &[Arc<Job>], limit: Duration) {
+    for job in jobs {
+        window::close(&job.pids());
+    }
+    let end = Instant::now() + limit;
+    while Instant::now() < end && jobs.iter().any(|job| !job.pids().is_empty()) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    for job in jobs {
+        job.stop();
+    }
+}
+
+/// 按出口地区定下的网页语言和时区，查不到的留空
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Environment {
+    pub language: Option<&'static str>,
+    pub timezone: Option<String>,
+}
+
+impl Environment {
+    /// 检查结果里还没有这个出口的地区时为空
+    pub fn of(check: &IpCheck, exit: Ipv4Addr) -> Option<Self> {
+        if check.exit != exit {
+            return None;
+        }
+        let host = check
+            .items
+            .first()?
+            .hosts
+            .iter()
+            .find(|host| host.ip == exit)?;
+        let country = host.country.as_deref()?;
+        Some(Self {
+            language: locale::language(country),
+            timezone: host
+                .timezone
+                .clone()
+                .or_else(|| locale::timezone(country).map(str::to_owned)),
+        })
+    }
+}
+
+impl Shared {
+    pub(super) fn open_browser(self: &Arc<Self>, launch: &Launch) -> Result<(), Error> {
+        let Some((ticket, proxy_port)) = self.reserve_browser(launch)? else {
+            return Ok(());
+        };
+        let options = &self.settings.browser;
+        if launch.webrtc && launch.browser == Browser::Chrome {
+            match options.policy.enable() {
+                Ok(webrtc::State::Guarded) => {}
+                Ok(_) => return Err(problem("Chrome 的 WebRTC 设置被其他策略占用")),
+                Err(_) => return Err(problem(UNGUARDED)),
+            }
+        }
+        let data = UserData::new(&launch.dir, launch.browser);
+        let extension =
+            (launch.webrtc && launch.browser == Browser::Edge).then(|| data.extension());
+        if let Some(dir) = &extension {
+            browser::write_extension(dir).map_err(|_| problem(UNGUARDED))?;
+        }
+        let args = browser::args(launch.browser, data.dir(), proxy_port, extension.as_deref());
+        let mut rechecked = false;
+        let mut fresh = false;
+        for _ in 0..ROUNDS {
+            let exit = self.exit(&ticket)?;
+            let Environment { language, timezone } =
+                self.environment(&ticket, exit).unwrap_or_default();
+            let (report, first, menu) =
+                self.check_browser(&ticket, launch, &data, &args, language, timezone.as_deref())?;
+            fresh |= first;
+            let measured = report.exit().ok_or_else(|| problem(UNKNOWN_EXIT))?;
+            if measured != exit {
+                // 订阅刚更新时，档案可能还没确认新的出口，先让它立即重查一次
+                if rechecked || self.recheck_exit(&ticket)? != measured {
+                    return Err(problem(OTHER_EXIT));
+                }
+                rechecked = true;
+                continue;
+            }
+            if launch.webrtc && report.guarded != Some(true) {
+                if extension.is_some() {
+                    let _ = data.renew_extension();
+                }
+                return Err(problem(UNGUARDED));
+            }
+            if fresh && data.signed_in() {
+                let _ = data.clear();
+                return Err(problem("Edge 自动登录了微软账号，网页版没有打开"));
+            }
+            let checked = report.compare(exit, language, launch.follow_language);
+            let args = with_menu(&args, menu.as_deref());
+            if self.show_browser(&ticket, launch, &args, exit, checked)? {
+                self.watch_browser(&ticket, launch, extension.is_some());
+                return Ok(());
+            }
+        }
+        Err(problem(OTHER_EXIT))
+    }
+
+    /// 登记这次启动。已经打开的只唤起窗口，正在打开的不重复启动，都返回空
+    fn reserve_browser(&self, launch: &Launch) -> Result<Option<(Ticket<'_>, u16)>, Error> {
+        let _flow = lock(&self.flow);
+        let mut inner = lock(&self.inner);
+        let running = inner.state.status == Status::Running;
+        let Some(session) = inner.session.as_mut().filter(|_| running) else {
+            return Err(problem("当前没有激活的档案"));
+        };
+        let same = |app: &&RunningApp| {
+            app.web
+                .as_ref()
+                .is_some_and(|web| web.account == launch.account)
+        };
+        if let Some(app) = session.children.iter().find(same) {
+            if app.stage == Stage::Running {
+                window::focus(&browser_pids(&app.job, &launch.program));
+            }
+            return Ok(None);
+        }
+        let job = session.apps.reserve().map_err(|_| self.broken(launch))?;
+        let id = next_instance();
+        session.children.push(RunningApp {
+            id,
+            name: format!("{} 网页版", launch.label),
+            kind: Kind::Browser,
+            stage: Stage::Starting,
+            child: None,
+            job: job.clone(),
+            web: Some(Web {
+                account: launch.account.clone(),
+                browser: launch.browser,
+                check: None,
+            }),
+        });
+        let port = session.endpoint.proxy_port;
+        let ticket = Ticket::new(self, session.run_id.clone(), id, job);
+        inner.refresh_apps();
+        Ok(Some((ticket, port)))
+    }
+
+    fn broken(&self, launch: &Launch) -> Error {
+        problem(&format!("{} 没能打开，请重试", launch.browser.name()))
+    }
+
+    /// 档案现在确认的出口
+    fn exit(&self, ticket: &Ticket<'_>) -> Result<Ipv4Addr, Error> {
+        if !ticket.current() {
+            return Err(problem(CHANGED));
+        }
+        lock(&self.inner)
+            .state
+            .exit_ip
+            .ok_or_else(|| problem(UNKNOWN_EXIT))
+    }
+
+    /// 按出口定下的语言和时区。激活后几秒内还在查，等一会儿；查不到就不匹配语言
+    fn environment(&self, ticket: &Ticket<'_>, exit: Ipv4Addr) -> Option<Environment> {
+        let end = Instant::now() + self.settings.browser.region;
+        loop {
+            {
+                let inner = lock(&self.inner);
+                let check = inner.state.ip_check.as_ref()?;
+                if let Some(found) = Environment::of(check, exit) {
+                    return Some(found);
+                }
+                let done = check.items.first()?.status != super::ipcheck::Status::Checking;
+                if check.exit == exit && done {
+                    return None;
+                }
+            }
+            if Instant::now() >= end || !ticket.current() {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// 让运行监视立即重查一次出口，沿用它的判断，返回档案现在确认的出口
+    fn recheck_exit(&self, ticket: &Ticket<'_>) -> Result<Ipv4Addr, Error> {
+        let asked = {
+            let mut inner = lock(&self.inner);
+            inner.probe.asked += 1;
+            inner.probe.asked
+        };
+        // 单次请求失败会重试一次，再加上监视自己的间隔
+        let end = Instant::now() + self.settings.timeout * 2 + Duration::from_secs(10);
+        while Instant::now() < end {
+            thread::sleep(Duration::from_millis(50));
+            if !ticket.current() {
+                return Err(problem(CHANGED));
+            }
+            let probe = lock(&self.inner).probe;
+            if probe.done >= asked {
+                return match probe.ok {
+                    true => self.exit(ticket),
+                    false => Err(problem(UNKNOWN_EXIT)),
+                };
+            }
+        }
+        Err(problem(UNKNOWN_EXIT))
+    }
+
+    fn command(&self, ticket: &Ticket<'_>, launch: &Launch, args: &[OsString]) -> Option<Command> {
+        let mut command = Command::new(&launch.program);
+        command.args(args).args(&self.settings.browser.args);
+        let endpoint = lock(&self.inner)
+            .session
+            .as_ref()
+            .filter(|session| session.run_id == ticket.run)?
+            .endpoint;
+        apply_proxy_env(&mut command, endpoint);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Some(command)
+    }
+
+    /// 后台核对一次。返回核对页交回的结果、是不是全新的目录，以及菜单用的语言
+    fn check_browser(
+        &self,
+        ticket: &Ticket<'_>,
+        launch: &Launch,
+        data: &UserData,
+        args: &[OsString],
+        language: Option<&'static str>,
+        timezone: Option<&str>,
+    ) -> Result<(Report, bool, Option<String>), Error> {
+        let options = &self.settings.browser;
+        let wanted = match language {
+            _ if !launch.follow_language => Language::Own,
+            Some(language) => Language::Follow(language),
+            None => Language::Unknown,
+        };
+        let unusable = |_| problem("浏览器数据目录不能用，请重试");
+        let before = data.before_check(&launch.label, wanted).map_err(unusable)?;
+        let fresh = before.fresh;
+        let menu = before.menu.clone();
+        let args = with_menu(args, menu.as_deref());
+        let expected = language.filter(|_| launch.follow_language && before.untouched);
+        let result = self.run_check(
+            ticket,
+            launch,
+            &args,
+            &Plan {
+                exit_url: &self.settings.exit_url,
+                request: options.request,
+                language: expected,
+                timezone,
+                // 给交回结果留出时间
+                webrtc: launch
+                    .webrtc
+                    .then(|| options.check.saturating_sub(Duration::from_secs(4))),
+            },
+        );
+        // 浏览器全部退出后才能改它的文件
+        ticket.job().stop();
+        let restored = data.after_check(before).map_err(unusable);
+        let report = result?;
+        restored?;
+        if !ticket.renew_job().map_err(|_| self.broken(launch))? {
+            return Err(problem(CHANGED));
+        }
+        Ok((report, fresh, menu))
+    }
+
+    fn run_check(
+        &self,
+        ticket: &Ticket<'_>,
+        launch: &Launch,
+        args: &[OsString],
+        plan: &Plan<'_>,
+    ) -> Result<Report, Error> {
+        let page = Page::open(plan).map_err(|_| self.broken(launch))?;
+        let mut command = self
+            .command(ticket, launch, args)
+            .ok_or_else(|| problem(CHANGED))?;
+        command.arg("--headless=new").arg(page.url());
+        // 在锁里启动：停档已经结束作业时，不会再往里放进程
+        let mut child = ticket
+            .with(|_| ticket.job().spawn(&mut command, 0))
+            .ok_or_else(|| problem(CHANGED))?
+            .map_err(|_| self.broken(launch))?;
+        let end = Instant::now() + self.settings.browser.check;
+        let report = loop {
+            if let Some(report) = page.wait(Duration::from_millis(50)) {
+                break report;
+            }
+            if !ticket.current() {
+                return Err(problem(CHANGED));
+            }
+            if Instant::now() >= end || !alive(&mut child) {
+                // 退出前可能刚好交回了结果
+                break page
+                    .wait(Duration::from_millis(200))
+                    .ok_or_else(|| problem(UNKNOWN_EXIT))?;
+            }
+        };
+        let end = Instant::now() + EXIT_WAIT;
+        while Instant::now() < end && alive(&mut child) && ticket.current() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(report)
+    }
+
+    /// 正常打开账号网站。在同一把锁里核对运行编号和出口，出口变了返回假，要重新核对
+    fn show_browser(
+        &self,
+        ticket: &Ticket<'_>,
+        launch: &Launch,
+        args: &[OsString],
+        exit: Ipv4Addr,
+        checked: Checked,
+    ) -> Result<bool, Error> {
+        let mut command = self
+            .command(ticket, launch, args)
+            .ok_or_else(|| problem(CHANGED))?;
+        if launch.browser == Browser::Chrome {
+            command.arg(format!("--window-name={}", launch.label));
+        }
+        command.arg(&launch.url);
+        let mut inner = lock(&self.inner);
+        let known = inner.state.exit_ip;
+        let app = inner
+            .session
+            .as_mut()
+            .filter(|session| session.run_id == ticket.run)
+            .and_then(|session| session.children.iter_mut().find(|app| app.id == ticket.id))
+            .ok_or_else(|| problem(CHANGED))?;
+        if known != Some(exit) {
+            return Ok(false);
+        }
+        let child = ticket
+            .job()
+            .spawn(&mut command, 0)
+            .map_err(|_| self.broken(launch))?;
+        app.child = Some(ManagedChild::Standard(child));
+        app.stage = Stage::Running;
+        if let Some(web) = &mut app.web {
+            web.check = Some(checked);
+        }
+        ticket.finish();
+        inner.refresh_apps();
+        Ok(true)
+    }
+
+    /// 等最后一个窗口关掉，再清理这个实例。加载了自带扩展时，顺便关掉 Edge 的提示
+    fn watch_browser(self: &Arc<Self>, ticket: &Ticket<'_>, launch: &Launch, extension: bool) {
+        let shared: Weak<Self> = Arc::downgrade(self);
+        let (run, id, job) = (ticket.run.clone(), ticket.id, ticket.job().clone());
+        let program = launch.program.clone();
+        thread::spawn(move || {
+            let mut seen = false;
+            let mut closed: Option<Instant> = None;
+            let mut notice = extension.then(|| Instant::now() + NOTICE);
+            loop {
+                // 提示几秒后才出来，这段时间看得勤一点，免得用户看到
+                thread::sleep(if notice.is_some() {
+                    NOTICE_WATCH
+                } else {
+                    WATCH
+                });
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                let registered = lock(&shared.inner).session.as_ref().is_some_and(|session| {
+                    session.run_id == run && session.children.iter().any(|app| app.id == id)
+                });
+                if !registered {
+                    return;
+                }
+                let pids = browser_pids(&job, &program);
+                if notice.is_some_and(|end| window::dismiss_notice(&pids) || Instant::now() >= end)
+                {
+                    notice = None;
+                }
+                let open = window::open(&pids);
+                seen |= open;
+                if open || (!seen && !pids.is_empty()) {
+                    closed = None;
+                    continue;
+                }
+                if closed.get_or_insert_with(Instant::now).elapsed() < GONE {
+                    continue;
+                }
+                close(std::slice::from_ref(&job), shared.settings.browser.close);
+                shared.forget_browser(&run, id);
+                return;
+            }
+        });
+    }
+
+    fn forget_browser(&self, run: &str, id: u64) {
+        let mut inner = lock(&self.inner);
+        if let Some(session) = inner
+            .session
+            .as_mut()
+            .filter(|session| session.run_id == run)
+        {
+            if let Some(app) = session.children.iter().find(|app| app.id == id) {
+                let job = app.job.clone();
+                session.apps.forget(&job);
+            }
+            session.children.retain(|app| app.id != id);
+        }
+        inner.refresh_apps();
+    }
+
+    /// 正常关闭一个账号的浏览器。还在核对的直接取消，窗口还没出现过
+    pub(super) fn close_browser(&self, account: &str) {
+        let found = {
+            let inner = lock(&self.inner);
+            inner.session.as_ref().and_then(|session| {
+                let app = session
+                    .children
+                    .iter()
+                    .find(|app| app.web.as_ref().is_some_and(|web| web.account == account))?;
+                Some((session.run_id.clone(), app.id, app.stage, app.job.clone()))
+            })
+        };
+        let Some((run, id, stage, job)) = found else {
+            return;
+        };
+        if stage == Stage::Running {
+            close(&[job], self.settings.browser.close);
+        }
+        self.forget_browser(&run, id);
+    }
+}
+
+fn alive(child: &mut Child) -> bool {
+    matches!(child.try_wait(), Ok(None))
+}
