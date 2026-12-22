@@ -55,6 +55,7 @@
 | 网页版核对通过才访问账号网站，多个账号同时开，停档时自己退出 | `browser::web_opens_each_account_in_its_own_browser`                                  |
 | 网页版出口不一致、查不到时不打开，不留进程；首次超时会重试 | `browser::web_stays_closed_unless_the_exit_matches`                                      |
 | 网页版出口请求断开会重试，设置文件损坏也能打开             | `browser::web_recovers_from_a_dropped_request_and_broken_settings`                       |
+| 网页版从核对到打开后 30 秒，Edge 和 Chrome 都没有直连外网  | `browser::web_never_connects_around_the_proxy`                                           |
 | 网页版核对中停档就取消                                     | `browser::web_opening_is_cancelled_when_the_profile_stops`                               |
 | 网页版让档案重查新出口；出口意外变化时全部关闭，不自动打开 | `browser::web_asks_the_profile_to_recheck_a_new_exit`                                    |
 | 换线路后重新打开原来开着的网页版，切档后不打开             | `browser::web_reopens_after_changing_the_line`                                           |
@@ -70,7 +71,7 @@
 | 按子进程 TCP 源端口核对线路，拒绝误用后台探测记录          | `shell_child_connection_is_observed`、`background_exit_probe_is_not_a_client_request`    |
 | 激活后在后台检查出口和 DNS 地区，不挡激活，旧结果不写回    | `ip_check_*`、`subscription_exit_may_change_with_its_parameters`、`network::ipcheck`     |
 
-网页版的用例用本机真实的 Edge 和 Chrome，窗口放在屏幕外，数据目录是临时的，账号网站由模拟线路回答。没有这条系统策略的电脑上，Chrome 的 WebRTC 防护和管理员确认测不到，自动化测试只读写测试用的注册表键。
+网页版的用例用本机真实的 Edge 和 Chrome，窗口放在屏幕外，数据目录是临时的，账号网站由模拟线路回答。Edge 直连微软取账号资料只在 Windows 登录了微软账号时发生，没登录的电脑和 CI 上测不到。没有这条系统策略的电脑上，Chrome 的 WebRTC 防护和管理员确认测不到，自动化测试只读写测试用的注册表键。
 
 业务请求只依赖终端留给子进程的环境，所以完整的业务请求只在 PowerShell 里跑。受管终端和命令行的用例在 `terminal_cli_` 和 `apps/ioswitch-cli/tests/cli.rs`，要真窗口或授权的标了 `#[ignore]`，改到对应代码时 `pnpm verify` 会带上。
 
@@ -92,7 +93,7 @@
 | 命令                         | 运行场景                                                                                                                                                                       | 需要的线路                             |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------- |
 | `pnpm test:e2e:smoke`        | 激活、代理环境、指定入口和继承环境的 curl、子进程、Git 浅克隆、npm 安装、[IP 和 DNS 检测](#ip-和-dns-检测)、下载后复查和清理                                                   | 一个可用节点                           |
-| `pnpm test:e2e`              | 包含冒烟，再验证 Git 和 npm 查询、Python、Node fetch 和 https.get、PowerShell、cmd、Start-Job、pnpm、pip、多终端、用全新的 Edge 目录打开一次网页版、主节点测速、切档、换节点并切回、重新打开后端，窗口都不显示在屏幕上 | 同一 YAML 的两个不同节点               |
+| `pnpm test:e2e`              | 包含冒烟，再验证 Git 和 npm 查询、Python、Node fetch 和 https.get、PowerShell、cmd、Start-Job、pnpm、pip、多终端、用全新的 Edge 目录打开一次网页版并看 30 秒有没有直连、主节点测速、切档、换节点并切回、重新打开后端，窗口都不显示在屏幕上 | 同一 YAML 的两个不同节点               |
 | `pnpm test:e2e:desktop`      | 只做[桌面界面验收](#桌面界面)：导入代理、新建档案、关闭窗口、托盘、退出弹窗、退出后重新启动                                                                                    | 一个可用节点                           |
 | `pnpm test:e2e:doh`          | 核对 Mihomo 的诊断查询和实际解析器线路                                                                                                                                         | 指定 YAML 和节点                       |
 | `pnpm test:e2e:subscription` | 缩短临时内核的订阅周期，检查自动刷新前后的业务连续性                                                                                                                           | 在用线路依赖有更新周期的 HTTP provider |

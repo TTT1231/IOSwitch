@@ -73,6 +73,7 @@
 - Edge 第一次启动时按 Windows 的地区写下 `Preferences` 的 `countryid_at_install`，之后按它选默认搜索，是中国就用 `cn.bing.com`，结果里是简体网页。跟随时每次打开前写成出口的地区，关掉跟随就删掉，Edge 会按 Windows 重新写。Edge 设置里手动选的搜索引擎不受影响。
 - 默认搜索不能由 IOSwitch 改成 Google：Edge 给这一项加了校验，直接写进 `Preferences` 或 `Secure Preferences` 都不认，不去伪造校验值。用扩展的 `chrome_settings_overrides` 只有第一次打开有效，第二次搜索引擎变成空的。
 - Edge 传 `--disable-features=msImplicitSignin`，否则新目录一打开就登录 Windows 里的微软账号。这个参数没有公开文档，所以新目录核对后还要看有没有登录账号。
+- Edge 还要关掉 `msOneAuthWAM` 和 `msForceOneAuthWAM`。Windows 登录了微软账号时，Edge 每次启动都用微软的登录库 OneAuth（`oneauth.dll`）找出这个账号，直接连 `substrate.office.com` 取它的资料。OneAuth 用 Windows 的接口联网，不认 `--proxy-server` 和代理环境变量，浏览器的网络日志里也没有，微软会同时看到真实 IP 和这个账号。只关其中一个没用，两个都关时不加载 `oneauth.dll`，也不会改从代理发出这个请求。`--allow-browser-signin=false`、`--disable-sync` 和 `Preferences` 的 `signin.allowed` 都无效。这两个名字同样没有公开文档，Edge 更新后可能失效，靠 `web_never_connects_around_the_proxy` 和真实验收发现，要在 Windows 登录了微软账号的电脑上跑。用户自己在 Edge 里登录微软账号时走不走代理，没有测过。Chrome 没有这类直连。
 - QUIC 不会绕过代理：在真实节点上打开 ChatGPT、Claude 和 Google，网站都提示可以用 QUIC，网络日志里没有 QUIC 连接，也没有直接发往外网的数据；`--disable-quic` 是多一层保险。DNS 由代理解析，但 Edge 的安全 DNS 会直接向本机 DNS 服务器查 `dns.google`，所以每次打开前把 `Local State` 的 `dns_over_https.mode` 写成 `off`。
 - 新的数据目录第一次启动时，浏览器会用空密码登录一次 Windows，看账户有没有设密码。设了密码就记一次输错，Windows 常见的设置是 10 分钟内满 10 次就锁定账户，连着开几个新账号或跑一遍自动化测试就会触发。所以每次打开前在 `Local State` 的 `password_manager` 写好“刚查过、有密码”，浏览器就不再试；它自己查出没有密码的不动。
 - 字体跟着菜单语言变，不用另外设：没指定字体、`sans-serif`、`serif` 和等宽都换成那个地区的。`system-ui` 例外，它是 Windows 的界面字体，启动参数、`Preferences` 和 `@font-face` 都改不了。实测日本节点上没登录的 ChatGPT 首页，日文全部用微软雅黑（Microsoft YaHei UI）；Claude 登录页是网站自带字体、微软雅黑和 Yu Gothic 混用。

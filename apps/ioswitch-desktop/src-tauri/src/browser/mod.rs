@@ -138,6 +138,16 @@ impl Default for Options {
     }
 }
 
+/// Edge 要关掉的功能。同一个参数写两次只认最后一个，所以放在一起
+const EDGE_OFF: [&str; 3] = [
+    // Windows 登录了微软账号时，新目录一打开就会自动登录它
+    "msImplicitSignin",
+    // Windows 登录了微软账号时，Edge 每次启动都用微软的登录库 OneAuth 取它的资料。
+    // OneAuth 自己联网，不认代理参数，会把本机的真实 IP 告诉微软。两个都关才不加载它
+    "msOneAuthWAM",
+    "msForceOneAuthWAM",
+];
+
 /// 核对和正式打开共用的参数，两次除了页面和窗口模式都一样
 pub fn args(
     browser: Browser,
@@ -161,8 +171,7 @@ pub fn args(
         "--disable-quic".into(),
     ];
     if browser == Browser::Edge {
-        // Windows 登录了微软账号时，新目录一打开就会自动登录它
-        args.push("--disable-features=msImplicitSignin".into());
+        args.push(format!("--disable-features={}", EDGE_OFF.join(",")).into());
     }
     if let Some(extension) = extension {
         args.push(with("--load-extension=", extension));
@@ -190,6 +199,22 @@ pub fn write_extension(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 同一个参数写两次时浏览器只认最后一个，所以只能有一个
+    #[test]
+    fn edge_turns_off_windows_account_features_in_one_switch() {
+        let off = |browser| {
+            let args = args(browser, Path::new("data"), 7890, None);
+            let args = args.iter().map(|arg| arg.to_string_lossy().into_owned());
+            args.filter(|arg| arg.starts_with("--disable-features"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            off(Browser::Edge),
+            ["--disable-features=msImplicitSignin,msOneAuthWAM,msForceOneAuthWAM"]
+        );
+        assert!(off(Browser::Chrome).is_empty());
+    }
 
     #[test]
     fn every_installed_version_is_listed_once() {
