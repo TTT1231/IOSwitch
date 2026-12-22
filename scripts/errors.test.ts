@@ -59,8 +59,8 @@ test("保留端口、节点名这些有用的信息，看得懂的报错不改",
 test("受管终端打不开时说清楚原因和下一步", () => {
     const cases: [string, RegExp][] = [
         [
-            "应用启动失败：无法安全启动这个 PowerShell。请在设置里选择独立安装或解压的 PowerShell 7（pwsh.exe），或改用 Cmd、Git Bash。",
-            /^无法安全启动这个 PowerShell。请在设置里选择独立安装或解压的 PowerShell 7/,
+            "应用启动失败：商店版 PowerShell 在这里不能用。请在设置里换成系统自带的 PowerShell，或独立安装、解压的 PowerShell 7（pwsh.exe）。",
+            /^商店版 PowerShell 在这里不能用。请在设置里换成系统自带的 PowerShell/,
         ],
         ["应用启动失败：PowerShell 7：缺少 ioswitch.exe，请重新安装 IOSwitch", /重新安装 IOSwitch/],
         ["应用启动失败：档案已停止或切换，终端没有打开，请重试", /档案已停止或切换/],

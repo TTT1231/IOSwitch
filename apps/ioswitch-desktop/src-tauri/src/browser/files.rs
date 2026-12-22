@@ -145,6 +145,10 @@ impl UserData {
     fn set_defaults(&self, prefs: &mut Value) -> io::Result<()> {
         // Edge 和 Chrome 用同一项，Chrome 会自己换成新版的“一律显示”
         object(prefs, "bookmark_bar").insert("show_on_all_tabs".into(), true.into());
+        if self.browser == Browser::Edge {
+            // Edge 会在收藏夹栏最前面放一个“导入收藏夹”按钮，这一项相当于用户把它关掉
+            object(prefs, "lightning").insert("import_button_dismissed".into(), true.into());
+        }
         let file = self.profile().join("Bookmarks");
         if file.exists() {
             return Ok(());
@@ -384,15 +388,125 @@ pub fn retire(root: &Path, id: &str) -> io::Result<Option<PathBuf>> {
         Ok(_) => {}
     }
     let gone = dir.with_extension(DELETING);
-    // 浏览器刚退出时，系统和杀毒软件可能还占着文件，稍等再试
+    rename(&dir, &gone)?;
+    Ok(Some(gone))
+}
+
+/// 浏览器刚退出时，系统和杀毒软件可能还占着文件，稍等再试
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
     let end = Instant::now() + RELEASE;
     loop {
-        match fs::rename(&dir, &gone) {
-            Ok(()) => return Ok(Some(gone)),
-            Err(error) if Instant::now() >= end => return Err(error),
+        match fs::rename(from, to) {
+            Err(error) if other_drive(&error) || Instant::now() >= end => return Err(error),
             Err(_) => thread::sleep(Duration::from_millis(100)),
+            done => return done,
         }
     }
+}
+
+/// 不能直接改名，因为两个位置不在同一个盘
+fn other_drive(error: &io::Error) -> bool {
+    const ERROR_NOT_SAME_DEVICE: i32 = 17;
+    error.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE)
+}
+
+/// 搬好但还没确认的账号数据
+#[derive(Default)]
+pub struct Moved {
+    /// 同一个盘，直接改名过去的
+    renamed: Vec<(PathBuf, PathBuf)>,
+    /// 不同的盘，复制过去的，原来的还在
+    copied: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Moved {
+    /// 退回原样
+    pub fn undo(self) {
+        for (from, to) in self.renamed {
+            let _ = rename(&to, &from);
+        }
+        for (_, to) in self.copied {
+            let _ = fs::remove_dir_all(to);
+        }
+    }
+
+    /// 新位置已经保存，删掉原来的
+    pub fn finish(self) {
+        for (from, _) in self.copied {
+            // 先改名，没删完的留下来也不会当成账号数据
+            let gone = from.with_extension(DELETING);
+            let _ = fs::remove_dir_all(rename(&from, &gone).map_or(from, |()| gone));
+        }
+    }
+}
+
+/// 把全部账号的数据搬到另一个位置。浏览器都要先关掉。中途失败时已经退回原样
+pub fn relocate(from: &Path, to: &Path) -> io::Result<Moved> {
+    relocate_with(from, to, rename)
+}
+
+fn relocate_with(
+    from: &Path,
+    to: &Path,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<Moved> {
+    let mut moved = Moved::default();
+    let mut each = |source: PathBuf| {
+        let id = source.file_name().unwrap_or_default().to_string_lossy();
+        if !valid_id(&id) || !fs::symlink_metadata(&source)?.is_dir() {
+            return Ok(());
+        }
+        let target = to.join(&*id);
+        if target.exists() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        match rename(&source, &target) {
+            Ok(()) => moved.renamed.push((source, target)),
+            Err(error) if other_drive(&error) => {
+                // 用要删除的后缀，复制到一半被强制结束时不会当成账号数据
+                let partial = target.with_extension(DELETING);
+                let copied = copy(&source, &partial).and_then(|()| fs::rename(&partial, &target));
+                if let Err(error) = copied {
+                    let _ = fs::remove_dir_all(partial);
+                    return Err(error);
+                }
+                moved.copied.push((source, target));
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    };
+    let entries = match fs::read_dir(from) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(moved),
+        entries => entries?,
+    };
+    let done = entries
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()
+        .and_then(|sources| sources.into_iter().try_for_each(&mut each));
+    match done {
+        Ok(()) => Ok(moved),
+        Err(error) => {
+            moved.undo();
+            Err(error)
+        }
+    }
+}
+
+/// 复制整个目录。链接不跟过去
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 /// 把 `retire` 改过名的目录放回去
@@ -517,6 +631,11 @@ mod tests {
             };
             round(&data, Language::Unknown);
             assert_eq!(shown(), Some(true));
+            let prefs = data.preferences().unwrap();
+            assert_eq!(
+                prefs["lightning"]["import_button_dismissed"].as_bool(),
+                (browser == Browser::Edge).then_some(true)
+            );
             let saved = read(&file).unwrap();
             let urls: Vec<_> = saved["roots"]["bookmark_bar"]["children"]
                 .as_array()
@@ -678,6 +797,53 @@ mod tests {
         assert!(!file.with_extension(BROKEN).exists());
         drop(held);
         assert_eq!(language(&data).as_deref(), Some("ja-JP,ja,en-US,en"));
+    }
+
+    #[test]
+    fn data_moves_to_another_place_or_stays_whole() {
+        const IDS: [&str; 2] = [
+            "0123456789abcdef0123456789abcdef",
+            "fedcba9876543210fedcba9876543210",
+        ];
+        let other = |_: &Path, _: &Path| Err(io::Error::from_raw_os_error(17));
+        let same: fn(&Path, &Path) -> io::Result<()> = rename;
+        for (name, across) in [("same", false), ("across", true)] {
+            let temp = Temp::new(&format!("move-{name}"));
+            let (from, to) = (temp.0.join("from"), temp.0.join("to"));
+            let cookies = |root: &Path, id: &str| root.join(id).join("edge/Default/Cookies");
+            for id in IDS {
+                fs::create_dir_all(cookies(&from, id).parent().unwrap()).unwrap();
+                fs::write(cookies(&from, id), id).unwrap();
+            }
+            fs::create_dir_all(from.join("别的文件夹")).unwrap();
+            fs::create_dir_all(&to).unwrap();
+            let run = || {
+                if across {
+                    relocate_with(&from, &to, other)
+                } else {
+                    relocate_with(&from, &to, same)
+                }
+            };
+            let whole = |root: &Path| {
+                IDS.iter()
+                    .all(|id| fs::read_to_string(cookies(root, id)).is_ok_and(|text| text == *id))
+            };
+            // 第二个账号搬不过去，第一个也要退回来，新位置原有的内容不动
+            fs::create_dir_all(to.join(IDS[1])).unwrap();
+            fs::write(to.join(IDS[1]).join("keep"), "").unwrap();
+            assert!(run().is_err());
+            assert!(whole(&from) && !to.join(IDS[0]).exists());
+            assert!(to.join(IDS[1]).join("keep").exists());
+            fs::remove_dir_all(to.join(IDS[1])).unwrap();
+            // 保存失败时退回
+            run().unwrap().undo();
+            assert!(whole(&from) && !to.join(IDS[0]).exists());
+            run().unwrap().finish();
+            assert!(whole(&to) && !IDS.iter().any(|id| from.join(id).exists()));
+            assert!(from.join("别的文件夹").exists());
+        }
+        let temp = Temp::new("move-none");
+        assert!(relocate(&temp.0.join("没有"), &temp.0).is_ok());
     }
 
     #[test]

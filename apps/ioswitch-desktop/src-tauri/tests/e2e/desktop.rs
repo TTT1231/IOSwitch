@@ -288,6 +288,7 @@ fn set_up(ui: &Ui, name: &str, input: &Input, report: &mut Report) -> Check {
     ui.fill("名称", name)?;
     ui.choose(&input.node)?;
     ui.press("创建")?;
+    ui.press("确认创建")?;
     report.step("新建档案", Passed, "在界面上填写名称、选择节点并创建");
     Ok(())
 }

@@ -9,13 +9,14 @@ apps/ioswitch-desktop/               桌面端，Tauri
 ├── src/                             界面
 │   ├── main.ts                      档案页：激活、换节点、切档、终端菜单
 │   ├── proxies.ts                   代理页：导入、编辑、更新
-│   ├── settings.ts                  设置页：终端程序和窗口、出口检查密钥、WebRTC 防护
+│   ├── settings.ts                  设置页：终端和浏览器的程序、窗口、数据存放位置、出口检查密钥
 │   ├── accounts.ts                  账号列表：添加、换浏览器、打开网页版。启动应用的后端还没接
 │   ├── browsers.ts                  浏览器单选和检查结果里的浏览器环境
 │   ├── errors.ts                    后端报错转成人话
 │   ├── types.ts                     后端快照的结构
 │   ├── ui.ts                        图标、弹窗、提示和时间格式
-│   └── dom.ts                       局部更新页面、悬停提示和菜单位置
+│   ├── dom.ts                       局部更新页面、悬停提示和菜单位置
+│   └── assets/                      Edge 和 Chrome 的图标
 └── src-tauri/
     ├── src/
     │   ├── app.rs                   档案、代理和出口记录，前端调用的命令

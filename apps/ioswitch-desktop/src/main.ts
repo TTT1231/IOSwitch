@@ -16,7 +16,7 @@ import {
     testNode,
     testOnce,
 } from "./proxies";
-import { bindSettings, chooseWindow, settingsPage, windowChoices } from "./settings";
+import { bindSettings, chooseProgram, chooseWindow, programChoices, settingsPage, windowChoices } from "./settings";
 import type { CheckHost, CheckItem, IpCheck, Profile, Snapshot, Subscription } from "./types";
 import { closeDialog, dialog, esc, icon, iconButton, openDialog, toast } from "./ui";
 
@@ -25,7 +25,7 @@ const PAGES = ["profiles", "proxies", "settings"] as const;
 type Page = (typeof PAGES)[number];
 
 /** 就地展开的列表：档案、代理、某个代理的节点、新建档案时选代理、终端、账号的更多操作，以及设置里终端的窗口 */
-type MenuKind = "profile" | "proxy" | "node" | "setup-proxy" | "terminal" | "account" | "window";
+type MenuKind = "profile" | "proxy" | "node" | "setup-proxy" | "terminal" | "account" | "window" | "program";
 
 interface UiState {
     snapshot: Snapshot | null;
@@ -94,7 +94,7 @@ function chipsRow(snapshot: Snapshot, profile: Profile): string {
     // 断网或连不上时，延迟和检查结果都是之前的，不再成立
     const down = Boolean(sub?.missing) || snapshot.manager.stalled !== null;
     const chips = [
-        `<div class="line" data-key="line"><button class="chip" id="chip-proxy" data-action="pick-proxy" aria-haspopup="listbox" aria-expanded="${open("proxy")}" ${off}>${icon("route")}<span class="muted">代理</span><b class="cut" data-tip="${name}" data-tip-cut>${name}</b>${icon("down")}</button><button class="chip" id="chip-node" data-action="pick-node" aria-haspopup="listbox" aria-expanded="${open("node")}" ${off}><span class="muted">节点</span><b class="cut" data-tip="${esc(profile.node)}" data-tip-cut>${esc(profile.node)}</b>${proxy && !down && profile.node in proxy.delays ? delayTag(proxy, profile.node) : ""}${icon("down")}</button></div>`,
+        `<div class="line" data-key="line"><button class="chip" id="chip-proxy" data-action="pick-proxy" aria-haspopup="listbox" aria-expanded="${open("proxy")}" aria-label="代理 ${name}" ${off}>${icon("plane")}<b class="cut" data-tip="${name}" data-tip-cut>${name || "选择代理"}</b>${icon("down")}</button><button class="chip" id="chip-node" data-action="pick-node" aria-haspopup="listbox" aria-expanded="${open("node")}" ${off}><span class="muted">节点</span><b class="cut" data-tip="${esc(profile.node)}" data-tip-cut>${esc(profile.node)}</b>${proxy && !down && profile.node in proxy.delays ? delayTag(proxy, profile.node) : ""}${icon("down")}</button></div>`,
     ];
     // 下面的卡片已经在说线路的问题时，不再另外提示
     if (sub?.failure && !down) {
@@ -235,7 +235,7 @@ function setupPage(snapshot: Snapshot, setup: NonNullable<UiState["setup"]>): st
     return `<form class="wrap enter" id="setup">
         <div class="row title">${iconButton("back", "返回", "close-setup")}<h1>新建档案</h1></div>
         <div class="entry" data-key="name"><label for="setup-name">名称</label><input class="field" id="setup-name" maxlength="30" autocomplete="off" value="${esc(setup.name)}" /></div>
-        <div class="entry" data-key="proxy"><span id="setup-proxy-label">代理配置</span><button type="button" class="field" id="setup-proxy" data-action="pick-setup-proxy" aria-haspopup="listbox" aria-expanded="${S.menu?.kind === "setup-proxy"}" aria-labelledby="setup-proxy-label setup-proxy-name">${icon(proxy?.kind ?? "route")}<span class="grow cut" id="setup-proxy-name">${esc(proxy?.name ?? "选择代理")}</span>${icon("down")}</button></div>
+        <div class="entry" data-key="proxy"><span id="setup-proxy-label">代理配置</span><button type="button" class="field" id="setup-proxy" data-action="pick-setup-proxy" aria-haspopup="listbox" aria-expanded="${S.menu?.kind === "setup-proxy"}" aria-labelledby="setup-proxy-label setup-proxy-name">${icon("plane")}<span class="grow cut" id="setup-proxy-name">${esc(proxy?.name ?? "选择代理")}</span>${icon("down")}</button></div>
         ${list}
         <div class="row setup-foot"><button class="btn primary" ${busy || !setup.node || !setup.name.trim() ? "disabled" : ""}>创建</button></div>
     </form>`;
@@ -308,11 +308,12 @@ function menuItems(snapshot: Snapshot, menu: NonNullable<UiState["menu"]>): Menu
     if (menu.kind === "terminal") return TERMINALS.map(item => ({ ...item, icon: "term", used: false }));
     if (menu.kind === "account") return current ? accountMenu(current, menu.owner) : [];
     if (menu.kind === "window") return windowChoices(snapshot, menu.owner);
+    if (menu.kind === "program") return programChoices(snapshot, menu.owner);
     const chosen = menu.kind === "proxy" ? current?.proxy : S.setup?.proxy;
     const items: MenuItem[] = snapshot.proxies.map(item => ({
         value: item.id,
         name: item.name,
-        icon: item.kind,
+        icon: "plane",
         used: item.id === chosen,
     }));
     if (menu.kind === "setup-proxy")
@@ -392,6 +393,7 @@ function pick(snapshot: Snapshot, value: string) {
     if (kind === "setup-proxy") return value === IMPORT ? openImport(chooseSetupProxy) : chooseSetupProxy(value);
     if (kind === "terminal") return void openTerminal(value);
     if (kind === "window") return chooseWindow(owner, value);
+    if (kind === "program") return chooseProgram(owner, value);
     if (kind === "account") {
         pickAccountMenu(findProfile(snapshot, snapshot.current), owner, value);
         return draw();
@@ -432,7 +434,7 @@ async function finishRename(value: string | null) {
     S.renaming = null;
     const name = value?.trim();
     if (name && name !== findProfile(S.snapshot, id)?.name) {
-        await perform("rename", "rename_profile", { id, name }, `已改名为“${name}”`);
+        await perform("rename", "rename_profile", { id, name }, `已改名为 ${name}`);
     }
     if (dialog.open && dialog.getAttribute("aria-label") === "管理档案") openManage(S.snapshot);
 }
@@ -463,13 +465,13 @@ function checkChip(check: IpCheck | null): string {
     if (!check) return "";
     const failed = check.items.find(item => item.status === "failed");
     if (failed)
-        return `<button class="chip enter bad" data-key="checks" data-action="checks">${icon("fail")}${esc(spaced(failed.name))}地区不支持</button>`;
+        return `<button class="chip enter bad" data-key="checks" data-action="checks">${icon("bad")}${esc(spaced(failed.name))}地区不支持</button>`;
     if (check.status === "checking")
         return `<button class="chip enter" data-key="checks" data-action="checks">${icon("run", "spin")}正在检查</button>`;
     if (check.status === "passed")
-        return `<button class="chip enter" data-key="checks" data-action="checks"><span class="s-pass">${icon("shield")}</span>检查通过</button>`;
+        return `<button class="chip enter" data-key="checks" data-action="checks"><span class="s-pass">${icon("good")}</span>检查通过</button>`;
     const problem = check.items.find(item => item.problem)?.problem ?? "";
-    return `<button class="chip enter warn" data-key="checks" data-action="checks" data-tip="${esc(problem)}">${icon("alert")}检查未完成</button>`;
+    return `<button class="chip enter warn" data-key="checks" data-action="checks" data-tip="${esc(problem)}">${icon("unsure")}检查未完成</button>`;
 }
 
 /** DNS 写地区和台数，例如“🇭🇰 Hong Kong · 28 个”。出口、Claude 的地区写在下面的行里，这里只写没查完的原因 */
@@ -484,7 +486,7 @@ function checkValue(item: CheckItem): string {
     return text ? `${text}，${item.problem}` : item.problem;
 }
 
-const MARKS: Record<string, string> = { passed: "check", failed: "fail", unexecuted: "alert" };
+const MARKS: Record<string, string> = { passed: "good", failed: "bad", unexecuted: "unsure" };
 
 /** 国旗加英文的“国家, 城市”，和检测网站的写法一致，例如“🇭🇰 Hong Kong, Hong Kong” */
 function hostPlace(host: CheckHost, checking: boolean): string {
@@ -828,19 +830,19 @@ async function perform(action: string, command: string, args: Record<string, unk
 async function activateProfile(id: string) {
     const { snapshot } = S;
     const name = snapshot ? findProfile(snapshot, id)?.name : "";
-    const done = snapshot?.current === id ? `“${name}”已启动` : `已切换到“${name}”`;
+    const done = snapshot?.current === id ? `已启动 ${name}` : `已切换到 ${name}`;
     await perform("activate", "activate", { id }, done);
 }
 
 async function changeLine(proxy: string, node: string) {
     const id = S.snapshot?.current;
-    if (id) await perform("node", "set_line", { id, proxy, node }, `已换到“${node}”`);
+    if (id) await perform("node", "set_line", { id, proxy, node }, `已换到 ${node}`);
 }
 
 /** 切换和删除都会清掉整个运行环境，不只是列出的应用 */
 function closingNote(apps: string[]): string {
     const names = [...new Set(apps)].map(esc).join("、");
-    return `<p><strong>${names}</strong> 等正在运行的内容会全部关闭</p>`;
+    return `<p>正在运行的 <strong>${names}</strong> 会关闭</p>`;
 }
 
 async function applyPick(kind: string, value: string, proxy = "") {
@@ -855,7 +857,7 @@ function confirmPick(snapshot: Snapshot, kind: "profile" | "node", value: string
     const timeout = kind === "node" && findProxy(snapshot, proxy)?.delays[value] === 0;
     const notes = `${timeout ? '<p class="s-warn">这个节点测试超时，换过去可能连不上</p>' : ""}${apps.length ? closingNote(apps) : ""}`;
     openDialog(
-        `${kind === "profile" ? "切换到" : "换到"}“${name}”？`,
+        `${kind === "profile" ? "切换到档案" : "换到节点"} ${name}`,
         notes ? `<div class="dbody">${notes}</div>` : "",
         `${cancelButton}<button class="btn primary" autofocus data-action="apply-pick" data-kind="${kind}" data-proxy="${esc(proxy)}" data-id="${esc(value)}">${kind === "profile" ? "切换" : "换节点"}</button>`,
     );
@@ -864,7 +866,7 @@ function confirmPick(snapshot: Snapshot, kind: "profile" | "node", value: string
 /** 托盘点了“退出”，和其他弹窗一样在窗口里确认 */
 function askQuit(apps: string[]) {
     openDialog(
-        "退出 IOSwitch？",
+        "退出 IOSwitch",
         `<div class="dbody">${apps.length ? closingNote(apps) : ""}<label class="check"><input type="checkbox" id="quit-quiet" />不再提醒</label></div>`,
         `<button type="button" class="btn" autofocus data-action="close-dialog">取消</button><button type="button" class="btn primary" data-action="quit">退出</button>`,
     );
@@ -889,26 +891,36 @@ function requestDelete(snapshot: Snapshot, id: string) {
     const used = id === snapshot.current && status === "running";
     const count = profile.accounts.length;
     openDialog(
-        "删除档案",
-        `<div class="dbody"><p>删除“${esc(profile.name)}”后无法恢复${count ? `，${count} 个账号的浏览器登录和数据会一起删除` : ""}。</p>${used && apps.length ? closingNote(apps) : ""}</div>`,
-        `<button type="button" class="btn" autofocus data-action="manage">取消</button><button class="btn danger" data-action="confirm-delete" data-id="${esc(id)}">删除档案</button>`,
+        `删除档案 ${profile.name}`,
+        `<div class="dbody"><p>${count ? `里面的 ${count} 个账号也会删除，` : "删除后"}<strong>无法恢复</strong></p>${used && apps.length ? closingNote(apps) : ""}</div>`,
+        `<button type="button" class="btn" autofocus data-action="manage">取消</button><button class="btn danger" data-action="confirm-delete" data-id="${esc(id)}">删除</button>`,
     );
 }
 
-async function createProfile() {
-    const setup = S.setup;
+/** 防止误点，确认了才创建 */
+function askCreate() {
+    const { setup } = S;
     if (!setup?.proxy || !setup.node || !setup.name.trim() || isBusy()) return;
-    const running = S.snapshot?.manager.status === "running";
+    openDialog(
+        `创建档案 ${setup.name.trim()}`,
+        "",
+        `${cancelButton}<button type="button" class="btn primary" autofocus data-action="confirm-create">确认创建</button>`,
+    );
+}
+
+/** 只创建，不切过去。有档案在运行时，用户自己从顶部切换 */
+async function createProfile() {
+    const { setup } = S;
+    closeDialog();
+    if (!setup?.proxy || !setup.node || isBusy()) return;
     const before = new Set(S.snapshot?.profiles.map(item => item.id));
     const { name, proxy, node } = setup;
     if (!(await perform("create", "create_profile", { name, proxy, node }))) return;
     S.setup = null;
     draw(true);
     const created = S.snapshot?.profiles.find(item => !before.has(item.id));
-    if (running && created && S.snapshot) confirmPick(S.snapshot, "profile", created.id);
-    else main.querySelector<HTMLElement>('[data-action="activate"]')?.focus();
-    // 弹窗打开后再提示，否则会被遮住
-    toast(`已创建“${created?.name ?? name.trim()}”`);
+    toast(`已创建 ${created?.name ?? name.trim()}`);
+    main.querySelector<HTMLElement>('[data-action="activate"]')?.focus();
 }
 
 async function refreshSubscription() {
@@ -926,7 +938,7 @@ async function deleteProfile(id: string) {
     const name = S.snapshot ? findProfile(S.snapshot, id)?.name : "";
     if (!(await perform("delete", "delete_profile", { id }))) return;
     if (S.snapshot?.profiles.length) openManage(S.snapshot);
-    toast(`已删除“${name}”`);
+    toast(`已删除 ${name}`);
 }
 
 async function openTerminal(id: string) {
@@ -948,15 +960,14 @@ async function openTerminal(id: string) {
 let menuClosedAt = -Infinity;
 
 function bindEvents() {
+    // 焦点框只给键盘操作看。用鼠标点开弹窗时，默认按钮不该带一圈框
+    document.addEventListener("pointerdown", () => (document.documentElement.dataset.pointer = ""), true);
+    document.addEventListener("keydown", () => delete document.documentElement.dataset.pointer, true);
     bindTips(tipEl);
-    const icons: Record<Page, string> = { profiles: "layers", proxies: "route", settings: "gear" };
+    const icons: Record<Page, string> = { profiles: "layers", proxies: "plane", settings: "gear" };
     PAGES.forEach((page, index) => (navs[index]!.innerHTML = icon(icons[page])));
     bindAccounts({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
-    bindEnvironment({
-        snapshot: () => S.snapshot,
-        refresh: () => refresh(true),
-        redraw: () => S.snapshot && drawChecks(S.snapshot),
-    });
+    bindEnvironment(() => S.snapshot && drawChecks(S.snapshot));
     bindProxies({ snapshot: () => S.snapshot, refresh: () => refresh(true) });
     bindSettings({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
 
@@ -988,9 +999,11 @@ function bindEvents() {
             else if (action === "pick-setup-proxy") openMenu("setup-proxy", target);
             else if (action === "pick-terminal") openMenu("terminal", target);
             else if (action === "pick-window") openMenu("window", target, target.dataset.shell);
+            else if (action === "pick-program") openMenu("program", target, target.dataset.shell);
             else if (action === "pick-account") openMenu("account", target, id);
             else openNodes(findProfile(snapshot, snapshot.current)?.proxy ?? "");
         } else if (action === "pick") pick(snapshot, id);
+        else if (action === "confirm-create") void createProfile();
         else if (action === "apply-pick") void applyPick(target.dataset.kind ?? "", id, target.dataset.proxy);
         else if (action === "new-profile") {
             closeDialog();
@@ -1033,7 +1046,7 @@ function bindEvents() {
         event.preventDefault();
         const form = event.target as HTMLFormElement;
         const value = () => String(new FormData(form).get("value") ?? "");
-        if (form.id === "setup") void createProfile();
+        if (form.id === "setup") askCreate();
         else if (form.id === "rename") void finishRename(value());
         else if (form.id === "ipapi-key") void saveIpapiKey(form);
     });

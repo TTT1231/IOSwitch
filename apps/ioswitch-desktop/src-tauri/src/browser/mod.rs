@@ -36,17 +36,57 @@ impl Browser {
         }
     }
 
-    /// 装在默认位置的程序
+    /// 程序的文件名。受管的浏览器进程也按它认
+    pub fn file(self) -> &'static str {
+        match self {
+            Self::Edge => "msedge.exe",
+            Self::Chrome => "chrome.exe",
+        }
+    }
+
+    /// 没选过时用的程序：找到的第一个，正式版优先
     pub fn find(self) -> Option<PathBuf> {
-        let tail = match self {
-            Self::Edge => r"Microsoft\Edge\Application\msedge.exe",
-            Self::Chrome => r"Google\Chrome\Application\chrome.exe",
-        };
-        ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"]
+        let found = self.versions().into_iter().next();
+        found.map(|version| version.program)
+    }
+
+    /// 电脑上装了的几个版本，正式版在前
+    pub fn versions(self) -> Vec<Version> {
+        let roots = ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"]
             .into_iter()
             .filter_map(std::env::var_os)
-            .map(|dir| PathBuf::from(dir).join(tail))
-            .find(|path| path.is_file())
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        self.versions_in(&roots)
+    }
+
+    fn versions_in(self, roots: &[PathBuf]) -> Vec<Version> {
+        let vendor = match self {
+            Self::Edge => r"Microsoft\Edge",
+            Self::Chrome => r"Google\Chrome",
+        };
+        let mut found: Vec<Version> = vec![];
+        for (suffix, channel) in [
+            ("", ""),
+            (" Beta", " Beta"),
+            (" Dev", " Dev"),
+            (" SxS", " Canary"),
+        ] {
+            for root in roots {
+                let program = root
+                    .join(format!("{vendor}{suffix}"))
+                    .join("Application")
+                    .join(self.file());
+                // 32 位和 64 位的程序目录在有的系统上是同一个
+                if program.is_file() && found.iter().all(|version| version.program != program) {
+                    found.push(Version {
+                        name: format!("{}{channel}", self.name()),
+                        program,
+                    });
+                }
+            }
+        }
+        found
     }
 
     /// 管理策略会盖过 `--user-data-dir`，浏览器就会打开别的目录
@@ -59,6 +99,14 @@ impl Browser {
             .into_iter()
             .any(|root| matches!(read_text(root, key, "UserDataDir"), Ok(Some(_)) | Err(_)))
     }
+}
+
+/// 电脑上装了的一个浏览器版本
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Version {
+    /// 例如 Edge、Edge Beta
+    pub name: String,
+    pub program: PathBuf,
 }
 
 /// 浏览器的时间上限。测试会改短，并加上信任模拟证书的参数
@@ -137,4 +185,41 @@ pub fn write_extension(dir: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_installed_version_is_listed_once() {
+        let dir = std::env::temp_dir().join(format!("ioswitch-versions-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (all, user) = (dir.join("all"), dir.join("user"));
+        let install = |root: &Path, folder: &str, file: &str| {
+            let app = root.join(folder).join("Application");
+            fs::create_dir_all(&app).unwrap();
+            fs::write(app.join(file), "").unwrap();
+        };
+        install(&user, r"Google\Chrome SxS", "chrome.exe");
+        install(&user, r"Google\Chrome", "chrome.exe");
+        install(&all, r"Google\Chrome Beta", "chrome.exe");
+        install(&all, r"Google\Chrome", "chrome.exe");
+        let roots = [all.clone(), all.clone(), user.clone()];
+        let names: Vec<_> = Browser::Chrome
+            .versions_in(&roots)
+            .into_iter()
+            .map(|version| (version.name, version.program.starts_with(&user)))
+            .collect();
+        // 正式版在前。装了两份的都列，同一个目录只列一次
+        let expected = [
+            ("Chrome", false),
+            ("Chrome", true),
+            ("Chrome Beta", false),
+            ("Chrome Canary", true),
+        ];
+        assert_eq!(names, expected.map(|(name, own)| (name.to_owned(), own)));
+        assert!(Browser::Edge.versions_in(&roots).is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

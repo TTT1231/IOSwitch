@@ -120,7 +120,7 @@ pub enum Answer {
     Quiet,
 }
 
-const QUIT_TITLE: &str = "退出 IOSwitch？";
+const QUIT_TITLE: &str = "退出 IOSwitch";
 
 pub struct Com;
 
@@ -583,7 +583,7 @@ impl Ui {
         let text = wait(8, "托盘退出没有弹出确认框", || {
             self.dialog_text(QUIT_TITLE)
         })?;
-        let lists = text.contains("PowerShell7等正在运行的内容会全部关闭");
+        let lists = text.contains("正在运行的PowerShell会关闭");
         let quiet = self.control(self.main, UIA_CheckBoxControlTypeId, "不再提醒");
         if lists != running || quiet.is_none() {
             eprintln!("退出确认  {text}");

@@ -35,7 +35,7 @@ const RULES: [pattern: RegExp, text: string | ((found: RegExpMatchArray) => stri
     [/内核意外退出|已停止受管应用|内核端口/, "代理程序意外停止，应用已关闭，请重试"],
     [/没有激活的档案/, "档案没有运行，请先激活档案"],
     [/没有等到终端打开/, "终端没有打开，检查设置里的终端程序和参数，或换一种窗口"],
-    [/(无法安全启动这个 PowerShell。.+)/, found => found[1] ?? ""],
+    [/(商店版 PowerShell 在这里不能用。.+)/, found => found[1] ?? ""],
     [/缺少 ioswitch\.exe/, "缺少 ioswitch.exe，请重新安装 IOSwitch"],
     [/档案已停止或切换，终端没有打开/, "档案已停止或切换，终端没有打开，请重试"],
     [/启动脚本执行太久/, "终端的启动脚本执行太久，没有打开。检查启动脚本后重试"],
@@ -49,7 +49,7 @@ const RULES: [pattern: RegExp, text: string | ((found: RegExpMatchArray) => stri
     [/终端启动请求已失效/, "这次终端启动已失效，请重新打开"],
     [/打不开终端程序 (.+?)（/, found => `打不开 ${found[1]}，检查设置里的终端程序`],
     [/应用启动失败：(.+?)：/, found => `${found[1]} 没能打开，请重试`],
-    [/找不到 pwsh/, "没有找到 PowerShell 7，请先安装"],
+    [/找不到 PowerShell/, "没有找到 PowerShell，请在设置里选择它的位置"],
     [/无法保存/, "没能保存，请检查磁盘空间和文件权限"],
 ];
 

@@ -6,6 +6,18 @@
     size-adjust: 118%;
     unicode-range: U+1F1E6-1F1FF, U+1F3F4, U+E0062-E007F;
 }
+/* 中文引号。不单独指定会用英文字体，又窄又歪，挤在中文里 */
+@font-face {
+    font-family: "Quotes";
+    src: local("Microsoft YaHei UI"), local("Microsoft YaHei");
+    unicode-range: U+201C-201D;
+}
+@font-face {
+    font-family: "Quotes";
+    font-weight: 600 700;
+    src: local("Microsoft YaHei UI Bold"), local("Microsoft YaHei Bold");
+    unicode-range: U+201C-201D;
+}
 :root {
     --bg: #ffffff;
     --side: #f8f8f8;
@@ -34,6 +46,7 @@
     color-scheme: light;
     font:
         14px/1.5 "Flags",
+        "Quotes",
         "Segoe UI",
         "Microsoft YaHei UI",
         sans-serif;
@@ -74,6 +87,10 @@ button:disabled {
 :focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: 2px;
+}
+/* 刚用过鼠标时不显示焦点框，按一下键盘就恢复。填写框照常显示 */
+:root[data-pointer] :focus-visible:not(.field) {
+    outline: none;
 }
 svg {
     width: 18px;
@@ -950,9 +967,6 @@ button.chip:is(.warn, .bad):hover:enabled {
     gap: 12px;
     flex-wrap: wrap;
 }
-.bar > label {
-    white-space: nowrap;
-}
 .card {
     display: flex;
     align-items: center;
@@ -1038,6 +1052,7 @@ button.chip:is(.warn, .bad):hover:enabled {
 }
 .group-head {
     gap: 10px;
+    margin-bottom: 8px;
 }
 /* 标题旁的图标不加底块，和文字一样颜色 */
 .group-head > svg {
@@ -1048,12 +1063,18 @@ button.chip:is(.warn, .bad):hover:enabled {
 .group-head h2 {
     margin: 0;
 }
-.shell {
+/* 设置页每一栏里的一行，高度和分隔线都一样 */
+.shell,
+.pref,
+.key-pref {
     padding: 16px 0;
 }
 .pref {
     justify-content: space-between;
-    padding: 0 0 12px;
+}
+/* 没有标题的一栏，上下留白一样 */
+.pref:first-child {
+    padding-top: 4px;
 }
 /* 设置页的 ipapi.is 密钥：左边名字和状态，右边填写框或更换、删除 */
 .key-pref {
@@ -1061,8 +1082,6 @@ button.chip:is(.warn, .bad):hover:enabled {
     align-items: center;
     justify-content: space-between;
     gap: 24px;
-    min-height: 32px;
-    padding: 4px 0 14px;
 }
 .key-pref .key-form {
     flex: 0 1 420px;
@@ -1075,8 +1094,30 @@ button.chip:is(.warn, .bad):hover:enabled {
     color: var(--muted);
     font-variant-numeric: tabular-nums;
 }
+.with-logo {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+.with-logo .browser-logo {
+    width: 20px;
+    height: 20px;
+}
+/* 存放位置的路径可能很长，截断后移上去看全部 */
+.place {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--muted);
+    font-size: 13px;
+}
+.place.cut {
+    display: block;
+    max-width: 260px;
+}
 .key-actions {
     display: flex;
+    min-width: 0;
     align-items: center;
     gap: 16px;
     flex: none;
@@ -1084,7 +1125,8 @@ button.chip:is(.warn, .bad):hover:enabled {
 .link.danger {
     color: var(--bad);
 }
-.shell + .shell {
+.shell + .shell,
+:is(.pref, .key-pref) + :is(.pref, .key-pref) {
     border-top: 1px solid var(--line);
 }
 .shell-main {
@@ -1101,7 +1143,7 @@ button.chip:is(.warn, .bad):hover:enabled {
 }
 .shell-path {
     min-width: 0;
-    margin-top: 2px;
+    margin-top: 4px;
     display: flex;
     align-items: baseline;
     gap: 10px;
@@ -1110,7 +1152,11 @@ button.chip:is(.warn, .bad):hover:enabled {
 }
 .shell-path > .cut {
     min-width: 0;
-    max-width: 360px;
+    max-width: 260px;
+}
+.shell-note {
+    margin-top: 2px;
+    font-size: 13px;
 }
 /* 路径旁的“更改”，看着是文字，点得到 */
 .link {
@@ -1511,11 +1557,12 @@ button.field svg {
     position: relative;
     display: flex;
     align-items: center;
-    gap: 10px;
-    height: 40px;
-    padding: 0 12px;
+    gap: 12px;
+    height: 56px;
+    padding: 0 16px;
     border: 1px solid var(--line-strong);
     border-radius: var(--r);
+    font-size: 15px;
     cursor: pointer;
     transition:
         border-color var(--fast),
@@ -1531,25 +1578,24 @@ button.field svg {
     opacity: 0;
     cursor: inherit;
 }
-.browser svg {
+.browser-logo {
     flex: none;
-    width: 20px;
-    height: 20px;
+    width: 28px;
+    height: 28px;
 }
 .browser .tick {
-    width: 16px;
-    height: 16px;
+    width: 18px;
+    height: 18px;
     opacity: 0;
     transition: opacity var(--fast);
 }
 .browser:has(:checked) {
     border-color: var(--text);
-    box-shadow: inset 0 0 0 1px var(--text);
 }
 .browser:has(:checked) .tick {
     opacity: 1;
 }
-.browser:has(:focus-visible) {
+:root:not([data-pointer]) .browser:has(:focus-visible) {
     outline: 2px solid var(--focus);
     outline-offset: 2px;
 }
@@ -1558,7 +1604,7 @@ button.field svg {
     color: var(--muted);
     cursor: default;
 }
-.browser:has(:disabled) svg {
+.browser:has(:disabled) .browser-logo {
     opacity: 0.4;
 }
 .browser small {
@@ -1574,10 +1620,6 @@ button.field svg {
     color: var(--warn);
 }
 /* 检查结果里的浏览器环境 */
-.environment label.qrow {
-    grid-template-columns: 15em minmax(0, 1fr) auto;
-    cursor: pointer;
-}
 .env-list {
     margin: 6px 0 0;
     padding: 0;
@@ -1603,12 +1645,12 @@ button.field svg {
 .env-row:hover {
     background: var(--side);
 }
-.env-row svg {
-    flex: none;
+.env-row .browser-logo {
     width: 18px;
     height: 18px;
 }
 .env-row > svg:last-child {
+    flex: none;
     width: 14px;
     height: 14px;
     color: var(--muted);
