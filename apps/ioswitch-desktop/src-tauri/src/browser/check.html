@@ -29,7 +29,10 @@
 
     async function exit() {
         const first = await ask();
-        return first.problem === "timeout" ? ask() : first;
+        if (!first.problem) return first;
+        // 连接刚断开时马上再连，多半还是断的
+        if (first.problem !== "timeout") await sleep(500);
+        return ask();
     }
 
     /** Edge 刚打开时先读到旧的语言，几秒内才更新 */
@@ -75,12 +78,11 @@
     /** 自带的扩展有时比核对页晚生效，隔一会儿再测 */
     async function webrtc() {
         if (!C.stun) return null;
-        const end = C.webrtc;
-        while (performance.now() < end) {
+        for (;;) {
             if (await quiet()) return true;
+            if (Date.now() >= C.webrtc) return false;
             await sleep(150);
         }
-        return false;
     }
 
     const quietly = promise => promise.catch(() => null);

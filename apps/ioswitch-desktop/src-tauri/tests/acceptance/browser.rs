@@ -233,6 +233,35 @@ fn web_stays_closed_unless_the_exit_matches() {
     assert!(!events.contains("connection_id"), "浏览器用了 QUIC");
 }
 
+/// 出口请求断开一次会重试，一直断开时把原因写进日志；浏览器设置坏了也能打开
+#[test]
+fn web_recovers_from_a_dropped_request_and_broken_settings() {
+    let web = Web::new();
+    let id = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    let asked = || web.world.control("")["web_exit"].as_u64().unwrap();
+    let probes = || fs::read_to_string(web.world.dir.join("exit-probe.log")).unwrap_or_default();
+    // 浏览器自己可能先重连一次，断开的次数给多一点
+    web.world.control("web_drop=99");
+    web.assert_blocked(&id, "查不到出口 IP");
+    assert!(asked() >= 2, "断开后没有重试");
+    assert!(probes().contains("stage=网页版核对 attempt=Edge 失败：重试后仍连不上"));
+    assert!(!probes().contains("主账号"));
+    web.world.control("web_drop=1");
+    web.core.open_web(&id).unwrap();
+    assert!(web.is_open(&id));
+    web.core.network().close_browser(&id);
+
+    let dir = web.dir(&id).join("edge");
+    for file in ["Default/Preferences", "Local State"] {
+        fs::write(dir.join(file), "").unwrap();
+    }
+    web.core.open_web(&id).unwrap();
+    assert!(web.is_open(&id));
+    for file in ["Default/Preferences.bad", "Local State.bad"] {
+        assert!(dir.join(file).exists(), "{file}");
+    }
+}
+
 /// 核对过程中停档，这次启动取消，不留进程
 #[test]
 fn web_opening_is_cancelled_when_the_profile_stops() {
