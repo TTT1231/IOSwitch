@@ -10,7 +10,7 @@ use std::{
         mpsc::{self, Receiver, Sender},
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,8 @@ pub struct Report {
 #[derive(Clone, Debug, Default, Deserialize)]
 struct ExitReport {
     ip: Option<String>,
+    /// 没查到的原因：timeout 是超时，error 是连不上或返回的内容不对
+    problem: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -124,6 +126,15 @@ impl Report {
     /// 只认有效的 IPv4
     pub fn exit(&self) -> Option<Ipv4Addr> {
         self.exit.ip.as_deref()?.trim().parse().ok()
+    }
+
+    /// 没查到出口的原因，写日志用
+    pub fn exit_problem(&self) -> &'static str {
+        match self.exit.problem.as_deref() {
+            Some("timeout") => "两次请求都超时",
+            Some(_) => "重试后仍连不上，或返回的内容不对",
+            None => "返回的不是 IPv4 地址",
+        }
     }
 
     /// `language` 是按出口选的首选语言；`follow` 为假时语言不比较
@@ -220,7 +231,10 @@ impl Page {
             "language": plan.language,
             "timezone": plan.timezone,
             "stun": port,
-            "webrtc": plan.webrtc.unwrap_or_default().as_millis() as u64,
+            // 截止时刻，不是时长：浏览器启动得慢时，也要赶在整体上限前交回结果
+            "webrtc": (SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
+                + plan.webrtc.unwrap_or_default())
+            .as_millis() as u64,
         });
         // 放在 script 里，不能出现结束标签
         let config = config.to_string().replace('<', "\\u003c");

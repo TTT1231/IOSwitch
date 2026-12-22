@@ -54,6 +54,7 @@
 | 模拟睡眠 65 秒，醒来后断网时不直连，联网后恢复并补上更新   | `line_recovers_after_simulated_sleep`                                                    |
 | 网页版核对通过才访问账号网站，多个账号同时开，停档时自己退出 | `browser::web_opens_each_account_in_its_own_browser`                                  |
 | 网页版出口不一致、查不到时不打开，不留进程；首次超时会重试 | `browser::web_stays_closed_unless_the_exit_matches`                                      |
+| 网页版出口请求断开会重试，设置文件损坏也能打开             | `browser::web_recovers_from_a_dropped_request_and_broken_settings`                       |
 | 网页版核对中停档就取消                                     | `browser::web_opening_is_cancelled_when_the_profile_stops`                               |
 | 网页版让档案重查新出口；出口意外变化时全部关闭，不自动打开 | `browser::web_asks_the_profile_to_recheck_a_new_exit`                                    |
 | 换线路后重新打开原来开着的网页版，切档后不打开             | `browser::web_reopens_after_changing_the_line`                                           |
