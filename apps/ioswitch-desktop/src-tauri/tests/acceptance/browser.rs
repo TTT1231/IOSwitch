@@ -37,7 +37,6 @@ impl Web {
         ]
         .map(OsString::from)
         .into();
-        browser.request = Duration::from_secs(2);
         browser.policy =
             Policy::testing(&format!(r"Software\IOSwitch-test-{}", std::process::id()));
         change(&mut world.settings);
