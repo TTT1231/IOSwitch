@@ -14,7 +14,7 @@ use std::{
     path::Path,
     process::{Child, Command},
     ptr,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -79,6 +79,18 @@ impl AsHandle for Job {
     }
 }
 
+/// 进程从创建到加入作业之间，ioswitch 退出会留下一个永远挂起的进程，所以这两步拿着锁做
+static STARTING: Mutex<()> = Mutex::new(());
+
+fn starting() -> MutexGuard<'static, ()> {
+    STARTING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 退出前调用：等正在创建的进程加入作业，之后不再创建。锁不放开，只能在进程马上结束时用
+pub fn stop_starting() {
+    std::mem::forget(starting());
+}
+
 impl Job {
     pub fn new() -> io::Result<Self> {
         // SAFETY: 参数均为空或指向有效的局部变量，长度与类型一致
@@ -106,6 +118,7 @@ impl Job {
 
     /// 先挂起再加入作业，避免进程在加入前就派生出不受管的子进程
     pub fn spawn(&self, command: &mut Command, flags: u32) -> io::Result<Child> {
+        let _starting = starting();
         let mut child = command.creation_flags(flags | CREATE_SUSPENDED).spawn()?;
         let process = child.as_raw_handle() as HANDLE;
         // SAFETY: 两个句柄在调用期间都有效
@@ -200,6 +213,7 @@ impl Job {
             startup.wShowWindow = SW_HIDE as u16;
         }
         let mut info = PROCESS_INFORMATION::default();
+        let _starting = starting();
         // SAFETY: 所有指针都指向本函数内有效且以 0 结尾的缓冲区
         let ok = unsafe {
             CreateProcessW(

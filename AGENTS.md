@@ -12,6 +12,7 @@ apps/ioswitch-desktop/               桌面端，Tauri
 │   ├── settings.ts                  设置页：终端和浏览器的程序、窗口、数据存放位置、出口检查密钥
 │   ├── accounts.ts                  账号列表：添加、换浏览器、打开网页版。启动应用的后端还没接
 │   ├── browsers.ts                  浏览器单选和检查结果里的浏览器环境
+│   ├── registration.ts              检查结果里的登记信息和 Google 地图
 │   ├── errors.ts                    后端报错转成人话
 │   ├── types.ts                     后端快照的结构
 │   ├── ui.ts                        图标、弹窗、提示和时间格式
@@ -29,6 +30,7 @@ apps/ioswitch-desktop/               桌面端，Tauri
     │   │   └── window.rs            唤起和正常关闭窗口
     │   ├── proxies.rs               代理的导入、改名、更新、定时和测延迟
     │   ├── badge.rs                 受管终端的标识：国家代码和节点编号
+    │   ├── map.rs、map.js           Google 地图：经档案线路加载，滚轮直接缩放
     │   ├── tray.rs                  托盘、单实例和退出确认
     │   ├── ipc.rs                   给 ioswitch 命令的本地管道：状态、连接、打开受管终端
     │   └── network/                 内核和受管应用
@@ -43,7 +45,7 @@ apps/ioswitch-desktop/               桌面端，Tauri
     │       ├── process.rs           进程、作业对象和端口
     │       ├── controller.rs        内核管理接口
     │       ├── download.rs          下载订阅
-    │       ├── ipcheck.rs           激活后检查出口和 DNS 地区、出口质量，边查边写回，支持地区名单
+    │       ├── ipcheck.rs           激活后检查出口和 DNS 地区、出口质量、登记信息，边查边写回，支持地区名单
     │       ├── subscription.rs      订阅更新状态
     │       ├── latency.rs           测延迟
     │       ├── system.rs            本机已有的代理设置和代理程序

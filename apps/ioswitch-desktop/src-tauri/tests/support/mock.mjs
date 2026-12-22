@@ -110,7 +110,7 @@ const dohHandler = resolver => async (req, res) => {
 };
 
 /** 出口和 DNS 检查：/trace/<网站>、/dnsdetection/<会话>-<标签>、/json/<IP>、/ippure、
- *  /browserleaks/<标签>、/surfshark/<标签>、/ipapi/<IP>/<密钥> */
+ *  /browserleaks/<标签>、/surfshark/<标签>、/ipapi/<IP>/<密钥>、/rdap/<IP>、/asn/<ASN>、/map/<地址> */
 async function ipCheck(url, res) {
     const [, kind, name = ""] = url.pathname.split("/");
     const tagged = ["dnsdetection", "browserleaks", "surfshark"].includes(kind);
@@ -174,6 +174,24 @@ async function ipCheck(url, res) {
             }),
         );
     }
+    if (kind === "rdap") {
+        // 和真的一样先转给所在地区的登记机构
+        if (!url.searchParams.has("moved")) {
+            res.statusCode = 303;
+            res.setHeader("location", `https://check.test${url.pathname}?moved`);
+            return res.end();
+        }
+        const label = "1-1 Mock\nTokyo";
+        const entities = [{ roles: ["registrant"], vcardArray: ["vcard", [["adr", { label }, "text", []]]] }];
+        return res.end(
+            JSON.stringify({ startAddress: name, endAddress: name, type: "ASSIGNED", country: "JP", entities }),
+        );
+    }
+    if (kind === "asn") {
+        const data = { located_resources: [{ location: "JP" }], parameters: { resource: name } };
+        return res.end(JSON.stringify({ data }));
+    }
+    if (kind === "map") return res.end('["spotlit"]');
     if (kind === "google") {
         const pages = ["login", "terms", "youtube"];
         const code = mode.check_google.split(",")[pages.indexOf(name)] || mode.check_loc;
@@ -209,7 +227,7 @@ async function ipCheck(url, res) {
 // 默认 TLS 服务处理出口探测；两台解析器各有独立入口，便于按解析器核对 DoH 走向。
 const tls = https.createServer(tlsOptions, async (req, res) => {
     const url = new URL(req.url, "https://mock");
-    if (/^\/(trace|dnsdetection|json|browserleaks|surfshark|ipapi|google)\/|^\/ippure$/.test(url.pathname))
+    if (/^\/(trace|dnsdetection|json|browserleaks|surfshark|ipapi|google|rdap|asn|map)\/|^\/ippure$/.test(url.pathname))
         return ipCheck(url, res);
     const callback = url.searchParams.get("callback");
     if (url.pathname === "/ip" && callback) {

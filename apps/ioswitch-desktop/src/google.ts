@@ -1,6 +1,6 @@
 import logo from "./assets/google.svg";
 import type { GoogleVote, IpCheck } from "./types";
-import { checkMark, englishName, esc, flag, icon, MISSING, PASSED, regionName } from "./ui";
+import { checkMark, englishName, esc, flag, icon, missing, PASSED, regionName } from "./ui";
 
 /** 检查查到的出口地区，还没查到时为空 */
 const home = (check: IpCheck) => check.items[0]?.hosts.find(host => host.ip === check.exit)?.country ?? null;
@@ -15,10 +15,10 @@ const votedRegions = (check: IpCheck) => [...new Set(check.google.votes.flatMap(
 
 /** 一句话说明结果，标签和检查结果里没通过的图标悬停时都用它 */
 function summary(check: IpCheck): string {
-    const { status, country } = check.google;
+    const { status, country, votes } = check.google;
     if (status === "checking") return "正在查 Google 认成哪里";
     if (status === "split") return `Google 认成的地区不一致：${votedRegions(check).map(regionName).join("、")}`;
-    if (!country) return `${MISSING} Google 认成哪里`;
+    if (!country) return [...new Set(votes.flatMap(vote => vote.problem ?? []))].join("，") || "查不到 Google 认成哪里";
     const found = `Google 认成${regionName(country)}`;
     return differs(check, country) ? `节点在${regionName(home(check)!)}，${found}` : found;
 }
@@ -51,7 +51,9 @@ function voteRow(check: IpCheck, vote: GoogleVote): string {
     const state = problem ? "bad" : differs(check, country) ? "warn" : "";
     const where = country
         ? `<span class="flag" aria-hidden="true">${flag(country)}</span><span class="text">${esc(englishName(country))}</span>`
-        : `<span class="text">${problem ? MISSING : "正在查"}</span>`;
+        : problem
+          ? missing(problem)
+          : `<span class="text">正在查</span>`;
     return `<li data-key="${esc(site)}" class="${state}">
         <span class="domain">${esc(site)}</span>
         <span class="address"><span class="ip-version">${esc(page)}</span></span>
@@ -69,7 +71,7 @@ export function googleSection(check: IpCheck): string {
             : status === "split"
               ? ["warn", icon("unsure"), "不一致"]
               : !country
-                ? ["failed", icon("bad"), MISSING]
+                ? ["failed", icon("bad"), ""]
                 : differs(check, country)
                   ? ["warn", icon("unsure"), found]
                   : ["passed", icon("good"), found];

@@ -1,7 +1,7 @@
 import chromeLogo from "./assets/chrome.svg";
 import edgeLogo from "./assets/edge.svg";
 import type { BrowserId, CheckedItem, Snapshot, WebState } from "./types";
-import { esc, icon, MISSING } from "./ui";
+import { esc, icon, missing } from "./ui";
 
 /** 两家的正式图标。用图片引入，同一页放几个也不会串用渐变 */
 const logo = (src: string) => `<img class="browser-logo" src="${src}" alt="" />`;
@@ -39,28 +39,33 @@ const ITEMS = [
     ["timezone", "时区"],
 ] as const;
 
-const RESULT: Record<CheckedItem["result"], string> = {
+const RESULT: Record<Exclude<CheckedItem["result"], "unknown">, string> = {
     same: "一致",
     different: "不一致",
-    unknown: MISSING,
     own: "沿用浏览器设置",
 };
 
-const TONE: Partial<Record<CheckedItem["result"], string>> = { different: "warn", unknown: "failed" };
+/** 浏览器这边没读到，或者不知道出口地区该是什么 */
+const unknownReason = (item: CheckedItem, label: string) =>
+    item.actual ? `查不到出口地区对应的${label}` : `没有读到浏览器的${label}`;
 
 /** 先说已经确认的差异，其次是没查到的，全部相符才算一致 */
-function verdict(check: NonNullable<WebState["check"]>): [text: string, tone: string] {
+function verdict(check: NonNullable<WebState["check"]>): string {
     const found = (result: CheckedItem["result"]) =>
         ITEMS.filter(([key]) => check[key].result === result).map(([, name]) => name);
     const different = found("different");
-    if (different.length) return [`${different.join("、")}不一致`, "s-warn"];
-    if (found("unknown").length) return [MISSING, "s-bad"];
-    return ["一致", "s-pass"];
+    if (different.length) return `<span class="s-warn">${different.join("、")}不一致</span>`;
+    const reasons = ITEMS.flatMap(([key, label]) =>
+        check[key].result === "unknown" ? unknownReason(check[key], label) : [],
+    );
+    if (reasons.length) return missing(reasons.join("，"), false);
+    return '<span class="s-pass">一致</span>';
 }
 
-function detail(item: CheckedItem, show: (text: string) => string): string {
+function detail(item: CheckedItem, label: string, show: (text: string) => string): string {
     const actual = item.actual ? esc(show(item.actual)) : "";
     if (item.result === "different") return `预期 ${esc(show(item.expected ?? ""))}，实际 ${actual}`;
+    if (item.result === "unknown") return `${actual}${missing(unknownReason(item, label))}`;
     return [actual, RESULT[item.result]].filter(Boolean).join(" · ");
 }
 
@@ -72,17 +77,16 @@ export function environmentSection(snapshot: Snapshot, showIp: (ip: string) => s
         const account = profile.accounts.find(item => item.id === web.account);
         if (!account || !web.open || !web.check) return [];
         const { check } = web;
-        const [text, tone] = verdict(check);
         const open = expanded === web.account;
         const name = masked ? account.kind : `${account.kind} · ${account.name}`;
         const lines = ITEMS.map(
             ([key, label]) =>
-                `<div class="qrow"><span class="qname">${label}</span><span class="qvalue ${TONE[check[key].result] ?? ""}">${detail(check[key], key === "exit" ? showIp : value => value)}</span></div>`,
+                `<div class="qrow"><span class="qname">${label}</span><span class="qvalue ${check[key].result === "different" ? "warn" : ""}">${detail(check[key], label, key === "exit" ? showIp : value => value)}</span></div>`,
         );
         return [
             `<li data-key="${web.account}">
                 <button type="button" class="env-row" data-action="environment" data-id="${web.account}" aria-expanded="${open}">
-                    ${LOGO[web.browser]}<span class="grow cut">${esc(name)}</span><span class="${tone}">${text}</span>${icon("down")}
+                    ${LOGO[web.browser]}<span class="grow cut">${esc(name)}</span>${verdict(check)}${icon("down")}
                 </button>
                 <div class="fold ${open ? "shown" : ""}" ${open ? "" : "inert"}><div>${lines.join("")}</div></div>
             </li>`,

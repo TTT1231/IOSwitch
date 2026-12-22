@@ -3,6 +3,7 @@ pub mod app;
 mod badge;
 pub mod browser;
 pub mod ipc;
+mod map;
 pub mod network;
 pub mod proxies;
 mod tray;
@@ -39,6 +40,7 @@ pub fn run() {
             let core = app::Core::new(app.handle()).map_err(Box::<dyn std::error::Error>::from)?;
             app.manage(core.clone());
             app.manage(Pipe(Mutex::new(serve(&core))));
+            map::open_window(app, &core)?;
             tray::setup(app)?;
             #[cfg(feature = "desktop-e2e")]
             fixture::show_aside(app)?;
@@ -92,6 +94,7 @@ pub fn run() {
                 server.stop();
             }
             handle.state::<Arc<app::Core>>().shutdown();
+            network::stop_starting();
         }
     });
 }

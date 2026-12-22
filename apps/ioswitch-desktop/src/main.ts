@@ -18,6 +18,7 @@ import {
     testOnce,
     timeoutTag,
 } from "./proxies";
+import { ipVersion, registrationRows } from "./registration";
 import { bindSettings, chooseProgram, chooseWindow, programChoices, settingsPage, windowChoices } from "./settings";
 import type { CheckHost, CheckItem, IpCheck, Profile, Snapshot, Subscription } from "./types";
 import {
@@ -29,7 +30,7 @@ import {
     flag,
     icon,
     iconButton,
-    MISSING,
+    missing,
     openDialog,
     PASSED,
     regionName,
@@ -483,9 +484,9 @@ function checkChip(check: IpCheck | null): string {
     return `<button class="chip enter bad" data-key="checks" data-action="checks" data-tip="${esc(problem)}">${icon("bad")}检查失败</button>`;
 }
 
-/** DNS 写地区和台数，例如“🇭🇰 Hong Kong · 28 个”。出口、Claude 的地区写在下面的行里 */
+/** 查不到时不写字，右边的图标停上去有原因。DNS 写地区和台数，例如“🇭🇰 Hong Kong · 28 个”。出口、Claude 的地区写在下面的行里 */
 function checkValue(item: CheckItem): string {
-    if (item.status === "unexecuted") return MISSING;
+    if (item.status === "unexecuted") return "";
     const regions =
         item.name === "DNS" ? item.regions.map(code => `${flag(code)} ${englishName(code)}`.trim()).join("、") : "";
     const count = item.name === "DNS" && item.hosts.length ? `${item.hosts.length} 个` : "";
@@ -498,7 +499,7 @@ const MARKS: Record<string, string> = { passed: "good", failed: "bad", unexecute
 
 /** 国旗加英文的“国家, 城市”，和检测网站的写法一致，例如“🇭🇰 Hong Kong, Hong Kong” */
 function hostPlace(host: CheckHost, checking: boolean): string {
-    if (!host.country) return `<span class="text">${checking ? "正在查" : MISSING}</span>`;
+    if (!host.country) return checking ? `<span class="text">正在查</span>` : missing("查不到地区");
     const name = [englishName(host.country), host.place].filter(Boolean).join(", ");
     return `<span class="flag" aria-hidden="true">${flag(host.country)}</span><span class="text">${esc(name)}</span>`;
 }
@@ -507,11 +508,11 @@ const isWebsite = (item: CheckItem) => item.name === "Claude";
 
 const CLAUDE_SITES = ["claude.ai", "claude.com", "api.anthropic.com"];
 
-/** Claude 查不到的域名也占一行 */
+/** Claude 查不到的域名也占一行，只说这个域名的原因 */
 const missingSites = (item: CheckItem) =>
     CLAUDE_SITES.filter(site => item.problem?.includes(site)).map(
         site =>
-            `<li data-key="${site}" class="bad"><span class="domain">${site}</span><span class="address"></span><span class="where"><span class="place"><span class="text">${MISSING}</span></span></span></li>`,
+            `<li data-key="${site}" class="bad"><span class="domain">${site}</span><span class="address"></span><span class="where"><span class="place">${missing(item.problem?.split("，").find(reason => reason.includes(site)) ?? "")}</span></span></li>`,
     );
 
 /** 出口 IP 打码：截图、录屏时点小眼睛藏起后两段 */
@@ -536,8 +537,9 @@ function exitPanel(check: IpCheck): string {
     const quality = check.quality;
     const host = check.items[0]?.hosts.find(h => h.ip === (quality?.ip ?? check.exit));
     const exitCountry = check.items[0]?.hosts.find(h => h.ip === check.exit)?.country ?? check.items[0]?.regions[0];
-    const ipRow = `<div class="qrow"><span class="qname">IP</span><span class="qvalue">
+    const ipRow = `<div class="qrow"><span class="qname">IP</span><span class="qvalue ip-row">
         <span class="ip-strong">${esc(showIp(check.exit, check))}</span>
+        <span class="ip-version">${ipVersion(check.exit)}</span>
         <button type="button" class="mini" data-action="toggle-ip" data-tip="${ipHidden ? "显示完整 IP" : "隐藏后两段"}" aria-label="${ipHidden ? "显示完整 IP" : "隐藏后两段"}" aria-pressed="${ipHidden}">${icon(ipHidden ? "eyeOff" : "eye")}</button>
         <button type="button" class="mini" data-action="copy-ip" data-tip="复制 IP" aria-label="复制 IP">${icon("clipboard")}</button>
         ${exitCountry ? `<span class="ip-place"><span class="flag" aria-hidden="true">${flag(exitCountry)}</span>${esc(englishName(exitCountry))}</span>` : ""}
@@ -546,12 +548,13 @@ function exitPanel(check: IpCheck): string {
         host?.asn || host?.isp
             ? `<div class="qrow"><span class="qname">ASN</span><span class="qvalue">${host.asn ? `<span class="asn-code">AS${host.asn}</span>` : ""}${host.isp ? `<span class="asn-name">${esc(host.isp)}</span>` : ""}</span></div>`
             : "";
+    const registration = registrationRows(check);
     if (!quality) {
         // IPPure 还在查，或者查不到
         const state = check.quality_problem
-            ? `<span class="qvalue failed"><span data-tip="${esc(check.quality_problem)}">${MISSING}</span></span>`
+            ? `<span class="qvalue">${missing(check.quality_problem)}</span>`
             : `<span class="qvalue muted">${icon("run", "spin")}正在查</span>`;
-        return `<div class="quality" data-key="quality">${ipRow}${asn}<div class="qrow"><span class="qname">IPPure</span>${state}</div>${securityRows(check)}</div>`;
+        return `<div class="quality" data-key="quality">${ipRow}${registration.status}${asn}${registration.asn}<div class="qrow"><span class="qname">IPPure</span>${state}</div>${securityRows(check)}${registration.address}</div>`;
     }
     const score = Math.min(100, Math.max(0, quality.score));
     const band = Math.max(0, SCALE.findIndex((end, i) => i > 0 && score <= end) - 1);
@@ -561,8 +564,10 @@ function exitPanel(check: IpCheck): string {
     const other = quality.ip === check.exit ? "" : `<p class="note">下面是 IPPure 对 ${esc(quality.ip)} 的评估</p>`;
     return `<div class="quality" data-key="quality">
         ${ipRow}
+        ${registration.status}
         ${other}
         ${asn}
+        ${registration.asn}
         <div class="qrow"><span class="qname">IP 来源</span>${pill(!quality.broadcast, quality.broadcast ? "广播 IP" : "原生 IP")}</div>
         <div class="qrow"><span class="qname">IP 属性</span>${pill(quality.residential, quality.residential ? "住宅 IP" : "机房 IP")}</div>
         <div class="qrow score"><span class="qname">IPPure 系数</span>
@@ -577,6 +582,7 @@ function exitPanel(check: IpCheck): string {
             </div>
         </div>
         ${securityRows(check)}
+        ${registration.address}
     </div>`;
 }
 
@@ -605,8 +611,8 @@ function securityRows(check: IpCheck): string {
         // 查不到时两行照常留着；重试只重查 ipapi.is，别的结果不动
         if (problem)
             return [
-                `<div class="qrow">${flagsName}<span class="qvalue failed"><span data-tip="${esc(problem)}">${MISSING}</span><button type="button" class="link" data-action="security-retry">重试</button></span></div>`,
-                `<div class="qrow"><span class="qname">组织滥用评分</span><span class="qvalue failed">${MISSING}</span></div>`,
+                `<div class="qrow">${flagsName}<span class="qvalue failed">${missing(problem)}<button type="button" class="link" data-action="security-retry">重试</button></span></div>`,
+                `<div class="qrow"><span class="qname">组织滥用评分</span><span class="qvalue">${missing(problem)}</span></div>`,
             ].join("");
         return `<div class="qrow">${flagsName}<span class="qvalue muted">${icon("run", "spin")}正在查</span></div>`;
     }
@@ -651,12 +657,11 @@ function hostRow(host: CheckHost, check: IpCheck, item: CheckItem, mixed: boolea
     const ip = `<span class="ip">${esc(showIp(host.ip, check))}</span>`;
     const where = `<span class="where"><span class="place">${hostPlace(host, checking)}</span>${owner ? `<span class="owner">${icon("network")}${owner}</span>` : ""}</span>`;
     if (website) {
-        const version = host.ip.includes(":") ? "IPv6" : "IPv4";
         return host.seen_by
             .map(
                 domain => `<li data-key="${esc(domain)}" class="${state}">
             <span class="domain">${esc(domain)}</span>
-            <span class="address"><span class="ip-version">${version}</span>${ip}</span>
+            <span class="address"><span class="ip-version">${ipVersion(host.ip)}</span>${ip}</span>
             ${where}
         </li>`,
             )
@@ -670,7 +675,7 @@ function hostRow(host: CheckHost, check: IpCheck, item: CheckItem, mixed: boolea
 function checkSummary(item: CheckItem): string {
     if (item.status === "checking") return "正在查";
     if (item.status === "passed") return PASSED;
-    if (item.status === "unexecuted") return item.problem ?? MISSING;
+    if (item.status === "unexecuted") return item.problem ?? "没有查到";
     const codes = item.hosts.flatMap(host => (host.supported === false && host.country ? host.country : []));
     return `Claude 不支持${[...new Set(codes)].map(regionName).join("、") || "这个地区"}`;
 }
