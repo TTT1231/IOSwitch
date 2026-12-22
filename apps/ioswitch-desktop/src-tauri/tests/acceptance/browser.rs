@@ -10,7 +10,7 @@ use ioswitch_desktop_lib::{
 };
 use ioswitch_terminal::webrtc::Policy;
 
-use super::*;
+use super::{direct::Direct, *};
 
 const LINES: [(&str, &str, &str); 2] = [("出口", "socks5", "socks"), ("备用", "http", "http")];
 
@@ -356,6 +356,27 @@ fn web_stays_closed_unless_the_exit_matches() {
     assert_eq!(sent.count(), 0, "浏览器直接查了本机 DNS");
     let events = log.split("\"events\":").nth(1).unwrap();
     assert!(!events.contains("connection_id"), "浏览器用了 QUIC");
+}
+
+/// 从后台核对到打开后 30 秒，两个浏览器的全部进程都只连本机的代理。
+/// Windows 登录了微软账号的电脑上，Edge 会自己直连微软取账号资料，没登录的测不出这一项
+#[test]
+fn web_never_connects_around_the_proxy() {
+    let web = Web::new();
+    web.core.set_webrtc_guard(false).unwrap();
+    let gpt = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    let claude = web.add(Platform::Claude, "工作", Browser::Chrome);
+    let direct = Direct::watch();
+    thread::scope(|scope| {
+        for id in [&gpt, &claude] {
+            scope.spawn(|| web.core.open_web(id).unwrap());
+        }
+    });
+    thread::sleep(Duration::from_secs(30));
+    assert!(web.is_open(&gpt) && web.is_open(&claude));
+    let seen = direct.finish();
+    assert!(seen.proxied, "没有看到浏览器的连接");
+    assert!(seen.peers.is_empty(), "浏览器直接连了 {:?}", seen.peers);
 }
 
 /// 出口请求断开一次会重试，一直断开时把原因写进日志；浏览器设置坏了也能打开
