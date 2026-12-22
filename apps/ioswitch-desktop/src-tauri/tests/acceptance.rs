@@ -5650,6 +5650,9 @@ fn node_change_rebuilds_core() {
 #[path = "acceptance/browser.rs"]
 mod browser;
 
+#[path = "support/direct.rs"]
+mod direct;
+
 #[path = "acceptance/dual_core.rs"]
 mod dual_core;
 
