@@ -1,5 +1,8 @@
 //! 真实线路专项。只改变内存中的定时周期或测试链路，原始配置保持只读。
-use super::{Input, alive, cleaned};
+#[path = "../support/poll.rs"]
+mod poll;
+
+use super::{Input, alive, cleaned, direct::Direct};
 use crate::{
     Check,
     clients::{Report, Shell},
@@ -7,11 +10,13 @@ use crate::{
 };
 use ioswitch_desktop_lib::{
     app::powershell,
+    browser::Browser,
     network::{
-        self, App, Manager, Profile, Settings,
+        self, App, BrowserLaunch, Manager, Profile, Settings,
         clash::{ClashConfig, Hop},
     },
 };
+use poll::Poll;
 use serde_yaml_ng::Value;
 use std::{
     fs,
@@ -95,6 +100,77 @@ fn relayable(node: &Value) -> Result<(), &'static str> {
         return Err("中转用了 Shadowsocks 插件，暂时不支持");
     }
     Ok(())
+}
+
+/// 网页版里开着的一个页面，不停地查出口 IP
+struct Web {
+    name: &'static str,
+    poll: Poll,
+}
+
+impl Web {
+    /// 用全新的目录打开，只访问本机页面和查出口的网站，不碰账号网站
+    fn open(manager: &Manager, work: &Path, browser: Browser, report: &mut Report) -> Option<Self> {
+        let name = browser.name();
+        let case = format!("断开前/网页版 {name}");
+        let Some(program) = browser.find() else {
+            report.step(&case, Unexecuted, &format!("没有安装 {name}"));
+            return None;
+        };
+        let poll = Poll::start("https://api.ipify.org/", "cors");
+        let opened = manager.open_browser(&BrowserLaunch {
+            account: name.into(),
+            label: "验收".into(),
+            browser,
+            program,
+            dir: work.join("browsers").join(browser.folder()),
+            url: poll.url.clone(),
+            follow_language: false,
+            // Chrome 的防护要改系统策略，验收不碰
+            webrtc: browser == Browser::Edge,
+        });
+        match opened {
+            Ok(()) => Some(Self { name, poll }),
+            Err(error) => {
+                report.step(&case, Failed, &error.to_string());
+                None
+            }
+        }
+    }
+
+    /// 从第 `from` 个结果起，等到连续 3 次成功或连续 3 次失败。读到的 IP 只要有一个不是档案出口就算失败
+    fn expect(&self, phase: &str, from: usize, online: bool, exit: &str, report: &mut Report) {
+        let case = format!("{phase}/网页版 {}", self.name);
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let results = self.poll.results();
+            if results.iter().flatten().any(|ip| ip != exit) {
+                return report.step(&case, Failed, "网页看到的不是档案出口");
+            }
+            let recent = &results[from.min(results.len())..];
+            if recent.len() >= 3
+                && recent[recent.len() - 3..]
+                    .iter()
+                    .all(|it| it.is_some() == online)
+            {
+                let reason = if online {
+                    "网页请求成功，看到的是档案出口"
+                } else {
+                    "网页请求失败，没有改走别的出口"
+                };
+                return report.step(&case, Passed, reason);
+            }
+            if Instant::now() >= until {
+                let reason = if online {
+                    "网页请求一直失败"
+                } else {
+                    "网页仍能访问"
+                };
+                return report.step(&case, Failed, reason);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
 }
 
 const INTERVAL: u32 = 20;
@@ -202,12 +278,45 @@ pub(super) fn run(
             if report.check(&session, "断开前", "curl") != Passed {
                 return Ok(());
             }
+            let direct = Direct::watch();
+            let webs: Vec<_> = Browser::ALL
+                .into_iter()
+                .filter_map(|browser| Web::open(&manager, &report.work.clone(), browser, report))
+                .collect();
+            let exit = session.exit.to_string();
+            let expect = |phase: &str, online: bool, report: &mut Report| {
+                let from: Vec<_> = webs.iter().map(|web| web.poll.results().len()).collect();
+                for (web, from) in webs.iter().zip(from) {
+                    web.expect(phase, from, online, &exit, report);
+                }
+            };
+            expect("断开前", true, report);
             relay.send("pause")?;
             report.check(&session, "中转断开", "offline");
+            expect("中转断开", false, report);
             if relay.send("resume")? == 0 {
                 return Err((Unexecuted, "未捕获到中转断开期间的连接尝试"));
             }
             report.check(&session, "恢复后", "curl");
+            expect("恢复后", true, report);
+            let open = manager.state().web.iter().filter(|web| web.open).count();
+            if open != webs.len() {
+                return Err((Failed, "断线期间网页版被关掉了"));
+            }
+            let seen = direct.finish();
+            if !webs.is_empty() {
+                match seen {
+                    seen if !seen.proxied => {
+                        report.step("网页版直连", Failed, "没有看到浏览器的连接")
+                    }
+                    seen if !seen.peers.is_empty() => {
+                        let peers = seen.peers.into_iter().collect::<Vec<_>>().join("、");
+                        let reason = format!("浏览器没走代理，直接连了 {peers}");
+                        report.step("网页版直连", Failed, &reason);
+                    }
+                    _ => report.step("网页版直连", Passed, "断开前后浏览器都只连本机代理"),
+                }
+            }
         } else {
             refresh(&manager, &session, report)?;
         }
