@@ -75,6 +75,14 @@ pub fn language(country: &str) -> Option<&'static str> {
     find(country).map(|region| region.1)
 }
 
+/// 浏览器记国家和地区的方式：两个字母的编码拼成一个数，TW 是 0x5457。从语言里取，例如 zh-TW
+pub fn country_id(language: &str) -> Option<u16> {
+    match language.split_once('-')?.1.as_bytes() {
+        &[first, second] => Some(u16::from_be_bytes([first, second])),
+        _ => None,
+    }
+}
+
 /// 只有一个时区的国家和地区才有
 pub fn timezone(country: &str) -> Option<&'static str> {
     find(country)
@@ -115,6 +123,12 @@ mod tests {
                 .iter()
                 .all(|r| r.2.is_empty() || valid_timezone(r.2))
         );
+        // 浏览器的地区从语言里取，两边要是同一个
+        for (country, language, _) in REGIONS {
+            let id = country.bytes().fold(0, |id, b| id << 8 | u16::from(b));
+            assert_eq!(country_id(language), Some(id), "{language}");
+        }
+        assert_eq!(country_id("zh-TW"), Some(21591));
     }
 
     #[test]

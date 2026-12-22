@@ -27,6 +27,7 @@ pub fn fetch(url: &str, timeout: Duration) -> Result<Download, &'static str> {
         .proxy(None)
         .timeout_global(Some(timeout))
         .user_agent(USER_AGENT)
+        .accept_encoding("")
         .build()
         .new_agent();
     let mut reply = agent

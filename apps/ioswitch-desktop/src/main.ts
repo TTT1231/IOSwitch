@@ -5,6 +5,7 @@ import { accountMenu, accountsSection, bindAccounts, isMasked, pickAccountMenu, 
 import { bindEnvironment, environmentSection } from "./browsers";
 import { bindTips, morph, placeMenu } from "./dom";
 import { needsNode, plainError } from "./errors";
+import { googleChip, googleDownChip, googleSection } from "./google";
 import {
     bindProxies,
     delayTag,
@@ -15,10 +16,25 @@ import {
     testButton,
     testNode,
     testOnce,
+    timeoutTag,
 } from "./proxies";
 import { bindSettings, chooseProgram, chooseWindow, programChoices, settingsPage, windowChoices } from "./settings";
 import type { CheckHost, CheckItem, IpCheck, Profile, Snapshot, Subscription } from "./types";
-import { closeDialog, dialog, esc, icon, iconButton, openDialog, toast } from "./ui";
+import {
+    checkMark,
+    closeDialog,
+    dialog,
+    englishName,
+    esc,
+    flag,
+    icon,
+    iconButton,
+    MISSING,
+    openDialog,
+    PASSED,
+    regionName,
+    toast,
+} from "./ui";
 
 const PAGES = ["profiles", "proxies", "settings"] as const;
 
@@ -84,6 +100,13 @@ function brokenSubscription(snapshot: Snapshot): Subscription | undefined {
     return subscriptions.find(sub => sub.missing) ?? subscriptions.find(sub => sub.failure);
 }
 
+/** 线路断了时说明原因，和下面卡片的标题一样。正常时为空 */
+function lineProblem(snapshot: Snapshot): string {
+    if (isOffline(snapshot)) return "网络已断开";
+    const { stalled } = snapshot.manager;
+    return stalled === "exit" ? "节点连接失败" : stalled ? "节点连不上" : "";
+}
+
 function chipsRow(snapshot: Snapshot, profile: Profile): string {
     const off = isBusy(snapshot) ? "disabled" : "";
     const proxy = findProxy(snapshot, profile.proxy);
@@ -91,10 +114,10 @@ function chipsRow(snapshot: Snapshot, profile: Profile): string {
     const open = (...kinds: MenuKind[]) => Boolean(S.menu && kinds.includes(S.menu.kind));
     const name = esc(proxy?.name ?? "");
     const sub = brokenSubscription(snapshot);
-    // 断网或连不上时，延迟和检查结果都是之前的，不再成立
-    const down = Boolean(sub?.missing) || snapshot.manager.stalled !== null;
+    // 断网或连不上时，延迟和检查结果都是之前的，不再成立。都留在原位换成红色，不会突然少几个
+    const down = lineProblem(snapshot);
     const chips = [
-        `<div class="line" data-key="line"><button class="chip" id="chip-proxy" data-action="pick-proxy" aria-haspopup="listbox" aria-expanded="${open("proxy")}" aria-label="代理 ${name}" ${off}>${icon("plane")}<b class="cut" data-tip="${name}" data-tip-cut>${name || "选择代理"}</b>${icon("down")}</button><button class="chip" id="chip-node" data-action="pick-node" aria-haspopup="listbox" aria-expanded="${open("node")}" ${off}><span class="muted">节点</span><b class="cut" data-tip="${esc(profile.node)}" data-tip-cut>${esc(profile.node)}</b>${proxy && !down && profile.node in proxy.delays ? delayTag(proxy, profile.node) : ""}${icon("down")}</button></div>`,
+        `<div class="line" data-key="line"><button class="chip" id="chip-proxy" data-action="pick-proxy" aria-haspopup="listbox" aria-expanded="${open("proxy")}" aria-label="代理 ${name}" ${off}>${icon("plane")}<b class="cut" data-tip="${name}" data-tip-cut>${name || "选择代理"}</b>${icon("down")}</button><button class="chip" id="chip-node" data-action="pick-node" aria-haspopup="listbox" aria-expanded="${open("node")}" ${off}><span class="muted">节点</span><b class="cut" data-tip="${esc(profile.node)}" data-tip-cut>${esc(profile.node)}</b>${proxy && profile.node in proxy.delays ? (down ? timeoutTag : delayTag(proxy, profile.node)) : ""}${icon("down")}</button></div>`,
     ];
     // 下面的卡片已经在说线路的问题时，不再另外提示
     if (sub?.failure && !down) {
@@ -111,7 +134,12 @@ function chipsRow(snapshot: Snapshot, profile: Profile): string {
             chips.push(
                 `<span class="chip enter" data-key="moving" role="status">${icon("run", "spin")}${S.action ? "正在切换" : "正在启动"}</span>`,
             );
-        else if (!down) chips.push(checkChip(snapshot.manager.ip_check));
+        else if (down)
+            chips.push(
+                `<span class="chip bad" data-key="checks" data-tip="${down}">${icon("bad")}检查失败</span>`,
+                googleDownChip(down),
+            );
+        else chips.push(checkChip(snapshot.manager.ip_check), googleChip(snapshot.manager.ip_check));
         chips.push(
             `<button class="chip enter" data-key="terminal" data-action="pick-terminal" aria-haspopup="listbox" aria-expanded="${open("terminal")}" ${off || (S.opening ? "disabled" : "")}>${S.opening ? icon("run", "spin") : icon("term")}终端${icon("down")}</button>`,
         );
@@ -130,11 +158,8 @@ function offlineCard(snapshot: Snapshot): string {
     const busy = S.action === "subscription";
     // 提前更新订阅也失败了，重试比换节点更直接
     const failure = stalled === "node" && snapshot.manager.subscriptions.some(sub => sub.failure);
-    const text = missing
-        ? "<h2>网络已断开</h2>"
-        : stalled === "exit"
-          ? "<h2>节点连接失败</h2>"
-          : `<h2>节点连不上</h2>${failure ? "<p>订阅更新失败</p>" : ""}`;
+    // 收拢动画期间已经没有问题了，标题先留着
+    const text = `<h2>${lineProblem(snapshot) || "节点连不上"}</h2>${failure ? "<p>订阅更新失败</p>" : ""}`;
     const retry = missing ? "重新检查" : failure ? "重试" : "";
     return `<div class="fold ${shown ? "shown" : ""}" data-key="offline" ${shown ? "" : "inert"}><div><section class="card offline" ${shown ? 'role="alert"' : ""}>
         <div class="logo">${icon("offline")}</div>
@@ -441,22 +466,6 @@ async function finishRename(value: string | null) {
 
 const cancelButton = '<button type="button" class="btn" data-action="close-dialog">取消</button>';
 
-const englishNames = new Intl.DisplayNames(["en"], { type: "region", style: "short" });
-
-/** 国家或地区代码换成英文名，和检测网站的写法一致，认不出的照原样 */
-function englishName(code: string): string {
-    try {
-        // 浏览器给的是 “Hong Kong SAR” 这类全称，去掉看不懂的 SAR 后缀
-        return (englishNames.of(code) ?? code).replace(/ SAR( China)?$/, "");
-    } catch {
-        return code;
-    }
-}
-
-/** 国家代码换成国旗字符，由内置的国旗字体显示 */
-const flag = (code: string) =>
-    /^[A-Z]{2}$/.test(code) ? String.fromCodePoint(...[...code].map(c => 0x1f1a5 + c.charCodeAt(0))) : "";
-
 /** 英文名后面接中文时空一格 */
 const spaced = (name: string) => (/[A-Za-z]$/.test(name) ? `${name} ` : name);
 
@@ -471,31 +480,39 @@ function checkChip(check: IpCheck | null): string {
     if (check.status === "passed")
         return `<button class="chip enter" data-key="checks" data-action="checks"><span class="s-pass">${icon("good")}</span>检查通过</button>`;
     const problem = check.items.find(item => item.problem)?.problem ?? "";
-    return `<button class="chip enter warn" data-key="checks" data-action="checks" data-tip="${esc(problem)}">${icon("unsure")}检查未完成</button>`;
+    return `<button class="chip enter bad" data-key="checks" data-action="checks" data-tip="${esc(problem)}">${icon("bad")}检查失败</button>`;
 }
 
-/** DNS 写地区和台数，例如“🇭🇰 Hong Kong · 28 个”。出口、Claude 的地区写在下面的行里，这里只写没查完的原因 */
+/** DNS 写地区和台数，例如“🇭🇰 Hong Kong · 28 个”。出口、Claude 的地区写在下面的行里 */
 function checkValue(item: CheckItem): string {
-    if (item.problem && isWebsite(item)) return item.problem;
+    if (item.status === "unexecuted") return MISSING;
     const regions =
         item.name === "DNS" ? item.regions.map(code => `${flag(code)} ${englishName(code)}`.trim()).join("、") : "";
     const count = item.name === "DNS" && item.hosts.length ? `${item.hosts.length} 个` : "";
     const text = [regions, count].filter(Boolean).join(" · ");
-    if (item.status === "checking") return text || "正在查";
-    if (item.status !== "unexecuted" || !item.problem) return text;
-    return text ? `${text}，${item.problem}` : item.problem;
+    return text || (item.status === "checking" ? "正在查" : "");
 }
 
-const MARKS: Record<string, string> = { passed: "good", failed: "bad", unexecuted: "unsure" };
+/** 查不到和不支持都是红色 */
+const MARKS: Record<string, string> = { passed: "good", failed: "bad", unexecuted: "bad" };
 
 /** 国旗加英文的“国家, 城市”，和检测网站的写法一致，例如“🇭🇰 Hong Kong, Hong Kong” */
 function hostPlace(host: CheckHost, checking: boolean): string {
-    if (!host.country) return `<span class="text">${checking ? "正在查" : "查不到地区"}</span>`;
+    if (!host.country) return `<span class="text">${checking ? "正在查" : MISSING}</span>`;
     const name = [englishName(host.country), host.place].filter(Boolean).join(", ");
     return `<span class="flag" aria-hidden="true">${flag(host.country)}</span><span class="text">${esc(name)}</span>`;
 }
 
 const isWebsite = (item: CheckItem) => item.name === "Claude";
+
+const CLAUDE_SITES = ["claude.ai", "claude.com", "api.anthropic.com"];
+
+/** Claude 查不到的域名也占一行 */
+const missingSites = (item: CheckItem) =>
+    CLAUDE_SITES.filter(site => item.problem?.includes(site)).map(
+        site =>
+            `<li data-key="${site}" class="bad"><span class="domain">${site}</span><span class="address"></span><span class="where"><span class="place"><span class="text">${MISSING}</span></span></span></li>`,
+    );
 
 /** 出口 IP 打码：截图、录屏时点小眼睛藏起后两段 */
 let ipHidden = false;
@@ -530,9 +547,9 @@ function exitPanel(check: IpCheck): string {
             ? `<div class="qrow"><span class="qname">ASN</span><span class="qvalue">${host.asn ? `<span class="asn-code">AS${host.asn}</span>` : ""}${host.isp ? `<span class="asn-name">${esc(host.isp)}</span>` : ""}</span></div>`
             : "";
     if (!quality) {
-        // IPPure 还在查，或者没查到
+        // IPPure 还在查，或者查不到
         const state = check.quality_problem
-            ? `<span class="qvalue warn">${esc(check.quality_problem)}</span>`
+            ? `<span class="qvalue failed"><span data-tip="${esc(check.quality_problem)}">${MISSING}</span></span>`
             : `<span class="qvalue muted">${icon("run", "spin")}正在查</span>`;
         return `<div class="quality" data-key="quality">${ipRow}${asn}<div class="qrow"><span class="qname">IPPure</span>${state}</div>${securityRows(check)}</div>`;
     }
@@ -585,11 +602,11 @@ function securityRows(check: IpCheck): string {
                 <button type="submit" class="btn primary" ${S.savingKey ? "disabled" : ""}>${S.savingKey ? icon("run", "spin") : ""}保存</button>
                 <button type="button" class="link" data-action="ipapi-signup">免费申请</button>
             </form></div>`;
-        // 没查到时两行照常留着，写明原因；重试只重查 ipapi.is，别的结果不动
+        // 查不到时两行照常留着；重试只重查 ipapi.is，别的结果不动
         if (problem)
             return [
-                `<div class="qrow">${flagsName}<span class="qvalue failed">${icon("alert")}没查到，${esc(problem)}<button type="button" class="link" data-action="security-retry">重试</button></span></div>`,
-                `<div class="qrow"><span class="qname">组织滥用评分</span><span class="qvalue failed">${icon("alert")}没查到</span></div>`,
+                `<div class="qrow">${flagsName}<span class="qvalue failed"><span data-tip="${esc(problem)}">${MISSING}</span><button type="button" class="link" data-action="security-retry">重试</button></span></div>`,
+                `<div class="qrow"><span class="qname">组织滥用评分</span><span class="qvalue failed">${MISSING}</span></div>`,
             ].join("");
         return `<div class="qrow">${flagsName}<span class="qvalue muted">${icon("run", "spin")}正在查</span></div>`;
     }
@@ -626,7 +643,7 @@ function securityRows(check: IpCheck): string {
 function hostRow(host: CheckHost, check: IpCheck, item: CheckItem, mixed: boolean): string {
     const checking = item.status === "checking";
     const website = isWebsite(item);
-    const state = host.supported === false && (website || mixed) ? "bad" : !host.country && !checking ? "warn" : "";
+    const state = (host.supported === false && (website || mixed)) || (!host.country && !checking) ? "bad" : "";
     const asn = host.asn
         ? `<span class="asn" data-tip="网络编号（ASN），同一家运营商的编号相同">AS${host.asn}</span>`
         : "";
@@ -649,9 +666,18 @@ function hostRow(host: CheckHost, check: IpCheck, item: CheckItem, mixed: boolea
     return `<li data-key="${esc(host.ip)}" class="${state}">${ip}${where}<span class="seen">${tags}</span></li>`;
 }
 
+/** 状态图标的说明：已通过、哪里不支持，或查不到的原因 */
+function checkSummary(item: CheckItem): string {
+    if (item.status === "checking") return "正在查";
+    if (item.status === "passed") return PASSED;
+    if (item.status === "unexecuted") return item.problem ?? MISSING;
+    const codes = item.hosts.flatMap(host => (host.supported === false && host.country ? host.country : []));
+    return `Claude 不支持${[...new Set(codes)].map(regionName).join("、") || "这个地区"}`;
+}
+
 function checkSection(check: IpCheck, item: CheckItem): string {
     const mark = item.status === "checking" ? icon("run", "spin") : icon(MARKS[item.status] ?? "");
-    const title = isWebsite(item) ? `${item.name} 看到的出口 IP` : item.name;
+    const title = isWebsite(item) ? `${item.name} 出口 IP` : item.name;
     // DNS 服务器多，加一行表头
     const columns =
         item.name === "DNS" && item.hosts.length
@@ -660,9 +686,13 @@ function checkSection(check: IpCheck, item: CheckItem): string {
     const mixed = item.hosts.some(host => host.supported === true) && item.hosts.some(host => host.supported === false);
     // 出口的地址、ASN 和评估都在下面的出口一栏里
     const hosts =
-        item.name === "出口" ? "" : columns + item.hosts.map(host => hostRow(host, check, item, mixed)).join("");
-    return `<section class="check-item" data-key="${esc(item.name)}" data-status="${item.status}">
-        <div class="head"><span class="name">${esc(title)}</span><span class="value">${esc(checkValue(item))}</span><span class="mark">${mark}</span></div>
+        item.name === "出口"
+            ? ""
+            : columns +
+              item.hosts.map(host => hostRow(host, check, item, mixed)).join("") +
+              (isWebsite(item) ? missingSites(item).join("") : "");
+    return `<section class="check-item" data-key="${esc(item.name)}" data-status="${item.status === "unexecuted" ? "failed" : item.status}">
+        <div class="head"><span class="name">${esc(title)}</span><span class="value">${esc(checkValue(item))}</span>${checkMark(mark, checkSummary(item))}</div>
         ${hosts ? `<ul class="hosts${isWebsite(item) ? " websites" : ""}">${hosts}</ul>` : ""}
         ${item.name === "出口" ? exitPanel(check) : ""}
     </section>`;
@@ -675,9 +705,11 @@ function openChecks(snapshot: Snapshot) {
     const check = snapshot.manager.ip_check;
     if (!check) return;
     const checking = check.status === "checking";
+    // DNS 服务器多，放最后
+    const [exit, claude, ...rest] = check.items.map(item => checkSection(check, item));
     openDialog(
         CHECKS_TITLE,
-        `<div class="dbody check-list">${check.items.map(item => checkSection(check, item)).join("")}${environmentSection(snapshot, ip => showIp(ip, check), isMasked())}</div>`,
+        `<div class="dbody check-list">${[exit, claude, googleSection(check), ...rest].join("")}${environmentSection(snapshot, ip => showIp(ip, check), isMasked())}</div>`,
         `<button type="button" class="btn" data-action="recheck" ${checking ? "disabled" : ""}>${icon("sync", checking ? "spin" : "")}${checking ? "正在检查" : "重新检查"}</button>`,
         "check-dialog",
     );
@@ -1019,7 +1051,10 @@ function bindEvents() {
         else if (action === "delete") requestDelete(snapshot, id);
         else if (action === "confirm-delete") void deleteProfile(id);
         else if (action === "checks") openChecks(snapshot);
-        else if (action === "recheck") void recheck("recheck");
+        else if (action === "google") {
+            openChecks(snapshot);
+            dialog.querySelector('[data-key="google"]')?.scrollIntoView();
+        } else if (action === "recheck") void recheck("recheck");
         else if (action === "ipapi-signup") void attempt("open_ipapi_signup");
         else if (action === "security-retry") void recheck("recheck_security");
         else if (action === "toggle-ip") {

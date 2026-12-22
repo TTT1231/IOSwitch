@@ -2334,6 +2334,8 @@ fn agent(
         .timeout_global(Some(settings.timeout))
         .max_redirects(0)
         .http_status_as_error(!any_status)
+        // 检查要读 Google 的整页，压缩后只有七分之一
+        .accept_encoding(if any_status { "gzip" } else { "" })
         .tls_config(TlsConfig::builder().root_certs(roots).build())
         .build()
         .new_agent())
@@ -2348,6 +2350,9 @@ fn check_get(agent: Option<ureq::Agent>) -> impl Fn(&str) -> ipcheck::Reply {
     }
 }
 
+/// Google 登录页解压后有 1.2 MB，地区写在最后
+const CHECK_LIMIT: u64 = 4 * 1024 * 1024;
+
 /// 出口检查的一次请求。正文没读完就不能用，只保留限流：收到 429 响应头就算限流
 fn check_reply(agent: &ureq::Agent, url: &str) -> ipcheck::Reply {
     let Ok(mut response) = agent.get(url).call() else {
@@ -2357,7 +2362,7 @@ fn check_reply(agent: &ureq::Agent, url: &str) -> ipcheck::Reply {
     match response
         .body_mut()
         .with_config()
-        .limit(64 * 1024)
+        .limit(CHECK_LIMIT)
         .read_to_string()
     {
         Ok(body) => ipcheck::Reply { status, body },

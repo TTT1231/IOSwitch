@@ -17,6 +17,8 @@ use super::{Browser, locale};
 const ASIDE: &str = "Sessions.ioswitch";
 const LANGUAGE: &str = "/intl/selected_languages";
 const PLACEMENT: &str = "/browser/window_placement";
+/// 浏览器第一次启动时按 Windows 的地区写下，之后一直用它
+const COUNTRY: &str = "countryid_at_install";
 
 /// 新账号收藏夹栏里的网址，用来自己查出口
 const BOOKMARKS: [(&str, &str); 4] = [
@@ -40,6 +42,9 @@ struct Record {
     /// 关掉了 Edge 的地区共享
     #[serde(default)]
     region: bool,
+    /// Edge 的地区是 IOSwitch 写的
+    #[serde(default)]
+    country: bool,
     /// 自带扩展换过几次位置
     #[serde(default)]
     extension: u32,
@@ -179,13 +184,15 @@ impl UserData {
     /// 上次核对到一半被强制结束时，挪开的标签页记录还没放回来
     fn restore_tabs(&self) -> io::Result<()> {
         let (tabs, aside) = (self.profile().join("Sessions"), self.profile().join(ASIDE));
-        if aside.exists() {
-            if tabs.exists() {
-                fs::remove_dir_all(&tabs)?;
+        retry(|| {
+            if aside.exists() {
+                if tabs.exists() {
+                    fs::remove_dir_all(&tabs)?;
+                }
+                fs::rename(&aside, &tabs)?;
             }
-            fs::rename(aside, tabs)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// 启动核对前：写语言和账号名称，关掉安全 DNS，记下窗口位置，挪开上次的标签页。
@@ -248,12 +255,30 @@ impl UserData {
                 edge.remove("os_region_locale");
                 record.region = false;
             }
+            // Edge 按地区选默认搜索。记成中国时用 cn.bing.com，搜出来的是简体网页。
+            // 用户自己选的搜索引擎不受影响
+            match language {
+                Language::Follow(language) => {
+                    if let Some(id) = locale::country_id(language) {
+                        prefs[COUNTRY] = id.into();
+                        record.country = true;
+                    }
+                }
+                // 删掉后 Edge 会按 Windows 的地区重新写
+                Language::Own if record.country => {
+                    if let Some(prefs) = prefs.as_object_mut() {
+                        prefs.remove(COUNTRY);
+                    }
+                    record.country = false;
+                }
+                Language::Own | Language::Unknown => {}
+            }
         }
         self.save(&prefs)?;
         self.prepare_state()?;
         let tabs = self.profile().join("Sessions");
         if tabs.exists() {
-            fs::rename(tabs, self.profile().join(ASIDE))?;
+            rename(&tabs, &self.profile().join(ASIDE))?;
         }
         Ok(Before {
             placement: prefs.pointer(PLACEMENT).cloned(),
@@ -362,7 +387,7 @@ fn set_language(prefs: &mut Value, list: Option<&str>) {
 fn write(file: &Path, text: &str) -> io::Result<()> {
     let temp = file.with_extension("ioswitch.tmp");
     fs::write(&temp, text)?;
-    fs::rename(temp, file)
+    rename(&temp, file)
 }
 
 /// 删除账号数据时先改成这个后缀，改名成功说明没有程序在用
@@ -392,11 +417,15 @@ pub fn retire(root: &Path, id: &str) -> io::Result<Option<PathBuf>> {
     Ok(Some(gone))
 }
 
-/// 浏览器刚退出时，系统和杀毒软件可能还占着文件，稍等再试
 fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    retry(|| fs::rename(from, to))
+}
+
+/// 浏览器刚退出时，系统和杀毒软件可能还占着文件，稍等再试
+fn retry(action: impl Fn() -> io::Result<()>) -> io::Result<()> {
     let end = Instant::now() + RELEASE;
     loop {
-        match fs::rename(from, to) {
+        match action() {
             Err(error) if other_drive(&error) || Instant::now() >= end => return Err(error),
             Err(_) => thread::sleep(Duration::from_millis(100)),
             done => return done,
@@ -681,6 +710,30 @@ mod tests {
         assert_eq!(menu(Language::Own), (None, None));
     }
 
+    /// Edge 按地区选默认搜索，要跟着出口变；关掉跟随就还给浏览器。Chrome 不用改
+    #[test]
+    fn edge_region_follows_the_exit() {
+        for browser in Browser::ALL {
+            let temp = Temp::new(&format!("country-{}", browser.folder()));
+            let data = UserData::new(&temp.0, browser);
+            let country = |language| {
+                round(&data, language);
+                data.preferences().unwrap()[COUNTRY].as_u64()
+            };
+            let edge = |id| (browser == Browser::Edge).then_some(id);
+            assert_eq!(country(Language::Unknown), None);
+            assert_eq!(country(Language::Follow("zh-TW")), edge(0x5457));
+            assert_eq!(country(Language::Unknown), edge(0x5457));
+            // 用户改过首选语言，地区照样跟随
+            change(&data, |prefs| set_language(prefs, Some("fr")));
+            assert_eq!(country(Language::Follow("ja-JP")), edge(0x4a50));
+            assert_eq!(country(Language::Own), None);
+            // 浏览器自己写的不动
+            change(&data, |prefs| prefs[COUNTRY] = 0x434e.into());
+            assert_eq!(country(Language::Own), Some(0x434e));
+        }
+    }
+
     #[test]
     fn turning_off_following_brings_back_the_original_language() {
         let temp = Temp::new("original");
@@ -734,6 +787,46 @@ mod tests {
         fs::write(tabs.join("Tabs_3"), "check").unwrap();
         round(&data, Language::Unknown);
         assert_eq!(names(), ["Tabs_1"]);
+    }
+
+    /// 浏览器刚退出时文件可能还被占着，等放开了再把标签页放回去。一直不放开才报错，数据还在
+    #[test]
+    fn tabs_wait_for_files_still_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = Temp::new("busy");
+        let data = UserData::new(&temp.0, Browser::Edge);
+        round(&data, Language::Unknown);
+        let tabs = data.profile().join("Sessions");
+        fs::create_dir_all(&tabs).unwrap();
+        fs::write(tabs.join("Tabs_1"), "old").unwrap();
+        // 核对的浏览器留下的记录还被占着
+        let check = || {
+            let before = data.before_check("x", Language::Unknown).unwrap();
+            fs::create_dir_all(&tabs).unwrap();
+            let file = tabs.join("Tabs_2");
+            fs::write(&file, "check").unwrap();
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(file)
+                .unwrap();
+            (before, held)
+        };
+        let (before, held) = check();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            drop(held);
+        });
+        data.after_check(before).unwrap();
+        release.join().unwrap();
+        assert!(tabs.join("Tabs_1").exists() && !tabs.join("Tabs_2").exists());
+
+        let (before, held) = check();
+        assert!(data.after_check(before).is_err());
+        assert!(data.profile().join(ASIDE).join("Tabs_1").exists());
+        drop(held);
+        round(&data, Language::Unknown);
+        assert!(tabs.join("Tabs_1").exists() && !tabs.join("Tabs_2").exists());
     }
 
     #[test]

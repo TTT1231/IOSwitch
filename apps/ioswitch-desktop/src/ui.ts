@@ -53,6 +53,38 @@ export const esc = (value: unknown) =>
 export const icon = (name: string, cls = "") =>
     `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] ?? ""}</svg>`;
 
+const chineseNames = new Intl.DisplayNames(["zh-CN"], { type: "region", style: "short" });
+
+/** 国家或地区代码换成中文名，用在说明文字里 */
+export const regionName = (code: string) => chineseNames.of(code) ?? code;
+
+/** 检查结果只用三种颜色：绿色正常，黄色是查到了但不一致、能照常用，红色是查不到或不支持。
+ *  查不到的都写这三个字，原因放在悬停提示里 */
+export const MISSING = "查不到";
+
+/** 绿色图标的说明，每一栏都一样 */
+export const PASSED = "已通过";
+
+/** 检查结果每一栏右边的状态图标，停上去说明结果 */
+export const checkMark = (body: string, tip: string) =>
+    `<span class="mark" role="img" data-tip="${esc(tip)}" aria-label="${esc(tip)}">${body}</span>`;
+
+/** 国家代码换成国旗字符，由内置的国旗字体显示 */
+export const flag = (code: string) =>
+    /^[A-Z]{2}$/.test(code) ? String.fromCodePoint(...[...code].map(c => 0x1f1a5 + c.charCodeAt(0))) : "";
+
+const englishNames = new Intl.DisplayNames(["en"], { type: "region", style: "short" });
+
+/** 国家或地区代码换成英文名，和检测网站的写法一致，认不出的照原样 */
+export function englishName(code: string): string {
+    try {
+        // 浏览器给的是 “Hong Kong SAR” 这类全称，去掉看不懂的 SAR 后缀
+        return (englishNames.of(code) ?? code).replace(/ SAR( China)?$/, "");
+    } catch {
+        return code;
+    }
+}
+
 export const iconButton = (name: string, label: string, action: string, id = "", off = false) =>
     `<button type="button" class="icon" data-tip="${esc(label)}" aria-label="${esc(label)}" data-action="${action}" data-id="${esc(id)}" ${off ? "disabled" : ""}>${icon(name)}</button>`;
 

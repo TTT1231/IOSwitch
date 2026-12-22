@@ -45,11 +45,14 @@ let importing: { error: string; busy: boolean; done: ((id: string) => void) | nu
 export const findProxy = (snapshot: Snapshot | null, id: string | null | undefined): Proxy | undefined =>
     snapshot?.proxies.find(proxy => proxy.id === id);
 
+/** 测不通，或者线路断了 */
+export const timeoutTag = '<span class="ms bad">超时</span>';
+
 export function delayTag(proxy: Proxy, node: string): string {
     const delay = proxy.delays[node];
     if (delay === undefined) return '<span class="ms"></span>';
     if (delay === null) return '<span class="ms">…</span>';
-    if (delay === 0) return '<span class="ms bad">超时</span>';
+    if (delay === 0) return timeoutTag;
     const level = delay < 250 ? "good" : delay < 400 ? "fair" : "slow";
     return `<span class="ms ${level}">${delay}</span>`;
 }

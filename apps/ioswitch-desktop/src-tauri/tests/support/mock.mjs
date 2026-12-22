@@ -6,7 +6,8 @@
 // 中转：fail_relay=<编号> 拒绝连接，hang_relay=<编号> 不回应，relay_key=<密码> 换掉 relay_k 的密码。
 // 出口和 DNS 检查：check_loc=<网站看到的地区>、check_trace=ok|limit、check_delay=<毫秒>、
 //   check_dns=<逗号分开的 DNS 服务器>、check_geo=<IP>=<地区>,…（没列的按 check_loc）、
-//   check_more=on|off（browserleaks 和 surfshark 打不开）。ipapi.is 的密钥是 bad 时按无效处理。
+//   check_more=on|off（browserleaks 和 surfshark 打不开）、
+//   check_google=<登录页、服务条款、YouTube 认成的地区，逗号分开，- 是打不开>（没写的按 check_loc）。ipapi.is 的密钥是 bad 时按无效处理。
 // 网页版的核对页用 JSONP 问出口：web_exit=<IP> 只改它看到的出口，web_hang=<次数> 不回应，web_drop=<次数> 断开连接。
 //   ipapi=hold 暂扣下一次补查，ipapi=release 放行。只有暂扣的那次返回 VPN 标记。
 import dgram from "node:dgram";
@@ -14,6 +15,7 @@ import { readFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import { gzipSync } from "node:zlib";
 
 const [dir, lanIp] = process.argv.slice(2);
 const events = {
@@ -47,6 +49,7 @@ const mode = {
     check_dns: "198.51.100.53",
     check_geo: "",
     check_more: "on",
+    check_google: "",
     relay_key: "k1",
 };
 const sockets = new Set();
@@ -171,6 +174,24 @@ async function ipCheck(url, res) {
             }),
         );
     }
+    if (kind === "google") {
+        const pages = ["login", "terms", "youtube"];
+        const code = mode.check_google.split(",")[pages.indexOf(name)] || mode.check_loc;
+        if (code === "-") {
+            res.statusCode = 503;
+            return res.end();
+        }
+        if (name === "youtube") return res.end(`)]}'\n[["yt.sw.adr",null,[[["en","${code}",null,"${mode.exit}"]]]]]`);
+        if (name === "terms") {
+            const country = { JP: "Japan", US: "United States", TW: "Taiwan" }[code];
+            return res.end(`<p><a role="button">Country version:</a> ${country}</p>`);
+        }
+        // 和真的一样：很大，压缩过，地区在最后
+        res.setHeader("content-encoding", "gzip");
+        return res.end(
+            gzipSync(`${"x".repeat(1_300_000)}<a href="https://accounts.google.com/TOS?loc=${code}&amp;hl=en">`),
+        );
+    }
     if (kind === "browserleaks" || kind === "surfshark") {
         if (mode.check_more === "off") {
             res.statusCode = 503;
@@ -188,7 +209,7 @@ async function ipCheck(url, res) {
 // 默认 TLS 服务处理出口探测；两台解析器各有独立入口，便于按解析器核对 DoH 走向。
 const tls = https.createServer(tlsOptions, async (req, res) => {
     const url = new URL(req.url, "https://mock");
-    if (/^\/(trace|dnsdetection|json|browserleaks|surfshark|ipapi)\/|^\/ippure$/.test(url.pathname))
+    if (/^\/(trace|dnsdetection|json|browserleaks|surfshark|ipapi|google)\/|^\/ippure$/.test(url.pathname))
         return ipCheck(url, res);
     const callback = url.searchParams.get("callback");
     if (url.pathname === "/ip" && callback) {

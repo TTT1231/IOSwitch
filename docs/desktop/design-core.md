@@ -60,7 +60,7 @@
 
 - 不用调试接口核对：管道方式会让网页读到 `navigator.webdriver = true`，固定端口让本机其他程序能控制已登录的浏览器。
 - 不用隐藏窗口加 `--window-position`：这个参数对之后每个新窗口都生效。
-- 核对前把 `Default/Sessions` 改名挪开，之后放回。用户开了「继续浏览上次打开的网页」时，无窗口模式也会恢复旧标签页，没通过就访问了账号网站，核对页关了浏览器也不退出。核对到一半被强制结束的，下次打开前先放回。
+- 核对前把 `Default/Sessions` 改名挪开，之后放回。用户开了「继续浏览上次打开的网页」时，无窗口模式也会恢复旧标签页，没通过就访问了账号网站，核对页关了浏览器也不退出。核对到一半被强制结束的，下次打开前先放回。浏览器刚退出时文件可能还被占着，挪开、放回和写设置时每 0.1 秒重试，最多 3 秒。
 - 无窗口模式会改 `browser.window_placement`，核对后还原。
 - 换存放位置时先关掉全部网页版，拿到 `web_data` 的写锁再搬；打开网页版、删除账号和档案拿读锁。同一个盘直接改名，不同的盘先复制成 `.deleting` 再改名，保存设置后才删原来的，中途失败全部退回。自己选的位置用 `protect` 限制成只有当前用户能读。
 - `Preferences` 或 `Local State` 损坏时，和浏览器自己的做法一样，改名成 `.bad` 留着，从默认设置重新开始。只是被占用、暂时读不了的不动。`Local State` 里有解密登录信息的密钥，它坏了网站要重新登录。有过 `.bad` 的不算新目录，不会因为登录了微软账号被清掉。
@@ -70,6 +70,8 @@
 - WebRTC 用发往 `127.0.0.1` 的 STUN 判断：收集完候选地址，没有 UDP 候选，本机端口也没收到包，才算没有直连。
 - 网站语言写 `Preferences` 的 `intl.selected_languages` 和 `intl.accept_languages`，菜单语言用 `--lang`，两个用同一个值。只改前者时，网页用 `Intl.DateTimeFormat().resolvedOptions().locale` 就能读到 Windows 的语言，日期和表单提示也是那个语言，所以菜单不能单独留成中文。每次核对后记下现在的值，下次不同就是用户改过，不再覆盖，菜单改用用户选的；关掉跟随时换回第一次写之前的值，不传 `--lang`。
 - Edge 默认把 Windows 的地区告诉网站：菜单和 Windows 同是中文时，`--lang=zh-TW` 读到的仍是 `zh-CN`。跟随时把 `edge.os_region_locale.share_pref` 设成 2（从不）。
+- Edge 第一次启动时按 Windows 的地区写下 `Preferences` 的 `countryid_at_install`，之后按它选默认搜索，是中国就用 `cn.bing.com`，结果里是简体网页。跟随时每次打开前写成出口的地区，关掉跟随就删掉，Edge 会按 Windows 重新写。Edge 设置里手动选的搜索引擎不受影响。
+- 默认搜索不能由 IOSwitch 改成 Google：Edge 给这一项加了校验，直接写进 `Preferences` 或 `Secure Preferences` 都不认，不去伪造校验值。用扩展的 `chrome_settings_overrides` 只有第一次打开有效，第二次搜索引擎变成空的。
 - Edge 传 `--disable-features=msImplicitSignin`，否则新目录一打开就登录 Windows 里的微软账号。这个参数没有公开文档，所以新目录核对后还要看有没有登录账号。
 - QUIC 不会绕过代理：在真实节点上打开 ChatGPT、Claude 和 Google，网站都提示可以用 QUIC，网络日志里没有 QUIC 连接，也没有直接发往外网的数据；`--disable-quic` 是多一层保险。DNS 由代理解析，但 Edge 的安全 DNS 会直接向本机 DNS 服务器查 `dns.google`，所以每次打开前把 `Local State` 的 `dns_over_https.mode` 写成 `off`。
 - 新的数据目录第一次启动时，浏览器会用空密码登录一次 Windows，看账户有没有设密码。设了密码就记一次输错，Windows 常见的设置是 10 分钟内满 10 次就锁定账户，连着开几个新账号或跑一遍自动化测试就会触发。所以每次打开前在 `Local State` 的 `password_manager` 写好“刚查过、有密码”，浏览器就不再试；它自己查出没有密码的不动。
@@ -152,6 +154,11 @@ Chrome 策略用系统的 `reg.exe` 提权写到 `HKEY_USERS\<SID>`，因为确�
 4. 填了 ipapi.is 密钥时，同时请求 `https://us.ipapi.is/?q=<出口>&key=<密钥>`，连不上依次换 `sg`、`de` 和 `api`，读 `is_vpn`、`is_proxy`、`is_tor`、`is_crawler`、`is_abuser`、`vpn.service`、`abuser.source_count` 和 `company.abuser_score`。返回的地址必须是出口，五个标记缺一个都不用。
 5. 前面都结束后，经 `https://ipleak.net/json/<IP>` 一个一个查别处没给位置的 DNS 服务器，间隔 1 秒。看到档案出口的网站给的 `loc` 不一致或者没有网站看到它，IPPure 也没给出它的地区时，也查出口。
 
+6. 和上面同时，问 Google 把出口认成哪里（`Plan.google`），都不用登录：
+    - 登录页 `accounts.google.com/v3/signin/identifier`：底部条款链接里的 `TOS?loc=<地区>`。直接打开这一步，不跟随跳转也能拿到。
+    - 服务条款 `policies.google.com/terms?hl=en`：`Country version:` 后面的英文国名，用 `COUNTRY_NAMES` 换成代码。
+    - YouTube `www.youtube.com/sw.js_data`：`)]}'` 后面的 JSON，约 1.5 KB。
+
 不用 fastly 的 `debug_resolver`：它给的国家是 AS 的注册地，香港的 Google 解析服务器会写成美国，拿来判地区会漏掉不支持的。
 
 - 无效结果重试 1 次：传输中断、非 200、人机验证页、`loc=XX`、会话不符、有坏数据。HTTP 429 算限流，不重试。
@@ -160,6 +167,10 @@ Chrome 策略用系统的 `reg.exe` 提权写到 `HKEY_USERS\<SID>`，因为确�
 - 出口地区先用网站一致给的 `loc`，其次 IPPure（它看到的必须是档案出口），最后 IPLeak。
 - DNS 服务器的位置按 browserleaks、surfshark、IPLeak 的顺序取。国家以先给的为准，城市只从同一国家的来源补；服务商和 ASN 缺了就从任一来源补。
 - 缺证据只看 IPLeak：它没返回本次会话的服务器、被限流，或有服务器查不到地区，都算没查完。browserleaks 和 surfshark 只增加样本，它们看到的服务器一样判定，但打不开不算缺证据。
+- Google 的结果只显示，不参与判定，三项查完时也不等它。票数过半就定，都查完时票多的赢，一样多算不一致。和节点地区相不相同由界面拿出口地区比。
+- 这三个都不是公开接口，Google 改版后读不出来就算没查到。不用 Gmail：没登录会跳到登录页，等于同一票投两次。
+- 不按 IP 的运营公司判断：台湾 01 到 04 的出口在同一段地址，Google 却把 04 认成中国。
+- 登录页解压后有 1.2 MB，地区在最后，所以检查的请求开 gzip，正文上限是 4 MB。订阅下载和出口核对不开 gzip。
 - ipapi.is 也只显示，不参与判定。没有滥用记录时它不返回 `abuser`，界面就不显示恶意情报那一行。403 加 `ERR_FORBIDDEN_INVALID_API_KEY` 算密钥无效，错误码里有 QUOTA 或 LIMIT 算额度用完，429 算限流，这三种不重试；连不上就换下一个机房，都没连上写“暂时连不上 ipapi.is”。ipapi.is 有美国、新加坡、德国、日本四个机房，日本没有单独的地址，只能经 `api` 按延迟自动分配，所以排在最后。实测新加坡节点连新加坡机房总在握手时被断开，美国、德国机房都能查到；台湾节点也偶尔握手失败。其余无效结果重试 1 次。界面的「重试」走单独补查，不重跑整个检查。
 - ipapi.is 的请求也走档案线路，不从界面直接发：一来界面的内容安全策略不允许访问外部网站，二来本机直连会把用户的真实 IP 和要查的出口一起交给 ipapi.is。
 - 密钥存在 `profiles.json` 的 `ipapi_key`，不进快照。界面只拿到“没填”“无效”两种状态，以及设置页用来核对的后四位（不足 8 位时不给）。密钥会拼进请求地址，保存时只认字母、数字、`-` 和 `_`。保存或删除后，正在运行的档案只换风险标记：删除直接换回填写框，保存后单独请求一次 ipapi.is。这次检查还在进行时，单独查到的结果记在会话上，检查后写回的结果也用它；重新检查或换了会话就作废。
