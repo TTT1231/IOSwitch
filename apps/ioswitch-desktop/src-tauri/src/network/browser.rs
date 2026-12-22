@@ -26,6 +26,7 @@ use super::{
     ipcheck::IpCheck,
     lock, next_instance,
     process::{self, Job},
+    record_probe,
 };
 use crate::browser::{
     self, Browser,
@@ -36,6 +37,7 @@ use crate::browser::{
 
 const CHANGED: &str = "档案已停止或切换，网页版没有打开";
 const UNKNOWN_EXIT: &str = "查不到出口 IP";
+const SLOW: &str = "核对超时，请重试";
 const OTHER_EXIT: &str = "出口 IP 与档案不一致";
 const UNGUARDED: &str = "WebRTC 防护未开启";
 /// 核对期间档案的出口又变了，最多重新核对这么多轮
@@ -176,7 +178,10 @@ impl Shared {
             let (report, first, menu) =
                 self.check_browser(&ticket, launch, &data, &args, language, timezone.as_deref())?;
             fresh |= first;
-            let measured = report.exit().ok_or_else(|| problem(UNKNOWN_EXIT))?;
+            let measured = report.exit().ok_or_else(|| {
+                self.record_check(launch, report.exit_problem());
+                problem(UNKNOWN_EXIT)
+            })?;
             if measured != exit {
                 // 订阅刚更新时，档案可能还没确认新的出口，先让它立即重查一次
                 if rechecked || self.recheck_exit(&ticket)? != measured {
@@ -247,6 +252,17 @@ impl Shared {
 
     fn broken(&self, launch: &Launch) -> Error {
         problem(&format!("{} 没能打开，请重试", launch.browser.name()))
+    }
+
+    /// 核对没通过的原因写进出口日志，不写账号名称
+    fn record_check(&self, launch: &Launch, reason: &str) {
+        let name = launch.browser.name();
+        record_probe(
+            &self.settings,
+            "网页版核对",
+            name,
+            &format!("失败：{reason}"),
+        );
     }
 
     /// 档案现在确认的出口
@@ -396,11 +412,19 @@ impl Shared {
             if !ticket.current() {
                 return Err(problem(CHANGED));
             }
-            if Instant::now() >= end || !alive(&mut child) {
+            let running = alive(&mut child);
+            if Instant::now() >= end || !running {
                 // 退出前可能刚好交回了结果
-                break page
-                    .wait(Duration::from_millis(200))
-                    .ok_or_else(|| problem(UNKNOWN_EXIT))?;
+                if let Some(report) = page.wait(Duration::from_millis(200)) {
+                    break report;
+                }
+                return Err(if running {
+                    self.record_check(launch, "浏览器没有按时交回结果");
+                    problem(SLOW)
+                } else {
+                    self.record_check(launch, "浏览器没交回结果就退出了");
+                    self.broken(launch)
+                });
             }
         };
         let end = Instant::now() + EXIT_WAIT;

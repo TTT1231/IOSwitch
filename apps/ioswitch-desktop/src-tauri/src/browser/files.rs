@@ -113,7 +113,7 @@ impl UserData {
     /// 启动浏览器前写好整个目录共用的设置
     fn prepare_state(&self) -> io::Result<()> {
         let file = self.dir.join("Local State");
-        let mut state = read(&file)?;
+        let (mut state, _) = recover(&file)?;
         // 关掉浏览器自己的安全 DNS。网站域名都交给代理解析，用不上它；
         // 开着时 Edge 会绕过代理，直接向本机的 DNS 服务器查 dns.google
         object(&mut state, "dns_over_https").insert("mode".into(), "off".into());
@@ -156,9 +156,18 @@ impl UserData {
     pub fn before_check(&self, label: &str, language: Language) -> io::Result<Before> {
         fs::create_dir_all(self.profile())?;
         self.restore_tabs()?;
-        let fresh = !self.profile().join("Preferences").exists();
-        let mut prefs = self.preferences()?;
+        let file = self.profile().join("Preferences");
+        // 设置坏过的不是新目录，里面有用户的登录和数据
+        let fresh = !file.exists() && !file.with_extension(BROKEN).exists();
+        let (mut prefs, reset) = recover(&file)?;
         let mut record = self.record();
+        if reset {
+            // 设置回到了默认，以前写过什么都不算数。扩展的位置和它无关
+            record = Record {
+                extension: record.extension,
+                ..Record::default()
+            };
+        }
         let current = text(&prefs, LANGUAGE);
         let untouched = fresh || current == record.last;
         if untouched {
@@ -251,16 +260,29 @@ impl UserData {
     }
 }
 
-/// 没有这个文件时为空对象。读不懂就停下，不能覆盖掉用户的设置
+/// 损坏的设置文件改成这个后缀，和浏览器自己的做法一样
+const BROKEN: &str = "bad";
+
+/// 启动浏览器前读设置。断电等原因写坏了的，改名留着，从默认设置重新开始，返回真。
+/// 只是暂时读不了的照样报错，不动文件
+fn recover(file: &Path) -> io::Result<(Value, bool)> {
+    match read(file) {
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            fs::rename(file, file.with_extension(BROKEN))?;
+            Ok((json!({}), true))
+        }
+        other => other.map(|value| (value, false)),
+    }
+}
+
+/// 没有这个文件时为空对象。内容不对时报 `InvalidData`
 fn read(file: &Path) -> io::Result<Value> {
     match fs::read_to_string(file) {
         Ok(text) => {
-            let value: Value = serde_json::from_str(&text)?;
-            if value.is_object() {
-                Ok(value)
-            } else {
-                Err(io::Error::other("浏览器设置的格式不对"))
-            }
+            // 空文件和截断的也算损坏，serde 默认会报成别的类型
+            let broken = || io::Error::new(io::ErrorKind::InvalidData, "浏览器设置的格式不对");
+            let value: Value = serde_json::from_str(&text).map_err(|_| broken())?;
+            value.is_object().then_some(value).ok_or_else(broken)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(json!({})),
         Err(error) => Err(error),
@@ -543,14 +565,52 @@ mod tests {
     }
 
     #[test]
-    fn broken_preferences_are_not_overwritten() {
+    fn broken_settings_start_over_and_are_kept_aside() {
         let temp = Temp::new("broken");
         let data = UserData::new(&temp.0, Browser::Edge);
-        fs::create_dir_all(data.profile()).unwrap();
         let file = data.profile().join("Preferences");
-        fs::write(&file, "{broken").unwrap();
+        let state = data.dir().join("Local State");
+        // 截断、清零、空文件和不是对象的都算损坏
+        for text in ["{broken", "\0\0\0", "", "[]"] {
+            round(&data, Language::Follow("ja-JP"));
+            data.renew_extension().unwrap();
+            let extension = data.extension();
+            fs::write(&file, text).unwrap();
+            fs::write(&state, text).unwrap();
+            let before = data.before_check("x", Language::Follow("ko-KR")).unwrap();
+            // 不当成新目录：里面有用户的登录，不能因为登录了微软账号就清掉
+            assert!(!before.fresh, "{text:?}");
+            assert!(before.untouched, "{text:?}");
+            data.after_check(before).unwrap();
+            assert_eq!(language(&data).as_deref(), Some("ko-KR,ko,en-US,en"));
+            assert_eq!(data.extension(), extension);
+            for file in [&file, &state] {
+                assert_eq!(
+                    fs::read_to_string(file.with_extension(BROKEN)).unwrap(),
+                    text
+                );
+            }
+            assert_eq!(read(&state).unwrap()["dns_over_https"]["mode"], "off");
+        }
+    }
+
+    /// 被别的程序占着只是暂时读不了，不能当成损坏
+    #[test]
+    fn locked_settings_are_left_alone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = Temp::new("locked");
+        let data = UserData::new(&temp.0, Browser::Edge);
+        round(&data, Language::Follow("ja-JP"));
+        let file = data.profile().join("Preferences");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
         assert!(data.before_check("x", Language::Own).is_err());
-        assert_eq!(fs::read_to_string(file).unwrap(), "{broken");
+        assert!(!file.with_extension(BROKEN).exists());
+        drop(held);
+        assert_eq!(language(&data).as_deref(), Some("ja-JP,ja,en-US,en"));
     }
 
     #[test]
