@@ -9,7 +9,7 @@
 - 新环境以启动方自己的环境为底，写入 `http_proxy`、`https_proxy`、`no_proxy` 和 `NODE_USE_ENV_PROXY=1`，清除 `all_proxy` 和 `ftp_proxy`，各种大小写写法都清。其他环境变量照常继承，子进程继承同一份环境。规则在 `crates/ioswitch-terminal` 的 `env`，桌面端、窗口助手和普通连接共用。
 - 每个受管实例（终端、网页版或应用）一个 Windows 作业对象，终端的 Shell 另有一个，进不了这两个的后代进程再各有一个，都设了关闭句柄时结束全部进程。停止档案时结束作业；IOSwitch 被强制结束时句柄随进程关闭，由 Windows 结束作业里的进程。
 - 受管的认定只看进程在不在当前运行登记的某个终端作业里（`IsProcessInJob` 指定作业）。代理变量、进程名、提示符、标题和 `IOSWITCH_CONNECTION` 都不算。
-- 受管终端的标识只在启动参数和启动脚本里加，不改 Windows Terminal 和各 shell 的全局配置。Windows Terminal 用 `--title` 设标签页标题，并禁止 shell 改写。PowerShell 读完用户配置后把原来的 `prompt` 函数包一层，主题设的提示符照样显示；Cmd 在原 `PROMPT` 前加前缀；Git Bash 改 `PS1` 中输入命令的那一行。
+- 受管终端的标识只在启动参数和启动脚本里加，不改 Windows Terminal 和各 shell 的全局配置。Windows Terminal 用 `--title` 设标签页标题，并禁止 shell 改写；Alacritty 和 mintty 同样固定标题，WezTerm 没有这个参数。PowerShell 读完用户配置后把原来的 `prompt` 函数包一层，主题设的提示符照样显示；Cmd 在原 `PROMPT` 前加前缀；Git Bash 改 `PS1` 中输入命令的那一行。
 - 代理入口只监听本机，没有密码，本机其他程序知道端口也能用，但不会因此受管。
 - `no_proxy` 放行 `localhost` 和 `127.0.0.1`，命令行工具访问时通常不经过内核，所以规则里对本机端口的拒绝只管经过内核的请求。
 - Git、npm 和 pip 优先用自己配置文件里的代理，所以另外写它们专用的变量盖过去，不改用户的文件：npm 用 `npm_config_proxy`、`npm_config_https_proxy`、`npm_config_noproxy`，pip 用 `PIP_PROXY`，Git 用 `GIT_CONFIG_COUNT` 那一组，接在原有的项后面。Git 按最具体的网址选代理，所以除了 `http.proxy` 还单独写了 GitHub 的；给其他网址单独设的代理、`remote.<名称>.proxy` 盖不过。命令里用 `git -c`、`--proxy` 指定的仍然优先，但访问 GitHub 时要写 `git -c http.https://github.com.proxy=<代理>`，只写 `http.proxy` 盖不过。设了 `PIP_PROXY` 后，pip 不再读 `REQUESTS_CA_BUNDLE` 和 `CURL_CA_BUNDLE`，自签证书要用 `PIP_CERT`。
@@ -32,6 +32,8 @@
 4. 助手以自己的环境为底构造档案环境，创建挂起的 Shell，放进桌面端给它的作业。桌面端核对 Shell 是选的程序、父进程是助手、也在作业里，才让助手 `ResumeThread`。
 5. Shell 执行引导脚本（`shell.rs`）：先挡住 Ctrl+C，按原生顺序读用户配置；第一次运行检查程序 `ioswitch __check profile` 报告代理设置，桌面端列出冲突；脚本在当前 Shell 修正代理、回到目标目录、加提示符标识；第二次 `__check final` 必须和档案代理完全一致。检查程序只认本实例作业里的同版 `ioswitch.exe`。
 6. 最终确认：在同一把锁里核对运行编号和实例还在，实例转为运行中，再回复检查程序和助手。之后的 Ctrl+C 交给 Shell。
+
+窗口由 `terminals.rs` 找，每次取快照和打开终端时重新看固定的安装目录和 Scoop 目录。PATH 只在启动时找一次：里面可能有连不上的网络盘，界面每 0.8 秒取一次快照，每次都找会卡住。只收能由命令行指定启动命令的终端程序，因为窗口要先运行助手。WezTerm 要加 `--always-new-process`，否则会交给已经开着的 WezTerm，开到它的窗口里。选过的窗口找不到时只是这次换用，不改保存的选择，终端程序更新时文件会消失一会儿。
 
 | Shell      | 引导方式                                                                                                                                               |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |

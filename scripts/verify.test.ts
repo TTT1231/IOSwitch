@@ -37,6 +37,7 @@ test("命令行和共享模块加上要真窗口、UAC 和本机服务的用例�
         "pnpm test:rust store_powershell -- --ignored",
         "pnpm test:rust elevation -- --ignored",
     ]);
+    assert.deepEqual(plan([`${tauri}src/terminals.rs`]), ["pnpm test:rust windows_terminal -- --ignored"]);
     assert.deepEqual(plan(["crates/ioswitch-terminal/src/shell.rs"]), ["pnpm test:rust autorun -- --ignored"]);
     assert.deepEqual(plan(["crates/ioswitch-terminal/src/pipe.rs", "apps/ioswitch-cli/src/path.rs"]), [
         "cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored",
