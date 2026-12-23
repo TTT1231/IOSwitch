@@ -1,20 +1,26 @@
 // 按改动选 CI 不跑的测试并逐个运行，最后输出 PR 用的测试结果表。CI 跑的不在这里重跑。
-// pnpm verify --list 只列出要跑的测试；后面跟文件路径时按这些文件选，不看 Git。
+// 上次测完只改了不影响某项测试的文件，就沿用它的结果。
+// pnpm verify --list 只列出要跑的测试；后面跟文件路径时按这些文件选，不看 Git，也不沿用。
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { version } from "node:os";
 import { join } from "node:path";
 import { parseArgs, stripVTControlCharacters } from "node:util";
 
-import { browser, changedFiles, plan } from "./test-plan.ts";
+import { browser, changedFiles, changedSince, plan, stale, type Step } from "./test-plan.ts";
 
 const root = join(import.meta.dirname, "..");
+const output = join(root, "target/pr-tests.md");
+const record = join(root, "target/pr-tests.json");
 
 interface Row {
     name: string;
     result: string;
     ok: boolean | undefined;
 }
+
+/** 每项测试最近一次的结果，和它测的提交。 */
+export type Results = Partial<Record<Step, Row & { commit: string }>>;
 
 function run(command: string): Promise<{ code: number; output: string }> {
     return new Promise(resolve => {
@@ -70,7 +76,11 @@ export function describe(command: string, code: number, output: string): Row {
     return { name, result: result ?? "通过", ok: code === 0 };
 }
 
-function table(rows: Row[], commit: string): string {
+const mark = (ok: Row["ok"]) => (ok === undefined ? "待填" : ok ? "✅" : "❌");
+
+/** 都在同一个提交上测的，只在表头写一次；沿用的旧结果写明是哪个提交。 */
+export function table(rows: (Row & { commit: string })[], head: string): string {
+    const commit = rows.some(row => row.commit === head) ? head : rows[0].commit;
     const sorted = [...rows].sort((a, b) => Number(a.ok !== false) - Number(b.ok !== false));
     const cell = (text: string) => text.replace(/\|/g, "\\|");
     return [
@@ -78,51 +88,88 @@ function table(rows: Row[], commit: string): string {
         "",
         "| 测试 | 运行结果 | 符合预期 |",
         "| --- | --- | --- |",
-        ...sorted.map(
-            row =>
-                `| ${cell(row.name)} | ${cell(row.result)} | ${row.ok === undefined ? "待填" : row.ok ? "✅" : "❌"} |`,
-        ),
+        ...sorted.map(row => {
+            const result = row.commit === commit ? row.result : `${row.result}（沿用 ${row.commit}）`;
+            return `| ${cell(row.name)} | ${cell(result)} | ${mark(row.ok)} |`;
+        }),
     ].join("\n");
+}
+
+/** 不用重跑的测试。 */
+export function valid(steps: Step[], results: Results, since: (commit: string) => string[] | undefined): Set<Step> {
+    return new Set(
+        steps.filter(step => {
+            const files = results[step] && since(results[step].commit);
+            return files && !stale(files).has(step);
+        }),
+    );
+}
+
+function load(): Results {
+    try {
+        return JSON.parse(readFileSync(record, "utf8")) as Results;
+    } catch {
+        return {};
+    }
 }
 
 export async function verify(args: string[]): Promise<number> {
     const { values, positionals } = parseArgs({ args, options: { list: { type: "boolean" } }, allowPositionals: true });
-    const files = positionals.length ? positionals : changedFiles();
-    const steps = plan(files);
+    const steps = plan(positionals.length ? positionals : changedFiles());
+    const results = load();
+    const kept = positionals.length ? new Set<Step>() : valid(steps, results, changedSince);
     if (values.list) {
-        console.log(steps.join("\n"));
+        console.log(steps.map(step => (kept.has(step) ? `${step}（上次的结果还有效）` : step)).join("\n"));
         return 0;
     }
-    const output = join(root, "target/pr-tests.md");
-    rmSync(output, { force: true });
     if (!steps.length) {
+        rmSync(output, { force: true });
         console.log("这次改动要跑的测试 CI 都会跑，PR 正文不用写测试小节。");
         return 0;
     }
+    if (kept.size === steps.length && existsSync(output)) {
+        console.log(`${readFileSync(output, "utf8")}\n测完之后的改动不影响这些测试，结果继续有效，不用重跑。`);
+        return 0;
+    }
+    rmSync(output, { force: true });
 
-    const rows: Row[] = [];
+    const head = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+    /** 没提交的改动影响了哪些测试，这些测的不是 head。中途换了提交时都算 */
+    const affected = () => {
+        const files = changedSince(head);
+        return files ? stale(files) : new Set(steps);
+    };
+    const before = affected();
     for (const step of steps) {
+        if (kept.has(step)) continue;
         if (step === browser) {
-            rows.push({ name: browser, result: "待填：看过的操作", ok: undefined });
+            results[step] = { name: browser, result: "待填：看过的操作", ok: undefined, commit: head };
             continue;
         }
         console.log(`\n== ${step}`);
-        const { code, output } = await run(step);
-        rows.push(describe(step, code, output));
+        const { code, output: text } = await run(step);
+        results[step] = { ...describe(step, code, text), commit: head };
     }
+    const after = affected();
+    const rows = steps.map(step => results[step]!);
+    const failed = rows.some(row => row.ok === false);
+    const dirty = steps.filter(step => !kept.has(step) && (before.has(step) || after.has(step)));
 
-    const commit = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
-    const dirty = execFileSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8" }).trim();
     console.log("\n== 测试结果\n");
-    if (dirty) {
-        for (const row of rows)
-            console.log(`${row.ok === undefined ? "待填" : row.ok ? "✅" : "❌"}  ${row.name}  ${row.result}`);
-        console.log("\n有未提交的改动，测的不是某个提交，不生成 PR 测试表。提交后再跑 pnpm verify。");
+    if (dirty.length) {
+        for (const row of rows) console.log(`${mark(row.ok)}  ${row.name}  ${row.result}`);
+        console.log("\n有影响这些测试的改动没提交，测的不是某个提交，不生成 PR 测试表。提交后再跑 pnpm verify。");
     } else {
-        const markdown = table(rows, commit);
+        const markdown = table(rows, head);
         mkdirSync(join(root, "target"), { recursive: true });
         writeFileSync(output, `## 测试\n\n${markdown}\n`);
-        console.log(`${markdown}\n\n已写入 target/pr-tests.md，原样放进 PR 正文。`);
+        console.log(
+            `${markdown}\n\n已写入 target/pr-tests.md，原样放进 PR 正文。之后再改要新加提交，改写了这个提交就得重跑。`,
+        );
     }
-    return rows.some(row => row.ok === false) ? 1 : 0;
+    // 失败的和测的不是某个提交的，下次都要重跑
+    for (const step of steps) if (results[step]?.ok === false || dirty.includes(step)) delete results[step];
+    mkdirSync(join(root, "target"), { recursive: true });
+    writeFileSync(record, JSON.stringify(results, undefined, 4));
+    return failed ? 1 : 0;
 }
