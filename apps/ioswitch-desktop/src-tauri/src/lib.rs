@@ -65,6 +65,7 @@ pub fn run() {
             app::recheck,
             app::recheck_security,
             app::launch_app,
+            app::find_windows,
             app::set_shell,
             app::pick_program,
             app::pick_folder,

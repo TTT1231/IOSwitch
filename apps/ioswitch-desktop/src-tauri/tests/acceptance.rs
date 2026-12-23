@@ -4379,7 +4379,13 @@ fn missing_window_falls_back_and_comes_back() {
     assert_eq!(cmd().window_missing, None);
     assert_eq!(cmd().terminal, program.display().to_string());
 
+    // 快照只给上次查到的，不会每次都去看硬盘
     fs::remove_file(&program).unwrap();
+    assert_eq!(cmd().window, Window::Custom);
+    // 没进设置页就打开终端，也会先核对，能说明换成了哪个
+    core.launch("cmd").unwrap_err();
+    assert_eq!(cmd().window_missing.as_deref(), Some("my-terminal.exe"));
+    core.find_windows();
     let changed = cmd();
     assert_eq!(changed.window, default.window);
     assert_eq!(changed.window_missing.as_deref(), Some("my-terminal.exe"));
@@ -4387,6 +4393,7 @@ fn missing_window_falls_back_and_comes_back() {
     // 只是暂时换用，更新终端程序时文件会消失一会儿
     assert_eq!(world.saved()["cmd"]["window"], "custom");
     fs::write(&program, "").unwrap();
+    core.find_windows();
     assert_eq!(cmd().window, Window::Custom);
 
     // 在菜单里点了换上的窗口就定下来
@@ -4394,16 +4401,18 @@ fn missing_window_falls_back_and_comes_back() {
     let again = json!({ "shell": "cmd", "window": "custom" });
     let error = core.set_shell(shell_patch(again)).unwrap_err();
     assert_eq!(error, "先选择终端程序");
+    // 没选成也会重新核对，不用等下次进设置页
+    assert_eq!(cmd().window, default.window);
     let keep = json!({ "shell": "cmd", "window": default.window });
     core.set_shell(shell_patch(keep)).unwrap();
     assert_eq!(cmd().window, default.window);
     assert_eq!(cmd().window_missing, None);
 
-    // Git 自带的窗口只给 Git Bash
+    // Git Bash 窗口只给 Bash
     let error = core
         .set_shell(shell_patch(json!({ "shell": "cmd", "window": "mintty" })))
         .unwrap_err();
-    assert!(error.contains("没有找到 Git 自带窗口"), "{error}");
+    assert!(error.contains("没有找到 Git Bash"), "{error}");
 }
 
 /// 选过的终端程序不在了，终端照样能打开，用的是默认窗口
@@ -4427,6 +4436,10 @@ fn windows_terminal_opens_when_the_chosen_window_is_gone() {
     fs::remove_file(&program).unwrap();
     let shell = core.launch("cmd").unwrap();
     assert!(alive(shell));
+    // 没进过设置页，打开后也能说明换成了哪个
+    let shells = core.snapshot().shells;
+    let cmd = shells.iter().find(|it| it.id == ShellId::Cmd).unwrap();
+    assert_eq!(cmd.window_missing.as_deref(), Some("my-terminal.exe"));
     core.stop().unwrap();
     assert!(wait(|| !alive(shell)), "停止后终端仍在运行");
 }

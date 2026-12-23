@@ -1,10 +1,12 @@
 //! 受管终端在哪种窗口里打开：电脑上装了哪些、默认用哪个、启动参数。
 
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
 
+use ioswitch_terminal::webrtc::{Root, read_text};
 use serde::{Deserialize, Serialize};
 
 use crate::{app::ShellId, badge, network::Host};
@@ -15,7 +17,7 @@ pub enum Window {
     WindowsTerminal,
     Wezterm,
     Alacritty,
-    /// Git for Windows 自带的 mintty，只给 Git Bash 用
+    /// Git for Windows 自带的 mintty，用户平时叫它 Git Bash，只给 Bash 用
     Mintty,
     /// 系统的控制台窗口，每台 Windows 都有
     Console,
@@ -29,7 +31,7 @@ impl Window {
             Self::WindowsTerminal => "Windows Terminal",
             Self::Wezterm => "WezTerm",
             Self::Alacritty => "Alacritty",
-            Self::Mintty => "Git 自带窗口",
+            Self::Mintty => "Git Bash",
             Self::Console => "控制台窗口",
             Self::Custom => "其他",
         }
@@ -44,8 +46,8 @@ pub struct Found {
     pub program: Option<PathBuf>,
 }
 
-/// 要单独安装的窗口可能在哪。安装目录是固定的几个，每次都重新看，装上、卸载马上就知道；
-/// PATH 里可能有连不上的网络盘，只在启动时找一次
+/// 要单独安装的窗口可能在哪。安装目录是固定的几个，PATH 里的在新建时找好：
+/// 里面可能有连不上的网络盘，新建要放在后台
 pub struct Finder {
     /// 顺序就是默认顺序
     places: Vec<(Window, Vec<PathBuf>)>,
@@ -53,10 +55,9 @@ pub struct Finder {
 
 impl Finder {
     pub fn new() -> Self {
-        let path = std::env::var_os("PATH").unwrap_or_default();
         Self::with(
             |name| std::env::var_os(name).map(PathBuf::from),
-            &std::env::split_paths(&path).collect::<Vec<_>>(),
+            &current_path(),
         )
     }
 
@@ -141,6 +142,27 @@ impl Default for Finder {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 现在的 PATH。自己的环境变量停在启动那一刻，之后加进去的目录要从注册表读
+fn current_path() -> Vec<PathBuf> {
+    let own = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&own).collect();
+    for (root, key) in [
+        (
+            Root::Machine,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+        (Root::User, "Environment"),
+    ] {
+        // 读不到就只用自己的
+        let saved = read_text(root, key, "Path").ok().flatten();
+        dirs.extend(std::env::split_paths(&saved.unwrap_or_default()));
+    }
+    // 大部分目录两边都有，连不上的网络盘不要等两次
+    let mut seen = HashSet::new();
+    dirs.retain(|dir| seen.insert(dir.as_os_str().to_ascii_lowercase()));
+    dirs
 }
 
 /// 应用执行别名不能当普通文件读，只核对它存在
@@ -319,7 +341,7 @@ mod tests {
         let windows = || names(&finder.windows(ShellId::Cmd, None));
         // 什么都没装也有控制台窗口
         assert_eq!(windows(), [Window::Console]);
-        // 不重启 IOSwitch 就能看到新装的，先装的不影响顺序
+        // 装在固定目录里的马上能看到，先装的不影响顺序
         let wezterm = computer.install(WEZTERM);
         assert_eq!(windows(), [Window::Wezterm, Window::Console]);
         computer.install(r"ProgramFiles\Alacritty\alacritty.exe");
@@ -360,6 +382,29 @@ mod tests {
             names(&finder.windows(ShellId::Powershell, None)),
             [Window::WindowsTerminal, Window::Console]
         );
+    }
+
+    /// 运行期间加进 PATH 的目录只在注册表里，自己的环境变量里没有
+    #[test]
+    fn path_is_read_from_the_registry() {
+        let saved = read_text(Root::User, "Environment", "Path")
+            .unwrap()
+            .unwrap_or_default();
+        let dirs = current_path();
+        for dir in std::env::split_paths(&saved) {
+            assert!(
+                dirs.iter()
+                    .any(|item| item.as_os_str().eq_ignore_ascii_case(&dir)),
+                "{}",
+                dir.display()
+            );
+        }
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let count = dirs
+            .iter()
+            .filter(|dir| dir.as_os_str().eq_ignore_ascii_case(&system))
+            .count();
+        assert_eq!(count, 1, "同一个目录只查一次");
     }
 
     #[test]
