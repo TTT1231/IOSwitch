@@ -59,8 +59,9 @@ const chineseNames = new Intl.DisplayNames(["zh-CN"], { type: "region", style: "
 export const regionName = (code: string) => chineseNames.of(code) ?? code;
 
 /** 检查结果只用三种颜色：绿色正常，黄色是查到了但不一致、能照常用，红色是查不到或不支持。
- *  查不到的都写这三个字，原因放在悬停提示里 */
-export const MISSING = "查不到";
+ *  查不到的只放一个红色的叉，不写字，停上去看原因。放在按钮里时不单独接收焦点 */
+export const missing = (reason: string, focusable = true) =>
+    `<span class="missing" role="img" ${focusable ? 'tabindex="0"' : ""} data-tip="${esc(reason)}" aria-label="${esc(reason)}">${icon("bad")}</span>`;
 
 /** 绿色图标的说明，每一栏都一样 */
 export const PASSED = "已通过";

@@ -448,6 +448,9 @@ fn check_plan() -> ipcheck::Plan {
             format,
         })
         .into(),
+        rdap: "https://check.test/rdap/{ip}".into(),
+        asn: "https://check.test/asn/{asn}".into(),
+        map: "https://check.test/map/{query}".into(),
         gap: Duration::ZERO,
     }
 }
@@ -2018,6 +2021,25 @@ fn ip_check_runs_after_activation_without_blocking_it() {
         "网站看到的出口地区一致、DNS 服务器别处给了位置时不再查 IPLeak"
     );
     assert!(world.saw("socks", "check.test:443"), "检查请求要经档案线路");
+    let mut registration = check.registration;
+    wait(|| {
+        registration = manager.state().ip_check.unwrap().registration;
+        registration.map.is_some() && registration.asn_country.value.is_some()
+    });
+    assert_eq!(registration.status.value.as_deref(), Some("ASSIGNED"));
+    assert_eq!(
+        registration.address.value.as_deref(),
+        Some("1-1 Mock, Tokyo, Japan"),
+        "跟着跳转查到登记机构"
+    );
+    assert_eq!(
+        registration.map,
+        Some(ipcheck::Spot {
+            query: "1-1 Mock, Tokyo, Japan".into(),
+            exact: true
+        })
+    );
+    assert_eq!(registration.asn_country.value.as_deref(), Some("JP"));
 
     // 界面拿到的快照里只有检查结果，没有原来的核对项
     let json = serde_json::to_value(manager.state()).unwrap();

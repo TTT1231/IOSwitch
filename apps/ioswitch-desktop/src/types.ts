@@ -75,6 +75,24 @@ export interface Google {
     votes: GoogleVote[];
 }
 
+/** 查到的内容或没查到的原因，两项都空是还在查 */
+export interface Field {
+    value: string | null;
+    problem: string | null;
+}
+
+/** 登记机构（RDAP）里的记录，不参与判定 */
+export interface Registration {
+    /** 地址段的分配状态，照登记机构的写法，例如 "ASSIGNED PA"、"DIRECT ALLOCATION" */
+    status: Field;
+    /** 登记单位的地址，一行写完。是单位在哪，不是 IP 在哪 */
+    address: Field;
+    /** 在地图上找什么，比地址晚一点有。`exact` 为假时 Google 认不出门牌，只显示所在的城市或国家 */
+    map: { query: string; exact: boolean } | null;
+    /** ASN 注册在哪个国家或地区，两位代码 */
+    asn_country: Field;
+}
+
 export interface IpCheck {
     /** 三项都查完之前是 `checking`，查完一项先显示一项 */
     status: CheckStatus;
@@ -86,8 +104,9 @@ export interface IpCheck {
     security_problem: string | null;
     /** 密钥有问题时请用户重新填：missing 没填，invalid 无效 */
     security_key: "missing" | "invalid" | null;
-    /** 可能比 `status` 晚一点查完 */
+    /** 这两项可能比 `status` 晚一点查完 */
     google: Google;
+    registration: Registration;
 }
 
 export interface Endpoint {

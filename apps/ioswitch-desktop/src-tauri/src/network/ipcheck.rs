@@ -4,13 +4,13 @@
 //! 出口地区来自 Cloudflare 的 `/cdn-cgi/trace`。DNS 服务器来自 IPLeak、browserleaks 和 surfshark，
 //! 后两家自带位置，其余的在 IPLeak 查。出口的质量系数和住宅、广播属性来自 IPPure，
 //! VPN、代理、Tor、爬虫、滥用标记来自 ipapi.is（要用户的密钥），Google 认成的地区读它自己的页面，
-//! 都只给人看。
+//! 地址的登记信息来自登记机构的 RDAP，ASN 注册地来自 RIPEstat，都只给人看。
 
 use crate::browser::locale;
 use serde::Serialize;
 use std::{
     net::{IpAddr, Ipv4Addr},
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, PoisonError, mpsc},
     thread,
     time::Duration,
 };
@@ -508,6 +508,272 @@ const COUNTRY_NAMES: &[(&str, &str)] = &[
     ("ZA", "South Africa"),
 ];
 
+/// 登记机构（RDAP）里一段地址的记录
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Network {
+    /// 分配状态，例如 `ASSIGNED PA`、`DIRECT ALLOCATION`
+    pub status: Option<String>,
+    /// 登记单位的地址，一行写完
+    pub address: Option<String>,
+}
+
+fn country_name(code: &str) -> Option<&'static str> {
+    COUNTRY_NAMES
+        .iter()
+        .find(|(found, _)| *found == code)
+        .map(|(_, name)| *name)
+}
+
+/// 联系人 vCard 里的地址，一行一项。多数机构只在 `label` 里写，少数只写分好的各项
+fn card_address(entity: &serde_json::Value) -> Option<Vec<String>> {
+    let adr = entity["vcardArray"][1]
+        .as_array()?
+        .iter()
+        .find(|field| field[0] == "adr")?;
+    let lines = match adr[1]["label"].as_str() {
+        Some(label) => label.lines().map(str::to_owned).collect(),
+        None => adr[3]
+            .as_array()?
+            .iter()
+            .filter_map(|part| part.as_str().map(str::to_owned))
+            .collect(),
+    };
+    clean_address(lines)
+}
+
+/// 去掉空行、占位的横线和行尾的逗号
+fn clean_address(lines: Vec<String>) -> Option<Vec<String>> {
+    let lines: Vec<_> = lines
+        .iter()
+        .map(|line| line.trim().trim_end_matches(',').trim_end())
+        .filter(|line| line.chars().any(char::is_alphanumeric))
+        .map(str::to_owned)
+        .collect();
+    (!lines.is_empty()).then_some(lines)
+}
+
+/// 先用登记单位的地址，再用管理和技术联系人的。不用投诉联系人的：韩国写的是登记机构自己
+fn registered_address(value: &serde_json::Value) -> Option<Vec<String>> {
+    let entities = value["entities"].as_array().map_or(&[][..], Vec::as_slice);
+    ["registrant", "administrative", "technical"]
+        .iter()
+        .find_map(|role| {
+            entities
+                .iter()
+                .filter(|entity| {
+                    entity["roles"]
+                        .as_array()
+                        .is_some_and(|roles| roles.iter().any(|found| found == role))
+                })
+                .find_map(card_address)
+        })
+        .or_else(|| described_address(value))
+}
+
+/// 台湾的一些地址段不给联系人，地址写在说明里：第一行是单位，后面是门牌和城市
+fn described_address(value: &serde_json::Value) -> Option<Vec<String>> {
+    let lines: Vec<String> = value["remarks"]
+        .as_array()?
+        .iter()
+        .find(|remark| remark["title"] == "description")?["description"]
+        .as_array()?
+        .iter()
+        .filter_map(|line| line.as_str().map(str::to_owned))
+        .collect();
+    let contact = |line: &String| line.contains('@') || line.contains("://");
+    let numbered = |line: &String| line.contains(|c: char| c.is_ascii_digit());
+    if lines.iter().any(contact) || !lines.iter().skip(1).any(numbered) {
+        return None;
+    }
+    clean_address(lines)
+}
+
+/// 登记机构对一个地址的回答。地址不在返回的段里就不用
+pub fn parse_network(body: &str, ip: IpAddr) -> Option<Network> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let edge = |key: &str| value[key].as_str()?.parse::<IpAddr>().ok();
+    if !(edge("startAddress")? <= ip && ip <= edge("endAddress")?) {
+        return None;
+    }
+    // `status` 都是 active，分配状态写在 `type`
+    let status = text(&value["type"]).or_else(|| text(&value["status"][0]));
+    let address = registered_address(&value).map(|mut lines| {
+        // 南美和非洲最后一行只写国家代码；亚太和欧洲常常不写国家，补上才好在地图上找
+        let last = lines.last().and_then(|line| country_name(line));
+        if let Some(name) = last {
+            lines.pop();
+            lines.push(name.into());
+        }
+        let mut address = lines.join(", ");
+        if let Some(code) = value["country"].as_str() {
+            let written = COUNTRY_NAMES.iter().any(|(found, name)| {
+                *found == code && address.to_lowercase().contains(&name.to_lowercase())
+            });
+            if let Some(name) = country_name(code).filter(|_| !written) {
+                address = format!("{address}, {name}");
+            }
+        }
+        address
+    });
+    Some(Network {
+        status: status.map(|status| status.to_uppercase()),
+        address,
+    })
+}
+
+/// RIPEstat 汇总的五大登记机构数据里，ASN 注册在哪个国家或地区。
+/// 外层为空是返回的不是这个 ASN，里层为空是没有登记
+pub fn parse_asn_country(status: u16, body: &str, asn: u32) -> Option<Option<String>> {
+    if status != 200 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let data = &value["data"];
+    if data["parameters"]["resource"].as_str()? != asn.to_string() {
+        return None;
+    }
+    let found = &data["located_resources"].as_array()?.first();
+    Some(found.and_then(|found| country_code(found["location"].as_str()?)))
+}
+
+/// 地图上找什么。`exact` 为假时 Google 认不出门牌，只显示所在的城市或国家，不放标记
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Spot {
+    pub query: String,
+    pub exact: bool,
+}
+
+/// 台湾登记资料里路名的旧式拼音和现在通用的写法。Google 只认得后一种
+const TAIWAN_ROADS: &[(&str, &str)] = &[
+    ("Chang-An", "Chang'an"),
+    ("Cheng-Te", "Chengde"),
+    ("Cheng-Teh", "Chengde"),
+    ("Chien-Kuo", "Jianguo"),
+    ("Chung-Cheng", "Zhongzheng"),
+    ("Chung-Hsiao", "Zhongxiao"),
+    ("Chung-Hsing", "Zhongxing"),
+    ("Chung-Hua", "Zhonghua"),
+    ("Chung-Shan", "Zhongshan"),
+    ("Chung-Yang", "Zhongyang"),
+    ("Fu-Hsing", "Fuxing"),
+    ("Ho-Ping", "Heping"),
+    ("Hsin-Hai", "Xinhai"),
+    ("Hsin-Sheng", "Xinsheng"),
+    ("Hsin-Yi", "Xinyi"),
+    ("Jen-Ai", "Ren'ai"),
+    ("Jui-Kuang", "Ruiguang"),
+    ("Kuang-Fu", "Guangfu"),
+    ("Min-Chuan", "Minquan"),
+    ("Min-Sheng", "Minsheng"),
+    ("Min-Tsu", "Minzu"),
+    ("Nan-King", "Nanjing"),
+    ("Pa-Te", "Bade"),
+    ("Pa-Teh", "Bade"),
+    ("Tun-Hua", "Dunhua"),
+    ("Tun-Hwa", "Dunhua"),
+    ("Wen-Hsin", "Wenxin"),
+];
+
+/// 去掉楼层，例如 15F、Tower 22F 里的 22F
+fn without_floors(parts: &[&str]) -> Vec<String> {
+    let floor = |word: &&str| {
+        let word = word.to_ascii_lowercase();
+        word.strip_suffix('f')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    parts
+        .iter()
+        .map(|part| {
+            let words: Vec<_> = part.split(' ').filter(|word| !floor(word)).collect();
+            words.join(" ")
+        })
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// 把 `Sec 5, Chung-Hsiao E. Rd.` 换成 `Section 5, Zhongxiao East Road`。没有路名时为空
+fn taiwan_address(parts: &[String]) -> Option<String> {
+    let regex = |pattern: &str| regex::Regex::new(pattern).ok();
+    let section = regex(r"(?i)\bsec(?:tion|t)?\.?\s*(\d+)\b")?;
+    let side = regex(r"(?i)\b([NSEW])\.?\s+(rd|road|st|street)\b\.?")?;
+    let kind = regex(r"(?i)\b(rd|st)\b\.?")?;
+    let number = parts
+        .iter()
+        .find_map(|part| Some(section.captures(part)?[1].to_owned()));
+    let mut found = false;
+    let mut out = vec![];
+    for part in parts {
+        let part = section.replace(part, "");
+        let part = side.replace(&part, |c: &regex::Captures<'_>| {
+            let side = match &c[1].to_ascii_uppercase()[..] {
+                "N" => "North",
+                "S" => "South",
+                "E" => "East",
+                _ => "West",
+            };
+            format!("{side} {}", &c[2])
+        });
+        let part = kind.replace(&part, |c: &regex::Captures<'_>| {
+            if c[1].eq_ignore_ascii_case("rd") {
+                "Road"
+            } else {
+                "Street"
+            }
+        });
+        let mut part = part.trim().to_owned();
+        for (old, new) in TAIWAN_ROADS {
+            let spelled = old.replace('-', "[- ]?");
+            part = regex(&format!(r"(?i)\b{spelled}\b"))?
+                .replace(&part, *new)
+                .into_owned();
+        }
+        if part.is_empty() {
+            continue;
+        }
+        // 段写在路名前面才认得出门牌
+        if !found && (part.ends_with(" Road") || part.ends_with(" Street")) {
+            found = true;
+            out.extend(number.as_ref().map(|n| format!("Section {n}")));
+        }
+        out.push(part);
+    }
+    found.then(|| out.join(", "))
+}
+
+/// 依次试的写法：原样；去掉楼层；再去掉开头的单位名；台湾的再换成现在的拼写
+fn map_queries(address: &str) -> Vec<String> {
+    let parts: Vec<_> = address.split(", ").collect();
+    let plain = without_floors(&parts);
+    let street: Vec<_> = plain
+        .iter()
+        .skip_while(|part| !part.contains(|c: char| c.is_ascii_digit()))
+        .cloned()
+        .collect();
+    let mut queries = vec![address.to_owned(), plain.join(", "), street.join(", ")];
+    if address.contains("Taiwan") {
+        queries.extend(taiwan_address(&street));
+    }
+    let mut seen = vec![];
+    queries.retain(|query| {
+        let fresh = !query.is_empty() && !seen.contains(query);
+        seen.push(query.clone());
+        fresh
+    });
+    queries
+}
+
+fn url_encode(text: &str) -> String {
+    use std::fmt::Write as _;
+    text.bytes().fold(String::new(), |mut out, byte| {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(byte.into());
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+        out
+    })
+}
+
 /// 从哪个 Google 页面读地区
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GoogleFormat {
@@ -651,6 +917,12 @@ pub struct Plan {
     pub more_dns: Vec<MoreDns>,
     /// 问 Google 把出口认成哪里，按票数定。只给人看，不参与判定
     pub google: Vec<GooglePage>,
+    /// 登记机构的 RDAP，`{ip}` 换成出口。只给人看，不参与判定
+    pub rdap: String,
+    /// RIPEstat 的 ASN 注册地，`{asn}` 换成编号
+    pub asn: String,
+    /// 嵌入的 Google 地图，`{query}` 换成地址。用来看它认不认得这个地址
+    pub map: String,
     /// 两次 IPLeak 请求之间的间隔
     pub gap: Duration,
 }
@@ -717,6 +989,10 @@ impl Default for Plan {
                     GoogleFormat::YouTube,
                 ),
             ],
+            // ARIN 会把不归它管的转给对应的机构。rdap.org 按来源限流，共用出口的节点常被拒绝
+            rdap: "https://rdap.arin.net/registry/ip/{ip}".into(),
+            asn: "https://stat.ripe.net/data/rir-stats-country/data.json?resource=AS{asn}".into(),
+            map: "https://www.google.com/maps?q={query}&hl=zh-CN&output=embed".into(),
             gap: Duration::from_secs(1),
         }
     }
@@ -844,6 +1120,71 @@ pub struct IpCheck {
     pub security_key: Option<&'static str>,
     /// Google 认成的地区，不参与判定，也不影响 `status` 什么时候查完
     pub google: Google,
+    /// 登记机构里的记录，和 Google 一样不参与判定
+    pub registration: Registration,
+}
+
+/// 查到的内容或没查到的原因。两项都空是还在查
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Field {
+    pub value: Option<String>,
+    pub problem: Option<String>,
+}
+
+impl Field {
+    fn new(found: Result<Option<String>, &str>, missing: &str) -> Self {
+        match found {
+            Ok(Some(value)) => Self {
+                value: Some(value),
+                problem: None,
+            },
+            Ok(None) => Self {
+                value: None,
+                problem: Some(missing.into()),
+            },
+            Err(reason) => Self {
+                value: None,
+                problem: Some(reason.into()),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Registration {
+    /// 地址段的分配状态
+    pub status: Field,
+    /// 登记单位的地址
+    pub address: Field,
+    /// 在地图上找什么，比地址晚一点有
+    pub map: Option<Spot>,
+    /// ASN 注册地的国家或地区代码
+    pub asn_country: Field,
+}
+
+impl Registration {
+    fn new(
+        network: Option<&Result<Network, &'static str>>,
+        map: Option<&Spot>,
+        asn_country: Option<&Result<Option<String>, &'static str>>,
+    ) -> Self {
+        let part = |take: fn(&Network) -> &Option<String>, missing| {
+            network.map_or_else(Field::default, |found| {
+                Field::new(
+                    found.as_ref().map(|n| take(n).clone()).map_err(|e| *e),
+                    missing,
+                )
+            })
+        };
+        Self {
+            status: part(|network| &network.status, "登记机构没有写状态"),
+            address: part(|network| &network.address, "登记机构没有公开地址"),
+            map: map.cloned(),
+            asn_country: asn_country.map_or_else(Field::default, |found| {
+                Field::new(found.clone(), "登记机构没有写国家")
+            }),
+        }
+    }
 }
 
 /// 结果里 ipapi.is 的三项。填好或删掉密钥后只换这三项，别的结果不动
@@ -937,6 +1278,7 @@ impl IpCheck {
             security_problem: None,
             security_key: plan.ipapi_key.is_none().then_some("missing"),
             google: Google::count(&plan.google, &vec![None; plan.google.len()]),
+            registration: Registration::default(),
         }
     }
 }
@@ -1012,6 +1354,8 @@ pub struct Item {
 pub struct Reply {
     pub status: u16,
     pub body: String,
+    /// 跳转的目标。检查都不自动跟随跳转
+    pub location: Option<String>,
 }
 
 impl Reply {
@@ -1022,6 +1366,10 @@ impl Reply {
 
 pub type Get<'a> = dyn Fn(&str) -> Reply + Sync + 'a;
 
+const RDAP_LIMITED: &str = "登记机构限流了";
+const RDAP_UNREACHABLE: &str = "暂时连不上登记机构";
+const RDAP_INVALID: &str = "登记机构没有给出结果";
+const RDAP_ABSENT: &str = "登记机构没有这条记录";
 const LIMITED: &str = "检测网站限流了";
 const NO_RESULT: &str = "检测网站没有给出结果";
 const NO_REGION: &str = "查不到地区";
@@ -1097,6 +1445,74 @@ fn google(get: &Get<'_>, page: &GooglePage) -> Result<String, &'static str> {
         parse,
         NO_RESULT,
     )
+}
+
+/// 从 ARIN 转到真正的登记机构最多经过几次，实测台湾、日本、韩国和巴西是两次
+const HOPS: usize = 5;
+
+/// 跟着跳转拿到最后的结果，只跟到 https
+fn follow(get: &Get<'_>, url: &str) -> Reply {
+    let mut reply = get(url);
+    for _ in 0..HOPS {
+        match &reply.location {
+            Some(next)
+                if matches!(reply.status, 301 | 302 | 303 | 307 | 308)
+                    && next.starts_with("https://") =>
+            {
+                reply = get(next);
+            }
+            _ => break,
+        }
+    }
+    reply
+}
+
+/// 出口在登记机构里的记录。限流和没有这条记录时不重试，其余重试一次
+fn network(plan: &Plan, get: &Get<'_>, ip: IpAddr) -> Result<Network, &'static str> {
+    let url = plan.rdap.replace("{ip}", &ip.to_string());
+    let once = || {
+        let reply = follow(get, &url);
+        match reply.status {
+            0 => Err(RDAP_UNREACHABLE),
+            200 => parse_network(&reply.body, ip).ok_or(RDAP_INVALID),
+            404 => Err(RDAP_ABSENT),
+            429 => Err(RDAP_LIMITED),
+            _ => Err(RDAP_INVALID),
+        }
+    };
+    match once() {
+        Err(RDAP_UNREACHABLE | RDAP_INVALID) => once(),
+        found => found,
+    }
+}
+
+fn asn_country(plan: &Plan, get: &Get<'_>, asn: u32) -> Result<Option<String>, &'static str> {
+    let url = plan.asn.replace("{asn}", &asn.to_string());
+    let parse = |r: &Reply| parse_asn_country(r.status, &r.body, asn);
+    last(
+        &fetch(get, &url, |r| parse(r).is_some()),
+        parse,
+        RDAP_INVALID,
+    )
+}
+
+/// 问 Google 地图认不认得这个地址。认不出时它会改搜附近的店，标记会落到不相干的地方，
+/// 所以只退回地址最后一段的城市或国家
+fn spot(plan: &Plan, get: &Get<'_>, address: &str) -> Spot {
+    for query in map_queries(address) {
+        let page = follow(get, &plan.map.replace("{query}", &url_encode(&query)));
+        // 认出一个地方时是 spotlit，变成搜索时是 categorical-search。两个都没有说明页面改版了，照常显示
+        if page.status == 200
+            && (page.body.contains("\"spotlit\"") || !page.body.contains("\"categorical-search"))
+        {
+            return Spot { query, exact: true };
+        }
+    }
+    let area = address.rsplit(", ").next().unwrap_or(address);
+    Spot {
+        query: area.to_owned(),
+        exact: false,
+    }
 }
 
 /// 用同一个会话先后请求两个随机域名，第二次是为了收到晚到的查询。
@@ -1220,6 +1636,10 @@ struct Progress {
     geo: Vec<(IpAddr, Result<Geo, &'static str>)>,
     /// Google 各页面认成的地区
     google: Vec<Option<Result<String, &'static str>>>,
+    /// 出口在登记机构里的记录
+    network: Option<Result<Network, &'static str>>,
+    map: Option<Spot>,
+    asn_country: Option<Result<Option<String>, &'static str>>,
     finished: bool,
 }
 
@@ -1413,6 +1833,7 @@ fn snapshot(plan: &Plan, exit: Ipv4Addr, p: &Progress) -> IpCheck {
         security_problem: None,
         security_key: None,
         google: Google::count(&plan.google, &p.google),
+        registration: Registration::new(p.network.as_ref(), p.map.as_ref(), p.asn_country.as_ref()),
     }
     .with_security(&SecurityPart::new(
         plan.ipapi_key.is_some(),
@@ -1461,21 +1882,44 @@ pub fn run(
     };
     board.update(|_| {});
     let board = &board;
-    // Google 只给人看，和其他检查一起开始，但不让它们等
+    // Google 和登记信息只给人看，和其他检查一起开始，但不让它们等
     thread::scope(|scope| {
+        let (asn, wait_asn) = mpsc::channel();
+        scope.spawn(move || {
+            let found = network(plan, get, IpAddr::V4(exit));
+            let address = found.as_ref().ok().and_then(|n| n.address.clone());
+            board.update(|p| p.network = Some(found));
+            if let Some(address) = address {
+                let spot = spot(plan, get, &address);
+                board.update(|p| p.map = Some(spot));
+            }
+        });
+        scope.spawn(move || {
+            // ASN 由 IPPure 给出，它查完才知道问哪一个
+            let found = match wait_asn.recv() {
+                Ok(Some(asn)) => asn_country(plan, get, asn),
+                _ => Err("没有查到 ASN"),
+            };
+            board.update(|p| p.asn_country = Some(found));
+        });
         for (index, page) in plan.google.iter().enumerate() {
             scope.spawn(move || {
                 let found = google(get, page);
                 board.update(|p| p.google[index] = Some(found));
             });
         }
-        judge(board, get, stop);
+        judge(board, get, stop, asn);
     });
     board.update(|_| {})
 }
 
-/// 出口、Claude、DNS 三项，以及 IPPure 和 ipapi.is
-fn judge(board: &Board<'_>, get: &Get<'_>, stop: &(dyn Fn() -> bool + Sync)) {
+/// 出口、Claude、DNS 三项，以及 IPPure 和 ipapi.is。IPPure 给的 ASN 交给 `asn`
+fn judge(
+    board: &Board<'_>,
+    get: &Get<'_>,
+    stop: &(dyn Fn() -> bool + Sync),
+    asn: mpsc::Sender<Option<u32>>,
+) {
     let (plan, exit) = (board.plan, board.exit);
     // 网站、IPPure、各家 DNS 检测互不依赖，同时查。IPLeak 的两次请求按顺序来
     thread::scope(|scope| {
@@ -1486,8 +1930,9 @@ fn judge(board: &Board<'_>, get: &Get<'_>, stop: &(dyn Fn() -> bool + Sync)) {
                 board.update(|p| p.sites[index] = Some(found));
             }));
         }
-        waits.push(scope.spawn(|| {
+        waits.push(scope.spawn(move || {
             let found = quality(get, &plan.quality);
+            let _ = asn.send(found.as_ref().ok().and_then(|(_, geo)| geo.as_ref()?.asn));
             board.update(|p| p.quality = Some(found));
         }));
         if let Some(key) = &plan.ipapi_key {
@@ -1735,6 +2180,9 @@ mod tests {
             ipapi_key: None,
             more_dns: vec![],
             google: vec![],
+            rdap: "rdap/{ip}".into(),
+            asn: "asn/{asn}".into(),
+            map: "map/{query}".into(),
             gap: Duration::ZERO,
         }
     }
@@ -1762,7 +2210,11 @@ mod tests {
     }
 
     fn ok(body: String) -> Reply {
-        Reply { status: 200, body }
+        Reply {
+            status: 200,
+            body,
+            ..Reply::default()
+        }
     }
 
     fn trace(ip: &str, loc: &str) -> Reply {
@@ -1783,7 +2235,9 @@ mod tests {
 
     /// 记下每次请求；`answer` 拿到地址和它是第几次被请求（从 0 开始）
     fn check(answer: impl Fn(&str, usize) -> Reply + Sync) -> (IpCheck, Vec<String>) {
-        let (result, calls, _) = check_with(&plan(), answer);
+        let (result, mut calls, _) = check_with(&plan(), answer);
+        // 登记信息和判定无关，单独测
+        calls.retain(|url| !url.starts_with("rdap/") && !url.starts_with("asn/"));
         (result, calls)
     }
 
@@ -2036,6 +2490,7 @@ mod tests {
             u if u.starts_with("security/") => Reply {
                 status: 403,
                 body: r#"{"error_code":"ERR_FORBIDDEN_INVALID_API_KEY"}"#.into(),
+                ..Reply::default()
             },
             _ => normal(url, n),
         });
@@ -2080,6 +2535,7 @@ mod tests {
             u if u.starts_with("security/") => Reply {
                 status: 200,
                 body: "{}".into(),
+                ..Reply::default()
             },
             _ => normal(url, n),
         });
@@ -2089,6 +2545,265 @@ mod tests {
         );
         assert!(!calls.iter().any(|c| c.starts_with("security2")));
         assert_eq!(result.security_problem.as_deref(), Some(NO_RESULT));
+    }
+
+    /// 联系人，地址写在 `label` 里
+    fn contact(role: &str, label: &str) -> serde_json::Value {
+        serde_json::json!({
+            "roles": [role],
+            "vcardArray": ["vcard", [
+                ["fn", {}, "text", "Example"],
+                ["adr", { "label": label }, "text", ["", "", "", "", "", "", ""]],
+            ]],
+        })
+    }
+
+    /// 203.0.113.0/24 的登记记录
+    fn network(status: &str, country: Option<&str>, entities: serde_json::Value) -> String {
+        serde_json::json!({
+            "startAddress": "203.0.113.0", "endAddress": "203.0.113.255",
+            "type": status, "status": ["active"], "country": country, "entities": entities,
+        })
+        .to_string()
+    }
+
+    fn address(body: &str) -> Option<String> {
+        parse_network(body, "203.0.113.9".parse().unwrap())
+            .unwrap()
+            .address
+    }
+
+    #[test]
+    fn registered_networks_are_parsed() {
+        let us = "1800 Bishops Gate Blvd\nMt Laurel\nNJ\n08054\nUnited States";
+        let body = network(
+            "Assigned PA",
+            None,
+            serde_json::json!([contact("abuse", "Elsewhere"), contact("registrant", us)]),
+        );
+        let found = parse_network(&body, "203.0.113.9".parse().unwrap()).unwrap();
+        assert_eq!(found.status.as_deref(), Some("ASSIGNED PA"));
+        assert_eq!(
+            found.address.as_deref(),
+            Some("1800 Bishops Gate Blvd, Mt Laurel, NJ, 08054, United States")
+        );
+        assert_eq!(
+            parse_network(&body, "198.51.100.1".parse().unwrap()),
+            None,
+            "不在这一段里"
+        );
+        assert_eq!(
+            parse_network("<html>", "203.0.113.9".parse().unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn registered_addresses_end_with_the_country() {
+        let one = |country, role: &str, label: &str| {
+            address(&network(
+                "ALLOCATED",
+                country,
+                serde_json::json!([contact(role, label)]),
+            ))
+        };
+        assert_eq!(
+            one(Some("SG"), "technical", "67 Ubi Avenue 1,\n\nStarHub Green").as_deref(),
+            Some("67 Ubi Avenue 1, StarHub Green, Singapore"),
+            "亚太不写国家时补上"
+        );
+        assert_eq!(
+            one(Some("HK"), "administrative", "PO Box 9896 GPO\nHong Kong").as_deref(),
+            Some("PO Box 9896 GPO, Hong Kong"),
+            "写了就不重复"
+        );
+        assert_eq!(
+            one(None, "registrant", "-\nFigueroa\nBuenos Aires\nAR").as_deref(),
+            Some("Figueroa, Buenos Aires, Argentina"),
+            "南美只写代码"
+        );
+        assert_eq!(
+            one(Some("KR"), "abuse", "Seocho-ro 398, Seoul"),
+            None,
+            "投诉联系人是登记机构自己"
+        );
+    }
+
+    #[test]
+    fn address_falls_back_to_the_description() {
+        let described = |lines: &[&str]| {
+            address(
+                &serde_json::json!({
+                    "startAddress": "203.0.113.0", "endAddress": "203.0.113.255",
+                    "country": "TW", "remarks": [{ "title": "description", "description": lines }],
+                })
+                .to_string(),
+            )
+        };
+        assert_eq!(
+            described(&[
+                "Chunghwa Telecom",
+                "No.21, Hsin-Yi Rd., sec. 1",
+                "Taipei Taiwan"
+            ])
+            .as_deref(),
+            Some("Chunghwa Telecom, No.21, Hsin-Yi Rd., sec. 1, Taipei Taiwan")
+        );
+        assert_eq!(described(&["Mass Internet"]), None);
+        assert_eq!(described(&["Example", "abuse: 1@example.com"]), None);
+    }
+
+    #[test]
+    fn addresses_are_rewritten_until_google_can_find_them() {
+        let last = |address: &str| map_queries(address).pop().unwrap();
+        assert_eq!(
+            last("Example Network, 15F, No.100, Sec 5, Chung-Hsiao E. Rd., Taipei Taiwan"),
+            "No.100, Section 5, Zhongxiao East Road, Taipei Taiwan"
+        );
+        assert_eq!(
+            last("Chunghwa Telecom, No.21, Hsin-Yi Rd., sec. 1, Taipei Taiwan"),
+            "No.21, Section 1, Xinyi Road, Taipei Taiwan"
+        );
+        assert_eq!(
+            last("Tokyo Portcity Takeshiba Office Tower 22F, 1-7-1, Kaigan, Japan"),
+            "1-7-1, Kaigan, Japan"
+        );
+        assert_eq!(
+            map_queries("101 Townsend Street, San Francisco, United States").len(),
+            1,
+            "没什么可去掉的只问一次"
+        );
+        assert_eq!(url_encode("a b,é"), "a%20b%2C%C3%A9");
+    }
+
+    #[test]
+    fn asn_country_must_be_for_the_same_asn() {
+        let reply = |places: &str| {
+            format!(
+                r#"{{"data":{{"located_resources":[{places}],"parameters":{{"resource":"64500"}}}}}}"#
+            )
+        };
+        let us = reply(r#"{"resource":"64500","location":"US"}"#);
+        assert_eq!(parse_asn_country(200, &us, 64500), Some(Some("US".into())));
+        assert_eq!(parse_asn_country(200, &us, 1), None, "不是这个 ASN");
+        assert_eq!(parse_asn_country(200, &reply(""), 64500), Some(None));
+        assert_eq!(parse_asn_country(500, &us, 64500), None);
+    }
+
+    /// Google 认出哪种写法就用哪种；都认不出时只给城市，不放标记
+    #[test]
+    fn map_uses_the_first_spelling_google_recognizes() {
+        let address = "Unit, 1 Example Rd, Taipei Taiwan";
+        let asked = Mutex::new(vec![]);
+        let find = |known: &str| {
+            asked.lock().unwrap().clear();
+            let get = |url: &str| {
+                asked.lock().unwrap().push(url.to_owned());
+                if url.starts_with("map/") {
+                    return Reply {
+                        status: 302,
+                        location: Some(format!("https://embed.test/{url}")),
+                        ..Reply::default()
+                    };
+                }
+                let exact = url.ends_with(&format!("/{}", url_encode(known)));
+                ok(if exact {
+                    r#"["spotlit"]"#.into()
+                } else {
+                    r#"["categorical-search-results-injection"]"#.into()
+                })
+            };
+            spot(&plan(), &get, address)
+        };
+        let exact = |query: &str| Spot {
+            query: query.into(),
+            exact: true,
+        };
+        assert_eq!(find(address), exact(address));
+        assert_eq!(asked.lock().unwrap().len(), 2, "跟一次跳转就停");
+        assert_eq!(
+            find("1 Example Road, Taipei Taiwan"),
+            exact("1 Example Road, Taipei Taiwan")
+        );
+        assert_eq!(
+            find("nowhere"),
+            Spot {
+                query: "Taipei Taiwan".into(),
+                exact: false
+            }
+        );
+    }
+
+    /// ARIN 转给别的机构时跟过去；登记信息查不到不影响检查通过
+    #[test]
+    fn registration_follows_the_registries_and_never_decides_the_result() {
+        let moved = |to: &str| Reply {
+            status: 303,
+            location: Some(to.into()),
+            ..Reply::default()
+        };
+        let exit_network = network("ASSIGNED", Some("JP"), serde_json::json!([]))
+            .replace("203.0.113.0", EXIT)
+            .replace("203.0.113.255", EXIT);
+        let (result, calls, _) = check_with(&plan(), |url, n| {
+            match url {
+            "https://apnic.test/ip" => ok(exit_network.clone()),
+            "asn/64500" => ok(
+                r#"{"data":{"located_resources":[{"location":"JP"}],"parameters":{"resource":"64500"}}}"#
+                    .into(),
+            ),
+            url if url.starts_with("rdap/") => moved("https://apnic.test/ip"),
+            _ => normal(url, n),
+        }
+        });
+        assert_eq!(result.status, Status::Passed);
+        let found = &result.registration;
+        assert_eq!(found.status.value.as_deref(), Some("ASSIGNED"));
+        assert_eq!(found.address.value, None);
+        assert_eq!(
+            found.address.problem.as_deref(),
+            Some("登记机构没有公开地址")
+        );
+        assert_eq!(found.asn_country.value.as_deref(), Some("JP"));
+        assert!(calls.contains(&format!("rdap/{EXIT}")));
+
+        let failing = |status: u16, to: Option<&str>| {
+            let (result, calls, _) = check_with(&plan(), |url, n| {
+                if url.starts_with("rdap/") {
+                    Reply {
+                        status,
+                        location: to.map(str::to_owned),
+                        ..Reply::default()
+                    }
+                } else {
+                    normal(url, n)
+                }
+            });
+            assert_eq!(result.status, Status::Passed, "只给人看");
+            let asked = calls.iter().filter(|url| url.starts_with("rdap/"));
+            (result.registration.status.problem.unwrap(), asked.count())
+        };
+        assert_eq!(failing(0, None), (RDAP_UNREACHABLE.into(), 2));
+        assert_eq!(failing(429, None), (RDAP_LIMITED.into(), 1));
+        assert_eq!(failing(404, None), (RDAP_ABSENT.into(), 1));
+        assert_eq!(
+            failing(302, Some("http://plain.test/")),
+            (RDAP_INVALID.into(), 2),
+            "不跟到没加密的地址"
+        );
+    }
+
+    #[test]
+    fn asn_is_not_asked_when_ippure_did_not_give_it() {
+        let (result, calls, _) = check_with(&plan(), |url, n| match url {
+            "quality" => Reply::default(),
+            _ => normal(url, n),
+        });
+        assert!(!calls.iter().any(|url| url.starts_with("asn/")));
+        assert_eq!(
+            result.registration.asn_country.problem.as_deref(),
+            Some("没有查到 ASN")
+        );
     }
 
     #[test]
@@ -2249,6 +2964,7 @@ mod tests {
                 "bl" => Reply {
                     status: 503,
                     body: String::new(),
+                    ..Reply::default()
                 },
                 "ss" => ok("<html></html>".into()),
                 _ => normal(url, n),
@@ -2353,6 +3069,7 @@ mod tests {
             "trace/claude.ai" => Reply {
                 status: 429,
                 body: String::new(),
+                ..Reply::default()
             },
             "trace/claude.com" if n == 0 => ok("<html>Just a moment...</html>".into()),
             _ => normal(url, n),

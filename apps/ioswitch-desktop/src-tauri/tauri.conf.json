@@ -13,6 +13,7 @@
     "app": {
         "windows": [
             {
+                "create": false,
                 "title": "IOSwitch",
                 "width": 1000,
                 "height": 700,
@@ -21,7 +22,7 @@
             }
         ],
         "security": {
-            "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost data:; style-src 'self' 'unsafe-inline'"
+            "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost data:; style-src 'self' 'unsafe-inline'; frame-src https://www.google.com"
         }
     },
     "bundle": {

@@ -82,7 +82,9 @@ export function bindTips(tip: HTMLElement) {
         hide();
         if (!target) return;
         owner = target;
-        timer = window.setTimeout(() => show(target), performance.now() - hiddenAt < 300 ? 0 : 500);
+        // 结果图标不写字，说明都在提示里，出现得快一些
+        const wait = target.matches(".missing, .mark") ? 100 : 500;
+        timer = window.setTimeout(() => show(target), performance.now() - hiddenAt < 300 ? 0 : wait);
     };
     const tipOf = (event: Event) =>
         event.target instanceof Element ? event.target.closest<HTMLElement>("[data-tip]") : null;

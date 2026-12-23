@@ -36,7 +36,7 @@ use clash::Download;
 pub use config::render;
 pub use ioswitch_terminal::protocol::Shell;
 use process::{Apps, Job};
-pub use process::{Connection, UdpEndpoint, connections, listeners, udp_endpoints};
+pub use process::{Connection, UdpEndpoint, connections, listeners, stop_starting, udp_endpoints};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 pub use subscription::{Failure, SubscriptionStatus};
@@ -2359,16 +2359,25 @@ fn check_reply(agent: &ureq::Agent, url: &str) -> ipcheck::Reply {
         return ipcheck::Reply::default();
     };
     let status = response.status().as_u16();
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     match response
         .body_mut()
         .with_config()
         .limit(CHECK_LIMIT)
         .read_to_string()
     {
-        Ok(body) => ipcheck::Reply { status, body },
+        Ok(body) => ipcheck::Reply {
+            status,
+            body,
+            location,
+        },
         Err(_) => ipcheck::Reply {
             status: if status == 429 { 429 } else { 0 },
-            body: String::new(),
+            ..ipcheck::Reply::default()
         },
     }
 }
