@@ -8,20 +8,21 @@ use std::ffi::OsString;
 use serde::{Deserialize, Serialize};
 
 /// 新环境里由 IOSwitch 设定的变量
-pub const SET: [&str; 4] = [
+pub const SET: [&str; 8] = [
     "http_proxy",
     "https_proxy",
     "no_proxy",
     "NODE_USE_ENV_PROXY",
-];
-/// 可能抢先生效或扩大绕过范围的变量，只在新环境里清除
-pub const CLEARED: [&str; 5] = [
-    "all_proxy",
-    "ftp_proxy",
     "npm_config_proxy",
     "npm_config_https_proxy",
     "npm_config_noproxy",
+    "PIP_PROXY",
 ];
+/// 可能抢先生效的变量，只在新环境里清除
+pub const CLEARED: [&str; 2] = ["all_proxy", "ftp_proxy"];
+/// 用环境变量盖过 Git 配置文件里的代理。Git 按最具体的网址选代理，
+/// 很多人只给 GitHub 设，所以单独盖一次
+const GIT_PROXIES: [&str; 2] = ["http.proxy", "http.https://github.com.proxy"];
 /// 只放行本机，访问本机服务不经过内核
 pub const NO_PROXY: &str = "localhost,127.0.0.1";
 /// 普通连接留在子 Shell 里的来源标记，只用于显示和避免重复嵌套，不代表受管
@@ -40,16 +41,25 @@ pub fn proxy_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-/// 档案代理的目标值
-pub fn targets(port: u16) -> [(&'static str, String); 4] {
+/// 档案代理的目标值。npm 和 pip 优先用自己配置文件里的代理，只有它们专用的变量能盖过去
+pub fn targets(port: u16) -> [(&'static str, String); 8] {
     let proxy = proxy_url(port);
     [
         ("http_proxy", proxy.clone()),
-        ("https_proxy", proxy),
+        ("https_proxy", proxy.clone()),
         ("no_proxy", NO_PROXY.into()),
         // Node.js 的内置 fetch 和默认 HTTP(S) Agent 需要显式启用环境代理
         ("NODE_USE_ENV_PROXY", "1".into()),
+        ("npm_config_proxy", proxy.clone()),
+        ("npm_config_https_proxy", proxy.clone()),
+        ("npm_config_noproxy", NO_PROXY.into()),
+        ("PIP_PROXY", proxy),
     ]
+}
+
+/// 只有 npm 或 pip 读的变量。缺了不影响别的程序，手动配置代理时不要求有
+fn is_tool_only(name: &str) -> bool {
+    name.starts_with("npm_config_") || name == "PIP_PROXY"
 }
 
 /// 代理变量的全部写法。PowerShell 和 Cmd 不分大小写，Git Bash 要小写和大写分别清
@@ -76,6 +86,46 @@ fn is_internal(key: &str) -> bool {
         || INTERNAL.iter().any(|name| key.eq_ignore_ascii_case(name))
 }
 
+fn is_git_config(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    key == "GIT_CONFIG_COUNT"
+        || key.starts_with("GIT_CONFIG_KEY_")
+        || key.starts_with("GIT_CONFIG_VALUE_")
+}
+
+/// Git 从环境变量读的配置。保留原有的其他项，最后加上档案代理：同名的后一项生效
+fn git_config(base: &[(OsString, OsString)], port: u16) -> Vec<(OsString, OsString)> {
+    let get = |name: &str| {
+        base.iter()
+            .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    };
+    let count = get("GIT_CONFIG_COUNT")
+        .and_then(|count| count.to_string_lossy().trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut items: Vec<(OsString, OsString)> = (0..count)
+        .map_while(|index| {
+            Some((
+                get(&format!("GIT_CONFIG_KEY_{index}"))?,
+                get(&format!("GIT_CONFIG_VALUE_{index}"))?,
+            ))
+        })
+        .filter(|(key, _)| {
+            let key = key.to_string_lossy();
+            !GIT_PROXIES
+                .iter()
+                .any(|name| key.eq_ignore_ascii_case(name))
+        })
+        .collect();
+    items.extend(GIT_PROXIES.map(|name| (name.into(), proxy_url(port).into())));
+    let mut env = vec![("GIT_CONFIG_COUNT".into(), items.len().to_string().into())];
+    for (index, (key, value)) in items.into_iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{index}").into(), key));
+        env.push((format!("GIT_CONFIG_VALUE_{index}").into(), value));
+    }
+    env
+}
+
 /// 以 `base` 为底构造新环境：去掉各种写法的代理项和内部变量，再加上档案代理。
 /// PATH、开发工具变量和其他初始化结果原样保留
 pub fn build<I, K, V>(base: I, port: u16) -> Vec<(OsString, OsString)>
@@ -87,11 +137,13 @@ where
     let mut env: Vec<(OsString, OsString)> = base
         .into_iter()
         .map(|(key, value)| (key.into(), value.into()))
-        .filter(|(key, _)| {
-            let key = key.to_string_lossy();
-            !is_proxy_name(&key) && !is_internal(&key)
-        })
         .collect();
+    let git = git_config(&env, port);
+    env.retain(|(key, _)| {
+        let key = key.to_string_lossy();
+        !is_proxy_name(&key) && !is_internal(&key) && !is_git_config(&key)
+    });
+    env.extend(git);
     env.extend(
         targets(port)
             .into_iter()
@@ -189,7 +241,9 @@ pub fn assess<K: AsRef<str>, V: AsRef<str>>(env: &[(K, V)], port: u16) -> Assess
     for (name, target) in targets(port) {
         let found = entries(name);
         if found.is_empty() {
-            missing.push(name);
+            if !is_tool_only(name) {
+                missing.push(name);
+            }
             continue;
         }
         let values: Vec<&str> = found.iter().map(|(_, value)| value.trim()).collect();
@@ -201,6 +255,18 @@ pub fn assess<K: AsRef<str>, V: AsRef<str>>(env: &[(K, V)], port: u16) -> Assess
         }
         for (key, value) in found {
             match name {
+                _ if is_tool_only(name) => {
+                    if !value.trim().is_empty()
+                        && !same_proxy(value, &target)
+                        && bypass_items(value) != bypass_items(&target)
+                    {
+                        seen_any = true;
+                        issues.push(Issue {
+                            name: key.into(),
+                            problem: Problem::Overriding,
+                        });
+                    }
+                }
                 "http_proxy" | "https_proxy" => {
                     if value.trim().is_empty() {
                         missing.push(name);
@@ -398,9 +464,13 @@ mod tests {
             ("npm_config_noproxy", "*"),
             ("IOSWITCH_CONNECTION", "v1:a:b"),
             ("ioswitch_ticket", "x"),
+            ("PIP_PROXY", "http://wrong:3"),
             ("JAVA_HOME", "C:\\jdk"),
         ]);
-        let env = build(base, 7890);
+        let env: Vec<_> = build(base, 7890)
+            .into_iter()
+            .filter(|(key, _)| !is_git_config(&key.to_string_lossy()))
+            .collect();
         let keys: Vec<String> = env
             .iter()
             .map(|(key, _)| key.to_string_lossy().into_owned())
@@ -413,7 +483,11 @@ mod tests {
                 "http_proxy",
                 "https_proxy",
                 "no_proxy",
-                "NODE_USE_ENV_PROXY"
+                "NODE_USE_ENV_PROXY",
+                "npm_config_proxy",
+                "npm_config_https_proxy",
+                "npm_config_noproxy",
+                "PIP_PROXY"
             ]
         );
         let text: Vec<(String, String)> = env
@@ -426,6 +500,63 @@ mod tests {
             })
             .collect();
         assert_eq!(assess(&text, 7890).fit, Fit::Matched);
+    }
+
+    /// 原有的 Git 配置保留，旧的代理项去掉，再构造一次也不会越加越多
+    #[test]
+    fn git_proxy_is_appended_to_existing_config() {
+        let base = pairs(&[
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "http.proxy"),
+            ("GIT_CONFIG_VALUE_0", "http://wrong:1"),
+            ("GIT_CONFIG_KEY_1", "core.longpaths"),
+            ("GIT_CONFIG_VALUE_1", "true"),
+        ]);
+        let once = build(base, 7890);
+        for env in [once.clone(), build(once, 7890)] {
+            let mut git: Vec<(String, String)> = env
+                .into_iter()
+                .map(|(key, value)| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        value.to_string_lossy().into_owned(),
+                    )
+                })
+                .filter(|(key, _)| is_git_config(key))
+                .collect();
+            git.sort();
+            let proxy = "http://127.0.0.1:7890";
+            assert_eq!(
+                git,
+                pairs(&[
+                    ("GIT_CONFIG_COUNT", "3"),
+                    ("GIT_CONFIG_KEY_0", "core.longpaths"),
+                    ("GIT_CONFIG_KEY_1", "http.proxy"),
+                    ("GIT_CONFIG_KEY_2", "http.https://github.com.proxy"),
+                    ("GIT_CONFIG_VALUE_0", "true"),
+                    ("GIT_CONFIG_VALUE_1", proxy),
+                    ("GIT_CONFIG_VALUE_2", proxy),
+                ])
+            );
+        }
+    }
+
+    /// 手动配置代理时不要求有 npm 和 pip 的变量，但指向别处要提醒
+    #[test]
+    fn tool_variables_are_optional_but_must_not_point_elsewhere() {
+        let mut env: Vec<_> = full(7890)
+            .into_iter()
+            .filter(|(key, _)| !is_tool_only(key))
+            .collect();
+        assert_eq!(assess(&env, 7890).fit, Fit::Matched);
+        env.push(("PIP_PROXY".into(), "http://10.0.0.1:1".into()));
+        assert_eq!(
+            assess(&env, 7890).issues,
+            [Issue {
+                name: "PIP_PROXY".into(),
+                problem: Problem::Overriding
+            }]
+        );
     }
 
     #[test]

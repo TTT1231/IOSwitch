@@ -45,8 +45,16 @@ pub fn powershell_script(port: u16, profiles: &[&str]) -> String {
     for (key, value) in env::targets(port) {
         fix.push_str(&format!("    $env:{key} = '{value}'\n"));
     }
+    // Windows PowerShell 5.1 的 irm、iwr 和 .NET 类不读代理变量，默认直连，要在进程里设。
+    // 读用户配置前后各设一次：配置里也会联网，还可能改掉它
+    let web = format!(
+        "if ($PSVersionTable.PSEdition -ne 'Core') {{ [Net.WebRequest]::DefaultWebProxy = [Net.WebProxy]::new('{}', $false, [string[]]@('^https?://(localhost|127\\.0\\.0\\.1)([:/]|$)')) }}\n",
+        env::proxy_url(port)
+    );
+    fix.push_str("    ");
+    fix.push_str(&web);
     format!(
-        r#"Write-Host "$(if ($PSVersionTable.PSEdition -eq 'Core') {{ 'PowerShell' }} else {{ 'Windows PowerShell' }}) $($PSVersionTable.PSVersion)"
+        r#"{web}Write-Host "$(if ($PSVersionTable.PSEdition -eq 'Core') {{ 'PowerShell' }} else {{ 'Windows PowerShell' }}) $($PSVersionTable.PSVersion)"
 $global:__ioswitchCtrlC = $null
 try {{ $global:__ioswitchCtrlC = [Console]::TreatControlCAsInput; [Console]::TreatControlCAsInput = $true }} catch {{ }}
 foreach ($__ioswitchProfile in @({profiles})) {{
@@ -329,6 +337,8 @@ mod tests {
         let ps = powershell_script(7890, &POWERSHELL_PROFILES);
         assert!(ps.contains("$env:https_proxy = 'http://127.0.0.1:7890'"));
         assert!(ps.contains("$PROFILE.CurrentUserCurrentHost"));
+        assert_eq!(ps.matches("::DefaultWebProxy = ").count(), 2);
+        assert!(ps.contains(r"(localhost|127\.0\.0\.1)"));
         let bash = bash_rc(7890);
         assert!(bash.contains("export http_proxy='http://127.0.0.1:7890'"));
         assert!(bash.contains(" ALL_PROXY "));

@@ -1625,14 +1625,12 @@ mod tests {
                 .env("http_proxy", listener)
                 .env("https_proxy", listener)
                 .env("no_proxy", "localhost,127.0.0.1")
-                .env("NODE_USE_ENV_PROXY", "1");
-            for name in [
-                "all_proxy",
-                "ftp_proxy",
-                "npm_config_proxy",
-                "npm_config_https_proxy",
-                "npm_config_noproxy",
-            ] {
+                .env("NODE_USE_ENV_PROXY", "1")
+                .env("npm_config_proxy", listener)
+                .env("npm_config_https_proxy", listener)
+                .env("npm_config_noproxy", "localhost,127.0.0.1")
+                .env("PIP_PROXY", listener);
+            for name in ["all_proxy", "ftp_proxy"] {
                 command.env_remove(name);
             }
             let out = command.output().unwrap();

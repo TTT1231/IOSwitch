@@ -120,8 +120,9 @@ Set-Location -LiteralPath $work
 # 即使入口在两次命令间发生了变化，也先核对本次 PowerShell 实际继承的环境。
 if ($env:http_proxy -ne $listener -or $env:https_proxy -ne $listener -or
     $env:no_proxy -ne 'localhost,127.0.0.1' -or $env:NODE_USE_ENV_PROXY -ne '1' -or
-    $env:all_proxy -or $env:ftp_proxy -or $env:npm_config_proxy -or
-    $env:npm_config_https_proxy -or $env:npm_config_noproxy) { exit 3 }
+    $env:npm_config_proxy -ne $env:http_proxy -or $env:npm_config_https_proxy -ne $env:http_proxy -or
+    $env:npm_config_noproxy -ne $env:no_proxy -or $env:PIP_PROXY -ne $env:http_proxy -or
+    $env:all_proxy -or $env:ftp_proxy) { exit 3 }
 switch ($case) {
     'env' {
         'ok'

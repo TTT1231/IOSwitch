@@ -20,7 +20,7 @@ use std::{
     fmt, fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     net::{IpAddr, Ipv4Addr, TcpListener, TcpStream},
-    os::windows::process::CommandExt,
+    os::windows::{io::AsHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -589,6 +589,7 @@ impl Manager {
             .as_ref()
             .map(|session| session.run_id.clone())
             .unwrap_or_default();
+        watch_core(shared, &run);
         watch(Arc::downgrade(shared), endpoint, run);
         // 先放开锁：`if let` 里的临时锁会一直持有到分支结束，`check` 还要再锁一次
         let exit = lock(&shared.inner).state.exit_ip;
@@ -1278,6 +1279,14 @@ impl Shared {
         });
     }
 
+    /// 运行中发现线路不可靠，立即停掉应用和内核。调用时要拿着流程锁
+    fn stop_apps(&self, problem: &str) {
+        self.fail(match self.clean(false) {
+            Ok(()) => format!("{problem}，已停止受管应用"),
+            Err(error) => format!("{problem}，{error}"),
+        });
+    }
+
     fn fail(&self, message: String) {
         let mut inner = lock(&self.inner);
         let profile = inner.state.profile.take();
@@ -1867,6 +1876,38 @@ fn diagnose(settings: &Settings, at: Endpoint, secret: &str, last: usize) -> Dia
     }
 }
 
+/// 内核一退出就停掉受管应用。[`watch`] 要等当前这轮请求结束才看得到，
+/// Windows 上连一个没人监听的端口就要 2 秒，这期间端口可能被别的程序占用
+fn watch_core(shared: &Arc<Shared>, run: &str) {
+    let core = {
+        let inner = lock(&shared.inner);
+        let Some(session) = inner.session.as_ref().filter(|s| s.run_id == run) else {
+            return;
+        };
+        // 复制失败时仍有 watch 兜底
+        let Ok(core) = session.core.as_handle().try_clone_to_owned() else {
+            return;
+        };
+        core
+    };
+    let (shared, run) = (Arc::downgrade(shared), run.to_owned());
+    thread::spawn(move || {
+        process::wait_exit(&core);
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        let _flow = lock(&shared.flow);
+        // 正常停止和切换也会结束内核，那时会话已经拿走或换了
+        let ours = lock(&shared.inner)
+            .session
+            .as_ref()
+            .is_some_and(|session| session.run_id == run);
+        if ours {
+            shared.stop_apps("内核意外退出");
+        }
+    });
+}
+
 /// 持续检查内核、端口归属、Controller 和出口，异常时停掉受管应用
 fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
     thread::spawn(move || {
@@ -2056,10 +2097,7 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                 shared.update_early(endpoint, run.clone(), index, outage);
             }
             if let Some(problem) = problem {
-                shared.fail(match shared.clean(false) {
-                    Ok(()) => format!("{problem}，已停止受管应用"),
-                    Err(error) => format!("{problem}，{error}"),
-                });
+                shared.stop_apps(&problem);
                 return;
             }
         }

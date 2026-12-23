@@ -392,9 +392,10 @@ fn assert_proxy_env(dump: &str, port: u16, who: &str) {
         "{who}"
     );
     assert_eq!(env_value(dump, "NODE_USE_ENV_PROXY"), Some("1"), "{who}");
-    for gone in ["all_proxy", "npm_config_proxy"] {
-        assert_eq!(env_value(dump, gone), None, "{who} 残留了 {gone}");
+    for tool in ["npm_config_proxy", "npm_config_https_proxy", "PIP_PROXY"] {
+        assert_eq!(env_value(dump, tool), Some(proxy.as_str()), "{who} {tool}");
     }
+    assert_eq!(env_value(dump, "all_proxy"), None, "{who} 残留了 all_proxy");
 }
 
 /// 进入交互后：代理正确，启动用的内部变量都已删掉
@@ -1824,4 +1825,203 @@ fn autorun_cmd_runs_once_before_the_check() {
     );
     let runs = fs::read_to_string(plain.join("autorun.txt")).unwrap_or_default();
     assert_eq!(runs.lines().count(), 1, "AutoRun 执行次数不对：{runs}");
+}
+
+/// Windows PowerShell 5.1 的联网命令默认不读代理变量。受管终端和普通连接里都要经过档案，
+/// 局域网地址上的服务收到请求就是直连了
+#[test]
+fn terminal_cli_windows_powershell_requests_use_the_profile() {
+    use std::io::Write as _;
+    let ip = lan_ip();
+    let mut world = World::with_lan(Some(ip));
+    let (desktop, _, _) = desktop(&mut world);
+    let script = |out: &Path| {
+        format!(
+            "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Net.Http
+$ways = [ordered]@{{
+    irm = {{ param($u) Invoke-RestMethod $u -TimeoutSec 8 }}
+    iwr = {{ param($u) [Text.Encoding]::ASCII.GetString((Invoke-WebRequest $u -UseBasicParsing -TimeoutSec 8).RawContentStream.ToArray()) }}
+    WebClient = {{ param($u) (New-Object Net.WebClient).DownloadString($u) }}
+    HttpClient = {{ param($u) (New-Object Net.Http.HttpClient).GetStringAsync($u).GetAwaiter().GetResult() }}
+}}
+$lines = foreach ($way in $ways.Keys) {{ foreach ($u in 'http://{ip}:{}/', 'http://probe.test/', 'http://localhost:{}/') {{
+    try {{ $r = & $ways[$way] $u }} catch {{ $r = 'failed' }}
+    \"$way $u $r\"
+}} }}
+($lines + 'DONE') | Out-File -Encoding utf8 -LiteralPath '{}'",
+            world.port("lan_a"),
+            world.port("direct"),
+            out.display()
+        )
+    };
+    let load = |file: &Path| format!("iex (Get-Content -Raw -LiteralPath '{}')", file.display());
+
+    let managed = world.dir.join("managed.txt");
+    let file = world.dir.join("managed.ps1");
+    fs::write(&file, script(&managed)).unwrap();
+    let shell = desktop
+        .core
+        .network()
+        .launch_terminal(
+            &shell_app("Windows PowerShell", windows_powershell(), &world.dir),
+            Shell::PowerShell,
+            None,
+            None,
+        )
+        .unwrap();
+    type_into(shell, &load(&file));
+    let managed = read_when_ready(&managed, |shown| shown.contains("DONE"));
+
+    let plain = world.dir.join("plain.txt");
+    let file = world.dir.join("plain.ps1");
+    fs::write(&file, script(&plain)).unwrap();
+    let connect = format!("& '{}' -c", desktop.cli.display());
+    let mut child = without_proxies(
+        Command::new(windows_powershell())
+            .args(["-NoLogo", "-NoProfile", "-Command", &connect])
+            .current_dir(&world.dir),
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    write!(input, "{}\r\nexit\r\n", load(&file)).unwrap();
+    drop(input);
+    let plain = read_when_ready(&plain, |shown| shown.contains("DONE"));
+    child.wait().unwrap();
+
+    for (who, shown) in [("受管终端", managed), ("普通连接", plain)] {
+        for way in ["irm", "iwr", "WebClient", "HttpClient"] {
+            let result = |target: &str| {
+                shown
+                    .lines()
+                    // 5.1 写的 UTF-8 文件开头有 BOM
+                    .map(|line| line.trim_start_matches('\u{feff}'))
+                    .find(|line| line.starts_with(way) && line.contains(target))
+                    .and_then(|line| line.trim_end().rsplit(' ').next())
+                    .unwrap_or_else(|| panic!("{who} {way} 没有结果：{shown}"))
+                    .to_string()
+            };
+            assert_eq!(
+                result(&ip.to_string()),
+                "failed",
+                "{who} {way} 直连了局域网"
+            );
+            assert_eq!(result("probe.test"), "via-upstream", "{who} {way}：{shown}");
+            assert_eq!(result("localhost"), "direct", "{who} {way} 连不上本机服务");
+        }
+    }
+}
+
+/// Git、npm 和 pip 的配置文件里写了别的代理，终端里仍走档案，文件不改
+#[test]
+fn terminal_cli_tools_with_their_own_proxy_still_use_the_profile() {
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    // 假装是用户日常用的另一个代理：记下谁连过，立即断开
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let elsewhere = format!("http://127.0.0.1:{}", other.local_addr().unwrap().port());
+    let used: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = used.clone();
+    thread::spawn(move || {
+        for stream in other.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            log.lock().unwrap().push(line);
+        }
+    });
+    let home = bash_home(&world, "");
+    let gitconfig = format!(
+        "[http]\n\tproxy = {elsewhere}\n[http \"https://github.com\"]\n\tproxy = {elsewhere}\n"
+    );
+    fs::write(home.join(".gitconfig"), &gitconfig).unwrap();
+    fs::write(
+        home.join(".npmrc"),
+        format!("proxy={elsewhere}/\nhttps-proxy={elsewhere}/\nnoproxy=npm.test\n"),
+    )
+    .unwrap();
+    fs::write(
+        home.join("pip.ini"),
+        format!("[global]\nproxy = {elsewhere}\n"),
+    )
+    .unwrap();
+    let out = world.dir.join("tools.txt");
+    let unix = |path: &Path| path.display().to_string().replace('\\', "/");
+    let script = world.dir.join("tools.sh");
+    fs::write(
+        &script,
+        format!(
+            "export NPM_CONFIG_USERCONFIG='{home}/.npmrc' PIP_CONFIG_FILE='{home}/pip.ini' GIT_TERMINAL_PROMPT=0
+git ls-remote http://git.test/x.git
+git ls-remote https://github.com/x/x.git
+npm view left-pad version --registry http://npm.test/ --fetch-retries 0
+python -m pip download zzz --index-url http://pip.test/simple --trusted-host pip.test --no-deps --retries 0 --disable-pip-version-check
+echo DONE > '{}'
+",
+            unix(&out),
+            home = unix(&home)
+        ),
+    )
+    .unwrap();
+    let shell = desktop
+        .core
+        .network()
+        .launch_terminal(
+            &shell_app("Git Bash", bash(), &world.dir),
+            Shell::Bash,
+            None,
+            None,
+        )
+        .unwrap();
+    type_into(shell, &format!(". '{}' > /dev/null 2>&1", unix(&script)));
+    let end = Instant::now() + Duration::from_secs(90);
+    while !out.exists() {
+        assert!(Instant::now() < end, "工具没有跑完");
+        thread::sleep(Duration::from_millis(200));
+    }
+    let used = used.lock().unwrap();
+    assert!(used.is_empty(), "请求改走了别的代理：{used:?}");
+    for target in [
+        "git.test:80",
+        "github.com:443",
+        "npm.test:80",
+        "pip.test:80",
+    ] {
+        assert!(world.saw("socks", target), "{target} 没有经过档案");
+    }
+    assert_eq!(
+        fs::read_to_string(home.join(".gitconfig")).unwrap(),
+        gitconfig
+    );
+}
+
+/// 内核一退出终端就关掉，不等下一轮检查：连没人监听的端口要 2 秒，
+/// 等它的话，这期间端口可能被别的程序占用，接走终端里的请求
+#[test]
+fn terminal_cli_closes_right_after_the_core_exits() {
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let core = &desktop.core;
+    let shell = core
+        .network()
+        .launch_terminal(&shell_app("Cmd", cmd(), &world.dir), Shell::Cmd, None, None)
+        .unwrap();
+    let core_pid = core.network().state().endpoint.unwrap().core_pid;
+    assert!(alive(shell) && alive(core_pid));
+    Command::new("taskkill")
+        .creation_flags(NO_WINDOW)
+        .args(["/F", "/PID", &core_pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(wait(|| !alive(core_pid)));
+    let exited = Instant::now();
+    assert!(wait(|| !alive(shell)), "终端没有关闭");
+    let took = exited.elapsed();
+    assert!(took < Duration::from_millis(1500), "{took:?} 后才关闭");
+    assert!(wait(|| core.network().state().error.is_some()));
+    let error = core.network().state().error.unwrap();
+    assert!(error.contains("内核意外退出"), "{error}");
 }
