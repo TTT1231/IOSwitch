@@ -9,6 +9,7 @@
 use crate::browser::locale;
 use serde::Serialize;
 use std::{
+    cell::Cell,
     net::{IpAddr, Ipv4Addr},
     sync::{Mutex, PoisonError, mpsc},
     thread,
@@ -552,25 +553,32 @@ fn clean_address(lines: Vec<String>) -> Option<Vec<String>> {
     (!lines.is_empty()).then_some(lines)
 }
 
-/// 先用登记单位的地址，再用管理和技术联系人的。不用投诉联系人的：韩国写的是登记机构自己
+/// 先用登记单位的地址，再用管理和技术联系人的。不用投诉联系人的：韩国写的是登记机构自己。
+/// 台湾的登记单位写在说明里，联系人的常常过时或写错，所以说明在联系人前面
 fn registered_address(value: &serde_json::Value) -> Option<Vec<String>> {
     let entities = value["entities"].as_array().map_or(&[][..], Vec::as_slice);
-    ["registrant", "administrative", "technical"]
-        .iter()
-        .find_map(|role| {
-            entities
-                .iter()
-                .filter(|entity| {
-                    entity["roles"]
-                        .as_array()
-                        .is_some_and(|roles| roles.iter().any(|found| found == role))
-                })
-                .find_map(card_address)
-        })
-        .or_else(|| described_address(value))
+    let card = |role: &str| {
+        entities
+            .iter()
+            .filter(|entity| {
+                entity["roles"]
+                    .as_array()
+                    .is_some_and(|roles| roles.iter().any(|found| found == role))
+            })
+            .find_map(card_address)
+    };
+    let described = || described_address(value);
+    let contact = || card("administrative").or_else(|| card("technical"));
+    card("registrant").or_else(|| {
+        if value["country"] == "TW" {
+            described().or_else(contact)
+        } else {
+            contact().or_else(described)
+        }
+    })
 }
 
-/// 台湾的一些地址段不给联系人，地址写在说明里：第一行是单位，后面是门牌和城市
+/// 说明里的地址：第一行是单位，后面是门牌和城市
 fn described_address(value: &serde_json::Value) -> Option<Vec<String>> {
     let lines: Vec<String> = value["remarks"]
         .as_array()?
@@ -606,8 +614,13 @@ pub fn parse_network(body: &str, ip: IpAddr) -> Option<Network> {
         }
         let mut address = lines.join(", ");
         if let Some(code) = value["country"].as_str() {
+            // 地址写在另一个国家时也不补，例如在英国用的地址段登记在美国的公司名下。
+            // Georgia 也是美国的州名，不算
             let written = COUNTRY_NAMES.iter().any(|(found, name)| {
-                *found == code && address.to_lowercase().contains(&name.to_lowercase())
+                (*found == code && address.to_lowercase().contains(&name.to_lowercase()))
+                    || lines
+                        .last()
+                        .is_some_and(|last| *found != "GE" && last.eq_ignore_ascii_case(name))
             });
             if let Some(name) = country_name(code).filter(|_| !written) {
                 address = format!("{address}, {name}");
@@ -636,111 +649,308 @@ pub fn parse_asn_country(status: u16, body: &str, asn: u32) -> Option<Option<Str
     Some(found.and_then(|found| country_code(found["location"].as_str()?)))
 }
 
-/// 地图上找什么。`exact` 为假时 Google 认不出门牌，只显示所在的城市或国家，不放标记
+/// 地图上找什么。`exact` 为假时 Google 认不出门牌，只显示所在的路、区或城市
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Spot {
     pub query: String,
     pub exact: bool,
 }
 
-/// 台湾登记资料里路名的旧式拼音和现在通用的写法。Google 只认得后一种
-const TAIWAN_ROADS: &[(&str, &str)] = &[
-    ("Chang-An", "Chang'an"),
-    ("Cheng-Te", "Chengde"),
-    ("Cheng-Teh", "Chengde"),
-    ("Chien-Kuo", "Jianguo"),
-    ("Chung-Cheng", "Zhongzheng"),
-    ("Chung-Hsiao", "Zhongxiao"),
-    ("Chung-Hsing", "Zhongxing"),
-    ("Chung-Hua", "Zhonghua"),
-    ("Chung-Shan", "Zhongshan"),
-    ("Chung-Yang", "Zhongyang"),
-    ("Fu-Hsing", "Fuxing"),
-    ("Ho-Ping", "Heping"),
-    ("Hsin-Hai", "Xinhai"),
-    ("Hsin-Sheng", "Xinsheng"),
-    ("Hsin-Yi", "Xinyi"),
-    ("Jen-Ai", "Ren'ai"),
-    ("Jui-Kuang", "Ruiguang"),
-    ("Kuang-Fu", "Guangfu"),
-    ("Min-Chuan", "Minquan"),
-    ("Min-Sheng", "Minsheng"),
-    ("Min-Tsu", "Minzu"),
-    ("Nan-King", "Nanjing"),
-    ("Pa-Te", "Bade"),
-    ("Pa-Teh", "Bade"),
-    ("Tun-Hua", "Dunhua"),
-    ("Tun-Hwa", "Dunhua"),
-    ("Wen-Hsin", "Wenxin"),
-];
-
-/// 去掉楼层，例如 15F、Tower 22F 里的 22F
-fn without_floors(parts: &[&str]) -> Vec<String> {
-    let floor = |word: &&str| {
-        let word = word.to_ascii_lowercase();
-        word.strip_suffix('f')
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+/// 一个威妥玛拼音的音节可能对应的汉语拼音，常见的在前。登记资料里不写送气符号，
+/// `Chung` 分不出是 `Zhong` 还是 `Chong`，都给出来。不是威妥玛拼音时为空
+fn pinyin(syllable: &str) -> Vec<String> {
+    let s = syllable.to_ascii_lowercase();
+    // 不按规则来的：邮政式拼音、零声母和整体认读的音节
+    let whole: &[&str] = match s.as_str() {
+        "king" => &["jing"],
+        "hwa" => &["hua"],
+        "tzu" | "tze" => &["zi", "ci"],
+        "ssu" | "sze" | "szu" => &["si"],
+        "chih" => &["zhi", "chi"],
+        "shih" => &["shi"],
+        "jih" => &["ri"],
+        "i" => &["yi"],
+        "yen" => &["yan"],
+        "yeh" => &["ye"],
+        "yu" => &["yu", "you"],
+        "yung" => &["yong"],
+        "erh" => &["er"],
+        "an" | "ai" | "ao" | "ya" | "yao" | "yi" | "yin" | "ying" | "yang" | "yuan" | "yun"
+        | "wa" | "wai" | "wan" | "wang" | "wei" | "wen" | "wu" => &[""],
+        _ => &[],
     };
-    parts
+    if whole == [""] {
+        return vec![s];
+    }
+    if !whole.is_empty() {
+        return whole.iter().map(|&found| found.to_owned()).collect();
+    }
+    let (initials, rest): (&[&str], &str) = if let Some(rest) = s.strip_prefix("ch") {
+        let palatal = rest.starts_with('i') || ["ueh", "un", "uan", "u"].contains(&rest);
+        let flat = !rest.starts_with('i') && rest != "ueh";
+        match (flat, palatal) {
+            (true, true) => (&["zh", "ch", "j", "q"], rest),
+            (true, false) => (&["zh", "ch"], rest),
+            _ => (&["j", "q"], rest),
+        }
+    } else if let Some(rest) = s.strip_prefix("hs") {
+        (&["x"], rest)
+    } else if let Some(rest) = s.strip_prefix("sh") {
+        (&["sh"], rest)
+    } else if let Some(rest) = s.strip_prefix("ts") {
+        (&["z", "c"], rest)
+    } else {
+        let initials: &[&str] = match s.chars().next() {
+            Some('p') => &["b", "p"],
+            Some('t') => &["d", "t"],
+            Some('k') => &["g", "k"],
+            Some('j') => &["r"],
+            Some('m') => &["m"],
+            Some('f') => &["f"],
+            Some('n') => &["n"],
+            Some('l') => &["l"],
+            Some('h') => &["h"],
+            Some('s') => &["s"],
+            _ => return vec![],
+        };
+        (initials, &s[1..])
+    };
+    let finals = match rest {
+        // 汉语拼音里没有 ring、rin 这些音
+        _ if initials == ["r"] && rest.starts_with('i') => return vec![],
+        "a" | "ai" | "an" | "ang" | "ao" | "ei" | "en" | "eng" | "i" | "ia" | "iang" | "iao"
+        | "in" | "ing" | "iu" | "ou" | "u" | "ua" | "uai" | "uan" | "uang" | "ui" | "un" => rest,
+        "ieh" => "ie",
+        "ien" => "ian",
+        "iung" => "iong",
+        "ueh" => "ue",
+        "uei" => "ui",
+        "ung" => "ong",
+        "eh" | "e" => "e",
+        "uo" => "uo",
+        "o" => match initials[0] {
+            "g" | "h" => "e",
+            "b" | "m" | "f" => "o",
+            _ => "uo",
+        },
+        _ => return vec![],
+    };
+    initials
         .iter()
-        .map(|part| {
-            let words: Vec<_> = part.split(' ').filter(|word| !floor(word)).collect();
-            words.join(" ")
-        })
-        .filter(|part| !part.is_empty())
+        .map(|initial| format!("{initial}{finals}"))
         .collect()
 }
 
-/// 把 `Sec 5, Chung-Hsiao E. Rd.` 换成 `Section 5, Zhongxiao East Road`。没有路名时为空
-fn taiwan_address(parts: &[String]) -> Option<String> {
-    let regex = |pattern: &str| regex::Regex::new(pattern).ok();
-    let section = regex(r"(?i)\bsec(?:tion|t)?\.?\s*(\d+)\b")?;
-    let side = regex(r"(?i)\b([NSEW])\.?\s+(rd|road|st|street)\b\.?")?;
-    let kind = regex(r"(?i)\b(rd|st)\b\.?")?;
-    let number = parts
-        .iter()
-        .find_map(|part| Some(section.captures(part)?[1].to_owned()));
-    let mut found = false;
-    let mut out = vec![];
-    for part in parts {
-        let part = section.replace(part, "");
-        let part = side.replace(&part, |c: &regex::Captures<'_>| {
-            let side = match &c[1].to_ascii_uppercase()[..] {
-                "N" => "North",
-                "S" => "South",
-                "E" => "East",
-                _ => "West",
-            };
-            format!("{side} {}", &c[2])
-        });
-        let part = kind.replace(&part, |c: &regex::Captures<'_>| {
-            if c[1].eq_ignore_ascii_case("rd") {
-                "Road"
-            } else {
-                "Street"
+/// 一个路名最多试几种拼法
+const SPELLINGS: usize = 8;
+
+/// 把威妥玛拼音的路名换成汉语拼音，例如 `Hsin-Yi`、`Hsin Yi`、`Hsinyi` 都换成 `Xinyi`。
+/// 有一个字换不了就为空
+fn respell(name: &str) -> Vec<String> {
+    /// 没有分开写的按音节切开
+    fn split(word: &str) -> Vec<Vec<String>> {
+        if word.is_empty() {
+            return vec![vec![]];
+        }
+        let mut ways = vec![];
+        for end in (1..=word.len().min(6)).rev() {
+            let found = pinyin(&word[..end]);
+            if found.is_empty() {
+                continue;
             }
-        });
-        let mut part = part.trim().to_owned();
-        for (old, new) in TAIWAN_ROADS {
-            let spelled = old.replace('-', "[- ]?");
-            part = regex(&format!(r"(?i)\b{spelled}\b"))?
-                .replace(&part, *new)
-                .into_owned();
+            for tail in split(&word[end..]) {
+                for syllable in &found {
+                    ways.push([vec![syllable.clone()], tail.clone()].concat());
+                }
+            }
         }
-        if part.is_empty() {
-            continue;
-        }
-        // 段写在路名前面才认得出门牌
-        if !found && (part.ends_with(" Road") || part.ends_with(" Street")) {
-            found = true;
-            out.extend(number.as_ref().map(|n| format!("Section {n}")));
-        }
-        out.push(part);
+        ways
     }
-    found.then(|| out.join(", "))
+    let words: Vec<_> = name.split([' ', '-']).filter(|w| !w.is_empty()).collect();
+    if words.is_empty()
+        || words.len() > 4
+        || words
+            .iter()
+            .any(|w| w.len() > 12 || !w.bytes().all(|b| b.is_ascii_alphabetic()))
+    {
+        return vec![];
+    }
+    let mut ways: Vec<Vec<String>> = vec![vec![]];
+    for word in &words {
+        // 分开写的每一段就是一个字，整段认得就不再切
+        let whole: Vec<_> = pinyin(word).into_iter().map(|s| vec![s]).collect();
+        let found = if whole.is_empty() || words.len() == 1 {
+            split(&word.to_ascii_lowercase())
+        } else {
+            whole
+        };
+        ways = ways
+            .iter()
+            .flat_map(|way| found.iter().map(|next| [&way[..], &next[..]].concat()))
+            .collect();
+    }
+    let mut names: Vec<String> = vec![];
+    // 切得最少的最像
+    ways.sort_by_key(Vec::len);
+    for way in ways {
+        let mut name = String::new();
+        for syllable in way {
+            if !name.is_empty() && syllable.starts_with(['a', 'e', 'o']) {
+                name.push('\'');
+            }
+            name.push_str(&syllable);
+        }
+        name[..1].make_ascii_uppercase();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names.truncate(SPELLINGS);
+    names
 }
 
-/// 依次试的写法：原样；去掉楼层；再去掉开头的单位名；台湾的再换成现在的拼写
+/// 去掉楼层，例如 15F、22/F.、3F-1、12th Floor
+fn without_floors(parts: &[&str]) -> Vec<String> {
+    let Ok(floor) = regex::Regex::new(
+        r"(?i)(?:^|\s)(?:\d+\s*/?\s*(?:F|FL)\b\.?(?:-\d+)?|\d+(?:st|nd|rd|th)\s+floor\b)",
+    ) else {
+        return parts.iter().map(|&part| part.to_owned()).collect();
+    };
+    parts
+        .iter()
+        .map(|part| floor.replace_all(part, "").trim().to_owned())
+        .filter(|part| part.contains(char::is_alphanumeric))
+        .collect()
+}
+
+/// 台湾地址拆开的各部分，好按 Google 认得的顺序和拼写重写：门牌、段、路、区、市
+struct TaiwanAddress {
+    house: String,
+    /// `Section 5, `，没有段时为空
+    section: String,
+    /// 路名可能的几种拼法
+    roads: Vec<String>,
+    area: Vec<String>,
+    /// 区以外的部分
+    city: Vec<String>,
+}
+
+/// 没有门牌或路名时为空
+fn taiwan_address(address: &str) -> Option<TaiwanAddress> {
+    let regex = |pattern: &str| regex::Regex::new(pattern).ok();
+    let build = || {
+        let parts: Vec<_> = address.split(',').map(str::trim).collect();
+        let parts = without_floors(&parts);
+        let section = regex(r"(?i)\bsec(?:tion|t)?\.?\s*(\d+)\b\.?")?;
+        // 楼层去掉后会剩下单独的数字，写了 No. 的才是门牌
+        let written = regex(r"(?i)\bNo\.?\s*(\d+(?:-\d+)?)")?;
+        let number = if written.is_match(address) {
+            written
+        } else {
+            regex(r"^(\d+(?:-\d+)?)(?:\s|$)")?
+        };
+        let road = regex(
+            r"(?i)^(.*?[a-z])[\s.-]*(?:\b([NSEW]|North|South|East|West)\b\.?)?\s*\b(Rd|Road|St|Street)\b\.?$",
+        )?;
+        let noise = regex(r"(?i)\(?\bR\.?O\.?C\b\.?\)?|\bTaiwan\b|\bTW\b|\bN/A\b|\d+|[().]")?;
+
+        let at = parts.iter().position(|part| number.is_match(part))?;
+        let house = number.captures(&parts[at])?[1].to_owned();
+        let part = section.captures(address).map(|c| c[1].to_owned());
+        let (mut name, mut side, mut kind) = (None, "", "Road");
+        let mut rest: Vec<String> = vec![];
+        for text in &parts[at..] {
+            let text = section.replace(text, "");
+            let text = number.replace(text.trim(), "");
+            let text = text.trim();
+            if let Some(found) = road.captures(text).filter(|_| name.is_none()) {
+                name = Some(found[1].trim().to_owned());
+                side = match found.get(2).map(|s| s.as_str().as_bytes()[0]) {
+                    Some(b'N' | b'n') => " North",
+                    Some(b'S' | b's') => " South",
+                    Some(b'E' | b'e') => " East",
+                    Some(_) => " West",
+                    None => "",
+                };
+                if found[3].to_ascii_lowercase().starts_with('s') {
+                    kind = "Street";
+                }
+                continue;
+            }
+            let text = noise.replace_all(text, " ");
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !text.is_empty() && !rest.contains(&text) {
+                rest.push(text);
+            }
+        }
+        let name = name?;
+        let mut names = respell(&name);
+        if names.is_empty() {
+            names.push(name.clone());
+            if name.contains('-') {
+                names.push(name.replace('-', ""));
+            }
+        }
+        let district = regex(r"(?i)\bDist(?:rict)?$")?;
+        let city = rest
+            .iter()
+            .filter(|part| !district.is_match(part))
+            .cloned()
+            .collect();
+        let section = part.map_or_else(String::new, |n| format!("Section {n}, "));
+        Some(TaiwanAddress {
+            house,
+            section,
+            roads: names
+                .iter()
+                .map(|name| format!("{name}{side} {kind}"))
+                .collect(),
+            area: rest,
+            city,
+        })
+    };
+    build()
+}
+
+impl TaiwanAddress {
+    /// `front` 后面接上区和市。区写得不规范时会认不出，所以再给一个只有市的
+    fn write(&self, front: impl Fn(&str) -> String) -> Vec<String> {
+        let mut areas = vec![&self.area];
+        if self.city != self.area {
+            areas.push(&self.city);
+        }
+        areas
+            .into_iter()
+            .flat_map(|area| {
+                let area = [&area[..], &["Taiwan".to_owned()]].concat().join(", ");
+                self.roads
+                    .iter()
+                    .map(|road| format!("{}, {area}", front(road)))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn houses(&self) -> Vec<String> {
+        self.write(|road| format!("No. {}, {}{road}", self.house, self.section))
+    }
+
+    /// 从小到大：段、路、区、市
+    fn areas(&self) -> Vec<String> {
+        let mut queries = self.write(|road| format!("{}{road}", self.section));
+        if !self.section.is_empty() {
+            queries.extend(self.write(str::to_owned));
+        }
+        for area in [&self.area, &self.city] {
+            if !area.is_empty() {
+                queries.push(format!("{}, Taiwan", area.join(", ")));
+            }
+        }
+        queries
+    }
+}
+
+/// 依次试的写法：原样；去掉楼层；再去掉开头的单位名；只留门牌和路，台湾的换成现在的拼写和顺序
 fn map_queries(address: &str) -> Vec<String> {
     let parts: Vec<_> = address.split(", ").collect();
     let plain = without_floors(&parts);
@@ -750,8 +960,15 @@ fn map_queries(address: &str) -> Vec<String> {
         .cloned()
         .collect();
     let mut queries = vec![address.to_owned(), plain.join(", "), street.join(", ")];
-    if address.contains("Taiwan") {
-        queries.extend(taiwan_address(&street));
+    if in_taiwan(address) {
+        queries.extend(taiwan_address(address).map_or_else(Vec::new, |parts| parts.houses()));
+    } else if let Some(Street {
+        house: Some(house),
+        areas,
+        ..
+    }) = find_street(address)
+    {
+        queries.extend(areas.iter().map(|area| format!("{house}, {area}")));
     }
     let mut seen = vec![];
     queries.retain(|query| {
@@ -760,6 +977,172 @@ fn map_queries(address: &str) -> Vec<String> {
         fresh
     });
     queries
+}
+
+/// 路名最后的一个词
+const ROAD: &str = r"(?:Road|Rd|Street|St|Avenue|Ave|Lane|Drive|Boulevard|Blvd|Highway|Crescent|Terrace|Quay|Parkway|Pkwy)\b\.?(?:\s+(?:North|South|East|West|Central)\b)?";
+
+/// 从写成一串的地址里拆出的大厦、门牌和路，例如
+/// `Rm. 1801 Easey Comm Bldg 253-261 Hennessy Road, HK, Wanchai, HONG KONG`
+struct Street {
+    building: Option<String>,
+    /// 门牌和路，例如 `253-261 Hennessy Road`
+    house: Option<String>,
+    road: Option<String>,
+    /// 路后面的区、市和国家，从小到大几种写法
+    areas: Vec<String>,
+}
+
+fn find_street(address: &str) -> Option<Street> {
+    let regex = |pattern: &str| regex::Regex::new(pattern).ok();
+    let word = r"[A-Za-z][A-Za-z'’.-]*\s+";
+    let numbered = regex(&format!(
+        r"(?i)\b(\d+[A-Z]?(?:\s*[-/&]\s*\d+[A-Z]?)?)[\s,]+((?:{word}){{1,4}}?{ROAD})"
+    ))?;
+    let named = regex(&format!(r"(?i)\b(?:{word}){{1,3}}?{ROAD}"))?;
+    let tower = regex(&format!(
+        r"(?i)\b(?:{word}){{1,4}}?(?:Building|Bldg|Tower|Plaza|Centre|Center|House|Mansion)\b"
+    ))?;
+
+    // 房间号不是门牌，隔着逗号的只认写了 No. 的
+    let room = regex(r"(?i)(?:\b(?:room|rm|flat|unit|suite|shop|floor)[\s.-]*|-)$")?;
+    let house = numbered.captures_iter(address).find(|found| {
+        let before = &address[..found.get(0).map_or(0, |all| all.start())];
+        let gap =
+            &address[found.get(1).map_or(0, |n| n.end())..found.get(2).map_or(0, |n| n.start())];
+        let named = before.trim_end().to_lowercase().ends_with("no.");
+        !room.is_match(before) && (named || !gap.contains(','))
+    });
+    let (house, road, end) = if let Some(found) = house {
+        let road = found[2].to_owned();
+        let house = format!("{} {road}", &found[1]);
+        (Some(house), Some(road), found.get(0)?.end())
+    } else if let Some(found) = named.find(address) {
+        (None, Some(found.as_str().to_owned()), found.end())
+    } else {
+        // 没有这些词时把第一个带数字的一项当成路，例如 `24 Toegye-ro`
+        let digit = address.find(|c: char| c.is_ascii_digit())?;
+        let start = address[..digit].rfind(',').map_or(0, |n| n + 1);
+        let end = address[digit..]
+            .find(',')
+            .map_or(address.len(), |n| digit + n);
+        let words: Vec<_> = address[start..end]
+            .split_whitespace()
+            .filter(|word| !word.contains(|c: char| c.is_ascii_digit()) && *word != "No.")
+            .collect();
+        (None, (!words.is_empty()).then(|| words.join(" ")), end)
+    };
+    let rest: Vec<_> = address[end..]
+        .split(',')
+        .map(str::trim)
+        .filter(|part| part.contains(char::is_alphabetic) && *part != "HK")
+        .collect();
+    let mut areas: Vec<_> = (0..rest.len())
+        .map(|from| rest[from..].join(", "))
+        .collect();
+    // 只剩国家时同名的路太多，只有城市国家才用
+    let small = |area: &String| {
+        ["hong kong", "singapore", "macao", "macau"]
+            .iter()
+            .any(|city| area.to_lowercase().contains(city))
+    };
+    if areas.last().is_some_and(|last| !small(last)) {
+        areas.pop();
+    }
+    Some(Street {
+        building: tower.find(address).map(|found| found.as_str().to_owned()),
+        house,
+        road,
+        areas,
+    })
+}
+
+fn in_taiwan(address: &str) -> bool {
+    address.contains("Taiwan") || address.contains("R.O.C")
+}
+
+/// 门牌找不到时先按大厦名找
+fn building_queries(address: &str) -> Vec<String> {
+    match find_street(address) {
+        Some(Street {
+            building: Some(building),
+            areas,
+            ..
+        }) if !in_taiwan(address) => areas
+            .iter()
+            .map(|area| format!("{building}, {area}"))
+            .collect(),
+        _ => vec![],
+    }
+}
+
+/// 门牌找不到时依次试的范围，从小到大：先是路，再是区和市
+fn area_queries(address: &str) -> (Vec<String>, Vec<String>) {
+    if in_taiwan(address)
+        && let Some(parts) = taiwan_address(address)
+    {
+        return (parts.areas(), vec![]);
+    }
+    let Some(Street { road, areas, .. }) = find_street(address) else {
+        return (vec![], vec![]);
+    };
+    let roads = areas
+        .iter()
+        .filter_map(|area| Some(format!("{}, {area}", road.as_ref()?)))
+        .collect();
+    (roads, areas)
+}
+
+/// 找到的是一条路或一个行政区，不是店或机构。同名的路有好几条时不给出地点，也不算
+fn is_area(page: &str) -> bool {
+    let kind = regex::Regex::new(r#"gcid:(\w+)"#)
+        .ok()
+        .and_then(|kind| Some(kind.captures(page)?[1].to_owned()));
+    kind.is_some_and(|kind| match kind.as_str() {
+        "route" => map_place(page).is_some(),
+        "locality" | "neighborhood" | "colloquial_city" | "postal_code" => true,
+        // 后一项是各国自己的行政区，例如 jp_ward
+        kind => {
+            kind.starts_with("sublocality")
+                || kind.starts_with("administrative_area")
+                || kind.as_bytes().get(2) == Some(&b'_')
+        }
+    })
+}
+
+/// 台湾各市路名重复，找到的市要和登记的一样。登记的市不在表里就不比
+fn same_city(place: &str, address: &str) -> bool {
+    let place = place.replace('臺', "台");
+    let address = address.to_lowercase();
+    [
+        ("new taipei", "新北"),
+        ("taipei hsien", "新北"),
+        ("taipei county", "新北"),
+        ("taipei", "台北"),
+        ("taichung", "台中"),
+        ("tainan", "台南"),
+        ("kaohsiung", "高雄"),
+        ("taoyuan", "桃"),
+        ("hsinchu", "新竹"),
+    ]
+    .iter()
+    .find(|(name, _)| address.contains(name))
+    .is_none_or(|(_, city)| place.contains(city))
+}
+
+/// 地图页给出的地点，名字和地址写在一起，后面跟着坐标
+fn map_place(page: &str) -> Option<String> {
+    let place = regex::Regex::new(r#""([^"]{4,})",\[-?\d+\.\d+,-?\d+\.\d+\]"#).ok()?;
+    Some(place.captures(page)?[1].to_owned())
+}
+
+/// 台湾的地点是不是登记的门牌，例如 `21號`。`21-3號` 也算 21 号
+fn same_house(place: &str, address: &str) -> bool {
+    let build = || {
+        let house = taiwan_address(address)?.house;
+        regex::Regex::new(&format!(r"(?:^|[^\d-]){house}(?:-\d+)?[號号]")).ok()
+    };
+    build().is_some_and(|house| house.is_match(place))
 }
 
 fn url_encode(text: &str) -> String {
@@ -1048,7 +1431,7 @@ pub enum Poll {
     Decided,
     /// 票数一样多，定不下来
     Split,
-    /// 一票都没有
+    /// 一票都没有，也没有 ASN 注册地可以推测
     Unknown,
 }
 
@@ -1057,12 +1440,19 @@ pub enum Poll {
 pub struct Google {
     pub status: Poll,
     pub country: Option<String>,
+    /// 页面都查不到，`country` 是按 ASN 注册地推测的
+    pub guessed: bool,
     pub votes: Vec<Vote>,
 }
 
 impl Google {
-    /// 票数过半就定，不等剩下的；都查完时票多的赢，一样多算不一致
-    fn count(pages: &[GooglePage], found: &[Option<Result<String, &'static str>>]) -> Self {
+    /// 票数过半就定，不等剩下的；都查完时票多的赢。一样多时 ASN 注册地是其中一个就用它，
+    /// 一票都没有时按注册地推测。注册地不改变多数页面的结果
+    fn count(
+        pages: &[GooglePage],
+        found: &[Option<Result<String, &'static str>>],
+        asn_country: Option<&Result<Option<String>, &'static str>>,
+    ) -> Self {
         let votes: Vec<Vote> = pages
             .iter()
             .zip(found)
@@ -1085,16 +1475,36 @@ impl Google {
         }
         tally.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
         let done = found.iter().all(Option::is_some);
+        // 有的 ASN 只登记到欧洲或亚太，不是具体的国家或地区
+        let registered = asn_country
+            .and_then(|found| found.as_ref().ok()?.as_ref())
+            .filter(|code| !["EU", "AP"].contains(&code.as_str()));
         let (status, country) = match tally[..] {
-            [(code, count), ..] if count * 2 > votes.len() => (Poll::Decided, Some(code.clone())),
+            [(code, count), ..] if count * 2 > votes.len() => (Poll::Decided, Some(code)),
             _ if !done => (Poll::Checking, None),
-            [] => (Poll::Unknown, None),
-            [(_, first), (_, second), ..] if first == second => (Poll::Split, None),
-            [(code, _), ..] => (Poll::Decided, Some(code.clone())),
+            [(code, first), ref rest @ ..] if rest.iter().all(|(_, count)| *count < first) => {
+                (Poll::Decided, Some(code))
+            }
+            // 要靠注册地定，等它查完
+            _ if asn_country.is_none() => (Poll::Checking, None),
+            [] => match registered {
+                Some(code) => (Poll::Decided, Some(code)),
+                None => (Poll::Unknown, None),
+            },
+            [(_, first), ..] => match registered.filter(|code| {
+                tally
+                    .iter()
+                    .any(|(voted, count)| voted == code && *count == first)
+            }) {
+                Some(code) => (Poll::Decided, Some(code)),
+                None => (Poll::Split, None),
+            },
         };
+        let (country, guessed) = (country.cloned(), tally.is_empty() && country.is_some());
         Self {
             status,
             country,
+            guessed,
             votes,
         }
     }
@@ -1277,7 +1687,7 @@ impl IpCheck {
             security: None,
             security_problem: None,
             security_key: plan.ipapi_key.is_none().then_some("missing"),
-            google: Google::count(&plan.google, &vec![None; plan.google.len()]),
+            google: Google::count(&plan.google, &vec![None; plan.google.len()], None),
             registration: Registration::default(),
         }
     }
@@ -1497,16 +1907,69 @@ fn asn_country(plan: &Plan, get: &Get<'_>, asn: u32) -> Result<Option<String>, &
 }
 
 /// 问 Google 地图认不认得这个地址。认不出时它会改搜附近的店，标记会落到不相干的地方，
-/// 所以只退回地址最后一段的城市或国家
+/// 所以改写过的和按单位名找到的都要核对门牌，都不对就退到路、区、市，
+/// 再不行只用地址最后一段
 fn spot(plan: &Plan, get: &Get<'_>, address: &str) -> Spot {
+    // 要试的写法多，线路不通或限流时不再往下试
+    let blocked = Cell::new(false);
+    let ask = |query: &str| {
+        if blocked.get() {
+            return None;
+        }
+        let url = plan.map.replace("{query}", &url_encode(query));
+        let mut page = follow(get, &url);
+        if page.status == 0 {
+            page = follow(get, &url);
+        }
+        blocked.set(page.status == 0 || page.limited());
+        (page.status == 200).then_some(page.body)
+    };
+    let same = |page: &str| map_place(page).is_some_and(|place| same_house(&place, address));
+    // 原样问只认出路或区时先记下，找不到更准的再用
+    let mut whole = None;
     for query in map_queries(address) {
-        let page = follow(get, &plan.map.replace("{query}", &url_encode(&query)));
-        // 认出一个地方时是 spotlit，变成搜索时是 categorical-search。两个都没有说明页面改版了，照常显示
-        if page.status == 200
-            && (page.body.contains("\"spotlit\"") || !page.body.contains("\"categorical-search"))
-        {
+        let Some(page) = ask(&query) else { continue };
+        let found = if in_taiwan(address) {
+            // 台湾的认不出门牌时会给出整个区或者别的公司，认出时又不一定有 spotlit，只看门牌
+            same(&page)
+        } else {
+            // 认出一个地方时是 spotlit，变成搜索时是 categorical-search。两个都没有说明页面改版了，照常显示。
+            // 只认出路或区的留到后面，那里不放大
+            (page.contains("\"spotlit\"") || !page.contains("\"categorical-search"))
+                && !is_area(&page)
+        };
+        if found {
             return Spot { query, exact: true };
         }
+        if !in_taiwan(address) && page.contains("\"spotlit\"") && is_area(&page) {
+            whole.get_or_insert(query);
+        }
+    }
+    for query in building_queries(address) {
+        let name = query.split(' ').next().unwrap_or_default().to_lowercase();
+        let found = ask(&query).is_some_and(|page| {
+            !is_area(&page)
+                && map_place(&page).is_some_and(|place| place.to_lowercase().contains(&name))
+        });
+        if found {
+            return Spot { query, exact: true };
+        }
+    }
+    let find = |queries: Vec<String>| {
+        queries.into_iter().find(|query| {
+            ask(query).is_some_and(|page| {
+                is_area(&page)
+                    && map_place(&page)
+                        .is_none_or(|place| !in_taiwan(address) || same_city(&place, address))
+            })
+        })
+    };
+    let (roads, areas) = area_queries(address);
+    if let Some(query) = find(roads).or(whole).or_else(|| find(areas)) {
+        return Spot {
+            query,
+            exact: false,
+        };
     }
     let area = address.rsplit(", ").next().unwrap_or(address);
     Spot {
@@ -1832,7 +2295,7 @@ fn snapshot(plan: &Plan, exit: Ipv4Addr, p: &Progress) -> IpCheck {
         security: None,
         security_problem: None,
         security_key: None,
-        google: Google::count(&plan.google, &p.google),
+        google: Google::count(&plan.google, &p.google, p.asn_country.as_ref()),
         registration: Registration::new(p.network.as_ref(), p.map.as_ref(), p.asn_country.as_ref()),
     }
     .with_security(&SecurityPart::new(
@@ -2653,26 +3116,123 @@ mod tests {
         assert_eq!(described(&["Example", "abuse: 1@example.com"]), None);
     }
 
+    /// 地址写在别的国家时不补登记的国家
+    #[test]
+    fn country_is_not_added_to_an_address_abroad() {
+        let read = |country: &str| {
+            let body = serde_json::json!({
+                "startAddress": EXIT, "endAddress": EXIT, "country": "GB",
+                "entities": [{"roles": ["registrant"], "vcardArray": ["vcard", [
+                    ["adr", {"label": format!("1 Arch Street\n{country}")}, "text", []],
+                ]]}],
+            });
+            parse_network(&body.to_string(), EXIT.parse().unwrap())
+                .unwrap()
+                .address
+                .unwrap()
+        };
+        assert_eq!(read("UNITED STATES"), "1 Arch Street, UNITED STATES");
+        assert_eq!(read("London"), "1 Arch Street, London, United Kingdom");
+    }
+
+    /// 旧拼写按规则换，不靠路名表
+    #[test]
+    fn old_spellings_become_pinyin() {
+        for (old, new) in [
+            ("Chang-An", "Chang'an"),
+            ("Cheng-Te", "Chengde"),
+            ("Cheng-Teh", "Chengde"),
+            ("Chien-Kuo", "Jianguo"),
+            ("Chung-Cheng", "Zhongzheng"),
+            ("Chung-Hsiao", "Zhongxiao"),
+            ("Chung-Hsing", "Zhongxing"),
+            ("Chung-Hua", "Zhonghua"),
+            ("Chung-Shan", "Zhongshan"),
+            ("Chung-Yang", "Zhongyang"),
+            ("Fu-Hsing", "Fuxing"),
+            ("Ho-Ping", "Heping"),
+            ("Hsin-Hai", "Xinhai"),
+            ("Hsin-Sheng", "Xinsheng"),
+            ("Hsin-Yi", "Xinyi"),
+            ("Hsin Yi", "Xinyi"),
+            ("Hsinyi", "Xinyi"),
+            ("Jen-Ai", "Ren'ai"),
+            ("Jui-Kuang", "Ruiguang"),
+            ("Kuang-Fu", "Guangfu"),
+            ("Li-Te", "Lide"),
+            ("Min-Chuan", "Minquan"),
+            ("Min-Sheng", "Minsheng"),
+            ("Min-Tsu", "Minzu"),
+            ("Nan-King", "Nanjing"),
+            ("Pa-Te", "Bade"),
+            ("Pa-Teh", "Bade"),
+            ("Tun-Hua", "Dunhua"),
+            ("Tun-Hwa", "Dunhua"),
+            ("Wen-Hsin", "Wenxin"),
+            ("Chunghsiao", "Zhongxiao"),
+        ] {
+            let found = respell(old);
+            assert!(found.iter().any(|name| name == new), "{old}: {found:?}");
+            assert!(found.len() <= SPELLINGS);
+        }
+        for name in [
+            "Roosevelt",
+            "Jingshan",
+            "Zhongxiao",
+            "Xinyi",
+            "Ruiguang",
+            "Bade",
+            "1st",
+            "",
+        ] {
+            assert!(respell(name).is_empty(), "{name} 不是旧拼写");
+        }
+    }
+
     #[test]
     fn addresses_are_rewritten_until_google_can_find_them() {
-        let last = |address: &str| map_queries(address).pop().unwrap();
-        assert_eq!(
-            last("Example Network, 15F, No.100, Sec 5, Chung-Hsiao E. Rd., Taipei Taiwan"),
-            "No.100, Section 5, Zhongxiao East Road, Taipei Taiwan"
+        let has = |address: &str, query: &str| {
+            let queries = map_queries(address);
+            assert!(queries.iter().any(|q| q == query), "{queries:#?}");
+        };
+        has(
+            "Example Network, 15F, No.100, Sec 5, Chung-Hsiao E. Rd., Taipei Taiwan",
+            "No. 100, Section 5, Zhongxiao East Road, Taipei, Taiwan",
         );
-        assert_eq!(
-            last("Chunghwa Telecom, No.21, Hsin-Yi Rd., sec. 1, Taipei Taiwan"),
-            "No.21, Section 1, Xinyi Road, Taipei Taiwan"
+        has(
+            "Chunghwa Telecom, No.21, Hsin-Yi Rd., sec. 1, Taipei Taiwan",
+            "No. 21, Section 1, Xinyi Road, Taipei, Taiwan",
         );
-        assert_eq!(
-            last("Tokyo Portcity Takeshiba Office Tower 22F, 1-7-1, Kaigan, Japan"),
-            "1-7-1, Kaigan, Japan"
+        has(
+            "15,Li-Te Rd., Peitou, Taipei 112, Taiwan, Taipei, 112, R.O.C",
+            "No. 15, Lide Road, Peitou, Taipei, Taiwan",
+        );
+        has(
+            "No. 196, Sec 1, West Dist., Taiyuan Rd., Taichung City 403023, Taiwan (R.O.C)",
+            "No. 196, Section 1, Taiyuan Road, Taichung City, Taiwan",
+        );
+        has(
+            "Example, 2F. 5, No. 10, Sanmin Rd., Zhubei City, Hsinchu County, Taiwan",
+            "No. 10, Sanmin Road, Zhubei City, Hsinchu County, Taiwan",
+        );
+        has(
+            "Tokyo Portcity Takeshiba Office Tower 22F, 1-7-1, Kaigan, Japan",
+            "1-7-1, Kaigan, Japan",
         );
         assert_eq!(
             map_queries("101 Townsend Street, San Francisco, United States").len(),
             1,
             "没什么可去掉的只问一次"
         );
+        for (part, rest) in [
+            ("22/F.", ""),
+            ("3F-1", ""),
+            ("12th Floor", ""),
+            ("Tower 22F", "Tower"),
+            ("5th Street", "5th Street"),
+        ] {
+            assert_eq!(without_floors(&[part]).join(""), rest, "{part}");
+        }
         assert_eq!(url_encode("a b,é"), "a%20b%2C%C3%A9");
     }
 
@@ -2690,12 +3250,21 @@ mod tests {
         assert_eq!(parse_asn_country(500, &us, 64500), None);
     }
 
+    /// 地图页的样子：`known` 是要找的内容，`place` 是认出的地点
+    fn map_page(url: &str, known: &str, place: &str) -> Reply {
+        ok(if url.ends_with(&format!("/{}", url_encode(known))) {
+            format!(r#"["spotlit",["0x1","{place}",[25.03,121.52],"1"]]"#)
+        } else {
+            r#"["categorical-search-results-injection"]"#.into()
+        })
+    }
+
     /// Google 认出哪种写法就用哪种；都认不出时只给城市，不放标记
     #[test]
     fn map_uses_the_first_spelling_google_recognizes() {
         let address = "Unit, 1 Example Rd, Taipei Taiwan";
         let asked = Mutex::new(vec![]);
-        let find = |known: &str| {
+        let find = |known: &str, place: &str| {
             asked.lock().unwrap().clear();
             let get = |url: &str| {
                 asked.lock().unwrap().push(url.to_owned());
@@ -2706,12 +3275,7 @@ mod tests {
                         ..Reply::default()
                     };
                 }
-                let exact = url.ends_with(&format!("/{}", url_encode(known)));
-                ok(if exact {
-                    r#"["spotlit"]"#.into()
-                } else {
-                    r#"["categorical-search-results-injection"]"#.into()
-                })
+                map_page(url, known, place)
             };
             spot(&plan(), &get, address)
         };
@@ -2719,19 +3283,194 @@ mod tests {
             query: query.into(),
             exact: true,
         };
-        assert_eq!(find(address), exact(address));
+        let area = Spot {
+            query: "Taipei Taiwan".into(),
+            exact: false,
+        };
+        assert_eq!(find(address, "範例路1號"), exact(address));
         assert_eq!(asked.lock().unwrap().len(), 2, "跟一次跳转就停");
+        let rewritten = "No. 1, Example Road, Taipei, Taiwan";
+        assert_eq!(find(rewritten, "範例路1號"), exact(rewritten));
+        assert_eq!(find(address, "台北市內湖區"), area, "只认出区");
+        assert_eq!(find("nowhere", ""), area);
+    }
+
+    /// 门牌找不到就退到路，再退到区；店和别的市的同名路不算
+    #[test]
+    fn map_narrows_to_a_road_or_district_without_the_house() {
+        let find = |address: &str, known: &str, place: &str, kind: &str| {
+            let get = |url: &str| {
+                ok(if url.ends_with(&format!("/{}", url_encode(known))) {
+                    format!(
+                        r#"["categorical-search","gcid:{kind}",["0x1","{place}",[25.03,121.52],"1"]]"#
+                    )
+                } else {
+                    r#"["categorical-search"]"#.into()
+                })
+            };
+            let found = spot(&plan(), &get, address);
+            assert!(!found.exact);
+            found.query
+        };
+        let address = "Example, No. 21, Sec. 1, Hsin-Yi Rd., Da-an Dist., Taipei Taiwan";
+        let road = "Section 1, Xinyi Road, Da-an Dist, Taipei, Taiwan";
+        let area = "Da-an Dist, Taipei, Taiwan";
+        assert_eq!(find(address, road, "台北市信义路一段", "route"), road);
         assert_eq!(
-            find("1 Example Road, Taipei Taiwan"),
-            exact("1 Example Road, Taipei Taiwan")
+            find(address, road, "台北市信义路", "hotel"),
+            "Taipei Taiwan"
         );
         assert_eq!(
-            find("nowhere"),
-            Spot {
-                query: "Taipei Taiwan".into(),
-                exact: false
-            }
+            find(address, road, "新北市信義路", "route"),
+            "Taipei Taiwan"
         );
+        assert_eq!(
+            find(address, area, "臺北市大安區", "administrative_area2"),
+            area
+        );
+
+        let address = "22/F., 3 Lockhart Road, Wanchai, Hong Kong";
+        let road = "Lockhart Road, Wanchai, Hong Kong";
+        let area = "Wanchai, Hong Kong";
+        assert_eq!(find(address, road, "香港駱克道", "route"), road);
+        assert_eq!(find(address, area, "香港湾仔", "neighborhood"), area);
+        assert_eq!(find(address, area, "香港湾仔", "restaurant"), "Hong Kong");
+    }
+
+    #[test]
+    fn map_stops_asking_when_the_line_is_down() {
+        for (status, times) in [(0, 2), (429, 1)] {
+            let asked = Mutex::new(0);
+            let get = |_: &str| {
+                *asked.lock().unwrap() += 1;
+                Reply {
+                    status,
+                    ..Reply::default()
+                }
+            };
+            let address = "Example, No. 21, Sec. 1, Hsin-Yi Rd., Taipei Taiwan";
+            assert_eq!(spot(&plan(), &get, address).query, "Taipei Taiwan");
+            assert_eq!(*asked.lock().unwrap(), times, "{status}");
+        }
+    }
+
+    /// 台湾的登记单位写在说明里，联系人的地址有写错的
+    #[test]
+    fn taiwan_descriptions_come_before_contacts() {
+        let read = |country: &str| {
+            let body = serde_json::json!({
+                "startAddress": EXIT, "endAddress": EXIT, "country": country,
+                "remarks": [{"title": "description", "description":
+                    ["Example", "No.21, Hsin-Yi Rd., sec. 1", "Taipei Taiwan"]}],
+                "entities": [{"roles": ["administrative"], "vcardArray": ["vcard", [
+                    ["adr", {"label": "Example\nNo. 21, Sec. 21, Hsin-Yi Rd.\nTaipei Taiwan"}, "text", []],
+                ]]}],
+            });
+            parse_network(&body.to_string(), EXIT.parse().unwrap())
+                .unwrap()
+                .address
+                .unwrap()
+        };
+        assert!(read("TW").contains("sec. 1,"));
+        assert!(
+            read("HK").contains("Sec. 21,"),
+            "其他地区的说明常常不是地址"
+        );
+    }
+
+    /// 房间号、大厦、门牌和路挤在一起时也能拆开
+    #[test]
+    fn streets_are_found_inside_a_long_line() {
+        let read = |address: &str| {
+            let found = find_street(address).unwrap();
+            (
+                found.building.unwrap_or_default(),
+                found.house.unwrap_or_default(),
+                found.road.unwrap_or_default(),
+                found.areas,
+            )
+        };
+        let area = |areas: &[&str]| areas.iter().map(|&a| a.to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            read("Rm. 1801 Easey Comm Bldg 253-261 Hennessy Road, HK, Wanchai, HONG KONG"),
+            (
+                "Easey Comm Bldg".into(),
+                "253-261 Hennessy Road".into(),
+                "Hennessy Road".into(),
+                area(&["Wanchai, HONG KONG", "HONG KONG"])
+            )
+        );
+        assert_eq!(
+            read(
+                "20th Floor, Yidi Port, No. 20 Jiuxianqiao Road, Chaoyang District, Beijing, China"
+            ),
+            (
+                String::new(),
+                "20 Jiuxianqiao Road".into(),
+                "Jiuxianqiao Road".into(),
+                area(&["Chaoyang District, Beijing, China", "Beijing, China"])
+            )
+        );
+        assert_eq!(
+            read("Building A2,No.1,Disheng West Road, Beijing, China").1,
+            "1 Disheng West Road"
+        );
+        assert_eq!(
+            read("No.56, ROOM-104, KABARAYE PAGODA ROAD,YANGON, Myanmar").1,
+            "",
+            "房间号不是门牌"
+        );
+        assert_eq!(
+            read("24 Toegye-ro, Jung-gu, Seoul, South Korea").2,
+            "Toegye-ro"
+        );
+        assert_eq!(
+            read("22/F., 3 Lockhart Road, Hong Kong Wanchai").3,
+            area(&["Hong Kong Wanchai"])
+        );
+        assert_eq!(read("PO Box 9896 GPO, Hong Kong").3, area(&["Hong Kong"]));
+        assert!(find_street("Example, Vietnam").is_none());
+    }
+
+    #[test]
+    fn map_prefers_the_house_then_the_building_then_the_road() {
+        let address = "Rm. 1801 Easey Comm Bldg 253-261 Hennessy Road, HK, Wanchai, HONG KONG";
+        let find = |known: &str, place: &str, kind: &str| {
+            let get = |url: &str| {
+                ok(if url.ends_with(&format!("/{}", url_encode(known))) {
+                    format!(r#"["spotlit","gcid:{kind}",["0x1","{place}",[22.27,114.17],"1"]]"#)
+                } else {
+                    r#"["categorical-search"]"#.into()
+                })
+            };
+            let found = spot(&plan(), &get, address);
+            (found.query, found.exact)
+        };
+        let house = "253-261 Hennessy Road, Wanchai, HONG KONG";
+        let tower = "Easey Comm Bldg, Wanchai, HONG KONG";
+        let road = "Hennessy Road, Wanchai, HONG KONG";
+        let nothing = ("HONG KONG".to_owned(), false);
+        assert_eq!(
+            find(house, "Easey", "compound_building"),
+            (house.into(), true)
+        );
+        assert_eq!(
+            find(house, "軒尼詩道", "route"),
+            (house.into(), false),
+            "认出的只是路，不放大"
+        );
+        assert_eq!(
+            find(tower, "Easey Comm.Bldg", "building"),
+            (tower.into(), true)
+        );
+        assert_eq!(find(tower, "Other Bldg", "building"), nothing, "别的大厦");
+        assert_eq!(
+            find(road, "香港香港島軒尼詩道", "route"),
+            (road.into(), false)
+        );
+        for kind in ["neighborhood", "postal_code"] {
+            assert_eq!(find(address, "香港灣仔", kind), (address.into(), false));
+        }
     }
 
     /// ARIN 转给别的机构时跟过去；登记信息查不到不影响检查通过
@@ -2839,15 +3578,21 @@ mod tests {
     #[test]
     fn google_result_goes_to_the_majority() {
         let pages = Plan::default().google;
-        let count = |votes: [&str; 3]| {
+        let count_with = |votes: [&str; 3], asn: Option<Result<Option<String>, &'static str>>| {
             let found = votes.map(|vote| match vote {
                 "" => None,
                 "-" => Some(Err(NO_RESULT)),
                 code => Some(Ok(code.to_string())),
             });
-            let result = Google::count(&pages, &found);
+            let result = Google::count(&pages, &found, asn.as_ref());
+            assert_eq!(
+                result.guessed,
+                result.country.is_some() && result.votes.iter().all(|v| v.country.is_none())
+            );
             (result.status, result.country)
         };
+        let count = |votes| count_with(votes, Some(Err(NO_RESULT)));
+        let registered = |votes, code: &str| count_with(votes, Some(Ok(Some(code.into()))));
         let decided = |code: &str| (Poll::Decided, Some(code.to_string()));
         assert_eq!(count(["", "", ""]), (Poll::Checking, None));
         assert_eq!(count(["TW", "", ""]), (Poll::Checking, None));
@@ -2858,6 +3603,21 @@ mod tests {
         assert_eq!(count(["-", "US", "JP"]), (Poll::Split, None));
         assert_eq!(count(["-", "US", "-"]), decided("US"));
         assert_eq!(count(["-", "-", "-"]), (Poll::Unknown, None));
+
+        // 注册地不改变多数页面的结果，只在一样多和都查不到时用
+        assert_eq!(registered(["CN", "CN", "US"], "US"), decided("CN"));
+        assert_eq!(registered(["-", "JP", "-"], "US"), decided("JP"));
+        assert_eq!(registered(["TW", "US", "JP"], "US"), decided("US"));
+        assert_eq!(registered(["-", "US", "JP"], "JP"), decided("JP"));
+        assert_eq!(registered(["-", "US", "JP"], "TW"), (Poll::Split, None));
+        assert_eq!(registered(["-", "-", "-"], "US"), decided("US"));
+        assert_eq!(registered(["-", "-", "-"], "EU"), (Poll::Unknown, None));
+        assert_eq!(registered(["-", "-", ""], "US"), (Poll::Checking, None));
+        for votes in [["-", "US", "JP"], ["-", "-", "-"]] {
+            assert_eq!(count_with(votes, None), (Poll::Checking, None), "等注册地");
+        }
+        assert_eq!(count_with(["TW", "TW", "-"], None), decided("TW"));
+        assert_eq!(count_with(["-", "US", "-"], None), decided("US"));
         let sites: Vec<_> = pages.iter().map(GooglePage::site).collect();
         assert_eq!(
             sites,
