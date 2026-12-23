@@ -24,9 +24,6 @@ pub const POWERSHELL_PROFILES: [&str; 4] = [
     "$PROFILE.CurrentUserCurrentHost",
 ];
 
-/// 受管终端不能用商店版 PowerShell 时的提示
-pub const STORE_POWERSHELL: &str = "商店版 PowerShell 在这里不能用。请在设置里换成系统自带的 PowerShell，或独立安装、解压的 PowerShell 7（pwsh.exe）。";
-
 /// 普通子 Shell 的提示符前缀
 pub const PLAIN_BADGE: &str = "(IOSwitch)";
 

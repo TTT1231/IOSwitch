@@ -138,13 +138,14 @@ fn spawn(plan: &StartPlan) -> std::io::Result<process::Suspended> {
         Some(shell) => shell::finish_env(shell, &mut environment, &plan.extra),
         None => environment.extend(plan.extra.iter().map(|(k, v)| (k.into(), v.into()))),
     }
+    // SAFETY: 桌面端复制给本进程的句柄，计划只收一次
+    let job = unsafe { process::Job::from_shared(plan.job) };
     process::spawn_suspended(
         &plan.program,
         &plan.args,
         plan.raw.as_deref(),
         &environment,
         plan.cwd.as_deref(),
-        // 助手已经在本实例的作业里，Shell 自动继承
-        None,
+        Some(&job),
     )
 }

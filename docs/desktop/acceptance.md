@@ -31,7 +31,7 @@
 | 三种 Shell 的受管终端：代理、目录、受管状态，切档一起关闭  | `terminal_cli_managed_terminals_are_protected_and_close_on_switch`                       |
 | 启动脚本首行就有代理，脚本改的代理被提醒并修正             | `terminal_cli_startup_scripts_see_the_proxy_first_and_changes_are_fixed`                 |
 | 启动脚本提前退出、放行前中断、启动中停档，不留可输入的终端 | `terminal_cli_failed_startup_*`、`terminal_cli_interrupting_*`、`terminal_cli_stopping_*` |
-| 商店版 PowerShell 在执行用户配置前被拒绝                   | `terminal_cli_store_powershell_is_refused_before_any_script`                             |
+| 商店版 PowerShell 和它用各种方式启动的程序都受管、带代理，停档或 IOSwitch 被强制结束时全部退出 | `terminal_cli_store_powershell_*` |
 | `ioswitch -c --managed` 按发起目录另开受管终端             | `terminal_cli_managed_connection_*`                                                      |
 | `ioswitch -s` 区分档案、配置和受管；桌面端未开、无档案     | `terminal_cli_status_*`                                                                  |
 | `ioswitch -c` 切档不跟随，显示不匹配和已失效，不嵌套       | `terminal_cli_plain_connection_*`                                                        |
@@ -75,7 +75,7 @@
 
 网页版的用例用本机真实的 Edge 和 Chrome，窗口放在屏幕外，数据目录是临时的，账号网站由模拟线路回答。Edge 直连微软取账号资料只在 Windows 登录了微软账号时发生，没登录的电脑和 CI 上测不到。没有这条系统策略的电脑上，Chrome 的 WebRTC 防护和管理员确认测不到，自动化测试只读写测试用的注册表键。
 
-业务请求只依赖终端留给子进程的环境，所以完整的业务请求只在 PowerShell 里跑。受管终端和命令行的用例在 `terminal_cli_` 和 `apps/ioswitch-cli/tests/cli.rs`，要真窗口或授权的标了 `#[ignore]`，改到对应代码时 `pnpm verify` 会带上。
+业务请求只依赖终端留给子进程的环境，所以完整的业务请求只在 PowerShell 里跑。受管终端和命令行的用例在 `terminal_cli_` 和 `apps/ioswitch-cli/tests/cli.rs`，要真窗口、授权或商店版 PowerShell 的标了 `#[ignore]`，改到对应代码时 `pnpm verify` 会带上。
 
 ### 相同订阅来源下的双内核独立运行测试
 

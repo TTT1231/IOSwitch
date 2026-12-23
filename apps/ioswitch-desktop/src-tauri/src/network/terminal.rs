@@ -2,7 +2,8 @@
 //!
 //! 1. 先建好本实例的作业和一次性管道，再让窗口运行 `ioswitch __helper`。
 //! 2. 助手报到：核实它是同版 ioswitch.exe、同一会话和权限，确认它在作业里。
-//! 3. 助手以档案环境创建挂起的 Shell；核实 Shell 是助手创建的、也在作业里，才让助手恢复它。
+//! 3. 助手以档案环境创建挂起的 Shell，放进桌面端给它的作业；核实 Shell 是助手创建的、
+//!    也在作业里，才让助手恢复它。
 //! 4. 用户启动脚本执行完，检查程序报告两次：先提醒冲突，Shell 修正后再核对。
 //! 5. 最终确认：运行编号没变、实例没被取消，才算打开成功。
 //!
@@ -12,7 +13,7 @@
 use std::{
     ffi::OsString,
     fs, io,
-    os::windows::{io::AsHandle, process::CommandExt},
+    os::windows::process::CommandExt,
     path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -27,7 +28,7 @@ use ioswitch_terminal::{
     pipe::{self, Listener, Pipe, Wait},
     process::{self as terminal_process, Process},
     protocol::{self, Launch, LaunchReply, Shell, Stage, StartPlan},
-    shell::{self, Context, STORE_POWERSHELL},
+    shell::{self, Context},
 };
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
@@ -85,9 +86,6 @@ impl Shared {
             .clone()
             .filter(|cli| cli.is_file())
             .ok_or_else(|| failed("缺少 ioswitch.exe，请重新安装 IOSwitch"))?;
-        if shell == Shell::PowerShell && terminal_process::packaged(&app.program) {
-            return Err(Error::App(STORE_POWERSHELL.into()));
-        }
         let token = protocol::ticket();
         if token.is_empty() {
             return Err(failed("无法生成随机数"));
@@ -181,6 +179,10 @@ impl Shared {
                 return Err(failed(EXPIRED));
             }
         }
+        let job = ticket
+            .job()
+            .share_shell(&helper)
+            .map_err(|error| failed(&format!("无法接管终端窗口：{error}")))?;
         let helper_created = helper.created().unwrap_or(since);
         let helper_pid = helper.id();
         ticket.set_root(helper);
@@ -195,6 +197,7 @@ impl Shared {
                 cwd: app.cwd.clone(),
                 proxy_port: port,
                 extra: vec![],
+                job,
             }
         } else {
             // 启动脚本放在只有当前用户能改的临时目录，下次启动时整个清空
@@ -225,6 +228,7 @@ impl Shared {
                 cwd: app.cwd.clone(),
                 proxy_port: port,
                 extra: launch.extra,
+                job,
             }
         };
         helper_pipe
@@ -251,18 +255,13 @@ impl Shared {
         let image = shell_process
             .image()
             .map_err(|error| failed(&error.to_string()))?;
-        if terminal_process::packaged(&image) && shell == Shell::PowerShell {
-            return Err(deny(STORE_POWERSHELL));
-        }
         let genuine = terminal_process::same_name(&image, &app.program)
             && terminal_process::parent_of(shell_process.id())
                 .ok()
                 .flatten()
                 == Some(helper_pid)
             && shell_process.created().unwrap_or(0) >= helper_created
-            && shell_process
-                .in_job(ticket.job().as_handle())
-                .unwrap_or(false);
+            && ticket.job().contains(&shell_process).unwrap_or(false);
         if !genuine {
             return Err(deny(&format!(
                 "{}：无法确认终端在 IOSwitch 管理下",
@@ -336,7 +335,7 @@ impl Shared {
                 .is_ok_and(|peer| {
                     peer.image()
                         .is_ok_and(|image| terminal_process::same_file(&image, cli))
-                        && peer.in_job(ticket.job().as_handle()).unwrap_or(false)
+                        && ticket.job().contains(&peer).unwrap_or(false)
                 });
             if !trusted {
                 continue;

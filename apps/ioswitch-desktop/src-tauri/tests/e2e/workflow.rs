@@ -278,7 +278,7 @@ fn workflow(
         return Ok(None);
     }
 
-    // 商店版 PowerShell 不能作为受管终端，多终端用 Cmd 验，各机器都一样
+    // 多终端用 Cmd 验，各机器都一样
     let launch = || core.launch("cmd").map_err(|_| (Failed, "受管终端启动失败"));
     let terminals = [launch()?, launch()?];
     if terminals[0] == terminals[1] || !terminals.into_iter().all(alive) {

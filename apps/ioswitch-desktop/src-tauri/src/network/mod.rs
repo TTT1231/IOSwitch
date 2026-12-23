@@ -20,7 +20,7 @@ use std::{
     fmt, fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     net::{IpAddr, Ipv4Addr, TcpListener, TcpStream},
-    os::windows::{io::AsHandle, process::CommandExt},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -683,7 +683,7 @@ impl Manager {
             session.children.iter().any(|app| {
                 app.kind == Kind::Terminal
                     && app.stage == Stage::Running
-                    && process.in_job(app.job.as_handle()).unwrap_or(false)
+                    && app.job.contains(process).unwrap_or(false)
             })
         })
     }

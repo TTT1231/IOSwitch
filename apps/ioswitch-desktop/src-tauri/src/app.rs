@@ -321,8 +321,6 @@ impl ShellChoice {
 pub struct ShellVersion {
     pub name: &'static str,
     pub program: PathBuf,
-    /// 微软商店版，列出来但不能选
-    pub store: bool,
 }
 
 /// 界面上显示的设置，没设过的项是自动选的结果
@@ -332,8 +330,6 @@ pub struct ShellSettings {
     pub name: &'static str,
     /// 找不到时为空
     pub program: String,
-    /// 微软商店版的 PowerShell，不能用作受管终端
-    pub store: bool,
     /// 电脑上找到的几个版本，点“更改”时列出来。只有 PowerShell 有
     pub versions: Vec<ShellVersion>,
     pub window: Window,
@@ -493,8 +489,6 @@ impl Core {
                 .find(|app| app.id == "powershell")
                 .and_then(|target| target.app.as_mut())
             {
-                // 商店版 PowerShell 不能作为受管终端，验收客户端用系统自带的 Windows PowerShell
-                app.program = crate::fixture::shell_program();
                 app.args = crate::fixture::shell_args()?;
             }
             core
@@ -730,10 +724,6 @@ impl Core {
         ShellSettings {
             id: shell,
             name: shell.title(),
-            store: shell == ShellId::Powershell
-                && program
-                    .as_deref()
-                    .is_some_and(ioswitch_terminal::process::packaged),
             program: shown(program.as_ref()).unwrap_or_default(),
             versions: match shell {
                 ShellId::Powershell => self.powershells.clone(),
@@ -1206,8 +1196,9 @@ fn standalone_powershell() -> Option<PathBuf> {
         .find(|path| path.is_file() && !ioswitch_terminal::process::packaged(path))
 }
 
-/// 电脑上找到的 PowerShell，能用的在前，默认用第一个
-fn powershells() -> Vec<ShellVersion> {
+/// 电脑上找到的 PowerShell，默认用第一个。新版优先；独立安装的排在商店版前面，
+/// 它启动的程序不会带上 PowerShell 的应用身份
+pub fn powershells() -> Vec<ShellVersion> {
     let system =
         PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
             .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
@@ -1216,22 +1207,15 @@ fn powershells() -> Vec<ShellVersion> {
         .map(|dir| PathBuf::from(dir).join(r"Microsoft\WindowsApps\pwsh.exe"))
         .filter(|path| fs::symlink_metadata(path).is_ok());
     [
-        ("PowerShell 7", standalone_powershell(), false),
+        ("PowerShell 7", standalone_powershell()),
+        ("PowerShell 7 商店版", store),
         (
             "Windows PowerShell",
             Some(system).filter(|path| path.is_file()),
-            false,
         ),
-        ("PowerShell 7 商店版", store, true),
     ]
     .into_iter()
-    .filter_map(|(name, program, store)| {
-        program.map(|program| ShellVersion {
-            name,
-            program,
-            store,
-        })
-    })
+    .filter_map(|(name, program)| program.map(|program| ShellVersion { name, program }))
     .collect()
 }
 
@@ -1243,11 +1227,7 @@ fn find_cli() -> Option<PathBuf> {
 }
 
 fn app_targets(powershells: &[ShellVersion]) -> Vec<AppTarget> {
-    // 商店版不能用作受管终端，自动选的时候跳过
-    let powershell = powershells
-        .iter()
-        .find(|version| !version.store)
-        .map(|version| version.program.clone());
+    let powershell = powershells.first().map(|version| version.program.clone());
     let mut targets = vec![];
     let shells: [(ShellId, &str, Option<PathBuf>, &str); 3] = [
         (
@@ -1672,35 +1652,26 @@ pub async fn pick_program(window: WebviewWindow) -> Result<Option<String>, Strin
 mod tests {
     use std::path::Path;
 
-    use super::{ShellId, ShellVersion, app_targets, powershells, split_args, terminal_args};
+    use super::{ShellId, app_targets, powershells, split_args, terminal_args};
 
     #[test]
-    fn default_powershell_is_never_the_store_version() {
-        let version = |name, program: &str, store| ShellVersion {
-            name,
-            program: program.into(),
-            store,
-        };
-        let chosen = |versions: &[ShellVersion]| {
-            let targets = app_targets(versions);
-            let target = targets.iter().find(|target| target.id == "powershell");
-            target.unwrap().app.as_ref().map(|app| app.program.clone())
-        };
-        let store = version("PowerShell 7 商店版", r"C:\WindowsApps\pwsh.exe", true);
-        let system = version("Windows PowerShell", r"C:\Windows\powershell.exe", false);
-        assert_eq!(
-            chosen(&[system.clone(), store.clone()]),
-            Some(system.program.clone())
-        );
-        assert_eq!(chosen(&[store]), None);
-        // 每台 Windows 都有系统自带的，排在商店版前面
+    fn newest_powershell_is_the_default() {
         let found = powershells();
-        assert!(
-            found
-                .iter()
-                .any(|version| version.name == "Windows PowerShell")
+        let order = ["PowerShell 7", "PowerShell 7 商店版", "Windows PowerShell"];
+        let places: Vec<_> = found
+            .iter()
+            .map(|version| order.iter().position(|name| *name == version.name).unwrap())
+            .collect();
+        assert!(places.is_sorted(), "{found:?}");
+        // 每台 Windows 都有系统自带的，排在最后
+        assert_eq!(
+            found.last().map(|version| version.name),
+            Some("Windows PowerShell")
         );
-        assert!(found.iter().take_while(|version| !version.store).count() > 0);
+        let targets = app_targets(&found);
+        let target = targets.iter().find(|target| target.id == "powershell");
+        let app = target.unwrap().app.as_ref().unwrap();
+        assert_eq!(app.program, found[0].program);
     }
 
     #[test]

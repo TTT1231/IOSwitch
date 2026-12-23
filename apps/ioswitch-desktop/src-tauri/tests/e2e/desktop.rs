@@ -52,8 +52,7 @@ pub fn client() -> ExitCode {
         return Failed.into();
     };
     let log = data.join("logs/mihomo.log");
-    // 受管终端本身是 Windows PowerShell（商店版 PowerShell 不能作为受管终端），
-    // 业务命令脚本要 PowerShell 7，在终端里另起
+    // 没装 PowerShell 7 时受管终端是 Windows PowerShell，业务命令脚本要 PowerShell 7，在终端里另起
     let pwsh = ioswitch_desktop_lib::app::powershell()
         .map(Path::to_owned)
         .unwrap_or(session.pwsh);
