@@ -33,6 +33,7 @@ import {
     chooseWindow,
     programChoices,
     settingsPage,
+    findWindows,
     windowChanged,
     windowChoices,
 } from "./settings";
@@ -321,7 +322,7 @@ const IMPORT = "import";
 const TERMINALS = [
     { value: "powershell", name: "PowerShell" },
     { value: "cmd", name: "Cmd" },
-    { value: "git-bash", name: "Git Bash" },
+    { value: "git-bash", name: "Bash" },
 ];
 
 const lineLabel = (snapshot: Snapshot, profile: Profile) =>
@@ -1036,6 +1037,7 @@ function bindEvents() {
             if (page && S.page !== page) {
                 S.page = page;
                 draw(true);
+                if (page === "settings") void findWindows();
             }
             return;
         }
@@ -1155,6 +1157,8 @@ function bindEvents() {
         queueMicrotask(draw);
     });
     window.addEventListener("resize", closeMenu);
+    // 设置页开着，切出去装完终端再回来
+    window.addEventListener("focus", () => S.page === "settings" && void findWindows());
 
     // 按下和松开都在弹窗外才关闭，避免选中文字时拖出去误关
     let outside = false;

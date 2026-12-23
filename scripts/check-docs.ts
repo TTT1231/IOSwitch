@@ -11,7 +11,7 @@ const foreign = [
     // 终端标题的例子，节点名是用户的
     "PowerShell 美国01",
     "Cmd 美国01",
-    "Git Bash 美国01",
+    "Bash 美国01",
     // Google 地图、Edge 和 Chrome 自己的文字
     "在 Google 地图中打开",
     "导入收藏夹",

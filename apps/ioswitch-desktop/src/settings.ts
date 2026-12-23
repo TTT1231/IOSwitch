@@ -222,6 +222,22 @@ async function commit(command: string, args: Record<string, unknown>, done: stri
     toast(problem || done, Boolean(problem));
 }
 
+let finding = false;
+
+/** 重新找电脑上装了哪些终端窗口。没找完不再找，免得连不上的网络盘越积越多 */
+export async function findWindows() {
+    if (finding) return;
+    finding = true;
+    try {
+        await invoke("find_windows");
+        await host?.refresh();
+    } catch {
+        // 没找成就照上次的列，下次进来再找
+    } finally {
+        finding = false;
+    }
+}
+
 /** 保存某个终端的一部分设置 */
 const save = (shell: ShellId, patch: Patch, done: string) =>
     commit("set_shell", { patch: { shell, ...patch } }, done, () => (pending = null));

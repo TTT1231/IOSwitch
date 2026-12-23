@@ -135,8 +135,8 @@ pub struct Core {
     pub(crate) profiles_file: PathBuf,
     core_file: PathBuf,
     apps: Vec<AppTarget>,
-    /// 找终端窗口用的程序
-    finder: Finder,
+    /// 找终端窗口用的程序。需要同时持有时先锁 `inner`
+    finder: Mutex<Finder>,
     /// 电脑上找到的 PowerShell，能用的在前
     powershells: Vec<ShellVersion>,
     /// 启动档案和更新它的节点互斥。需要同时持有时先锁它，再锁 `inner`
@@ -151,6 +151,8 @@ pub struct Core {
 pub(crate) struct Inner {
     pub saved: Saved,
     pub loaded: HashMap<String, Loaded>,
+    /// 上次查到的终端设置。快照每秒都取，不能每次都去看硬盘
+    pub shells: Vec<ShellSettings>,
     pub verge: Verge,
     /// 内核正在使用的线路，没有运行时为空
     pub active: Option<Line>,
@@ -272,7 +274,7 @@ impl ShellId {
         match self {
             Self::Powershell => "PowerShell",
             Self::Cmd => "Cmd",
-            Self::GitBash => "Git Bash",
+            Self::GitBash => "Bash",
         }
     }
 
@@ -570,13 +572,14 @@ impl Core {
             log_file,
             data_dir,
             apps: app_targets(&powershells),
-            finder: Finder::new(),
+            finder: Mutex::new(Finder::new()),
             powershells,
             line: Mutex::new(()),
             web_data: RwLock::new(()),
             inner: Mutex::new(Inner {
                 saved,
                 loaded: HashMap::new(),
+                shells: vec![],
                 verge: Verge::default(),
                 active: None,
                 updating: HashSet::new(),
@@ -600,6 +603,7 @@ impl Core {
                 let loaded = core.load_proxy(&proxy);
                 inner.loaded.insert(proxy.id, loaded);
             }
+            core.check_shells(&mut inner);
         }
         core.sync_proxies();
         core.seed_proxies(default.as_deref());
@@ -644,9 +648,7 @@ impl Core {
                 .map(|target| self.app_info(target, &inner.saved))
                 .collect(),
             resuming: inner.resuming,
-            shells: ShellId::ALL
-                .map(|shell| self.shell_settings(shell, inner.saved.shell(shell)))
-                .to_vec(),
+            shells: inner.shells.clone(),
             confirm_quit: !inner.saved.quiet_quit,
             ipapi_key_tail: inner.saved.ipapi_key.as_deref().map(|key| {
                 let chars: Vec<char> = key.chars().collect();
@@ -736,7 +738,7 @@ impl Core {
 
     /// 这种终端能用的窗口。用户选的终端程序还在时排在最后，不会被自动选中
     fn windows(&self, shell: ShellId, program: Option<&Path>, choice: &ShellChoice) -> Vec<Found> {
-        let mut found = self.finder.windows(shell, program);
+        let mut found = lock(&self.finder).windows(shell, program);
         if let Some(terminal) = choice
             .terminal
             .as_ref()
@@ -748,6 +750,20 @@ impl Core {
             });
         }
         found
+    }
+
+    /// 重新找电脑上装了哪些终端窗口。会读 PATH 里的每个目录，有连不上的网络盘时可能要等一会儿
+    pub fn find_windows(&self) {
+        let finder = Finder::new();
+        *lock(&self.finder) = finder;
+        self.check_shells(&mut lock(&self.inner));
+    }
+
+    /// 核对找到过的窗口还在不在，记下来给快照用
+    fn check_shells(&self, inner: &mut Inner) {
+        inner.shells = ShellId::ALL
+            .map(|shell| self.shell_settings(shell, inner.saved.shell(shell)))
+            .to_vec();
     }
 
     fn shell_settings(&self, shell: ShellId, choice: &ShellChoice) -> ShellSettings {
@@ -806,6 +822,8 @@ impl Core {
             let program = self.shell_program(patch.shell, &choice);
             let found = self.windows(patch.shell, program.as_deref(), &choice);
             if found.iter().all(|item| item.window != window) {
+                // 菜单打开后才卸载的，别再列着
+                self.check_shells(&mut inner);
                 return Err(match window {
                     Window::Custom => "先选择终端程序".into(),
                     _ => format!("没有找到 {}，请换一种窗口", window.name()),
@@ -816,7 +834,9 @@ impl Core {
         inner.edit(&self.profiles_file, |saved| {
             *saved.shell_mut(patch.shell) = choice;
             Ok(())
-        })
+        })?;
+        self.check_shells(&mut inner);
+        Ok(())
     }
 
     /// 按设置打开受管终端。`cwd` 是 CLI 发起命令时的目录，桌面菜单打开时用用户目录
@@ -836,7 +856,9 @@ impl Core {
         cwd: Option<PathBuf>,
     ) -> Result<u32, String> {
         let (choice, node) = {
-            let inner = lock(&self.inner);
+            let mut inner = lock(&self.inner);
+            // 选过的窗口可能刚卸载，打开后要说明换成了哪个
+            self.check_shells(&mut inner);
             let node = inner.active.as_ref().map(|line| line.node.clone());
             (inner.saved.shell(shell).clone(), node)
         };
@@ -1284,7 +1306,7 @@ fn app_targets(powershells: &[ShellVersion]) -> Vec<AppTarget> {
             "找不到 PowerShell",
         ),
         (ShellId::Cmd, "Cmd", cmd(), "找不到 cmd"),
-        (ShellId::GitBash, "Git Bash", git_bash(), "找不到 Git Bash"),
+        (ShellId::GitBash, "Bash", git_bash(), "找不到 Bash"),
     ];
     for (shell, name, program, missing) in shells {
         let id = shell.id();
@@ -1599,6 +1621,16 @@ pub async fn activate(core: State<'_, Arc<Core>>, id: String) -> Result<(), Stri
 #[tauri::command]
 pub async fn launch_app(core: State<'_, Arc<Core>>, id: String) -> Result<u32, String> {
     blocking(core, move |core| core.launch(&id)).await
+}
+
+/// 进入设置页和切回来时找一次终端窗口，不用一直查
+#[tauri::command]
+pub async fn find_windows(core: State<'_, Arc<Core>>) -> Result<(), String> {
+    blocking(core, |core| {
+        core.find_windows();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
