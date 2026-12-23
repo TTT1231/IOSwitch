@@ -25,7 +25,8 @@
         "check:pr": "node scripts/check-pr.ts",
         "check:secrets": "node scripts/check-secrets.ts --all",
         "check:links": "node scripts/check-links.ts",
-        "check:ci:static": "pnpm lint && pnpm typecheck && pnpm check:secrets && pnpm check:links",
+        "check:docs": "node scripts/check-docs.ts",
+        "check:ci:static": "pnpm lint && pnpm typecheck && pnpm check:secrets && pnpm check:links && pnpm check:docs",
         "check:ci:unit": "pnpm test"
     },
     "devDependencies": {
