@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -75,11 +75,49 @@ test("测试小节重复、为空或没写测试的提交都拒绝", () => {
     check(1, `## 测试\n\n${head}\n${e2e}\n`, "测试的提交");
 });
 
-test("测试的提交必须是 PR 最新的提交", () => {
+test("测试的提交要写对，而且在分支里", () => {
     check(0, pr(head, ...rows).replace(sha.slice(0, 7), sha));
-    check(1, pr(head, ...rows).replace(sha.slice(0, 7), "903048e"), "不是 PR 最新的提交");
+    check(1, pr(head, ...rows).replace(sha.slice(0, 7), "903048e"), "不在这个分支里");
     check(1, pr(head, ...rows).replace(sha.slice(0, 7), "4e01e"), "测试的提交");
     check(1, pr(head, ...rows).replace(sha.slice(0, 7), `${sha.slice(0, 7)}0z`), "测试的提交");
+});
+
+test("测完只改文档，结果继续有效；改了相关代码要重跑", t => {
+    const repo = mkdtempSync(join(tmpdir(), "pr repo-"));
+    t.after(() => rmSync(repo, { recursive: true, force: true }));
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+    const commit = (file: string, ...options: string[]) => {
+        mkdirSync(dirname(join(repo, file)), { recursive: true });
+        writeFileSync(join(repo, file), String(Math.random()));
+        git("add", "-A");
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--no-verify", "-m", file, ...options);
+        return git("rev-parse", "HEAD");
+    };
+    git("init", "-q");
+    const base = commit("README.md");
+    const checkAt = (status: number, tested: string, current: string, table: string[], message?: string) => {
+        const env: NodeJS.ProcessEnv = { ...process.env, BASE_SHA: base, HEAD_SHA: current };
+        delete env.IOSWITCH_CHANGED_FILES;
+        env.PR_BODY = pr(head, ...table).replace(sha.slice(0, 7), tested.slice(0, 7));
+        const result = spawnSync(process.execPath, [script], { cwd: repo, encoding: "utf8", env });
+        assert.equal(result.status, status, result.stderr);
+        if (message) assert.match(result.stderr, new RegExp(message));
+    };
+
+    const tested = commit(config);
+    const docs = commit("docs/testing.md");
+    checkAt(0, tested, docs, rows);
+    // 只影响冒烟的改动，也让包含冒烟的完整验收作废，不影响 DoH
+    const smoke = commit("apps/ioswitch-desktop/src-tauri/src/network/ipcheck.rs");
+    checkAt(1, tested, smoke, rows, "`pnpm test:e2e`.*ipcheck\\.rs");
+    const reused = rows.slice(1).map(row => row.replace(" | ✅", `（沿用 ${tested.slice(0, 7)}） | ✅`));
+    checkAt(0, smoke, smoke, [e2e, ...reused]);
+    // 沿用的结果也要核对
+    const changed = commit(config);
+    checkAt(1, changed, changed, [e2e, ...reused], "`pnpm test:e2e:failure`.*config\\.rs");
+    // 改写过的提交 CI 拿不到，本机还留着也不算
+    const amended = commit("docs/testing.md", "--amend");
+    checkAt(1, changed, amended, rows, "不在这个分支里");
 });
 
 test("表外的段落和列表都拒绝", () => {

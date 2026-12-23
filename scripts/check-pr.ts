@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 
-import { browser, changedFiles, inCi, plan } from "./test-plan.ts";
+import { changedFiles, changedSince, inCi, plan, stale, stepOf } from "./test-plan.ts";
 
 const heading = "## 测试";
 const columns = ["测试", "运行结果", "符合预期"];
@@ -27,6 +27,17 @@ function cells(line: string): string[] | undefined {
         .map(cell => cell.trim());
 }
 
+/** 测完只改了不影响这项测试的文件，结果继续有效。 */
+function outdated(name: string, commit: string, sha: string): string | undefined {
+    if (sha.startsWith(commit)) return;
+    const files = changedSince(commit, sha);
+    if (!files)
+        return `测试的提交 ${commit} 不在这个分支里，要重跑测试并更新结果。测完再改要新加提交，不要改写测过的提交。`;
+    const step = stepOf(name);
+    const cause = files.filter(file => (step ? stale([file]).has(step) : stale([file]).size));
+    if (cause.length) return `${name} 是在 ${commit} 上测的，之后又改了 ${cause.join("、")}，要重跑并更新结果。`;
+}
+
 function check(body: string, sha: string, required: string[]): string | undefined {
     const lines = body
         .replace(/\r\n?/g, "\n")
@@ -44,8 +55,6 @@ function check(body: string, sha: string, required: string[]): string | undefine
 
     const commit = /^测试的提交：([0-9a-f]{7,40})(?![0-9a-f])/.exec(section[0] ?? "")?.[1];
     if (!commit) return `「${heading}」第一行写「测试的提交：<提交编号>」，再放测试结果表。`;
-    if (!sha.startsWith(commit))
-        return `测试的提交 ${commit} 不是 PR 最新的提交 ${sha.slice(0, 7)}，换了提交要重跑测试并更新结果。`;
     section.shift();
 
     if (!section.length) return `「${heading}」下面没有测试结果表。`;
@@ -72,12 +81,12 @@ function check(body: string, sha: string, required: string[]): string | undefine
         if (verdict !== "✅" && verdict !== "❌") return `${where}的「符合预期」只能填 ✅ 或 ❌。`;
         if (verdict === "✅") passed = true;
         else if (passed) return `${where}是 ❌，不符合预期的行放在表格最前面。`;
+        const error = outdated(name, /（沿用 ([0-9a-f]{7,40})）$/.exec(result)?.[1] ?? commit, sha);
+        if (error) return error;
     }
 
     const done = rows.filter(row => row[2] === "✅").map(row => row[0]);
-    const missing = required.filter(step =>
-        done.every(name => (step === browser ? !name.startsWith("浏览器") : !name.includes(`\`${step}\``))),
-    );
+    const missing = required.filter(step => done.every(name => stepOf(name) !== step));
     if (missing.length) return `按改动还要跑通这些测试并写进表：${missing.join("、")}。用 pnpm verify 跑并生成测试表。`;
 }
 

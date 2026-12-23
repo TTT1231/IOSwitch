@@ -24,7 +24,7 @@ const steps = [
     browser,
 ] as const;
 
-type Step = (typeof steps)[number];
+export type Step = (typeof steps)[number];
 
 const rules: [RegExp, Step[]][] = [
     [/^apps\/ioswitch-desktop\/src\//, [browser]],
@@ -97,16 +97,32 @@ export function inCi(command: string): boolean {
     );
 }
 
-/** 改了这些文件要在本机跑的测试，按执行顺序。 */
-export function plan(files: string[]): Step[] {
+function pick(files: string[]): Set<Step> {
     const picked = new Set<Step>();
     for (const file of files.map(f => f.replace(/\\/g, "/"))) {
         for (const [pattern, add] of rules) if (pattern.test(file)) add.forEach(step => picked.add(step));
     }
+    return picked;
+}
+
+/** 改了这些文件要在本机跑的测试，按执行顺序。 */
+export function plan(files: string[]): Step[] {
+    const picked = pick(files);
     // 完整验收已经包含冒烟
     if (picked.has("pnpm test:e2e")) picked.delete("pnpm test:e2e:smoke");
     return steps.filter(step => picked.has(step));
 }
+
+/** 测完又改了这些文件，结果作废的测试。冒烟作废，包含它的完整验收也作废。 */
+export function stale(files: string[]): Set<Step> {
+    const picked = pick(files);
+    if (picked.has("pnpm test:e2e:smoke")) picked.add("pnpm test:e2e");
+    return picked;
+}
+
+/** 测试表里的一行是哪个测试。 */
+export const stepOf = (name: string) =>
+    steps.find(step => (step === browser ? name.startsWith("浏览器") : name.includes(`\`${step}\``)));
 
 function git(...args: string[]): string {
     return execFileSync("git", args, { encoding: "utf8" });
@@ -133,4 +149,19 @@ export function changedFiles(): string[] {
             ...lines(git("ls-files", "--others", "--exclude-standard")),
         ]),
     ];
+}
+
+/**
+ * 测过的提交之后又改了哪些文件。不写 head 时和工作区比较，包括没提交的改动。
+ * 测过的提交不在分支里时返回 undefined：改写过历史的提交 CI 拿不到，没法比较。
+ */
+export function changedSince(tested: string, head?: string): string[] | undefined {
+    try {
+        execFileSync("git", ["merge-base", "--is-ancestor", tested, head ?? "HEAD"], { stdio: "ignore" });
+    } catch {
+        return undefined;
+    }
+    // 改名算两个文件，不然只看得到新名字
+    const files = lines(git("diff", "--name-only", "--no-renames", tested, ...(head ? [head] : [])));
+    return head ? files : [...files, ...lines(git("ls-files", "--others", "--exclude-standard"))];
 }

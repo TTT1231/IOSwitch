@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { inCi, plan } from "./test-plan.ts";
-import { describe } from "./verify.ts";
+import { describe, table, valid } from "./verify.ts";
 
 const tauri = "apps/ioswitch-desktop/src-tauri/";
 const net = `${tauri}src/network/`;
@@ -94,4 +94,22 @@ test("从各种测试的输出里读出用例数", () => {
     const missing = describe("pnpm test:e2e:doh", 2, "未执行  请指定 IOSWITCH_E2E_CONFIG 和 IOSWITCH_E2E_NODE");
     assert.deepEqual([missing.result, missing.ok], ["未执行", false]);
     assert.equal(describe("pnpm -C apps/ioswitch-desktop bundle", 0, "Finished 1 bundle").result, "通过");
+});
+
+test("只重跑测完之后受影响的测试，沿用的结果写明是哪个提交", () => {
+    const steps = plan([`${net}config.rs`]);
+    const old = (step: string) => ({ name: `\`${step}\``, result: "通过", ok: true, commit: "aaaaaaa" });
+    const results = Object.fromEntries(steps.map(step => [step, old(step)]));
+    const after = (files: string[] | undefined) => [...valid(steps, results, () => files)];
+    assert.deepEqual(after(["docs/testing.md", "scripts/check-pr.ts"]), steps);
+    assert.deepEqual(after([`${net}ipcheck.rs`]), ["pnpm test:e2e:failure", "pnpm test:e2e:doh"]);
+    assert.deepEqual(after([`${net}config.rs`]), []);
+    assert.deepEqual(after(undefined), []);
+    assert.deepEqual([...valid(steps, {}, () => [])], []);
+
+    const [first, second] = steps.map(old);
+    assert.match(table([first, second], "bbbbbbb"), /^测试的提交：aaaaaaa(?![\s\S]*沿用)/);
+    const mixed = table([{ ...first, commit: "bbbbbbb" }, second], "bbbbbbb");
+    assert.match(mixed, /^测试的提交：bbbbbbb/);
+    assert.match(mixed, /failure` \| 通过（沿用 aaaaaaa） \| ✅/);
 });
