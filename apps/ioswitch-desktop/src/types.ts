@@ -68,10 +68,12 @@ export interface GoogleVote {
     problem: string | null;
 }
 
-/** Google 把出口认成哪里，按票数定，不参与判定。`split` 是票数一样多，`unknown` 是一票都没有 */
+/** Google 把出口认成哪里，按票数定，不参与判定。`split` 是票数一样多，`unknown` 是一票都没有，两种都是 ASN 注册地也帮不上 */
 export interface Google {
     status: "checking" | "decided" | "split" | "unknown";
     country: string | null;
+    /** 页面都查不到，`country` 是按 ASN 注册地推测的 */
+    guessed: boolean;
     votes: GoogleVote[];
 }
 
@@ -87,7 +89,7 @@ export interface Registration {
     status: Field;
     /** 登记单位的地址，一行写完。是单位在哪，不是 IP 在哪 */
     address: Field;
-    /** 在地图上找什么，比地址晚一点有。`exact` 为假时 Google 认不出门牌，只显示所在的城市或国家 */
+    /** 在地图上找什么，比地址晚一点有。`exact` 为假时 Google 认不出门牌，只显示所在的路、区、城市或国家 */
     map: { query: string; exact: boolean } | null;
     /** ASN 注册在哪个国家或地区，两位代码 */
     asn_country: Field;
