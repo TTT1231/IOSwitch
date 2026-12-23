@@ -1443,6 +1443,7 @@ impl Shared {
             updated_at: 0,
         }
         .save(&session.dir)?;
+        open_gate(&session)?;
         let mut inner = lock(&self.inner);
         inner.session = Some(session);
         inner.state.status = Status::Running;
@@ -1545,6 +1546,7 @@ impl Shared {
         store::save_base(dir, &profile.chain)?;
         // 内核自己的下载标记与这里重写过的订阅缓存对不上，每次都从头记
         let _ = fs::remove_file(dir.join("cache.db"));
+        config::write_gate(dir, false)?;
         let file = dir.join(store::ACTIVE);
         store::replace(&file, text)?;
 
@@ -2317,6 +2319,20 @@ fn wait_forwarding(session: &mut Session, timeout: Duration) -> Result<(), Error
         thread::sleep(Duration::from_millis(50));
     }
     Err(Error::Core("内核没有按时开始转发".into()))
+}
+
+/// 出口核对通过，让内核开始接受业务请求。确认换上了才算激活成功
+fn open_gate(session: &Session) -> Result<(), Error> {
+    config::write_gate(&session.dir, true)?;
+    let request = |method: &str, path: &str| {
+        controller::request(session.endpoint, Some(&session.secret), method, path)
+    };
+    let updated = request("PUT", &format!("/providers/rules/{}", config::GATE))?.code == 204;
+    let gates = request("GET", "/providers/rules")?.body;
+    if !updated || gates["providers"][config::GATE]["ruleCount"] != config::GATE_OPEN_COUNT {
+        return Err(Error::Core("内核没有开始接受请求".into()));
+    }
+    Ok(())
 }
 
 fn forwards(proxy_port: u16) -> std::io::Result<bool> {

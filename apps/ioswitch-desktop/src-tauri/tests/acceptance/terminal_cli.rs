@@ -2025,3 +2025,96 @@ fn terminal_cli_closes_right_after_the_core_exits() {
     let error = core.network().state().error.unwrap();
     assert!(error.contains("内核意外退出"), "{error}");
 }
+
+/// 留着的普通子 Shell 用的还是同一个端口。档案重新启动时，出口核对通过之前它的请求都被拒绝：
+/// 出口对不上就一个也不放，对得上才接着用
+#[test]
+fn terminal_cli_plain_connection_waits_for_the_exit_check() {
+    use std::io::Write as _;
+    let mut world = World::new();
+    let (desktop, a, _) = desktop(&mut world);
+    let core = desktop.core.clone();
+    let script = world.dir.join("loop.mjs");
+    // 不停地发请求，普通 HTTP 和 CONNECT 各一半
+    fs::write(
+        &script,
+        r#"import http from "node:http";
+const { hostname: host, port } = new URL(process.env.http_proxy);
+const skip = () => {};
+setInterval(() => {
+    const headers = { host: "early.test", connection: "close" };
+    http.get({ host, port, path: "http://early.test/", headers, agent: false }, res => res.resume()).on("error", skip);
+    http.request({ host, port, method: "CONNECT", path: "early-tls.test:443", agent: false })
+        .on("connect", (_, socket) => socket.on("error", skip).end("x"))
+        .on("error", skip)
+        .end();
+}, 20);
+setTimeout(() => process.exit(), 60000);
+"#,
+    )
+    .unwrap();
+    let mut child = without_proxies(Command::new(&desktop.cli).arg("-c").current_dir(&world.dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input
+        .write_all(format!("node \"{}\"\r\n", script.display()).as_bytes())
+        .unwrap();
+    // 上游收到的业务请求和出口探测
+    let seen = |host: &str| {
+        world.control("")["socks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|target| target.as_str().unwrap().starts_with(host))
+            .count()
+    };
+    let refused = || {
+        fs::read_to_string(&world.settings.log_file)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("early") && line.contains("using REJECT"))
+            .count()
+    };
+    assert!(
+        wait(|| seen("early.test") > 0 && seen("early-tls.test") > 0),
+        "子 Shell 没有发出请求"
+    );
+    let port = running_port(&core);
+
+    // 出口对不上：探测晚回应，拉长核对的时间
+    core.stop().unwrap();
+    world.control("exit=198.51.100.9&exit_delay=1500");
+    let (before, probes, rejected) = (seen("early"), seen("exit.test"), refused());
+    let error = core.activate(&a).unwrap_err();
+    assert!(error.contains("实际 198.51.100.9"), "{error}");
+    assert!(seen("exit.test") > probes, "没有核对出口");
+    assert_eq!(seen("early"), before, "出口没核对就放出了请求");
+    assert!(refused() > rejected, "核对期间没有请求到达内核");
+
+    // 出口对得上：核对期间不放，通过后接着能用
+    world.control(&format!("exit={EXIT}"));
+    let (before, probes) = (seen("early"), seen("exit.test"));
+    thread::scope(|scope| {
+        let activation = scope.spawn(|| core.activate(&a));
+        assert!(wait(|| seen("exit.test") > probes), "没有核对出口");
+        thread::sleep(Duration::from_millis(800));
+        assert_eq!(seen("early"), before, "出口没核对完就放出了请求");
+        activation.join().unwrap().unwrap();
+    });
+    assert_eq!(running_port(&core), port, "子 Shell 要用的端口变了");
+    let (plain, tls) = (seen("early.test"), seen("early-tls.test"));
+    assert!(
+        wait(|| seen("early.test") > plain && seen("early-tls.test") > tls),
+        "核对通过后子 Shell 仍不能联网"
+    );
+    let _ = Command::new("taskkill")
+        .creation_flags(NO_WINDOW)
+        .args(["/F", "/T", "/PID", &child.id().to_string()])
+        .output();
+    drop(input);
+    child.wait().unwrap();
+}

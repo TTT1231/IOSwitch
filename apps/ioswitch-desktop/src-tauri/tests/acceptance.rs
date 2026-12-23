@@ -3540,6 +3540,18 @@ fn generated_config_is_complete() {
     let rules = sub_rules(&config);
     assert_eq!(rules.last().unwrap(), "MATCH,profile-proxy");
     assert!(!rules.contains(&"MATCH,REJECT".into()));
+    // 放行开关在本机放行之后、局域网和档案出口之前
+    let gate = rules
+        .iter()
+        .position(|rule| rule.contains("(RULE-SET,ioswitch-gate)"))
+        .unwrap();
+    assert!(rules[gate].ends_with(",REJECT"));
+    assert_eq!(rules[gate - 1], "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve");
+    assert!(
+        !rules[..gate]
+            .iter()
+            .any(|rule| rule.contains("profile-proxy"))
+    );
     for rule in &rules {
         if rule.contains("IP-CIDR") || rule.contains("IP-CIDR6") {
             assert!(
