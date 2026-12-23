@@ -21,6 +21,7 @@ apps/ioswitch-desktop/               桌面端，Tauri
 │   └── assets/                      Edge、Chrome 和 Google 的图标
 └── src-tauri/
     ├── src/
+    │   ├── main.rs、lib.rs          启动：单实例、窗口、托盘、本地管道，注册前端命令
     │   ├── app.rs                   档案、代理和出口记录，前端调用的命令
     │   ├── accounts.rs              账号的保存和删除，打开网页版，换线路后重新打开
     │   ├── browser/                 网页版用的浏览器，不碰会话和内核
@@ -86,7 +87,7 @@ docs/
     ├── design-core.md               设计：为什么这样做，试过什么不行，实测结论
     ├── acceptance.md                真实验收：线路怎么准备，跑的时候注意什么，结果怎么看
     └── not-do.md                    明确不做的事
-scripts/                             提交信息、PR 正文和凭据检查，Rust 测试入口、构建 ioswitch.exe、清理
+scripts/                             提交信息、PR 正文、凭据和文档检查，Rust 测试入口、构建 ioswitch.exe、清理
 .github/workflows/                   CI，PR 标题和正文检查
 ```
 
