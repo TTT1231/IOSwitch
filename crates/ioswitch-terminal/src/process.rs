@@ -15,8 +15,8 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_INSUFFICIENT_BUFFER, FILETIME, GetLastError, HANDLE, LocalFree, WAIT_OBJECT_0,
-        WAIT_TIMEOUT,
+        DuplicateHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, GetLastError, HANDLE, LocalFree,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::{
         Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY,
@@ -35,17 +35,19 @@ use windows_sys::Win32::{
             SetInformationJobObject, TerminateJobObject,
         },
         RemoteDesktop::ProcessIdToSessionId,
+        SystemServices::JOB_OBJECT_ASSIGN_PROCESS,
         Threading::{
             CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
             GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes,
             InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
-            OpenProcessToken, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE,
-            PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES,
-            STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute,
-            WaitForSingleObject,
+            OpenProcessToken, PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, PROCESS_DUP_HANDLE,
+            PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread,
+            STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+            UpdateProcThreadAttribute, WaitForSingleObject,
         },
+        WindowsProgramming::PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE,
     },
 };
 
@@ -69,14 +71,15 @@ impl Process {
         Self::open_with(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE)
     }
 
-    /// 还要能加入作业
+    /// 还要能加入作业，并接收 [`Job::share`] 的句柄
     pub fn open_for_job(pid: u32) -> io::Result<Self> {
         Self::open_with(
             pid,
             PROCESS_QUERY_LIMITED_INFORMATION
                 | PROCESS_SYNCHRONIZE
                 | PROCESS_TERMINATE
-                | PROCESS_SET_QUOTA,
+                | PROCESS_SET_QUOTA
+                | PROCESS_DUP_HANDLE,
         )
     }
 
@@ -341,8 +344,7 @@ pub fn same_name(a: &Path, b: &Path) -> bool {
     name(a).is_some() && name(a) == name(b)
 }
 
-/// 商店应用：执行别名或包目录里的程序。商店版 PowerShell 启动的程序会离开作业，
-/// IOSwitch 被强制结束时没法一起关闭，受管终端不用它
+/// 商店应用：执行别名或包目录里的程序
 pub fn packaged(path: &Path) -> bool {
     let text = path.to_string_lossy().to_lowercase();
     text.contains(r"\microsoft\windowsapps\") || text.contains(r"\program files\windowsapps\")
@@ -403,6 +405,36 @@ impl Job {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// 给 `process` 一份句柄，只能用来往作业里加进程。返回值是对方进程里的句柄，
+    /// 对方用 [`Job::from_shared`] 接过去
+    pub fn share(&self, process: &Process) -> io::Result<u64> {
+        let mut handle = ptr::null_mut();
+        // SAFETY: 两个句柄在调用期间有效，复制出来的句柄归对方进程
+        if unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                self.raw(),
+                process.raw(),
+                &mut handle,
+                JOB_OBJECT_ASSIGN_PROCESS,
+                0,
+                0,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(handle as usize as u64)
+    }
+
+    /// # Safety
+    ///
+    /// `handle` 必须是别的进程用 [`Job::share`] 给本进程的，只能接一次
+    pub unsafe fn from_shared(handle: u64) -> Self {
+        // SAFETY: 由调用者保证
+        Self(unsafe { OwnedHandle::from_raw_handle(handle as usize as HANDLE) })
     }
 
     pub fn terminate(&self, code: u32) {
@@ -487,8 +519,9 @@ fn environment_block(env: &[(OsString, OsString)]) -> Vec<u16> {
 }
 
 /// 用给定的环境创建挂起的进程，沿用当前控制台和标准输入输出。`raw` 原样接在命令行后面，
-/// 用于 Cmd 的 `/k`，它不认反斜杠转义的引号。给了 `job` 就在创建时放进作业，
-/// 早于商店应用自己的作业，后代进程也留在里面。
+/// 用于 Cmd 的 `/k`，它不认反斜杠转义的引号。给了 `job` 就在恢复前放进去，后代进程也留在里面：
+/// 微软商店版 PowerShell 创建时自带作业，只能再进空作业，所以 `job` 里不能有别的进程；
+/// Windows 默认让它启动的程序脱离作业，要用进程策略关掉。
 /// 只有标准句柄会被继承：本程序的管道和作业句柄创建时都不可继承
 pub fn spawn_suspended(
     program: &Path,
@@ -517,7 +550,7 @@ pub fn spawn_suspended(
             .collect::<Vec<_>>()
     });
     let block = environment_block(env);
-    let jobs: [HANDLE; 1] = [job.map_or(ptr::null_mut(), Job::raw)];
+    let policy = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE;
     let mut attributes = vec![];
     // SAFETY: 只读取本进程的标准句柄；属性表按查询到的大小分配，用完删除
     unsafe {
@@ -543,9 +576,9 @@ pub fn spawn_suspended(
             if UpdateProcThreadAttribute(
                 list,
                 0,
-                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
-                jobs.as_ptr().cast(),
-                size_of_val(&jobs),
+                PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY as usize,
+                (&raw const policy).cast(),
+                size_of_val(&policy),
                 ptr::null_mut(),
                 ptr::null(),
             ) == 0
@@ -577,13 +610,18 @@ pub fn spawn_suspended(
         if ok == 0 {
             return Err(error);
         }
-        Ok(Suspended {
+        let child = Suspended {
             process: Process {
                 handle: OwnedHandle::from_raw_handle(info.hProcess),
                 pid: info.dwProcessId,
             },
             thread: Some(OwnedHandle::from_raw_handle(info.hThread)),
-        })
+        };
+        // 放不进去时丢弃 child，挂起的进程随之结束
+        if let Some(job) = job {
+            job.assign(&child.process)?;
+        }
+        Ok(child)
     }
 }
 
@@ -682,7 +720,7 @@ mod tests {
         );
     }
 
-    /// 创建时就放进作业的 Shell，它启动的程序也在作业里，结束作业时一起退出
+    /// 恢复前放进作业的 Shell，它启动的程序也在作业里，结束作业时一起退出
     #[test]
     fn descendants_of_a_shell_created_in_the_job_stay_in_it() {
         let comspec = PathBuf::from(std::env::var_os("ComSpec").unwrap());

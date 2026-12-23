@@ -2,7 +2,7 @@
 
 静态检查、脚本测试和全部 Rust 测试由 CI 跑，结果看 PR 的检查，不在本机重跑，也不写进 PR。
 
-CI 跑不了的测试，改完在仓库根目录跑 `pnpm verify`，需要 Node 24 或更高版本。它按改动的文件选出真实验收、要真窗口或授权的用例、打包和浏览器看界面，逐个运行；提交后再跑，会把 PR 的「测试」小节写进 `target/pr-tests.md`。没有要在本机跑的，PR 就不写这一节。CI 按同样的规则核对 PR 正文：漏跑的、旧提交上的结果、CI 已经跑过的都过不了。`pnpm verify --list` 只列出要跑哪些。
+CI 跑不了的测试，改完在仓库根目录跑 `pnpm verify`，需要 Node 24 或更高版本。它按改动的文件选出真实验收、要真窗口、授权或商店版 PowerShell 7 的用例、打包和浏览器看界面，逐个运行；提交后再跑，会把 PR 的「测试」小节写进 `target/pr-tests.md`。没有要在本机跑的，PR 就不写这一节。CI 按同样的规则核对 PR 正文：漏跑的、旧提交上的结果、CI 已经跑过的都过不了。`pnpm verify --list` 只列出要跑哪些。
 
 写代码时只跑相关的：`pnpm test:rust subscription` 只跑名字里带这个词的用例，`pnpm test:rust:fast` 跳过两个各约 2 分钟的长用例。Rust 测试用真实的 Mihomo、`ioswitch.exe`、Edge 和 Chrome，其余服务都在本机模拟，不访问外网。需要 Node、Python、PowerShell 7 和 Git Bash，以及一个内网 IPv4 地址，内核文件的获取方式见 [binaries](../apps/ioswitch-desktop/src-tauri/binaries/README.md)。
 

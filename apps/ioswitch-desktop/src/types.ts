@@ -235,10 +235,8 @@ export interface ShellSettings {
     id: ShellId;
     name: string;
     program: string;
-    /** 微软商店版的 PowerShell，不能用作受管终端 */
-    store: boolean;
     /** 电脑上找到的几个版本，只有 PowerShell 有 */
-    versions: { name: string; program: string; store: boolean }[];
+    versions: { name: string; program: string }[];
     window: Window;
     windows_terminal: boolean;
     terminal: string;
