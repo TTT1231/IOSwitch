@@ -1,7 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
-import { accountMenu, accountsSection, bindAccounts, isMasked, pickAccountMenu, reportFailures } from "./accounts";
+import {
+    accountMenu,
+    accountsSection,
+    askLink,
+    bindAccounts,
+    isMasked,
+    pickAccountMenu,
+    reportFailures,
+} from "./accounts";
 import { bindEnvironment, environmentSection } from "./browsers";
 import { bindTips, morph, placeMenu } from "./dom";
 import { needsNode, plainError } from "./errors";
@@ -831,6 +839,7 @@ function applySnapshot(next: Snapshot, force: boolean) {
     drawProxyDialogs();
     drawChecks(next);
     reportFailures(next);
+    askLink(next);
 }
 
 async function refresh(force = false) {

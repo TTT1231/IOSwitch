@@ -4,6 +4,7 @@ import { browserName, browserPicker, defaultBrowser } from "./browsers";
 import type { BrowserId, Platform, Profile, SavedAccount, Snapshot, WebState } from "./types";
 import {
     closeDialog,
+    dialog,
     errorLine,
     esc,
     formatDay,
@@ -134,7 +135,7 @@ async function openWeb(account: Account) {
     if (problem) toast(problem, true);
 }
 
-/** 换线路后自动重新打开时没通过的，逐个提示一次 */
+/** 自动打开时没通过的，逐个提示一次 */
 let failureSeen = 0;
 
 export function reportFailures(snapshot: Snapshot) {
@@ -144,9 +145,51 @@ export function reportFailures(snapshot: Snapshot) {
     const accounts = snapshot.profiles.flatMap(profile => profile.accounts);
     const lines = fresh.map(item => {
         const account = accounts.find(found => found.id === item.account);
-        return `${account ? `${account.kind} · ${masked ? "****" : account.name}` : "网页版"} 没有重新打开，${item.message}`;
+        return `${account ? `${account.kind} · ${masked ? "****" : account.name}` : "网页版"} ${item.link ? "没能打开终端里的网页" : "没有重新打开"}，${item.message}`;
     });
     toast(lines.join("；"), true);
+}
+
+/** 正在问用哪个账号打开的网页。关掉弹窗就不打开了 */
+let asking: NonNullable<Snapshot["link"]> | null = null;
+let linkSeen = 0;
+
+/** 终端里打开的网页有几个账号可以用，或者一个都没有。正开着别的弹窗时，等它关掉再问 */
+export function askLink(snapshot: Snapshot | null) {
+    const link = snapshot?.link;
+    if (!link || link.seq <= linkSeen || (dialog.open && !asking)) return;
+    linkSeen = link.seq;
+    asking = link;
+    const accounts = accountsOf(currentProfile()).filter(item => !link.kind || item.kind === link.kind);
+    if (!accounts.length)
+        return openDialog(
+            `还没有 ${link.kind ?? ""}${link.kind ? " " : ""}账号`,
+            `<div class="dbody"><p>添加后用它打开 <strong>${esc(link.host)}</strong></p></div>`,
+            `<button class="btn primary" autofocus data-action="account-add" data-id="${link.kind ?? tab}">${icon("plus")}添加账号</button>`,
+        );
+    const choice = (item: Account, index: number) =>
+        `<button class="choice" ${index ? "" : "autofocus"} data-key="${item.id}" data-action="account-link" data-id="${item.id}"><span class="logo">${LOGO[item.kind]}</span><span class="grow cut">${esc(masked ? "****" : item.name)}</span><small>${browserName(item.browser)}</small></button>`;
+    openDialog(
+        "选择账号",
+        `<div class="dbody"><p>打开 <strong>${esc(link.host)}</strong></p></div><div class="choices">${accounts.map(choice).join("")}</div>`,
+    );
+}
+
+async function openLink(link: NonNullable<Snapshot["link"]>, id: string) {
+    asking = null;
+    closeDialog();
+    opening.add(id);
+    host?.draw();
+    let problem = "";
+    try {
+        await invoke("choose_link", { seq: link.seq, account: id });
+    } catch (error) {
+        problem = String(error);
+    }
+    await host?.refresh();
+    opening.delete(id);
+    host?.draw();
+    if (problem) toast(problem, true);
 }
 
 /** `locked` 表示同类的另一个账号正在启动或停止。断网时不能启动，只能停止 */
@@ -335,10 +378,11 @@ async function add(profile: Profile, name: string) {
     const before = new Set(profile.accounts.map(item => item.id));
     const problem = await call("add_account", { profile: profile.id, kind, name, browser: chosen });
     if (problem) return openAdd(problem);
-    closeDialog();
+    const created = currentProfile()?.accounts.find(item => !before.has(item.id));
+    if (asking && created) void openLink(asking, created.id);
+    else closeDialog();
     toast(`已添加 ${name}`);
     // 账号多时新卡片在最后，可能在屏幕外
-    const created = currentProfile()?.accounts.find(item => !before.has(item.id));
     if (created) document.querySelector(`.account[data-key="${created.id}"]`)?.scrollIntoView({ block: "nearest" });
 }
 
@@ -386,14 +430,21 @@ export function bindAccounts(next: Host) {
         else if (action === "account-add") {
             const snapshot = next.snapshot();
             if (snapshot) chosen = defaultBrowser(snapshot);
+            tab = KINDS.find(kind => kind === id) ?? tab;
             openAdd();
-        } else if (action === "account-web" && account) void openWeb(account);
+        } else if (action === "account-link" && asking) void openLink(asking, id);
+        else if (action === "account-web" && account) void openWeb(account);
         else if (action === "account-run" && account) requestRun(profile, account);
         else if (action === "account-switch" && account) {
             closeDialog();
             void toggle(profile, account);
         } else if (action === "account-remove" && account) void remove(profile, account, button);
         next.draw();
+    });
+    dialog.addEventListener("close", () => {
+        if (asking) void invoke("dismiss_link", { seq: asking.seq });
+        asking = null;
+        askLink(next.snapshot());
     });
     document.addEventListener("input", event => {
         if (event.target instanceof HTMLInputElement && event.target.id === "account-name") openAdd();

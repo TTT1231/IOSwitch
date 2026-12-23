@@ -33,7 +33,8 @@ apps/ioswitch-desktop/               桌面端，Tauri
     │   ├── badge.rs                 受管终端的标识：国家代码和节点编号
     │   ├── map.rs、map.js           Google 地图：经档案线路加载，滚轮直接缩放
     │   ├── tray.rs                  托盘、单实例和退出确认
-    │   ├── ipc.rs                   给 ioswitch 命令的本地管道：状态、连接、打开受管终端
+    │   ├── ipc.rs                   给 ioswitch 命令的本地管道：状态、连接、打开受管终端和网页
+    │   ├── links.rs                 终端里打开的网页：认平台、选账号，转到网页版
     │   └── network/                 内核和受管应用
     │       ├── mod.rs               激活、监视、清理、启动应用，运行编号和实例登记
     │       ├── instance.rs          正在启动的受管实例：登记、确认、取消
@@ -69,11 +70,12 @@ apps/ioswitch-cli/                   命令行 ioswitch.exe，和桌面端同版
 │   ├── connect.rs                   ioswitch -c：普通子 Shell 和受管连接
 │   ├── status.rs                    ioswitch -s 的输出
 │   ├── helper.rs                    受管终端的窗口助手
+│   ├── open.rs                      ioswitch <网址>：终端里的网页交给桌面端
 │   ├── check.rs                     启动脚本执行完后的检查程序
 │   ├── path.rs                      安装时维护用户 PATH
 │   └── inuse.rs                     更新和卸载前查询旧命令行是否占用
 └── tests/cli.rs                     真实 ioswitch.exe 的输出、退出码和子 Shell
-crates/ioswitch-terminal/            桌面端和命令行共用：代理环境、协议、命名管道、Shell 启动脚本、Chrome 的 WebRTC 策略
+crates/ioswitch-terminal/            桌面端和命令行共用：代理环境、协议、命名管道、Shell 启动脚本、拦下终端里打开的浏览器、Chrome 的 WebRTC 策略
 docs/
 ├── testing.md                       测试策略：pnpm verify 管不了的部分，结果怎么算
 └── desktop/

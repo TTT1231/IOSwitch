@@ -179,9 +179,10 @@ impl Shared {
                 return Err(failed(EXPIRED));
             }
         }
+        let linker = lock(&self.linker).clone();
         let job = ticket
             .job()
-            .share_shell(&helper)
+            .share_shell(&helper, linker)
             .map_err(|error| failed(&format!("无法接管终端窗口：{error}")))?;
         let helper_created = helper.created().unwrap_or(since);
         let helper_pid = helper.id();

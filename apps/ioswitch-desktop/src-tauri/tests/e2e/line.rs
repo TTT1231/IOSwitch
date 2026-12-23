@@ -125,6 +125,7 @@ impl Web {
             program,
             dir: work.join("browsers").join(browser.folder()),
             url: poll.url.clone(),
+            link: false,
             follow_language: false,
             // Chrome 的防护要改系统策略，验收不碰
             webrtc: browser == Browser::Edge,

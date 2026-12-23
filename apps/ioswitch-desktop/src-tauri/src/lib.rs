@@ -3,6 +3,7 @@ pub mod app;
 mod badge;
 pub mod browser;
 pub mod ipc;
+pub mod links;
 mod map;
 pub mod network;
 pub mod proxies;
@@ -43,6 +44,8 @@ pub fn run() {
             app.manage(Pipe(Mutex::new(serve(&core))));
             map::open_window(app, &core)?;
             tray::setup(app)?;
+            let handle = app.handle().clone();
+            core.set_show(move || tray::show(&handle));
             #[cfg(feature = "desktop-e2e")]
             fixture::show_aside(app)?;
             // 启动内核和核对出口要几秒，不能挡住窗口
@@ -86,6 +89,8 @@ pub fn run() {
             accounts::set_webrtc_guard,
             accounts::open_web,
             accounts::used_browsers,
+            links::choose_link,
+            links::dismiss_link,
         ])
         .build(context)
         .expect("启动 Tauri 应用失败");

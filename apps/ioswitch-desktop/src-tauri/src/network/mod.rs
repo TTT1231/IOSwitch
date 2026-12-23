@@ -239,6 +239,9 @@ pub enum Stall {
 /// 立即下载档案线路用到的、由 ioswitch 更新的订阅，返回是否下载成功。参数是档案编号
 pub type Updater = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// 接住受管终端里打开的外部网页
+pub type Linker = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// 正在使用的出口，供调用方保存
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exit {
@@ -315,6 +318,7 @@ struct Shared {
     inner: Mutex<Inner>,
     /// 线路连不上时提前更新订阅。没有设置时只提示
     updater: Mutex<Option<Updater>>,
+    linker: Mutex<Option<Linker>>,
 }
 
 struct Inner {
@@ -506,12 +510,18 @@ impl Manager {
             flow: Mutex::new(()),
             inner: Mutex::new(inner),
             updater: Mutex::new(None),
+            linker: Mutex::new(None),
         }))
     }
 
     /// 线路连不上时怎么提前更新由 ioswitch 下载的订阅
     pub fn set_updater(&self, updater: Updater) {
         *lock(&self.0.updater) = Some(updater);
+    }
+
+    /// 受管终端里打开的外部网页交给谁。没设时不拦日常浏览器
+    pub fn set_linker(&self, linker: Linker) {
+        *lock(&self.0.linker) = Some(linker);
     }
 
     /// 换了 ipapi.is 密钥。下次检查起用新的，不自动重新检查

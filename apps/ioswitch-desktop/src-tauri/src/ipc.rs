@@ -112,7 +112,7 @@ fn failed(code: Code, message: &str) -> Reply {
     Reply::Failed(Failure::new(code, message))
 }
 
-fn handle(core: &Core, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
+fn handle(core: &Arc<Core>, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
     let Some(caller) = pipe
         .client_pid()
         .ok()
@@ -172,6 +172,7 @@ fn handle(core: &Core, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
                 cwd,
                 ..
             } => managed(core, shell, cwd),
+            Request::Open { url, connection } => open(core, &caller, &url, connection.as_deref()),
             Request::Commit | Request::Cancel => failed(Code::Invalid, "请求无效"),
         };
         if pipe.send(&reply).is_err() {
@@ -334,6 +335,27 @@ fn managed(core: &Core, shell: protocol::Shell, cwd: PathBuf) -> Reply {
     match core.launch_shell(ShellId::from_kind(shell), Some(cwd)) {
         Ok(_) => connected(status),
         Err(error) => failed(Code::Launch, &readable(&error)),
+    }
+}
+
+/// 只替受管终端和仍有效的普通连接打开网页，不能让别的终端里的网页用上档案线路
+fn open(core: &Arc<Core>, caller: &Process, url: &str, connection: Option<&str>) -> Reply {
+    let status = status(core, Some(caller), connection);
+    if !status.caller_managed {
+        match status.connection.map(|connection| connection.validity) {
+            Some(Validity::Current) => {}
+            Some(_) => {
+                return failed(
+                    Code::Stale,
+                    "原连接已失效，网页没有打开。请先输入 exit 返回原终端，再执行 ioswitch -c",
+                );
+            }
+            None => return failed(Code::Invalid, "请在 IOSwitch 的终端里打开网页"),
+        }
+    }
+    match core.open_link(url) {
+        Ok(()) => Reply::Opened,
+        Err(message) => failed(Code::Launch, &message),
     }
 }
 

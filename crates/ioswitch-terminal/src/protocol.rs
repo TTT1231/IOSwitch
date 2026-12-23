@@ -108,6 +108,11 @@ pub enum Request {
     /// 普通连接的子 Shell 复核通过，请桌面端确认档案和运行没变
     Commit,
     Cancel,
+    /// 用账号网页版打开终端里的外部网页
+    Open {
+        url: String,
+        connection: Option<String>,
+    },
 }
 
 /// 桌面端回复 CLI
@@ -120,6 +125,8 @@ pub enum Reply {
     /// 当前终端已受管，或普通连接仍有效，不再启动子 Shell
     Already(Status),
     Connected(Connected),
+    /// 已经接手，网页随后打开
+    Opened,
     Failed(Failure),
 }
 

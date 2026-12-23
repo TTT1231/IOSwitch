@@ -65,13 +65,16 @@ pub struct BrowserEntry {
     pub versions: Vec<Version>,
 }
 
-/// 换线路后自动重新打开时没通过的账号。没有点按钮的操作可以接住报错，放在快照里
+/// 自动打开时没通过的账号：换线路后重新打开，或打开终端里来的网页。
+/// 没有点按钮的操作可以接住报错，放在快照里
 #[derive(Clone, Serialize)]
 pub struct WebFailure {
     /// 递增的编号，界面凭它判断提示过没有
     pub seq: u64,
     pub account: String,
     pub message: String,
+    /// 要打开的是终端里来的网页
+    pub link: bool,
 }
 
 /// 换线路时关掉的网页版，新线路通过后重新打开。只记在内存里
@@ -387,6 +390,11 @@ impl Core {
 
     /// 打开当前档案里一个账号的网页版。已经打开时唤起原窗口
     pub fn open_web(&self, id: &str) -> Result<(), String> {
+        self.open_account(id, None)
+    }
+
+    /// 给了 `link` 就打开这个网页，不打开账号的官网。已经开着时在原窗口里新开标签页
+    pub(crate) fn open_account(&self, id: &str, link: Option<&str>) -> Result<(), String> {
         let (account, program, follow_language, webrtc) = {
             let inner = lock(&self.inner);
             let current = inner.saved.current.as_deref().unwrap_or_default();
@@ -417,7 +425,8 @@ impl Core {
         self.manager
             .open_browser(&BrowserLaunch {
                 label: format!("{} · {}", account.kind.name(), account.name),
-                url: account.kind.url().into(),
+                url: link.unwrap_or(account.kind.url()).into(),
+                link: link.is_some(),
                 dir: root.join(&account.id),
                 account: account.id,
                 browser,
@@ -434,6 +443,7 @@ impl Core {
         let state = self.manager.state();
         let mut inner = lock(&self.inner);
         inner.web_failures.clear();
+        inner.links.pending = None;
         if !same || inner.reopen.profile != profile {
             inner.reopen = Reopen {
                 profile: profile.into(),
@@ -450,7 +460,9 @@ impl Core {
     }
 
     pub(crate) fn forget_open_web(&self) {
-        lock(&self.inner).reopen = Reopen::default();
+        let mut inner = lock(&self.inner);
+        inner.reopen = Reopen::default();
+        inner.links.pending = None;
     }
 
     /// 新线路启动成功后，每个账号各走一遍核对。没通过的只提示这一个
@@ -469,6 +481,7 @@ impl Core {
                     seq,
                     account,
                     message,
+                    link: false,
                 });
             });
         }

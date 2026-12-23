@@ -16,6 +16,7 @@ use std::{
 use ioswitch_terminal::{
     check,
     env::{self, Fit},
+    links,
     pipe::{self, Listener, Wait},
     process::{self, Job, Process, Suspended},
     protocol::{self, Connected, Launch, LaunchReply, Mode, Prepared, Reply, Request, Stage},
@@ -24,7 +25,7 @@ use ioswitch_terminal::{
 
 use crate::{
     client::{self, Desktop},
-    ctrl, detect,
+    ctrl, detect, open,
 };
 
 /// 用户启动脚本的最长执行时间。只回收卡住的启动，不靠它挡住提前出现的提示符
@@ -161,8 +162,19 @@ fn start(
     let mut environment = env::build(std::env::vars_os(), prepared.proxy_port);
     environment.push((env::CONNECTION.into(), prepared.marker.clone().into()));
     shell::finish_env(detected.shell, &mut environment, &launch.extra);
+    links::set_browser(&mut environment, &check);
 
     let job = Job::new().map_err(|error| error.to_string())?;
+    let marker = prepared.marker.clone();
+    // 拦不了也照常连接，进入时已经提醒登录账号用受管终端
+    let _links = links::watch(job.as_handle(), move |url| {
+        let marker = marker.clone();
+        std::thread::spawn(move || {
+            if let Err(message) = open::hand_over(url, Some(marker)) {
+                eprintln!("{message}");
+            }
+        });
+    });
     let guard = ctrl::guard();
     guard.watch_job(job.raw());
     let mut child = process::spawn_suspended(
@@ -171,12 +183,10 @@ fn start(
         launch.raw.as_deref(),
         &environment,
         Some(cwd),
-        // 商店版 PowerShell 不能在创建时放进作业，挂起后再加入。普通连接不要求后代都在作业里
-        None,
+        // 后代也留在作业里，才能拦下它们打开的浏览器
+        Some(&job),
     )
     .map_err(|error| format!("打不开 {}：{error}", detected.program.display()))?;
-    job.assign(&child.process)
-        .map_err(|error| format!("无法管理子 Shell：{error}"))?;
     if !child.process.in_job(job.as_handle()).unwrap_or(false) {
         return Err("无法管理子 Shell".into());
     }
@@ -233,7 +243,7 @@ fn serve(
                 io::ErrorKind::TimedOut => "启动脚本执行太久，没有连接".into(),
                 _ => error.to_string(),
             })?;
-        // 商店版 PowerShell 启动的程序不在作业里，普通连接只核对程序和请求编号
+        // 普通连接不要求受管，只核对程序和请求编号
         let trusted = pipe
             .client_pid()
             .and_then(Process::open_query)
@@ -290,6 +300,7 @@ fn serve(
             "已连接 IOSwitch · {} · 节点 {}\n\n\
              警告  请勿手动或通过启动脚本更改代理设置，否则请求可能改走其他代理或直接联网。\n\
              当前终端未受管。代理失效时，请求可能失败，部分程序可能自行直连。\n\
+             从这里打开的浏览器可能泄露真实 IP，登录账号请用 ioswitch -c --managed\n\
              切换档案后仍保留原代理地址。原 Shell 临时定义的函数和别名不会带进来。输入 exit 返回原终端。\n",
             connected.profile, connected.node
         );

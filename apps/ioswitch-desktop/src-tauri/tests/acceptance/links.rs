@@ -1,0 +1,207 @@
+//! 终端里打开的网页。日常浏览器用改了名字的 Cmd 代替，它真的运行起来就留下一个文件；
+//! 账号网页版是本机真实的浏览器，账号网站由模拟线路回答。
+
+use std::ffi::OsString;
+
+use ioswitch_desktop_lib::{accounts::Platform, browser::Browser};
+use ioswitch_terminal::webrtc::Policy;
+
+use super::*;
+
+struct Links {
+    desktop: Desktop,
+    profile: String,
+    other: String,
+    world: World,
+}
+
+impl Links {
+    fn new() -> Self {
+        let mut world = World::new();
+        let browser = &mut world.settings.browser;
+        browser.args = [
+            "--ignore-certificate-errors",
+            "--window-position=-32000,-32000",
+        ]
+        .map(OsString::from)
+        .into();
+        browser.policy =
+            Policy::testing(&format!(r"Software\IOSwitch-test-{}", std::process::id()));
+        let (desktop, profile, other) = desktop(&mut world);
+        desktop.core.set_webrtc_guard(false).unwrap();
+        fs::copy(cmd(), world.dir.join("chrome.exe")).unwrap();
+        fs::write(
+            world.dir.join("page.cmd"),
+            "@ping -n 2 127.0.0.1 > nul\r\n@echo %1 > \"%~dp0%~2.txt\"\r\n",
+        )
+        .unwrap();
+        Self {
+            desktop,
+            profile,
+            other,
+            world,
+        }
+    }
+
+    fn core(&self) -> &Arc<Core> {
+        &self.desktop.core
+    }
+
+    fn add(&self, name: &str) -> String {
+        self.core()
+            .add_account(&self.profile, Platform::Claude, name, Browser::Edge)
+            .unwrap()
+    }
+
+    /// 像不认 BROWSER 的程序那样启动日常浏览器。真的运行起来会留下 `<mark>.txt`
+    fn everyday(&self, url: &str, mark: &str) -> String {
+        let dir = self.world.dir.display();
+        format!("start \"\" /b \"{dir}\\chrome.exe\" /d /c \"{dir}\\page.cmd\" {url} {mark}")
+    }
+
+    fn ran(&self, mark: &str) -> bool {
+        self.world.dir.join(format!("{mark}.txt")).exists()
+    }
+
+    /// 账号网页版经档案打开了这个网站
+    fn opened(&self, host: &str) -> bool {
+        let end = Instant::now() + Duration::from_secs(40);
+        while Instant::now() < end {
+            if self.world.saw("socks", host) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        false
+    }
+
+    fn managed_cmd(&self) -> u32 {
+        self.core()
+            .network()
+            .launch_terminal(
+                &shell_app("Cmd", cmd(), &self.world.dir),
+                Shell::Cmd,
+                None,
+                None,
+            )
+            .unwrap()
+    }
+
+    fn plain_cmd(&self) -> Child {
+        let dir = &self.world.dir;
+        without_proxies(Command::new(&self.desktop.cli).arg("-c").current_dir(dir))
+            .env("ComSpec", cmd())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(dir.join("plain.log")).unwrap())
+            .spawn()
+            .unwrap()
+    }
+}
+
+impl Drop for Links {
+    fn drop(&mut self) {
+        let _ = self.core().stop();
+    }
+}
+
+/// 只有一个合适的账号时直接打开。认 BROWSER 的程序和直接启动日常浏览器的程序都一样，
+/// 日常浏览器不会运行，本机网页照常
+#[test]
+fn links_in_a_managed_terminal_open_in_the_account_page() {
+    let links = Links::new();
+    links.add("主号");
+    let shell = links.managed_cmd();
+    type_into(shell, "\"%BROWSER%\" https://claude.ai/oauth/authorize?a=1");
+    assert!(links.opened("claude.ai"), "认 BROWSER 的程序");
+    type_into(
+        shell,
+        &links.everyday("https://console.anthropic.com/oauth", "outside"),
+    );
+    assert!(
+        links.opened("console.anthropic.com"),
+        "直接启动浏览器的程序"
+    );
+    type_into(shell, &links.everyday("http://localhost:9/", "local"));
+    assert!(wait(|| links.ran("local")), "本机网页也被拦了");
+    assert!(!links.ran("outside"), "日常浏览器运行了");
+    assert!(links.core().snapshot().web_failures.is_empty());
+}
+
+/// 普通连接也一样。档案停了以后不打开网页，也不放日常浏览器去直连
+#[test]
+fn links_in_a_plain_connection_open_until_the_profile_stops() {
+    let links = Links::new();
+    links.add("主号");
+    let mut child = links.plain_cmd();
+    let mut input = child.stdin.take().unwrap();
+    let mut run = |line: &str| write!(input, "{line}\r\n").unwrap();
+    run("\"%BROWSER%\" https://claude.ai/oauth/authorize?a=1");
+    assert!(links.opened("claude.ai"), "认 BROWSER 的程序");
+    run(&links.everyday("https://console.anthropic.com/oauth", "outside"));
+    assert!(
+        links.opened("console.anthropic.com"),
+        "直接启动浏览器的程序"
+    );
+
+    links.core().stop().unwrap();
+    run(&links.everyday("https://claude.com/after-stop", "stopped"));
+    run("\"%BROWSER%\" https://claude.com/after-stop || echo %errorlevel% > refused.txt");
+    assert!(wait(|| links.ran("refused")), "档案停了却没有报错");
+    let shown = read_when_ready(&links.world.dir.join("plain.log"), |text| {
+        text.matches("原连接已失效，网页没有打开").count() == 2
+    });
+    assert!(
+        shown.contains("登录账号请用 ioswitch -c --managed"),
+        "{shown}"
+    );
+    // 切到别的档案，也不能用那个档案的账号打开
+    links.core().activate(&links.other).unwrap();
+    run(&links.everyday("https://claude.com/after-switch", "switched"));
+    thread::sleep(Duration::from_secs(2));
+    assert!(!links.world.saw("socks", "claude.com"));
+    for mark in ["outside", "stopped", "switched"] {
+        assert!(!links.ran(mark), "日常浏览器运行了：{mark}");
+    }
+    run("exit 0");
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+/// 没有账号或有几个合适的，由用户选。网页不丢，选好就打开
+#[test]
+fn links_wait_for_a_choice_when_the_account_is_unclear() {
+    let links = Links::new();
+    let core = links.core();
+    let shown = Arc::new(AtomicUsize::new(0));
+    let count = shown.clone();
+    core.set_show(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    core.open_link("https://claude.ai/oauth/none").unwrap();
+    let first = core.snapshot().link.expect("没有账号时没有提示");
+    assert_eq!(first.host, "claude.ai");
+    assert!(first.kind == Some(Platform::Claude));
+
+    let a = links.add("主号");
+    links.add("备用");
+    core.open_link("https://claude.ai/oauth/two").unwrap();
+    let second = core.snapshot().link.unwrap();
+    assert!(second.seq > first.seq);
+    assert_eq!(shown.load(Ordering::SeqCst), 2, "没有显示主窗口");
+    assert!(core.choose_link(first.seq, &a).is_err(), "旧的网页还能打开");
+    assert!(!links.world.saw("socks", "claude.ai"), "没选就打开了");
+    core.choose_link(second.seq, &a).unwrap();
+    assert!(links.opened("claude.ai"));
+    assert!(core.snapshot().link.is_none());
+
+    // 认不出平台的网站，所有账号都可以选；关掉提示就不再问
+    core.open_link("https://github.com/login/device").unwrap();
+    let other = core.snapshot().link.unwrap();
+    assert!(other.kind.is_none());
+    core.dismiss_link(other.seq);
+    assert!(core.snapshot().link.is_none());
+    for bad in ["javascript:alert(1)", "https://", "file:///C:/x"] {
+        assert!(core.open_link(bad).is_err(), "{bad}");
+    }
+}
