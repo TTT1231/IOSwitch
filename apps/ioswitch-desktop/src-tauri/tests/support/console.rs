@@ -1,0 +1,78 @@
+//! 往终端里敲命令：走控制台的真实输入路径，和用户按键盘一样由 Shell 自己读
+#![allow(dead_code)]
+
+use std::{fs, os::windows::io::AsRawHandle};
+
+use windows_sys::Win32::System::Console::{
+    AttachConsole, FreeConsole, INPUT_RECORD, KEY_EVENT, SetConsoleCtrlHandler, WriteConsoleInputW,
+};
+
+unsafe extern "system" fn ignore(_kind: u32) -> i32 {
+    1
+}
+
+/// 回到测试进程原来的控制台。不回去的话，之后启动的控制台程序（例如模拟服务的 node）
+/// 会被系统分配一个新的可见窗口
+pub fn detach() {
+    use windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS;
+    // SAFETY: 只切换本测试进程所在的控制台
+    unsafe {
+        FreeConsole();
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+/// 连上终端所在的控制台。测试进程自己的输出是管道，离开原控制台不影响
+pub fn attach(pid: u32) {
+    // SAFETY: 只切换本测试进程所在的控制台
+    unsafe {
+        FreeConsole();
+        assert!(
+            AttachConsole(pid) != 0,
+            "连不上终端的控制台：{}",
+            std::io::Error::last_os_error()
+        );
+        SetConsoleCtrlHandler(Some(ignore), 1);
+    }
+}
+
+/// 按真实输入路径往终端里打字，最后按回车
+pub fn type_into(pid: u32, line: &str) {
+    attach(pid);
+    let input = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("CONIN$")
+        .unwrap();
+    let mut records = vec![];
+    for unit in line.encode_utf16().chain(Some(u16::from(b'\r'))) {
+        for down in [1, 0] {
+            // SAFETY: INPUT_RECORD 全零是有效值，再按键盘事件填写
+            let mut record: INPUT_RECORD = unsafe { std::mem::zeroed() };
+            record.EventType = KEY_EVENT as u16;
+            // SAFETY: 写入联合体里的键盘事件
+            unsafe {
+                let key = &mut record.Event.KeyEvent;
+                key.bKeyDown = down;
+                key.wRepeatCount = 1;
+                key.uChar.UnicodeChar = unit;
+                if unit == u16::from(b'\r') {
+                    key.wVirtualKeyCode = 0x0D;
+                }
+            }
+            records.push(record);
+        }
+    }
+    let mut written = 0;
+    // SAFETY: 句柄是控制台输入，记录数组在调用期间有效
+    let ok = unsafe {
+        WriteConsoleInputW(
+            input.as_raw_handle(),
+            records.as_ptr(),
+            records.len() as u32,
+            &mut written,
+        )
+    };
+    assert!(ok != 0, "输入失败：{}", std::io::Error::last_os_error());
+    detach();
+}

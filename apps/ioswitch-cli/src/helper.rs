@@ -7,6 +7,7 @@
 
 use std::{
     ffi::OsString,
+    path::Path,
     process::ExitCode,
     sync::{
         Arc,
@@ -23,9 +24,10 @@ use ioswitch_terminal::{
     process,
     protocol::{Launch, LaunchReply, StartPlan},
     shell,
+    ssh::attach,
 };
 
-use crate::{client::verify_peer, ctrl, detect};
+use crate::{client::verify_peer, ctrl, detect, ssh::shims};
 
 /// 和窗口最长打开时间一致
 const HELLO: Duration = Duration::from_secs(20);
@@ -84,7 +86,11 @@ pub fn run(args: &[OsString]) -> ExitCode {
         // 用过的请求重放（复制标签页、重新启动、恢复旧会话）在这里被断开
         _ => return fail(EXPIRED),
     };
-    let mut child = match spawn(&plan) {
+    let ssh = match shims() {
+        Ok(dir) => dir,
+        Err(message) => return fail(&message),
+    };
+    let mut child = match spawn(&plan, &ssh) {
         Ok(child) => child,
         Err(error) => return fail(&format!("打不开 {}：{error}", plan.program.display())),
     };
@@ -131,9 +137,10 @@ pub fn run(args: &[OsString]) -> ExitCode {
     ExitCode::from(code.min(255) as u8)
 }
 
-fn spawn(plan: &StartPlan) -> std::io::Result<process::Suspended> {
+fn spawn(plan: &StartPlan, ssh: &Path) -> std::io::Result<process::Suspended> {
     let shell = detect::kind(&plan.program);
     let mut environment = env::build(std::env::vars_os(), plan.proxy_port);
+    attach(&mut environment, ssh);
     match shell {
         Some(shell) => shell::finish_env(shell, &mut environment, &plan.extra),
         None => environment.extend(plan.extra.iter().map(|(k, v)| (k.into(), v.into()))),

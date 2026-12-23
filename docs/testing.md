@@ -1,6 +1,6 @@
 # 测试策略
 
-静态检查、脚本测试和全部 Rust 测试由 CI 跑，结果看 PR 的检查，不在本机重跑，也不写进 PR。
+静态检查、脚本测试和全部 Rust 测试由 CI 跑，结果看 PR 的检查，不在本机重跑，也不写进 PR。要改注册表的 Cmd AutoRun 用例只在 CI 跑，用完就销毁的机器改了没有影响。
 
 CI 跑不了的测试，改完在仓库根目录跑 `pnpm verify`，需要 Node 24 或更高版本。它按改动的文件选出真实验收、要真窗口、授权或商店版 PowerShell 7 的用例、打包和浏览器看界面，逐个运行；提交后再跑，会把 PR 的「测试」小节写进 `target/pr-tests.md`。没有要在本机跑的，PR 就不写这一节。CI 按同样的规则核对 PR 正文：漏跑的、旧提交上的结果、CI 已经跑过的都过不了。`pnpm verify --list` 只列出要跑哪些。
 
@@ -13,7 +13,7 @@ CI 跑不了的测试，改完在仓库根目录跑 `pnpm verify`，需要 Node 
 - 改了界面，测试表里「浏览器看界面」一行要自己填看过的操作。`pnpm -C apps/ioswitch-desktop dev` 起界面。页面的数据都来自 Tauri 后端，普通浏览器里只有加载动画。给 `window.__TAURI_INTERNALS__` 塞一个返回模拟快照的 `invoke`，快照结构见 [types.ts](../apps/ioswitch-desktop/src/types.ts) 的 `Snapshot`。页面每 0.8 秒取一次快照，塞进去就能显示。
 - 界面验收按按钮和输入框的文字找控件。改了这些文字，同步改 [desktop.rs](../apps/ioswitch-desktop/src-tauri/tests/e2e/desktop.rs) 和 [ui.rs](../apps/ioswitch-desktop/src-tauri/tests/e2e/ui.rs)。
 - 测的必须是要发布的行为。不要为了好跑，临时去掉退出确认框这类正式行为：那样验的不是要发布的版本，漏改回来还会让误点「退出」直接关掉所有终端。减少干扰的改动只放在 `desktop-e2e` 特性里。
-- 发布前把 `pnpm test:e2e`、`test:e2e:desktop`、`test:e2e:doh`、`test:e2e:subscription`、`test:e2e:failure` 各跑一遍，再跑一遍标了 `#[ignore]` 的用例：`pnpm test:rust -- --ignored` 和 `cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml -- --ignored`，最后用 `pnpm -C apps/ioswitch-desktop bundle` 构建一次安装包。
+- 发布前把 `pnpm test:e2e`、`test:e2e:desktop`、`test:e2e:doh`、`test:e2e:subscription`、`test:e2e:failure` 各跑一遍，再跑一遍标了 `#[ignore]` 的用例：`pnpm test:rust -- --ignored --skip autorun` 和 `cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml -- --ignored`，最后用 `pnpm -C apps/ioswitch-desktop bundle` 构建一次安装包。
 
 ## 结果怎么算
 

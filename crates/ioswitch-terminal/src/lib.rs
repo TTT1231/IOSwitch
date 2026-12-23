@@ -11,5 +11,6 @@ pub mod pipe;
 pub mod process;
 pub mod protocol;
 pub mod shell;
+pub mod ssh;
 #[cfg(windows)]
 pub mod webrtc;

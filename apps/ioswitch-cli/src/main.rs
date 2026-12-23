@@ -11,6 +11,7 @@ mod helper;
 mod inuse;
 mod open;
 mod path;
+mod ssh;
 mod status;
 
 use std::{ffi::OsString, process::ExitCode, time::Duration};
@@ -24,12 +25,25 @@ use ioswitch_terminal::{
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(name) = ssh::invoked() {
+        return ssh::run(name, &args);
+    }
     // 内部入口：窗口助手、脚本后的检查、安装维护（PATH 和文件占用）。不出现在帮助里
     match args.first().and_then(|arg| arg.to_str()) {
         Some("__helper") => return helper::run(&args[1..]),
         Some("__check") => return check::run(&args[1..]),
         Some("__path") => return path::run(&args[1..]),
         Some("__inuse") => return inuse::run(&args[1..]),
+        // 构建时生成 cli/ssh
+        Some("__shims") if args.len() == 2 => {
+            return match ssh::install(std::path::Path::new(&args[1])) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("{error}");
+                    ExitCode::from(1)
+                }
+            };
+        }
         // 卸载时删掉 IOSwitch 给 Chrome 写的 WebRTC 策略
         Some("__policy") if args.len() == 2 && args[1] == "remove" => {
             return match ioswitch_terminal::webrtc::Policy::default().disable() {

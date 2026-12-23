@@ -72,10 +72,12 @@ apps/ioswitch-cli/                   命令行 ioswitch.exe，和桌面端同版
 │   ├── helper.rs                    受管终端的窗口助手
 │   ├── open.rs                      ioswitch <网址>：终端里的网页交给桌面端
 │   ├── check.rs                     启动脚本执行完后的检查程序
+│   ├── ssh.rs                       终端用的 ssh、scp、sftp：启动真正的程序，经档案代理转发
 │   ├── path.rs                      安装时维护用户 PATH
 │   └── inuse.rs                     更新和卸载前查询旧命令行是否占用
-└── tests/cli.rs                     真实 ioswitch.exe 的输出、退出码和子 Shell
-crates/ioswitch-terminal/            桌面端和命令行共用：代理环境、协议、命名管道、Shell 启动脚本、拦下终端里打开的浏览器、Chrome 的 WebRTC 策略
+├── shims/                           cli/ssh 里给 Git Bash 用的脚本
+└── tests/                           cli.rs 测真实 ioswitch.exe 的输出、退出码和子 Shell，ssh.rs 测真实的 ssh 和 Git
+crates/ioswitch-terminal/            桌面端和命令行共用：代理环境、SSH 参数、协议、命名管道、Shell 启动脚本、拦下终端里打开的浏览器、Chrome 的 WebRTC 策略
 docs/
 ├── testing.md                       测试策略：pnpm verify 管不了的部分，结果怎么算
 └── desktop/

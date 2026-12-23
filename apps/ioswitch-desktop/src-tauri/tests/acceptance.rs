@@ -5747,6 +5747,9 @@ fn node_change_rebuilds_core() {
 #[path = "acceptance/browser.rs"]
 mod browser;
 
+#[path = "support/console.rs"]
+mod console;
+
 #[path = "support/direct.rs"]
 mod direct;
 
@@ -5758,6 +5761,9 @@ mod dual_core;
 
 #[path = "acceptance/terminal_cli.rs"]
 mod terminal_cli;
+
+#[path = "acceptance/terminal_ssh.rs"]
+mod terminal_ssh;
 
 #[path = "acceptance/windows.rs"]
 mod windows;

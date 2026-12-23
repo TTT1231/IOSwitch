@@ -1,0 +1,117 @@
+//! 受管终端和普通连接里的 SSH：真实 Mihomo、真实终端、真实的 ssh 和 Git。
+//! 参数的各种情况由 apps/ioswitch-cli/tests/ssh.rs 覆盖，这里看每种终端是不是都接上了
+
+use std::process::{Command, Stdio};
+
+use super::terminal_cli::{
+    bash, bash_home, cmd, desktop, read_when_ready, shell_app, type_into, windows_powershell,
+    without_proxies,
+};
+use super::*;
+use ioswitch_desktop_lib::network::Shell;
+
+const QUIET: &str =
+    "-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=none -o ConnectTimeout=5";
+
+/// 直接敲的 ssh、Git 的 `git@` 地址，以及 Agent 常用的 `bash -c`。
+/// 用户的启动配置把别的 ssh 排到最前也不受影响
+#[test]
+fn terminal_cli_ssh_uses_the_profile_in_every_shell() {
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let bash = bash();
+    let git_ssh = bash.parent().unwrap().with_file_name(r"usr\bin");
+    assert!(git_ssh.join("ssh.exe").is_file(), "需要 Git 自带的 ssh");
+    let unix = |path: &Path| path.display().to_string().replace('\\', "/");
+    let home = bash_home(
+        &world,
+        &format!(
+            "ssh {QUIET} startup.bash.test\nPATH=\"$(cygpath -u '{}'):$PATH\"\n",
+            unix(&git_ssh)
+        ),
+    );
+    // SAFETY: nextest 每个用例一个进程，终端还没有打开
+    unsafe { std::env::set_var("GIT_TERMINAL_PROMPT", "0") };
+    fs::write(
+        home.join(".gitconfig"),
+        format!("[core]\n\tsshCommand = ssh {QUIET}\n"),
+    )
+    .unwrap();
+    let lines = |who: &str| {
+        [
+            format!("ssh {QUIET} typed.{who}.test"),
+            format!("git ls-remote git@git.{who}.test:a/b.git"),
+        ]
+    };
+
+    let network = desktop.core.network();
+    let mut waiting = vec![];
+    for (who, program, shell) in [
+        ("cmd", cmd(), Shell::Cmd),
+        ("ps", windows_powershell(), Shell::PowerShell),
+        ("bash", bash.clone(), Shell::Bash),
+    ] {
+        let pid = network
+            .launch_terminal(&shell_app(who, program, &world.dir), shell, None, None)
+            .unwrap();
+        for line in lines(who) {
+            type_into(pid, &line);
+        }
+        let agent = format!("ssh {QUIET} agent.{who}.test");
+        type_into(
+            pid,
+            &match shell {
+                Shell::PowerShell => format!("& '{}' -c '{agent}'", bash.display()),
+                Shell::Bash => format!("'{}' -c '{agent}'", unix(&bash)),
+                Shell::Cmd => format!("\"{}\" -c \"{agent}\"", bash.display()),
+            },
+        );
+        let done = world.dir.join(format!("{who}.txt"));
+        type_into(pid, &format!("echo DONE > {who}.txt"));
+        waiting.push(done);
+    }
+
+    let mut plain = without_proxies(Command::new(cmd()).current_dir(&world.dir))
+        .arg("/c")
+        .arg(&desktop.cli)
+        .arg("-c")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        let mut input = plain.stdin.take().unwrap();
+        for line in lines("plain") {
+            // 标准输入里还有后面的命令，不让 ssh 读走
+            write!(input, "{line} < nul\r\n").unwrap();
+        }
+        write!(input, "exit\r\n").unwrap();
+    }
+    for done in waiting {
+        // PowerShell 5.1 重定向写的是 UTF-16
+        read_when_ready(&done, |_| fs::metadata(&done).is_ok_and(|x| x.len() > 0));
+    }
+    plain.wait().unwrap();
+
+    for who in ["cmd", "ps", "bash"] {
+        for way in ["typed", "git", "agent"] {
+            assert!(
+                world.saw("socks", &format!("{way}.{who}.test:22")),
+                "{who} 里的 {way} 没有经过档案：{}",
+                world.control("")["socks"]
+            );
+        }
+    }
+    assert!(
+        world.saw("socks", "startup.bash.test:22"),
+        "Git Bash 启动配置里的 ssh 没有经过档案"
+    );
+    for way in ["typed", "git"] {
+        assert!(
+            world.saw("socks", &format!("{way}.plain.test:22")),
+            "普通连接里的 {way} 没有经过档案"
+        );
+    }
+}

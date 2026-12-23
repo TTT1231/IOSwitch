@@ -21,11 +21,13 @@ use ioswitch_terminal::{
     process::{self, Job, Process, Suspended},
     protocol::{self, Connected, Launch, LaunchReply, Mode, Prepared, Reply, Request, Stage},
     shell::{self, Context, PLAIN_BADGE},
+    ssh::attach,
 };
 
 use crate::{
     client::{self, Desktop},
     ctrl, detect, open,
+    ssh::shims,
 };
 
 /// 用户启动脚本的最长执行时间。只回收卡住的启动，不靠它挡住提前出现的提示符
@@ -160,6 +162,7 @@ fn start(
         std::fs::write(path, text).map_err(|error| error.to_string())?;
     }
     let mut environment = env::build(std::env::vars_os(), prepared.proxy_port);
+    attach(&mut environment, &shims()?);
     environment.push((env::CONNECTION.into(), prepared.marker.clone().into()));
     shell::finish_env(detected.shell, &mut environment, &launch.extra);
     links::set_browser(&mut environment, &check);
