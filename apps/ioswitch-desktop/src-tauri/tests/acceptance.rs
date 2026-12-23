@@ -20,14 +20,15 @@ use std::{
 };
 
 use ioswitch_desktop_lib::{
-    app::Core,
+    app::{Core, ShellId, ShellPatch},
     network::{
         App, ControllerProbe, Endpoint, Error, Host, LanRule, Manager, Profile, Settings, Shell,
         Stall, Status, clash::ClashConfig, ipcheck, render,
     },
     proxies::ProxyInfo,
+    terminals::{self, Finder, Window},
 };
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 use serde_yaml_ng::Value as Yaml;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -4208,16 +4209,15 @@ fn stopping_profile_stops_shell_child() {
     assert!(!alive(node), "档案停止后终端的子进程仍存活");
 }
 
-/// 三种 Shell 分别在控制台、Windows Terminal 和用户选的其他终端程序（这里用系统自带的
-/// conhost，参数留空）里打开，共九组。窗口先运行 ioswitch 助手，Shell 由助手创建，
-/// 创建时就带着档案代理；停止档案时九个终端和各自的助手全部退出。
-/// 会弹出窗口，需要显式运行：`pnpm test:rust windows_terminal -- --ignored`
+/// 三种 Shell 分别在电脑上找到的每种窗口和用户选的其他终端程序（这里用系统自带的
+/// conhost，参数留空）里打开。窗口先运行 ioswitch 助手，Shell 由助手创建，
+/// 创建时就带着档案代理；停止档案时全部终端和各自的助手都退出。
+/// 会弹出窗口，需要显式运行：`pnpm test:rust windows_terminal -- --ignored`。
+/// 没装的窗口测不到，把免安装版所在的目录加进 PATH 就能一起测
 #[test]
 #[ignore = "会打开 Windows Terminal 和控制台窗口"]
 fn windows_terminal_shell_is_managed() {
-    let wt = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
-        .join(r"Microsoft\WindowsApps\wt.exe");
-    assert!(fs::symlink_metadata(&wt).is_ok(), "需要 Windows Terminal");
+    let finder = Finder::new();
     let world = World::new();
     let mut settings = world.settings.clone();
     settings.hide_console = false;
@@ -4237,20 +4237,6 @@ fn windows_terminal_shell_is_managed() {
                 .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
         });
     let bash = ioswitch_desktop_lib::app::git_bash().expect("需要 Git Bash");
-    let windows_terminal = |name: &str| Host {
-        program: wt.clone(),
-        args: [
-            "-w",
-            "new",
-            "--title",
-            name,
-            "--suppressApplicationTitle",
-            "--",
-            Host::COMMAND,
-        ]
-        .map(String::from)
-        .to_vec(),
-    };
     // 设置里选“其他”、参数留空：命令直接加在终端程序后面
     let other = Host {
         program: PathBuf::from(std::env::var_os("SystemRoot").unwrap())
@@ -4258,24 +4244,34 @@ fn windows_terminal_shell_is_managed() {
         args: vec![],
     };
     let shells = [
-        (Shell::PowerShell, "PowerShell", powershell),
+        (Shell::PowerShell, powershell),
         (
             Shell::Cmd,
-            "Cmd",
             PathBuf::from(std::env::var_os("ComSpec").unwrap()),
         ),
-        (Shell::Bash, "Git Bash", bash),
+        (Shell::Bash, bash),
     ];
     let proxy = format!("http://127.0.0.1:{}", at.proxy_port);
     let mut pids = vec![];
     let mut names = vec![];
-    for (kind, shell_name, program) in &shells {
-        for (window, host) in [
-            ("控制台", None),
-            ("Windows Terminal", Some(windows_terminal(shell_name))),
-            ("其他", Some(other.clone())),
-        ] {
-            let name = format!("{shell_name}（{window}）");
+    for (kind, program) in &shells {
+        let id = ShellId::from_kind(*kind);
+        let found = finder.windows(id, Some(program));
+        assert!(
+            found
+                .iter()
+                .any(|item| item.window == Window::WindowsTerminal),
+            "需要 Windows Terminal"
+        );
+        let hosts = found.into_iter().map(|item| {
+            let window = item.window.name();
+            (
+                window,
+                terminals::host(item, id, program, Some("美国01"), ""),
+            )
+        });
+        for (window, host) in hosts.chain([("其他", Some(other.clone()))]) {
+            let name = format!("{}（{window}）", id.title());
             let app = App {
                 name: name.clone(),
                 program: program.clone(),
@@ -4283,9 +4279,11 @@ fn windows_terminal_shell_is_managed() {
                 cwd: Some(world.dir.clone()),
                 console: true,
             };
+            let begun = Instant::now();
             let pid = manager
                 .launch_terminal(&app, *kind, host.as_ref(), Some("US01"))
                 .unwrap_or_else(|error| panic!("{name} 没有打开：{error}"));
+            println!("{name} 用时 {:.1?}", begun.elapsed());
             assert!(alive(pid), "{name} 已退出");
             let mut system = System::new();
             system.refresh_processes_specifics(
@@ -4340,6 +4338,84 @@ fn windows_terminal_shell_is_managed() {
         wait(|| !pids.iter().any(|pid| alive(*pid))),
         "停止后终端仍在运行：{pids:?}"
     );
+}
+
+fn shell_patch(patch: Json) -> ShellPatch {
+    serde_json::from_value(patch).unwrap()
+}
+
+/// 选过的终端程序删掉后自动换成默认窗口，并说明少了哪个；放回来又照原来的用
+#[test]
+fn missing_window_falls_back_and_comes_back() {
+    let world = World::new();
+    let core = world.open();
+    let program = world.dir.join("my-terminal.exe");
+    fs::write(&program, "").unwrap();
+    let cmd = || {
+        let shells = core.snapshot().shells;
+        shells.into_iter().find(|it| it.id == ShellId::Cmd).unwrap()
+    };
+    let default = cmd();
+    assert_eq!(default.window, default.windows[0].id);
+    assert_eq!(default.windows.last().unwrap().id, Window::Console);
+    assert_eq!(default.window_missing, None);
+
+    let custom = json!({ "shell": "cmd", "window": "custom", "terminal": program });
+    core.set_shell(shell_patch(custom)).unwrap();
+    assert_eq!(cmd().window, Window::Custom);
+    assert_eq!(cmd().window_missing, None);
+    assert_eq!(cmd().terminal, program.display().to_string());
+
+    fs::remove_file(&program).unwrap();
+    let changed = cmd();
+    assert_eq!(changed.window, default.window);
+    assert_eq!(changed.window_missing.as_deref(), Some("my-terminal.exe"));
+    assert_eq!(changed.terminal, "");
+    // 只是暂时换用，更新终端程序时文件会消失一会儿
+    assert_eq!(world.saved()["cmd"]["window"], "custom");
+    fs::write(&program, "").unwrap();
+    assert_eq!(cmd().window, Window::Custom);
+
+    // 在菜单里点了换上的窗口就定下来
+    fs::remove_file(&program).unwrap();
+    let again = json!({ "shell": "cmd", "window": "custom" });
+    let error = core.set_shell(shell_patch(again)).unwrap_err();
+    assert_eq!(error, "先选择终端程序");
+    let keep = json!({ "shell": "cmd", "window": default.window });
+    core.set_shell(shell_patch(keep)).unwrap();
+    assert_eq!(cmd().window, default.window);
+    assert_eq!(cmd().window_missing, None);
+
+    // Git 自带的窗口只给 Git Bash
+    let error = core
+        .set_shell(shell_patch(json!({ "shell": "cmd", "window": "mintty" })))
+        .unwrap_err();
+    assert!(error.contains("没有找到 Git 自带窗口"), "{error}");
+}
+
+/// 选过的终端程序不在了，终端照样能打开，用的是默认窗口
+#[test]
+#[ignore = "会打开默认的终端窗口"]
+fn windows_terminal_opens_when_the_chosen_window_is_gone() {
+    let world = World::new();
+    let mut settings = world.settings.clone();
+    settings.hide_console = false;
+    let core = Core::open(world.dir.clone(), None, None, settings).unwrap();
+    let nodes = world.dir.join("nodes.yaml");
+    let us = node("美国01", "http", world.port("http"));
+    fs::write(&nodes, proxies(&[us])).unwrap();
+    let id = import_file(&core, &nodes);
+    let profile = core.create_profile("工作", &id, "美国01").unwrap();
+    core.activate(&profile).unwrap();
+    let program = world.dir.join("my-terminal.exe");
+    fs::write(&program, "").unwrap();
+    let custom = json!({ "shell": "cmd", "window": "custom", "terminal": program });
+    core.set_shell(shell_patch(custom)).unwrap();
+    fs::remove_file(&program).unwrap();
+    let shell = core.launch("cmd").unwrap();
+    assert!(alive(shell));
+    core.stop().unwrap();
+    assert!(wait(|| !alive(shell)), "停止后终端仍在运行");
 }
 
 /// 同一档案里可以再开一个终端，停止时全部关闭

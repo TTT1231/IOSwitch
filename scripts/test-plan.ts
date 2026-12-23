@@ -31,7 +31,7 @@ const rules: [RegExp, Step[]][] = [
     // 终端的窗口、窗口助手、按键和中断
     [
         new RegExp(
-            `^apps/ioswitch-cli/src/(?:helper|ctrl)\\.rs$|^${net}terminal\\.rs$|^${tauri}tests/acceptance/windows\\.rs$`,
+            `^apps/ioswitch-cli/src/(?:helper|ctrl)\\.rs$|^${net}terminal\\.rs$|^${tauri}src/terminals\\.rs$|^${tauri}tests/acceptance/windows\\.rs$`,
         ),
         ["pnpm test:rust windows_terminal -- --ignored"],
     ],

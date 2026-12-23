@@ -6,6 +6,7 @@ pub mod ipc;
 mod map;
 pub mod network;
 pub mod proxies;
+pub mod terminals;
 mod tray;
 
 #[cfg(feature = "desktop-e2e")]

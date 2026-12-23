@@ -226,7 +226,7 @@ export interface AppEntry {
     reason: string | null;
 }
 
-export type Window = "windows-terminal" | "console" | "custom";
+export type Window = "windows-terminal" | "wezterm" | "alacritty" | "mintty" | "console" | "custom";
 
 export type ShellId = "powershell" | "cmd" | "git-bash";
 
@@ -239,8 +239,13 @@ export interface ShellSettings {
     store: boolean;
     /** 电脑上找到的几个版本，只有 PowerShell 有 */
     versions: { name: string; program: string; store: boolean }[];
+    /** 实际会用的窗口 */
     window: Window;
-    windows_terminal: boolean;
+    /** 电脑上能用的窗口，按默认顺序，不含“其他” */
+    windows: { id: Window; name: string }[];
+    /** 选过但现在找不到的窗口，这时 `window` 是自动换上的 */
+    window_missing: string | null;
+    /** 选“其他”时的终端程序，文件不在了就为空 */
     terminal: string;
     terminal_args: string;
 }

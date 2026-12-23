@@ -29,6 +29,7 @@ apps/ioswitch-desktop/               桌面端，Tauri
     │   │   ├── locale.rs            地区对应的语言和时区
     │   │   └── window.rs            唤起和正常关闭窗口
     │   ├── proxies.rs               代理的导入、改名、更新、定时和测延迟
+    │   ├── terminals.rs             受管终端用的窗口：找装了哪些、默认顺序、启动参数
     │   ├── badge.rs                 受管终端的标识：国家代码和节点编号
     │   ├── map.rs、map.js           Google 地图：经档案线路加载，滚轮直接缩放
     │   ├── tray.rs                  托盘、单实例和退出确认

@@ -27,9 +27,10 @@ use crate::{
     browser::Browser,
     browser::files,
     network::{
-        self, App, Host, Manager, Profile, Settings, State as NetworkState, Status, clash, latency,
+        self, App, Manager, Profile, Settings, State as NetworkState, Status, clash, latency,
     },
     proxies::{Importable, Loaded, Proxy, ProxyInfo, Verge},
+    terminals::{self, Finder, Found, Window},
 };
 
 #[derive(Clone, Serialize)]
@@ -131,8 +132,8 @@ pub struct Core {
     pub(crate) profiles_file: PathBuf,
     core_file: PathBuf,
     apps: Vec<AppTarget>,
-    /// Windows Terminal 的 wt.exe
-    windows_terminal: Option<PathBuf>,
+    /// 找终端窗口用的程序
+    finder: Finder,
     /// 电脑上找到的 PowerShell，能用的在前
     powershells: Vec<ShellVersion>,
     /// 启动档案和更新它的节点互斥。需要同时持有时先锁它，再锁 `inner`
@@ -261,7 +262,7 @@ impl ShellId {
     }
 
     /// 标签页标题和设置页的名字
-    fn title(self) -> &'static str {
+    pub fn title(self) -> &'static str {
         match self {
             Self::Powershell => "PowerShell",
             Self::Cmd => "Cmd",
@@ -284,16 +285,6 @@ impl ShellId {
             Self::GitBash => network::Shell::Bash,
         }
     }
-}
-
-/// 终端在哪种窗口里打开
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Window {
-    WindowsTerminal,
-    Console,
-    /// 用户自己选的终端程序
-    Custom,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +316,13 @@ pub struct ShellVersion {
     pub store: bool,
 }
 
+/// 窗口菜单的一项
+#[derive(Clone, Serialize)]
+pub struct WindowEntry {
+    pub id: Window,
+    pub name: &'static str,
+}
+
 /// 界面上显示的设置，没设过的项是自动选的结果
 #[derive(Clone, Serialize)]
 pub struct ShellSettings {
@@ -336,9 +334,13 @@ pub struct ShellSettings {
     pub store: bool,
     /// 电脑上找到的几个版本，点“更改”时列出来。只有 PowerShell 有
     pub versions: Vec<ShellVersion>,
+    /// 实际会用的窗口
     pub window: Window,
-    /// 找到了 Windows Terminal
-    pub windows_terminal: bool,
+    /// 电脑上能用的窗口，按默认顺序，不含“其他”
+    pub windows: Vec<WindowEntry>,
+    /// 选过但现在找不到的窗口，这时 `window` 是自动换上的
+    pub window_missing: Option<String>,
+    /// 选“其他”时的终端程序，文件不在了就为空
     pub terminal: String,
     pub terminal_args: String,
 }
@@ -555,7 +557,7 @@ impl Core {
             log_file,
             data_dir,
             apps: app_targets(&powershells),
-            windows_terminal: windows_terminal(),
+            finder: Finder::new(),
             powershells,
             line: Mutex::new(()),
             web_data: RwLock::new(()),
@@ -716,17 +718,40 @@ impl Core {
         })
     }
 
-    fn window(&self, choice: &ShellChoice) -> Window {
-        choice.window.unwrap_or(if self.windows_terminal.is_some() {
-            Window::WindowsTerminal
-        } else {
-            Window::Console
-        })
+    /// 这种终端能用的窗口。用户选的终端程序还在时排在最后，不会被自动选中
+    fn windows(&self, shell: ShellId, program: Option<&Path>, choice: &ShellChoice) -> Vec<Found> {
+        let mut found = self.finder.windows(shell, program);
+        if let Some(terminal) = choice
+            .terminal
+            .as_ref()
+            .filter(|path| terminals::exists(path))
+        {
+            found.push(Found {
+                window: Window::Custom,
+                program: Some(terminal.clone()),
+            });
+        }
+        found
     }
 
     fn shell_settings(&self, shell: ShellId, choice: &ShellChoice) -> ShellSettings {
         let shown = |path: Option<&PathBuf>| path.map(|path| path.display().to_string());
         let program = self.shell_program(shell, choice);
+        let found = self.windows(shell, program.as_deref(), choice);
+        let windows = found
+            .iter()
+            .filter(|item| item.window != Window::Custom)
+            .map(|item| WindowEntry {
+                id: item.window,
+                name: item.window.name(),
+            })
+            .collect();
+        let terminal = found
+            .iter()
+            .find(|item| item.window == Window::Custom)
+            .and_then(|item| item.program.clone());
+        let window = terminals::choose(found, choice.window).window;
+        let missing = choice.window.filter(|chosen| *chosen != window);
         ShellSettings {
             id: shell,
             name: shell.title(),
@@ -739,9 +764,16 @@ impl Core {
                 ShellId::Powershell => self.powershells.clone(),
                 _ => vec![],
             },
-            window: self.window(choice),
-            windows_terminal: self.windows_terminal.is_some(),
-            terminal: shown(choice.terminal.as_ref()).unwrap_or_default(),
+            window,
+            windows,
+            window_missing: missing.map(|chosen| match (chosen, &choice.terminal) {
+                (Window::Custom, Some(terminal)) => terminal.file_name().map_or_else(
+                    || terminal.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                ),
+                _ => chosen.name().into(),
+            }),
+            terminal: shown(terminal.as_ref()).unwrap_or_default(),
             terminal_args: choice.terminal_args.clone(),
         }
     }
@@ -759,11 +791,13 @@ impl Core {
             choice.terminal_args = args.trim().into();
         }
         if let Some(window) = patch.window {
-            if window == Window::WindowsTerminal && self.windows_terminal.is_none() {
-                return Err("没有找到 Windows Terminal，可以从微软商店安装".into());
-            }
-            if window == Window::Custom && choice.terminal.is_none() {
-                return Err("先选择终端程序".into());
+            let program = self.shell_program(patch.shell, &choice);
+            let found = self.windows(patch.shell, program.as_deref(), &choice);
+            if found.iter().all(|item| item.window != window) {
+                return Err(match window {
+                    Window::Custom => "先选择终端程序".into(),
+                    _ => format!("没有找到 {}，请换一种窗口", window.name()),
+                });
             }
             choice.window = Some(window);
         }
@@ -806,24 +840,15 @@ impl Core {
             format!("没有找到{gap}{}，请在设置里选择它的位置", target.name)
         })?;
         existing(&app.program.to_string_lossy())?;
-        let host = match self.window(&choice) {
-            Window::Console => None,
-            Window::WindowsTerminal => Some(Host {
-                program: self
-                    .windows_terminal
-                    .clone()
-                    .ok_or("没有找到 Windows Terminal，请在设置里换一种窗口")?,
-                args: terminal_args(shell, &app.program, node.as_deref()),
-            }),
-            Window::Custom => {
-                let program = choice.terminal.clone().ok_or("先在设置里选择终端程序")?;
-                existing(&program.to_string_lossy())?;
-                Some(Host {
-                    program,
-                    args: split_args(&choice.terminal_args),
-                })
-            }
-        };
+        // 选过的窗口不在了就用默认的，界面会说明换成了哪个
+        let found = self.windows(shell, Some(&app.program), &choice);
+        let host = terminals::host(
+            terminals::choose(found, choice.window),
+            shell,
+            &app.program,
+            node.as_deref(),
+            &choice.terminal_args,
+        );
         app.cwd = cwd
             .or(app.cwd.take())
             .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
@@ -1331,83 +1356,10 @@ pub fn git_bash() -> Option<PathBuf> {
 /// 用户选的程序要存在。商店应用的快捷方式不能当普通文件读，只核对它在
 fn existing(path: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(path.trim().trim_matches('"'));
-    if path.as_os_str().is_empty() || fs::symlink_metadata(&path).is_err() {
+    if path.as_os_str().is_empty() || !terminals::exists(&path) {
         return Err(format!("找不到 {}", path.display()));
     }
     Ok(path)
-}
-
-/// 按空格分开参数，双引号里的空格不分
-fn split_args(text: &str) -> Vec<String> {
-    let mut args = vec![];
-    let mut current = String::new();
-    let mut quoted = false;
-    let mut started = false;
-    for char in text.chars() {
-        match char {
-            '"' => {
-                quoted = !quoted;
-                started = true;
-            }
-            char if char.is_whitespace() && !quoted => {
-                if started {
-                    args.push(std::mem::take(&mut current));
-                    started = false;
-                }
-            }
-            char => {
-                current.push(char);
-                started = true;
-            }
-        }
-    }
-    if started {
-        args.push(current);
-    }
-    args
-}
-
-/// Windows Terminal 的参数。带上它自带的配置，标签页才有对应的图标和配色；
-/// 用户删掉了这个配置时 Windows Terminal 会改用默认配置，照样能打开。
-/// 受管终端的标签页标题带上节点名，和自己新开的标签页区分开
-fn terminal_args(shell: ShellId, program: &Path, node: Option<&str>) -> Vec<String> {
-    let name = program
-        .file_name()
-        .map(|name| name.to_string_lossy().to_lowercase());
-    let profile = match (shell, name.as_deref()) {
-        (ShellId::Powershell, Some("pwsh.exe")) => Some("{574e775e-4f2a-5b96-ac1e-a2962a402336}"),
-        (ShellId::Powershell, Some("powershell.exe")) => {
-            Some("{61c54bbd-c2c6-5271-96e7-009a87ff44bf}")
-        }
-        (ShellId::Cmd, Some("cmd.exe")) => Some("{0caa0dad-35be-5f56-a8ff-afceeeaa6101}"),
-        // Git for Windows 安装时加的配置
-        (ShellId::GitBash, Some("bash.exe")) => Some("{2ece5bfe-50ed-5f3a-ab87-5cd4baafed2b}"),
-        _ => None,
-    };
-    let title = match node.map(badge::title).filter(|node| !node.is_empty()) {
-        Some(node) => format!("{} {node}", shell.title()),
-        None => shell.title().into(),
-    };
-    let mut args = vec!["-w", "new"];
-    if let Some(profile) = profile {
-        args.extend(["-p", profile]);
-    }
-    // shell 的提示符会改写标题，例如 Git Bash 改成当前目录，固定用终端名
-    args.extend([
-        "--title",
-        &title,
-        "--suppressApplicationTitle",
-        "--",
-        Host::COMMAND,
-    ]);
-    args.into_iter().map(String::from).collect()
-}
-
-/// 商店版的 wt.exe 是应用执行别名，不能当普通文件读，只核对它存在
-fn windows_terminal() -> Option<PathBuf> {
-    let alias =
-        PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\WindowsApps\wt.exe");
-    fs::symlink_metadata(&alias).is_ok().then_some(alias)
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
@@ -1670,9 +1622,7 @@ pub async fn pick_program(window: WebviewWindow) -> Result<Option<String>, Strin
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use super::{ShellId, ShellVersion, app_targets, powershells, split_args, terminal_args};
+    use super::{ShellVersion, app_targets, powershells};
 
     #[test]
     fn default_powershell_is_never_the_store_version() {
@@ -1701,44 +1651,5 @@ mod tests {
                 .any(|version| version.name == "Windows PowerShell")
         );
         assert!(found.iter().take_while(|version| !version.store).count() > 0);
-    }
-
-    #[test]
-    fn windows_terminal_uses_its_own_profiles() {
-        let args = terminal_args(ShellId::Powershell, Path::new(r"C:\Apps\PWSH.EXE"), None);
-        assert_eq!(args[2..4], ["-p", "{574e775e-4f2a-5b96-ac1e-a2962a402336}"]);
-        assert_eq!(args.last().map(String::as_str), Some("{command}"));
-        let args = terminal_args(
-            ShellId::Cmd,
-            Path::new(r"C:\Windows\System32\cmd.exe"),
-            None,
-        );
-        assert_eq!(args[2..4], ["-p", "{0caa0dad-35be-5f56-a8ff-afceeeaa6101}"]);
-        assert!(args.contains(&"Cmd".into()));
-        let args = terminal_args(ShellId::Powershell, Path::new("nu.exe"), None);
-        assert!(!args.contains(&"-p".into()));
-    }
-
-    #[test]
-    fn windows_terminal_tab_shows_node() {
-        let args = terminal_args(
-            ShellId::Powershell,
-            Path::new("pwsh.exe"),
-            Some("🇺🇸 美国01"),
-        );
-        assert!(args.contains(&"PowerShell 美国01".into()));
-    }
-
-    #[test]
-    fn terminal_args_keep_quoted_spaces() {
-        assert_eq!(
-            split_args("start -- {command}"),
-            ["start", "--", "{command}"]
-        );
-        assert_eq!(
-            split_args(r#"  --title "My Shell"  -e {command} "" "#),
-            ["--title", "My Shell", "-e", "{command}", ""]
-        );
-        assert!(split_args("   ").is_empty());
     }
 }
