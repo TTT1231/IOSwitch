@@ -48,6 +48,8 @@ jobs:
         steps:
             - uses: actions/checkout@v7
               with: { persist-credentials: false }
+            # 有用例真的运行 pnpm，看它走不走档案
+            - uses: pnpm/action-setup@v6
             - uses: actions/setup-node@v7
               with: { node-version: 24, package-manager-cache: false }
             - uses: Swatinem/rust-cache@v2

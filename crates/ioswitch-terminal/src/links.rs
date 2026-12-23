@@ -9,9 +9,9 @@ use std::{
     io,
     os::windows::{
         ffi::OsStringExt,
-        io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     },
-    path::{Path, PathBuf},
+    path::Path,
     ptr,
     sync::Arc,
     thread,
@@ -124,8 +124,8 @@ fn external(args: &[String]) -> Option<&str> {
         .find(|arg| host(arg).is_some() && !is_local(arg))
 }
 
-/// 系统打开 http 网址用的程序
-fn default_browser() -> Option<PathBuf> {
+/// 系统打开 http 网址用的程序的文件名，小写
+pub fn default_browser() -> Option<String> {
     let scheme: Vec<u16> = "http\0".encode_utf16().collect();
     let mut buffer = [0u16; 1024];
     let mut size = buffer.len() as u32;
@@ -141,7 +141,7 @@ fn default_browser() -> Option<PathBuf> {
         )
     };
     let text = &buffer[..(size as usize).saturating_sub(1).min(buffer.len())];
-    (status == 0 && !text.is_empty()).then(|| OsString::from_wide(text).into())
+    (status == 0 && !text.is_empty()).then(|| file_name(Path::new(&OsString::from_wide(text))))
 }
 
 fn file_name(path: &Path) -> String {
@@ -192,7 +192,7 @@ fn arguments(process: &Process) -> Option<Vec<String>> {
 }
 
 /// 新进程是要打开外部网页的浏览器时，结束它并返回网址
-fn intercept(pid: u32, default: Option<&str>) -> Option<String> {
+pub fn intercept(pid: u32, default: Option<&str>) -> Option<String> {
     let process = Process::open_with(pid, Process::CONTROL | PROCESS_SUSPEND_RESUME).ok()?;
     let name = file_name(&process.image().ok()?);
     if !BROWSERS.contains(&name.as_str()) && default != Some(name.as_str()) {
@@ -234,7 +234,7 @@ impl Drop for Watch {
 }
 
 /// 拦下作业里打开外部网页的日常浏览器，网址交给 `open`。要在作业里有进程之前调用
-pub fn watch(job: BorrowedHandle<'_>, open: impl Fn(String) + Send + 'static) -> io::Result<Watch> {
+pub fn watch(job: impl AsHandle, open: impl Fn(String) + Send + 'static) -> io::Result<Watch> {
     // SAFETY: 返回值检查后交给 OwnedHandle；结构体按要求填写，长度如实传入
     let port = unsafe {
         let handle = CreateIoCompletionPort(INVALID_HANDLE_VALUE, ptr::null_mut(), 0, 1);
@@ -247,7 +247,7 @@ pub fn watch(job: BorrowedHandle<'_>, open: impl Fn(String) + Send + 'static) ->
             CompletionPort: handle,
         };
         if SetInformationJobObject(
-            job.as_raw_handle(),
+            job.as_handle().as_raw_handle(),
             JobObjectAssociateCompletionPortInformation,
             (&raw const link).cast(),
             size_of_val(&link) as u32,
@@ -261,7 +261,7 @@ pub fn watch(job: BorrowedHandle<'_>, open: impl Fn(String) + Send + 'static) ->
     thread::Builder::new()
         .name("ioswitch-links".into())
         .spawn(move || {
-            let default = default_browser().map(|path| file_name(&path));
+            let default = default_browser();
             loop {
                 let (mut message, mut key, mut pid) = (0, 0, ptr::null_mut());
                 // SAFETY: 输出参数都是有效的局部变量

@@ -289,6 +289,7 @@ impl Shared {
             stage: Stage::Starting,
             child: None,
             job: job.clone(),
+            window: None,
             web: Some(Web {
                 account: launch.account.clone(),
                 browser: launch.browser,

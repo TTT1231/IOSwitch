@@ -2,16 +2,23 @@
 //! 把脚本执行后实际导出的代理设置报告给本次启动的等待方，按回复打印提醒，
 //! 用退出码告诉脚本能不能进入交互。它只报告，不替 Shell 修改环境
 
-use std::{ffi::OsString, process::ExitCode};
+use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 use ioswitch_terminal::{
     check::{EXPIRED, notes_text},
     env,
     pipe::{self, Wait},
     protocol::{Launch, LaunchReply, Stage},
+    tools,
 };
 
-use crate::client::verify_peer;
+use crate::{client::verify_peer, ssh::variable};
+
+fn path_variable(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
 
 pub fn run(args: &[OsString]) -> ExitCode {
     let stage = match args.first().and_then(|arg| arg.to_str()) {
@@ -50,6 +57,13 @@ fn report(stage: Stage) -> Result<(), String> {
     match pipe.receive::<LaunchReply>(Wait::FOREVER) {
         Ok(LaunchReply::Continue { notes }) => {
             if let Some(text) = notes_text(&notes) {
+                eprintln!("{text}");
+            }
+            // 第二次复核通过后，环境里的就是档案代理
+            if stage == Stage::Final
+                && let Some(port) = env::profile_port(&variable("http_proxy"))
+                && let Some(text) = tools::text(&tools::check(path_variable, port))
+            {
                 eprintln!("{text}");
             }
             Ok(())

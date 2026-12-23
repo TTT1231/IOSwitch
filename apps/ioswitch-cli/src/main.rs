@@ -3,12 +3,14 @@
 
 mod args;
 mod check;
+mod claude;
 mod client;
 mod connect;
 mod ctrl;
 mod detect;
 mod helper;
 mod inuse;
+mod lan;
 mod open;
 mod path;
 mod ssh;
@@ -30,13 +32,21 @@ fn main() -> ExitCode {
     if let Some(name) = ssh::invoked() {
         return ssh::run(name, &args);
     }
+    if claude::invoked() {
+        return claude::run(args);
+    }
     // 内部入口：窗口助手、脚本后的检查、安装维护（PATH 和文件占用）。不出现在帮助里
     match args.first().and_then(|arg| arg.to_str()) {
         Some("__helper") => return helper::run(&args[1..]),
         Some("__check") => return check::run(&args[1..]),
+        // 启动脚本的第一步，见 process::warm_up
+        Some("__warm") => {
+            let _ = ioswitch_terminal::process::warm_up();
+            return ExitCode::SUCCESS;
+        }
         Some("__path") => return path::run(&args[1..]),
         Some("__inuse") => return inuse::run(&args[1..]),
-        // 构建时生成 cli/ssh
+        // 构建时生成 cli/ssh 和旁边的 cli/claude
         Some("__shims") if args.len() == 2 => {
             return match ssh::install(std::path::Path::new(&args[1])) {
                 Ok(()) => ExitCode::SUCCESS,

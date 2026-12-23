@@ -1,6 +1,6 @@
 //! 三种 Shell 的启动脚本。受管终端和普通连接共用：
 //!
-//! 1. 先挡住 Ctrl+C，再按 Shell 原生的顺序读用户的启动脚本，只读一次，不改用户文件。
+//! 1. 先让断网限制生效，挡住 Ctrl+C，再按 Shell 原生的顺序读用户的启动脚本，只读一次，不改用户文件。
 //! 2. 第一次复核：检查程序报告脚本执行后的代理设置，等待方提醒冲突。
 //! 3. 在当前 Shell 修正代理、回到目标目录、给提示符加标识。
 //! 4. 第二次复核：等待方核对代理设置并做最终确认，放行后才进入交互提示符。
@@ -12,6 +12,7 @@
 use std::path::Path;
 
 use crate::{
+    claude,
     env::{self, CLEARED, INTERNAL},
     protocol::Shell,
     ssh,
@@ -57,7 +58,8 @@ pub fn powershell_script(port: u16, profiles: &[&str]) -> String {
     // 用户配置可能又把别的 ssh 排到前面
     fix.push_str("    if ($env:IOSWITCH_SSH -and -not $env:PATH.StartsWith(\"$env:IOSWITCH_SSH;\")) { $env:PATH = \"$env:IOSWITCH_SSH;$env:PATH\" }\n");
     format!(
-        r#"{web}Write-Host "$(if ($PSVersionTable.PSEdition -eq 'Core') {{ 'PowerShell' }} else {{ 'Windows PowerShell' }}) $($PSVersionTable.PSVersion)"
+        r#"{web}& $env:IOSWITCH_CHECK __warm
+Write-Host "$(if ($PSVersionTable.PSEdition -eq 'Core') {{ 'PowerShell' }} else {{ 'Windows PowerShell' }}) $($PSVersionTable.PSVersion)"
 $global:__ioswitchCtrlC = $null
 try {{ $global:__ioswitchCtrlC = [Console]::TreatControlCAsInput; [Console]::TreatControlCAsInput = $true }} catch {{ }}
 foreach ($__ioswitchProfile in @({profiles})) {{
@@ -106,7 +108,10 @@ pub fn powershell_args(port: u16) -> Vec<String> {
 /// 路径和标识经环境变量展开。Cmd 先执行 AutoRun，再解析这一行。
 /// 没有标识时不改提示符：值为空的变量 Cmd 当作没定义，`%IOSWITCH_BADGE%` 会原样显示
 pub fn cmd_line(port: u16, badge: bool) -> String {
-    let mut parts = vec![r#"call "%IOSWITCH_CHECK%" __check profile || exit 1"#.to_string()];
+    let mut parts = vec![
+        r#"call "%IOSWITCH_CHECK%" __warm"#.to_string(),
+        r#"call "%IOSWITCH_CHECK%" __check profile || exit 1"#.to_string(),
+    ];
     parts.extend(CLEARED.iter().map(|name| format!("set \"{name}=\"")));
     parts.extend(
         env::targets(port)
@@ -135,7 +140,8 @@ pub fn bash_rc(port: u16) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        r#"echo "GNU bash ${{BASH_VERSION%%(*}}"
+        r#""$IOSWITCH_CHECK" __warm
+echo "GNU bash ${{BASH_VERSION%%(*}}"
 __ioswitch_int="$(trap -p INT)"
 trap '' INT
 __ioswitch_path() {{ case $PATH in "$IOSWITCH_SSH":*) ;; *) PATH="$IOSWITCH_SSH:$PATH" ;; esac; }}
@@ -293,6 +299,25 @@ pub fn finish_env(
         env.push(("PROMPT".into(), "$P$G".into()));
     }
     env.extend(extra.iter().map(|(key, value)| (key.into(), value.into())));
+    // 用户配置又改了 PATH 时，启动脚本把 cli/ssh 和 cli/claude 一起放回最前面
+    let claude = env
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .and_then(|(_, path)| {
+            std::env::split_paths(path)
+                .nth(1)
+                .filter(|dir| dir.ends_with(claude::NAME))
+        });
+    let front = env.iter_mut().find(|(key, _)| key == "IOSWITCH_SSH");
+    if let (Some(claude), Some((_, front))) = (claude, front) {
+        match shell {
+            Shell::Bash => front.push(format!(":{}", ssh::msys_path(&claude))),
+            _ => {
+                front.push(";");
+                front.push(claude);
+            }
+        }
+    }
 }
 
 /// Git Bash 认得 `C:/Users` 这种写法
@@ -387,6 +412,19 @@ mod tests {
         assert!(!scripted(Shell::PowerShell, &args(&["-NoLogo", "-NoExit"])));
         assert!(scripted(Shell::Cmd, &args(&["/C", "dir"])));
         assert!(scripted(Shell::Bash, &args(&["-c", "ls"])));
+    }
+
+    #[test]
+    fn startup_scripts_keep_claude_in_front_too() {
+        let env = |path: &str, shell| {
+            let mut env = vec![("Path".into(), path.into())];
+            finish_env(shell, &mut env, &[("IOSWITCH_SSH".into(), "S".into())]);
+            env.pop().unwrap().1
+        };
+        let path = r"C:\cli\ssh;C:\cli\claude;C:\bin";
+        assert_eq!(env(path, Shell::PowerShell), r"S;C:\cli\claude");
+        assert_eq!(env(path, Shell::Bash), "S:/c/cli/claude");
+        assert_eq!(env(r"C:\cli\ssh;C:\bin", Shell::Bash), "S");
     }
 
     /// 没有节点标识时提示符原样保留，不露出变量名，也不多出空格

@@ -63,6 +63,17 @@ impl Links {
         self.world.dir.join(format!("{mark}.txt")).exists()
     }
 
+    /// 等 IOSwitch 问用哪个账号打开这个网站，选 `account`，看它有没有经档案打开
+    fn choose(&self, host: &str, account: &str) -> bool {
+        let asked = || self.core().snapshot().link.filter(|link| link.host == host);
+        assert!(wait(|| asked().is_some()), "没有问用哪个账号打开 {host}");
+        assert!(!self.world.saw("socks", host), "没选就打开了 {host}");
+        self.core()
+            .choose_link(asked().unwrap().seq, account)
+            .unwrap();
+        self.opened(host)
+    }
+
     /// 账号网页版经档案打开了这个网站
     fn opened(&self, host: &str) -> bool {
         let end = Instant::now() + Duration::from_secs(40);
@@ -105,21 +116,21 @@ impl Drop for Links {
     }
 }
 
-/// 只有一个合适的账号时直接打开。认 BROWSER 的程序和直接启动日常浏览器的程序都一样，
+/// 只有一个账号也要问。认 BROWSER 的程序和直接启动日常浏览器的程序都一样，
 /// 日常浏览器不会运行，本机网页照常
 #[test]
 fn links_in_a_managed_terminal_open_in_the_account_page() {
     let links = Links::new();
-    links.add("主号");
+    let account = links.add("主号");
     let shell = links.managed_cmd();
     type_into(shell, "\"%BROWSER%\" https://claude.ai/oauth/authorize?a=1");
-    assert!(links.opened("claude.ai"), "认 BROWSER 的程序");
+    assert!(links.choose("claude.ai", &account), "认 BROWSER 的程序");
     type_into(
         shell,
         &links.everyday("https://console.anthropic.com/oauth", "outside"),
     );
     assert!(
-        links.opened("console.anthropic.com"),
+        links.choose("console.anthropic.com", &account),
         "直接启动浏览器的程序"
     );
     type_into(shell, &links.everyday("http://localhost:9/", "local"));
@@ -132,15 +143,15 @@ fn links_in_a_managed_terminal_open_in_the_account_page() {
 #[test]
 fn links_in_a_plain_connection_open_until_the_profile_stops() {
     let links = Links::new();
-    links.add("主号");
+    let account = links.add("主号");
     let mut child = links.plain_cmd();
     let mut input = child.stdin.take().unwrap();
     let mut run = |line: &str| write!(input, "{line}\r\n").unwrap();
     run("\"%BROWSER%\" https://claude.ai/oauth/authorize?a=1");
-    assert!(links.opened("claude.ai"), "认 BROWSER 的程序");
+    assert!(links.choose("claude.ai", &account), "认 BROWSER 的程序");
     run(&links.everyday("https://console.anthropic.com/oauth", "outside"));
     assert!(
-        links.opened("console.anthropic.com"),
+        links.choose("console.anthropic.com", &account),
         "直接启动浏览器的程序"
     );
 
@@ -168,9 +179,9 @@ fn links_in_a_plain_connection_open_until_the_profile_stops() {
     assert!(child.wait().unwrap().success());
 }
 
-/// 没有账号或有几个合适的，由用户选。网页不丢，选好就打开
+/// 每次都由用户选，哪个平台的账号都行。网页不丢，选好就打开
 #[test]
-fn links_wait_for_a_choice_when_the_account_is_unclear() {
+fn links_always_ask_and_any_account_can_open_them() {
     let links = Links::new();
     let core = links.core();
     let shown = Arc::new(AtomicUsize::new(0));
@@ -180,22 +191,28 @@ fn links_wait_for_a_choice_when_the_account_is_unclear() {
     });
     core.open_link("https://claude.ai/oauth/none").unwrap();
     let first = core.snapshot().link.expect("没有账号时没有提示");
-    assert_eq!(first.host, "claude.ai");
+    assert_eq!(
+        (first.host.as_str(), first.path.as_str()),
+        ("claude.ai", "/oauth/none")
+    );
     assert!(first.kind == Some(Platform::Claude));
 
-    let a = links.add("主号");
-    links.add("备用");
-    core.open_link("https://claude.ai/oauth/two").unwrap();
+    let gpt = core
+        .add_account(&links.profile, Platform::Gpt, "主号", Browser::Edge)
+        .unwrap();
+    links.add("主号");
+    core.open_link("https://claude.ai/oauth/one").unwrap();
     let second = core.snapshot().link.unwrap();
     assert!(second.seq > first.seq);
     assert_eq!(shown.load(Ordering::SeqCst), 2, "没有显示主窗口");
-    assert!(core.choose_link(first.seq, &a).is_err(), "旧的网页还能打开");
-    assert!(!links.world.saw("socks", "claude.ai"), "没选就打开了");
-    core.choose_link(second.seq, &a).unwrap();
-    assert!(links.opened("claude.ai"));
+    assert!(
+        core.choose_link(first.seq, &gpt).is_err(),
+        "旧的网页还能打开"
+    );
+    assert!(links.choose("claude.ai", &gpt), "不能用别的平台的账号打开");
     assert!(core.snapshot().link.is_none());
 
-    // 认不出平台的网站，所有账号都可以选；关掉提示就不再问
+    // 认不出平台的网站也一样；关掉提示就不再问
     core.open_link("https://github.com/login/device").unwrap();
     let other = core.snapshot().link.unwrap();
     assert!(other.kind.is_none());

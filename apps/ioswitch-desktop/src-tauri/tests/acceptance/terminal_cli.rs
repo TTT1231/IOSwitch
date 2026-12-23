@@ -100,6 +100,8 @@ pub fn desktop(world: &mut World) -> (Desktop, String, String) {
     unsafe {
         std::env::set_var("IOSWITCH_PIPE", &name);
         std::env::set_var("IOSWITCH_DESKTOP", std::env::current_exe().unwrap());
+        // 进入终端时会查 Codex 的配置，不读用户自己的
+        std::env::set_var("CODEX_HOME", world.dir.join("no-codex"));
     }
     let server = ipc::start(
         core.clone(),
@@ -2054,6 +2056,110 @@ setTimeout(() => process.exit(), 60000);
         .args(["/F", "/T", "/PID", &child.id().to_string()])
         .output();
     drop(input);
+    child.wait().unwrap();
+}
+
+/// 不认代理变量的程序也绕不过档案：受管终端、普通连接里往外发的数据都卡住，
+/// 经档案的请求照常。地址是文档专用的，不会发给谁
+#[test]
+fn terminal_cli_programs_cannot_bypass_the_profile() {
+    const COUNT: usize = 20;
+    let outside = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    for _ in 0..COUNT {
+        outside.send_to(&[0; 1000], "192.0.2.1:9").unwrap();
+    }
+    let mut world = World::new();
+    let (desktop, _a, _b) = desktop(&mut world);
+    let line = |who: &str| {
+        format!(
+            "curl.exe -sk -m 10 -o nul https://{who}.cut.test/ & powershell -NoProfile -Command \"$ErrorActionPreference = 'Stop'; Add-Content {who}.txt begin; $u = New-Object Net.Sockets.UdpClient; 1..{COUNT} | ForEach-Object {{ [void]$u.Send((New-Object byte[] 1000), 1000, '192.0.2.1', 9); Add-Content {who}.txt sent }}\""
+        )
+    };
+    let shell = desktop
+        .core
+        .network()
+        .launch_terminal(&shell_app("Cmd", cmd(), &world.dir), Shell::Cmd, None, None)
+        .unwrap();
+    type_into(shell, &line("managed"));
+    let mut child = without_proxies(Command::new(&desktop.cli).arg("-c").current_dir(&world.dir))
+        .env("ComSpec", cmd())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    write!(child.stdin.as_mut().unwrap(), "{}\r\n", line("plain")).unwrap();
+    for who in ["managed", "plain"] {
+        let file = world.dir.join(format!("{who}.txt"));
+        read_when_ready(&file, |text| text.contains("begin"));
+        assert!(
+            world.saw("socks", &format!("{who}.cut.test")),
+            "{who} 走不了档案"
+        );
+    }
+    thread::sleep(Duration::from_secs(3));
+    for who in ["managed", "plain"] {
+        let sent = fs::read_to_string(world.dir.join(format!("{who}.txt"))).unwrap();
+        let sent = sent.matches("sent").count();
+        assert!(sent < COUNT, "{who} 里的程序能直接往外发数据");
+    }
+    let _ = Command::new("taskkill")
+        .creation_flags(NO_WINDOW)
+        .args(["/F", "/T", "/PID", &child.id().to_string()])
+        .output();
+    child.wait().unwrap();
+}
+
+/// 工具自己的配置里写了别的代理：能用变量盖过去的照样走档案，盖不过去的在进入时提醒
+#[test]
+fn terminal_cli_tool_configs_do_not_override_the_profile() {
+    let mut world = World::new();
+    let (desktop, _a, _b) = desktop(&mut world);
+    let other = format!("http://127.0.0.1:{}", world.port("http"));
+    let write = |file: &str, text: String| {
+        let path = world.dir.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "cargo/config.toml",
+        format!(
+            "[http]\nproxy = \"{other}\"\n[net]\nretry = 0\n[registries.x]\nindex = \"sparse+https://cargo.tool.test/\"\n"
+        ),
+    );
+    write(
+        "pnpm/.npmrc",
+        format!("proxy={other}\nhttps-proxy={other}\n"),
+    );
+    write("codex/.env", format!("HTTPS_PROXY={other}\n"));
+    let log = world.dir.join("plain.log");
+    let mut child = without_proxies(Command::new(&desktop.cli).arg("-c").current_dir(&world.dir))
+        .env("ComSpec", cmd())
+        .env("CARGO_HOME", world.dir.join("cargo"))
+        .env("CODEX_HOME", world.dir.join("codex"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    write!(
+        child.stdin.as_mut().unwrap(),
+        "start /b cargo search foo --registry x\r\ncd pnpm\r\nstart /b cmd /c pnpm view foo --registry https://pnpm.tool.test/\r\n"
+    )
+    .unwrap();
+    for host in ["cargo.tool.test", "pnpm.tool.test"] {
+        assert!(wait(|| world.saw("socks", host)), "{host} 没有走档案");
+        assert!(!world.saw("http", host), "{host} 走了配置里的代理");
+    }
+    let shown = read_when_ready(&log, |text| text.contains("不走档案"));
+    assert!(
+        shown.contains("Codex") && shown.contains(r"codex\.env"),
+        "{shown}"
+    );
+    let _ = Command::new("taskkill")
+        .creation_flags(NO_WINDOW)
+        .args(["/F", "/T", "/PID", &child.id().to_string()])
+        .output();
     child.wait().unwrap();
 }
 

@@ -271,8 +271,8 @@ export interface Snapshot {
     /** 浏览器数据的存放位置，`browsers_moved` 是用户自己选的 */
     browsers_dir: string;
     browsers_moved: boolean;
-    /** 自动打开时没能打开的网页版，`seq` 递增。`link` 是要打开终端里来的网页 */
-    web_failures: { seq: number; account: string; message: string; link: boolean }[];
+    /** 换线路后没能重新打开的网页版，`seq` 递增 */
+    web_failures: { seq: number; account: string; message: string }[];
     /** 终端里打开的网页，等用户选账号。认不出平台时 `kind` 为空 */
-    link: { seq: number; host: string; kind: Platform | null } | null;
+    link: { seq: number; host: string; path: string; kind: Platform | null } | null;
 }

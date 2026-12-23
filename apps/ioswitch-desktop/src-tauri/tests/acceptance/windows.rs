@@ -11,15 +11,16 @@ use std::{
 
 use ioswitch_desktop_lib::network::{App, Host, Manager, Shell};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM},
+    Foundation::{HWND, LPARAM, POINT, RECT},
     UI::{
         Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-            SendInput, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT,
+            INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+            KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput,
+            VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT,
         },
         WindowsAndMessaging::{
-            EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowTextW, IsWindow, SW_RESTORE,
-            SetForegroundWindow, ShowWindow,
+            EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect,
+            GetWindowTextW, IsWindow, SW_RESTORE, SetCursorPos, SetForegroundWindow, ShowWindow,
         },
     },
 };
@@ -106,7 +107,6 @@ impl Window {
 
     /// 只截这个窗口所在的区域，排查用
     pub fn capture(self, file: &Path) {
-        use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
         let mut rect = RECT::default();
         // SAFETY: 输出指针有效
         unsafe { GetWindowRect(self.0, &mut rect) };
@@ -192,6 +192,47 @@ impl Window {
         inputs.extend(modifiers.iter().rev().map(|m| key(*m, 0, KEYEVENTF_KEYUP)));
         send(&inputs);
         thread::sleep(Duration::from_millis(300));
+    }
+
+    /// 点窗口左半边的中间，点完鼠标放回原处。`ctrl` 是按着 Ctrl 点
+    fn click(self, ctrl: bool) {
+        self.focus();
+        let button = |flags| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        };
+        let (mut rect, mut old) = (RECT::default(), POINT::default());
+        // SAFETY: 输出指针有效
+        unsafe {
+            GetWindowRect(self.0, &mut rect);
+            GetCursorPos(&mut old);
+        }
+        let x = rect.left + (rect.right - rect.left) / 4;
+        let y = (rect.top + rect.bottom) / 2;
+        if ctrl {
+            send(&[key(VK_CONTROL, 0, 0)]);
+        }
+        // 终端要看到鼠标移过链接，才当成打开
+        for step in 0..5 {
+            // SAFETY: 只移动鼠标
+            unsafe { SetCursorPos(x + step * 4, y) };
+            thread::sleep(Duration::from_millis(60));
+        }
+        self.ensure_front();
+        send(&[button(MOUSEEVENTF_LEFTDOWN)]);
+        thread::sleep(Duration::from_millis(60));
+        send(&[button(MOUSEEVENTF_LEFTUP)]);
+        thread::sleep(Duration::from_millis(100));
+        if ctrl {
+            send(&[key(VK_CONTROL, 0, KEYEVENTF_KEYUP)]);
+        }
+        // SAFETY: 只移动鼠标
+        unsafe { SetCursorPos(old.x, old.y) };
     }
 }
 
@@ -564,5 +605,115 @@ fn windows_terminal_mintty_runs_a_managed_git_bash() {
         "放行前中断后 mintty 窗口没有关"
     );
     assert!(manager.state().apps.is_empty());
+    manager.stop().unwrap();
+}
+
+/// 点击受管终端窗口里的链接，日常浏览器不能运行，网址交给 IOSwitch。电脑上有哪种窗口就测哪种，
+/// 启动参数和正式打开时一样；控制台窗口里的链接不能点。
+/// 用的是不存在的域名，没拦住时日常浏览器也打不开什么
+#[test]
+#[ignore = "会打开电脑上的各种终端窗口，移动鼠标并点击"]
+fn windows_terminal_clicked_links_are_taken_over() {
+    use terminals::Window as Kind;
+    let world = World::new();
+    let mut settings = world.settings.clone();
+    settings.hide_console = false;
+    settings.cli = Some(cli_path(&world));
+    let manager = Manager::new(settings);
+    let taken: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let log = taken.clone();
+    manager.set_linker(std::sync::Arc::new(move |url: &str| {
+        log.lock().unwrap().push(url.into());
+    }));
+    activate(&manager, &world.profile("A"), &[]);
+    let finder = Finder::new();
+    let comspec = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+    let bash = ioswitch_desktop_lib::app::git_bash().expect("需要 Git Bash");
+    let in_cmd = finder.windows(ShellId::Cmd, None);
+    let in_bash = finder.windows(ShellId::GitBash, Some(&bash));
+    let mintty = in_bash.into_iter().filter(|x| x.window == Kind::Mintty);
+    let cases = in_cmd
+        .into_iter()
+        .map(|found| (found, Shell::Cmd, &comspec))
+        .chain(mintty.map(|found| (found, Shell::Bash, &bash)));
+    for (found, shell, program) in cases {
+        let kind = found.window;
+        // WezTerm 和 Alacritty 直接点就打开，不用按 Ctrl
+        let (class, ctrl) = match kind {
+            Kind::WindowsTerminal => ("CASCADIA_HOSTING_WINDOW_CLASS", true),
+            Kind::Mintty => ("mintty", true),
+            Kind::Wezterm => ("org.wezfurlong.wezterm", false),
+            Kind::Alacritty => ("Window Class", false),
+            Kind::Console | Kind::Custom => continue,
+        };
+        let name = kind.name();
+        let node = format!("link{}", std::process::id());
+        // WezTerm 不能固定标题，只能按窗口类找
+        let title = if kind == Kind::Wezterm { "" } else { &node };
+        assert!(
+            Window::find(class, title, Duration::ZERO).is_none(),
+            "先关掉已经开着的 {name}"
+        );
+        let url = format!("https://{kind:?}.clicked.test/login?a=1&b=2").to_lowercase();
+        // 每一行都是这个网址，点哪一行都行
+        fs::write(world.dir.join("link.txt"), format!("{url}\r\n").repeat(60)).unwrap();
+        let host = terminals::host(found, ShellId::from_kind(shell), program, Some(&node), "");
+        let app = App {
+            name: name.into(),
+            program: program.clone(),
+            args: vec![],
+            cwd: Some(world.dir.clone()),
+            console: true,
+        };
+        manager
+            .launch_terminal(&app, shell, host.as_ref(), None)
+            .unwrap_or_else(|error| panic!("{name} 没有打开：{error}"));
+        let window = Window::find(class, title, Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("找不到 {name} 的窗口"));
+        window.type_line(match shell {
+            Shell::Bash => "cat link.txt",
+            _ => "type link.txt",
+        });
+        thread::sleep(Duration::from_secs(1));
+        let before = snapshot();
+        // 浏览器把网址交给已经开着的窗口后马上退出，边等边记。启动过却没交给 IOSwitch 就是漏了；
+        // 没启动过是没点中，例如有人正好在动鼠标，再点一次
+        let mut browsers = HashSet::new();
+        let mut got = false;
+        for _ in 0..3 {
+            window.click(ctrl);
+            got = wait(|| {
+                for process in ioswitch_terminal::process::snapshot().unwrap() {
+                    let file = process.name.to_lowercase();
+                    let browser = ["chrome.exe", "msedge.exe"].contains(&file.as_str());
+                    if browser && !before.contains(&process.pid) {
+                        browsers.insert((process.pid, file, process.parent));
+                    }
+                }
+                !taken.lock().unwrap().is_empty()
+            });
+            if got || !browsers.is_empty() {
+                break;
+            }
+            println!("{name} 没点中，再点一次");
+        }
+        if let Ok(dir) = std::env::var("IOSWITCH_TEST_SHOTS") {
+            window.capture(&Path::new(&dir).join(format!("link-{kind:?}.png")));
+        }
+        assert!(
+            got,
+            "{name} 里点击的链接没有交给 IOSwitch，启动过的浏览器：{browsers:?}"
+        );
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(*taken.lock().unwrap(), std::slice::from_ref(&url), "{name}");
+        let left: Vec<String> = spawned_since(&before)
+            .into_iter()
+            .filter(|p| p.cmd.contains("clicked.test") && alive(p.pid))
+            .map(|p| p.cmd)
+            .collect();
+        assert!(left.is_empty(), "{name} 的日常浏览器还在运行：{left:?}");
+        println!("{name} 拦下了点击的链接");
+        taken.lock().unwrap().clear();
+    }
     manager.stop().unwrap();
 }

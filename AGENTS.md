@@ -36,12 +36,13 @@ apps/ioswitch-desktop/               桌面端，Tauri
     │   ├── map.rs、map.js           Google 地图：经档案线路加载，滚轮直接缩放
     │   ├── tray.rs                  托盘、单实例和退出确认
     │   ├── ipc.rs                   给 ioswitch 命令的本地管道：状态、连接、打开受管终端和网页
-    │   ├── links.rs                 终端里打开的网页：认平台、选账号，转到网页版
+    │   ├── links.rs                 终端里打开的网页：问用哪个账号，转到网页版
     │   └── network/                 内核和受管应用
     │       ├── mod.rs               激活、监视、清理、启动应用，运行编号和实例登记
     │       ├── instance.rs          正在启动的受管实例：登记、确认、取消
     │       ├── browser.rs           账号网页版：核对、打开、监视窗口、关闭
     │       ├── terminal.rs          受管终端的启动保护：助手报到、作业、脚本复核、最终确认
+    │       ├── window.rs            受管终端的窗口里点击的链接：拦下窗口程序打开的浏览器
     │       ├── config.rs            生成运行配置和线路
     │       ├── base.yaml            规则和 DNS 模板
     │       ├── clash.rs             读取 Clash 配置、合并覆写
@@ -75,11 +76,13 @@ apps/ioswitch-cli/                   命令行 ioswitch.exe，和桌面端同版
 │   ├── open.rs                      ioswitch <网址>：终端里的网页交给桌面端
 │   ├── check.rs                     启动脚本执行完后的检查程序
 │   ├── ssh.rs                       终端用的 ssh、scp、sftp：启动真正的程序，经档案代理转发
+│   ├── lan.rs                       局域网 SSH 的转发口，终端里的程序不能直接连外面
+│   ├── claude.rs                    终端用的 claude：设置里写了别的代理时加参数盖过去
 │   ├── path.rs                      安装时维护用户 PATH
 │   └── inuse.rs                     更新和卸载前查询旧命令行是否占用
 ├── shims/                           cli/ssh 里给 Git Bash 用的脚本
-└── tests/                           cli.rs 测真实 ioswitch.exe 的输出、退出码和子 Shell，ssh.rs 测真实的 ssh 和 Git
-crates/ioswitch-terminal/            桌面端和命令行共用：代理环境、SSH 参数、协议、命名管道、Shell 启动脚本、拦下终端里打开的浏览器、Chrome 的 WebRTC 策略
+└── tests/                           cli.rs 测真实 ioswitch.exe 的输出、退出码和子 Shell，ssh.rs 测真实的 ssh 和 Git，claude.rs 用假的 claude 测参数
+crates/ioswitch-terminal/            桌面端和命令行共用：代理环境、SSH 参数、协议、命名管道、Shell 启动脚本、断网保护、拦下终端里打开的浏览器、Chrome 的 WebRTC 策略
 crates/clean-env/                    测试程序的护栏：不在干净的终端环境里就不运行
 docs/
 ├── testing.md                       测试策略：pnpm verify 管不了的部分，结果怎么算

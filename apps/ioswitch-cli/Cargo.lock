@@ -30,6 +30,7 @@ version = "0.1.0"
 dependencies = [
  "clean-env",
  "ioswitch-terminal",
+ "serde_json",
  "windows-sys",
 ]
 

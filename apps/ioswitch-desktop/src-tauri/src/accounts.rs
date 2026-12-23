@@ -65,16 +65,13 @@ pub struct BrowserEntry {
     pub versions: Vec<Version>,
 }
 
-/// 自动打开时没通过的账号：换线路后重新打开，或打开终端里来的网页。
-/// 没有点按钮的操作可以接住报错，放在快照里
+/// 换线路后重新打开时没通过的账号。没有点按钮的操作可以接住报错，放在快照里
 #[derive(Clone, Serialize)]
 pub struct WebFailure {
     /// 递增的编号，界面凭它判断提示过没有
     pub seq: u64,
     pub account: String,
     pub message: String,
-    /// 要打开的是终端里来的网页
-    pub link: bool,
 }
 
 /// 换线路时关掉的网页版，新线路通过后重新打开。只记在内存里
@@ -481,7 +478,6 @@ impl Core {
                     seq,
                     account,
                     message,
-                    link: false,
                 });
             });
         }

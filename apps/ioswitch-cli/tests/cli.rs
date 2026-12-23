@@ -27,7 +27,10 @@ const PORT: u16 = 47890;
 fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     use std::os::windows::process::CommandExt;
     let mut command = Command::new(program);
-    command.creation_flags(0x0800_0000);
+    // 进入终端时会查 Codex 的配置，不读用户自己的
+    command
+        .creation_flags(0x0800_0000)
+        .env("CODEX_HOME", r"C:\ioswitch-none");
     command
 }
 

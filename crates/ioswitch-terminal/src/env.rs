@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use serde::{Deserialize, Serialize};
 
 /// 新环境里由 IOSwitch 设定的变量
-pub const SET: [&str; 8] = [
+pub const SET: [&str; 12] = [
     "http_proxy",
     "https_proxy",
     "no_proxy",
@@ -16,7 +16,11 @@ pub const SET: [&str; 8] = [
     "npm_config_proxy",
     "npm_config_https_proxy",
     "npm_config_noproxy",
+    "pnpm_config_http_proxy",
+    "pnpm_config_https_proxy",
+    "pnpm_config_noproxy",
     "PIP_PROXY",
+    "CARGO_HTTP_PROXY",
 ];
 /// 可能抢先生效的变量，只在新环境里清除
 pub const CLEARED: [&str; 2] = ["all_proxy", "ftp_proxy"];
@@ -42,8 +46,15 @@ pub fn proxy_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-/// 档案代理的目标值。npm 和 pip 优先用自己配置文件里的代理，只有它们专用的变量能盖过去
-pub fn targets(port: u16) -> [(&'static str, String); 8] {
+/// 环境里的 `http_proxy` 是本机代理时的端口
+pub fn profile_port(value: &str) -> Option<u16> {
+    let address = value.trim().trim_end_matches('/');
+    address.strip_prefix("http://127.0.0.1:")?.parse().ok()
+}
+
+/// 档案代理的目标值。npm、pnpm、pip 和 Cargo 优先用自己配置文件里的代理，
+/// 只有它们专用的变量能盖过去。Cargo 还会用 Git 配置文件里的
+pub fn targets(port: u16) -> [(&'static str, String); 12] {
     let proxy = proxy_url(port);
     [
         ("http_proxy", proxy.clone()),
@@ -54,13 +65,20 @@ pub fn targets(port: u16) -> [(&'static str, String); 8] {
         ("npm_config_proxy", proxy.clone()),
         ("npm_config_https_proxy", proxy.clone()),
         ("npm_config_noproxy", NO_PROXY.into()),
-        ("PIP_PROXY", proxy),
+        // pnpm 11 起不再读 npm 的变量
+        ("pnpm_config_http_proxy", proxy.clone()),
+        ("pnpm_config_https_proxy", proxy.clone()),
+        ("pnpm_config_noproxy", NO_PROXY.into()),
+        ("PIP_PROXY", proxy.clone()),
+        ("CARGO_HTTP_PROXY", proxy),
     ]
 }
 
-/// 只有 npm 或 pip 读的变量。缺了不影响别的程序，手动配置代理时不要求有
+/// 只有某个工具读的变量。缺了不影响别的程序，手动配置代理时不要求有
 fn is_tool_only(name: &str) -> bool {
-    name.starts_with("npm_config_") || name == "PIP_PROXY"
+    name.starts_with("npm_config_")
+        || name.starts_with("pnpm_config_")
+        || ["PIP_PROXY", "CARGO_HTTP_PROXY"].contains(&name)
 }
 
 /// 代理变量的全部写法。PowerShell 和 Cmd 不分大小写，Git Bash 要小写和大写分别清
@@ -488,7 +506,11 @@ mod tests {
                 "npm_config_proxy",
                 "npm_config_https_proxy",
                 "npm_config_noproxy",
-                "PIP_PROXY"
+                "pnpm_config_http_proxy",
+                "pnpm_config_https_proxy",
+                "pnpm_config_noproxy",
+                "PIP_PROXY",
+                "CARGO_HTTP_PROXY"
             ]
         );
         let text: Vec<(String, String)> = env
@@ -539,6 +561,14 @@ mod tests {
                     ("GIT_CONFIG_VALUE_2", proxy),
                 ])
             );
+        }
+    }
+
+    #[test]
+    fn profile_port_needs_a_local_proxy() {
+        assert_eq!(profile_port(" http://127.0.0.1:7890/ "), Some(7890));
+        for other in ["", "http://10.0.0.1:7890", "socks5://127.0.0.1:7890"] {
+            assert_eq!(profile_port(other), None, "{other}");
         }
     }
 
