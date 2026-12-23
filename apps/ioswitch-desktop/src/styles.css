@@ -1230,6 +1230,10 @@ button.chip:is(.warn, .bad):hover:enabled {
     min-width: 0;
     max-width: 260px;
 }
+.shell-note {
+    margin-top: 2px;
+    font-size: 13px;
+}
 /* 路径旁的“更改”，看着是文字，点得到 */
 .link {
     flex: none;

@@ -4,22 +4,24 @@ import { browserLogo, browserName } from "./browsers";
 import type { BrowserEntry, ShellId, ShellSettings, Snapshot, Window } from "./types";
 import { closeDialog, esc, icon, openDialog, toast } from "./ui";
 
-const WINDOWS: { id: Window; name: string }[] = [
-    { id: "windows-terminal", name: "Windows Terminal" },
-    { id: "console", name: "控制台窗口" },
-    { id: "custom", name: "其他" },
-];
-
 /** 刚选下、后端还没保存完的窗口，先显示出来 */
 let pending: { shell: ShellId; window: Window } | null = null;
 let saving = false;
 /** 设置页里正在更换 ipapi.is 密钥 */
 let editingKey = false;
 
-/** 中文里夹的英文名两边留空格 */
-const spaced = (name: string) => (/^[\x20-\x7e]+$/.test(name) ? ` ${name} ` : name);
+/** 夹在中文里的名字，挨着英文的那一边留空格 */
+const spaced = (name: string) =>
+    `${/^[\x21-\x7e]/.test(name) ? " " : ""}${name}${/[\x21-\x7e]$/.test(name) ? " " : ""}`;
 
-const windowName = (id: Window) => WINDOWS.find(item => item.id === id)?.name ?? "";
+const windowName = (shell: ShellSettings, id: Window) => shell.windows.find(item => item.id === id)?.name ?? "其他";
+
+/** 选过的窗口不见了，说明这次换成了哪个。没换时为空 */
+export function windowChanged(shell: ShellSettings | undefined): string {
+    if (!shell?.window_missing) return "";
+    const [missing, used] = [shell.window_missing, windowName(shell, shell.window)].map(name => spaced(name).trimEnd());
+    return `没有找到${missing}，已改用${used}`;
+}
 
 /** 路径后面跟一个“更改”，没有路径时是“选择”。`menu` 是点了弹出菜单，不直接选文件 */
 const pathLine = (shell: ShellId, path: string, action: string, missing: string, menu = false) =>
@@ -34,8 +36,9 @@ function shellRow(shell: ShellSettings, menuOpen: boolean): string {
             <div class="shell-text">
                 <div class="shell-name">${esc(shell.name)}</div>
                 <div class="shell-path">${pathLine(shell.id, shell.program, shell.versions.length ? "pick-program" : "settings-shell", "没有找到", shell.versions.length > 0)}</div>
+                ${shell.window_missing && pending?.shell !== shell.id ? `<div class="shell-note s-warn" data-key="window">${esc(windowChanged(shell))}</div>` : ""}
             </div>
-            <button class="chip select" data-action="pick-window" data-shell="${shell.id}" aria-haspopup="listbox" aria-expanded="${menuOpen}" aria-label="${esc(shell.name)}的窗口" ${saving ? "disabled" : ""}><span class="grow">${windowName(window)}</span>${icon("down")}</button>
+            <button class="chip select" data-action="pick-window" data-shell="${shell.id}" aria-haspopup="listbox" aria-expanded="${menuOpen}" aria-label="${esc(shell.name)}的窗口" ${saving ? "disabled" : ""}><span class="grow">${windowName(shell, window)}</span>${icon("down")}</button>
         </div>
         <div class="fold ${custom ? "shown" : ""}" data-key="custom" ${custom ? "" : "inert"}><div>
             <div class="shell-extra">
@@ -137,15 +140,16 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
     </div>`;
 }
 
-/** 窗口菜单的选项。没装 Windows Terminal 时照样列出，选了会提示去安装 */
+/** 窗口菜单的选项：电脑上找到的窗口，最后可以自己选终端程序 */
 export function windowChoices(snapshot: Snapshot, id: string) {
     const shell = snapshot.shells.find(item => item.id === id);
-    const current = pending?.shell === id ? pending.window : shell?.window;
-    return WINDOWS.map(item => ({
+    if (!shell) return [];
+    const current = pending?.shell === id ? pending.window : shell.window;
+    return [...shell.windows, { id: "custom" as const, name: "其他" }].map(item => ({
         value: item.id,
         name: item.name,
         used: item.id === current,
-        note: item.id === "windows-terminal" && shell && !shell.windows_terminal ? "未安装" : undefined,
+        divided: item.id === "custom",
     }));
 }
 
@@ -256,17 +260,21 @@ export function chooseProgram(id: string, value: string) {
 /** 窗口菜单里选了一项 */
 export function chooseWindow(id: string, value: string) {
     const shell = findShell(id);
-    const item = WINDOWS.find(window => window.id === value);
-    if (!shell || !item || saving || item.id === shell.window) return;
-    const where = item.id === "custom" ? "选择的终端程序" : item.name;
+    if (!shell || saving) return;
+    const custom = value === "custom";
+    const item = shell.windows.find(window => window.id === value);
+    // 自动换上的窗口点一下就定下来，以后不再提示
+    if ((!custom && !item) || (value === shell.window && !shell.window_missing)) return;
+    const where = item?.name ?? "选择的终端程序";
     const done = `${spaced(shell.name).trimStart()}以后在${spaced(where)}里打开`;
     // 还没选终端程序时先选
-    if (item.id === "custom" && !shell.terminal) {
+    if (custom && !shell.terminal) {
         void pickThen(shell.id, terminal => ({ terminal, window: "custom" }), done);
         return;
     }
-    pending = { shell: shell.id, window: item.id };
-    void save(shell.id, { window: item.id }, done);
+    const window = item?.id ?? "custom";
+    pending = { shell: shell.id, window };
+    void save(shell.id, { window }, done);
 }
 
 /** 开关类设置：没存成功就回到原来的位置 */

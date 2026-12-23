@@ -19,7 +19,15 @@ import {
     timeoutTag,
 } from "./proxies";
 import { ipVersion, registrationRows } from "./registration";
-import { bindSettings, chooseProgram, chooseWindow, programChoices, settingsPage, windowChoices } from "./settings";
+import {
+    bindSettings,
+    chooseProgram,
+    chooseWindow,
+    programChoices,
+    settingsPage,
+    windowChanged,
+    windowChoices,
+} from "./settings";
 import type { CheckHost, CheckItem, IpCheck, Profile, Snapshot, Subscription } from "./types";
 import {
     checkMark,
@@ -991,7 +999,8 @@ async function openTerminal(id: string) {
     await refresh(true);
     S.opening = false;
     draw();
-    toast(problem || "已打开终端", Boolean(problem));
+    const changed = windowChanged(S.snapshot?.shells.find(shell => shell.id === id));
+    toast(problem || changed || "已打开终端", Boolean(problem));
 }
 
 let menuClosedAt = -Infinity;
