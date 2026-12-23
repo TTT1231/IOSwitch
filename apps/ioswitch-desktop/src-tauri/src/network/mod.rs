@@ -680,11 +680,16 @@ impl Manager {
     pub fn owns(&self, process: &ioswitch_terminal::process::Process) -> bool {
         let inner = lock(&self.0.inner);
         inner.session.as_ref().is_some_and(|session| {
-            session.children.iter().any(|app| {
-                app.kind == Kind::Terminal
-                    && app.stage == Stage::Running
-                    && app.job.contains(process).unwrap_or(false)
-            })
+            let contains = || {
+                session.children.iter().any(|app| {
+                    app.kind == Kind::Terminal
+                        && app.stage == Stage::Running
+                        && app.job.contains(process).unwrap_or(false)
+                })
+            };
+            // 终端里再打开的商店版 PowerShell，它启动的程序不在作业里。
+            // 刚启动的可能还没轮到运行监视收进来，先收一次再判断
+            contains() || (session.apps.track_children().is_ok() && contains())
         })
     }
 
@@ -1967,9 +1972,8 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                         && session.secret == secret
                         && session.run_id == run =>
                 {
-                    if !session.children.is_empty() {
-                        let _ = session.apps.track_children();
-                    }
+                    // 终端关了也接着收：它留在后台的程序还归这个档案管
+                    let _ = session.apps.track_children();
                     let Session {
                         subscriptions,
                         dir,
