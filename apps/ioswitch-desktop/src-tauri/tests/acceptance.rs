@@ -19,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use clean_env as _;
 use ioswitch_desktop_lib::{
     app::{Core, ShellId, ShellPatch},
     network::{

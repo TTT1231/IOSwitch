@@ -14,6 +14,8 @@ mod tray;
 #[path = "../tests/e2e/fixture.rs"]
 mod fixture;
 
+#[cfg(test)]
+use clean_env as _;
 use std::sync::{Arc, Mutex};
 
 use tauri::Manager as _;

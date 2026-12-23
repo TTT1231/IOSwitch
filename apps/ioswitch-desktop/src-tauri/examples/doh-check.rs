@@ -3,6 +3,7 @@
 
 #[path = "../tests/e2e/verdict.rs"]
 mod verdict;
+use clean_env as _;
 use ioswitch_desktop_lib::{
     app,
     network::{

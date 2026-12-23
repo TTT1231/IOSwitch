@@ -25,6 +25,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+clean-env = { path = "../../crates/clean-env" }
+
 [profile.dev]
 debug = "line-tables-only"
 

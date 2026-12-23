@@ -80,6 +80,7 @@ apps/ioswitch-cli/                   命令行 ioswitch.exe，和桌面端同版
 ├── shims/                           cli/ssh 里给 Git Bash 用的脚本
 └── tests/                           cli.rs 测真实 ioswitch.exe 的输出、退出码和子 Shell，ssh.rs 测真实的 ssh 和 Git
 crates/ioswitch-terminal/            桌面端和命令行共用：代理环境、SSH 参数、协议、命名管道、Shell 启动脚本、拦下终端里打开的浏览器、Chrome 的 WebRTC 策略
+crates/clean-env/                    测试程序的护栏：不在干净的终端环境里就不运行
 docs/
 ├── testing.md                       测试策略：pnpm verify 管不了的部分，结果怎么算
 └── desktop/
@@ -87,7 +88,7 @@ docs/
     ├── design-core.md               设计：为什么这样做，试过什么不行，实测结论
     ├── acceptance.md                真实验收：线路怎么准备，跑的时候注意什么，结果怎么看
     └── not-do.md                    明确不做的事
-scripts/                             提交信息、PR 正文、凭据和文档检查，Rust 测试入口、构建 ioswitch.exe、清理
+scripts/                             提交信息、PR 正文、凭据和文档检查，测试的总入口、给 Agent 用的测试服务、构建 ioswitch.exe、清理
 .github/workflows/                   CI，PR 标题和正文检查
 ```
 
@@ -95,7 +96,7 @@ scripts/                             提交信息、PR 正文、凭据和文档�
 
 - 改功能前读[内核行为](docs/desktop/behavior-core.md)，改了行为同步更新它。改内核前再读[内核设计](docs/desktop/design-core.md)。
 - [明确不做](docs/desktop/not-do.md)里的事不要自行加回开发或验收，涉及 Agent 联网时先读。
-- 改完跑 `pnpm verify`，再看[测试策略](docs/testing.md)里脚本判断不了的部分。
+- 改完跑 `pnpm test:clean "pnpm verify"`，再看[测试策略](docs/testing.md)里脚本判断不了的部分。
 
 ## 注意事项
 

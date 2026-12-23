@@ -9,6 +9,7 @@ mod verdict;
 #[path = "../tests/e2e/workflow.rs"]
 mod workflow;
 
+use clean_env as _;
 use clients::{Report, Shell};
 use ioswitch_desktop_lib::network::{Endpoint, listeners};
 use std::{

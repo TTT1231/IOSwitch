@@ -1,6 +1,9 @@
 //! IOSwitch 桌面端和 `ioswitch` 命令共用的受管终端规则。
 //! 不依赖 Tauri、档案存储和 Mihomo，两个工程各自编译和测试。
 
+#[cfg(test)]
+use clean_env as _;
+
 pub mod check;
 pub mod env;
 #[cfg(windows)]

@@ -1,0 +1,7 @@
+[package]
+name = "clean-env"
+version = "0.1.0"
+edition = "2024"
+description = "测试程序的护栏：不在干净的终端环境里就不运行。只作 dev-dependency，不进产品"
+
+[dependencies]
