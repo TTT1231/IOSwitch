@@ -13,11 +13,12 @@ apps/ioswitch-desktop/               桌面端，Tauri
 │   ├── accounts.ts                  账号列表：添加、换浏览器、打开网页版。启动应用的后端还没接
 │   ├── browsers.ts                  浏览器单选和检查结果里的浏览器环境
 │   ├── registration.ts              检查结果里的登记信息和 Google 地图
+│   ├── google.ts                    Google 把出口认成哪里：标签和检查结果里的一栏
 │   ├── errors.ts                    后端报错转成人话
 │   ├── types.ts                     后端快照的结构
 │   ├── ui.ts                        图标、弹窗、提示和时间格式
 │   ├── dom.ts                       局部更新页面、悬停提示和菜单位置
-│   └── assets/                      Edge 和 Chrome 的图标
+│   └── assets/                      Edge、Chrome 和 Google 的图标
 └── src-tauri/
     ├── src/
     │   ├── app.rs                   档案、代理和出口记录，前端调用的命令
@@ -82,7 +83,7 @@ docs/
 ├── testing.md                       测试策略：pnpm verify 管不了的部分，结果怎么算
 └── desktop/
     ├── behavior-core.md             行为：用户怎么用，出了问题看到什么、怎么恢复
-    ├── design-core.md               设计：内核怎么实现，为什么这样做
+    ├── design-core.md               设计：为什么这样做，试过什么不行，实测结论
     ├── acceptance.md                真实验收：线路怎么准备，跑的时候注意什么，结果怎么看
     └── not-do.md                    明确不做的事
 scripts/                             提交信息、PR 正文和凭据检查，Rust 测试入口、构建 ioswitch.exe、清理
@@ -98,4 +99,4 @@ scripts/                             提交信息、PR 正文和凭据检查，R
 ## 注意事项
 
 - 确实模拟不了的测试，在对话里告诉用户试过什么、为什么不行，需要做的提 issue，不写进 PR。
-- 文档只写应用本身。行为文档写用户怎么用、看到什么、出了问题怎么办，不写实现；实现写进设计文档。lint、格式化、编辑器和 Git hooks 的配置不写进文档。
+- 文档只写应用本身。行为文档写用户怎么用、看到什么、出了问题怎么办，不写实现。设计文档写为什么这样做、试过什么不行和实测结论；次数、超时、变量名、判断条件这类看代码就知道的不写，抄了会过期。lint、格式化、编辑器和 Git hooks 的配置不写进文档。
