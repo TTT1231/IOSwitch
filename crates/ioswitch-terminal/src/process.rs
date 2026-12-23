@@ -30,7 +30,7 @@ use windows_sys::Win32::{
         },
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+            JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject, TerminateJobObject,
         },
@@ -59,11 +59,11 @@ pub struct Process {
 
 impl Process {
     /// 查询、等待和结束所需的权限
+    pub(crate) const CONTROL: u32 =
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
+
     pub fn open(pid: u32) -> io::Result<Self> {
-        Self::open_with(
-            pid,
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
-        )
+        Self::open_with(pid, Self::CONTROL)
     }
 
     /// 只能查询和等待，打开别的程序启动的进程时用
@@ -83,7 +83,7 @@ impl Process {
         )
     }
 
-    fn open_with(pid: u32, access: u32) -> io::Result<Self> {
+    pub(crate) fn open_with(pid: u32, access: u32) -> io::Result<Self> {
         // SAFETY: 非空返回值是当前进程拥有的句柄，只交给 OwnedHandle 一次
         unsafe {
             let handle = OpenProcess(access, 0, pid);
@@ -442,9 +442,10 @@ impl Job {
         unsafe { TerminateJobObject(self.raw(), code) };
     }
 
-    /// 放行普通子 Shell：关闭句柄不再结束进程，之后新建的进程也不再进这个作业
+    /// 放行普通子 Shell：关闭句柄不再结束进程。之后新建的进程仍在作业里，
+    /// 主动要求脱离作业的可以离开
     pub fn release(&self) -> io::Result<()> {
-        self.limit(JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
+        self.limit(JOB_OBJECT_LIMIT_BREAKAWAY_OK)
     }
 }
 

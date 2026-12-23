@@ -9,6 +9,7 @@ mod ctrl;
 mod detect;
 mod helper;
 mod inuse;
+mod open;
 mod path;
 mod status;
 
@@ -36,6 +37,8 @@ fn main() -> ExitCode {
                 Err(_) => ExitCode::from(1),
             };
         }
+        // 终端里的程序按 BROWSER 变量调用：ioswitch.exe <网址>
+        Some(url) if args.len() == 1 && open::accepts(url) => return open::run(url),
         _ => {}
     }
     match args::parse(&args) {

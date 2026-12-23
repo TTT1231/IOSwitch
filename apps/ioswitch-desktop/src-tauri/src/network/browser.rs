@@ -45,6 +45,8 @@ const ROUNDS: usize = 4;
 /// 核对页交回结果后，浏览器通常一秒内退出
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 const WATCH: Duration = Duration::from_millis(250);
+/// 账号正在打开时，终端里来的网页最多等这么久
+const LINK_WAIT: Duration = Duration::from_secs(60);
 /// Edge 的扩展提示在窗口出现几秒后弹出，机器忙时更久
 const NOTICE: Duration = Duration::from_secs(30);
 const NOTICE_WATCH: Duration = Duration::from_millis(50);
@@ -62,6 +64,8 @@ pub struct Launch {
     /// 账号自己的目录
     pub dir: PathBuf,
     pub url: String,
+    /// `url` 是终端里来的网页，已经打开时也要在原窗口里打开它
+    pub link: bool,
     pub follow_language: bool,
     pub webrtc: bool,
 }
@@ -71,6 +75,15 @@ pub(super) struct Web {
     pub account: String,
     pub browser: Browser,
     pub check: Option<Checked>,
+}
+
+/// 登记启动的结果
+enum Reserved<'a> {
+    New(Ticket<'a>, u16),
+    /// 已经开着，带着它的作业和代理端口
+    Open(Arc<Job>, u16),
+    /// 另一次打开还没结束，或者正在关闭
+    Busy,
 }
 
 /// 界面上看到的一个网页版
@@ -151,8 +164,22 @@ impl Environment {
 
 impl Shared {
     pub(super) fn open_browser(self: &Arc<Self>, launch: &Launch) -> Result<(), Error> {
-        let Some((ticket, proxy_port)) = self.reserve_browser(launch)? else {
-            return Ok(());
+        let end = Instant::now() + LINK_WAIT;
+        let (ticket, proxy_port) = loop {
+            match self.reserve_browser(launch)? {
+                Reserved::New(ticket, port) => break (ticket, port),
+                Reserved::Open(job, port) if launch.link => {
+                    return self.add_page(&job, launch, port);
+                }
+                Reserved::Open(job, _) => {
+                    window::focus(&browser_pids(&job, &launch.program));
+                    return Ok(());
+                }
+                // 正在打开的不重复启动。终端里来的网页等它打开，不能丢
+                Reserved::Busy if !launch.link => return Ok(()),
+                Reserved::Busy if Instant::now() >= end => return Err(self.broken(launch)),
+                Reserved::Busy => thread::sleep(Duration::from_millis(100)),
+            }
         };
         let options = &self.settings.browser;
         if launch.webrtc && launch.browser == Browser::Chrome {
@@ -210,8 +237,29 @@ impl Shared {
         Err(problem(OTHER_EXIT))
     }
 
-    /// 登记这次启动。已经打开的只唤起窗口，正在打开的不重复启动，都返回空
-    fn reserve_browser(&self, launch: &Launch) -> Result<Option<(Ticket<'_>, u16)>, Error> {
+    /// 在已经开着的窗口里新开标签页：同一个目录再启动一次，浏览器会转交给原来的。
+    /// 照样带上代理参数，它恰好关掉时也不会直连
+    fn add_page(&self, job: &Job, launch: &Launch, proxy_port: u16) -> Result<(), Error> {
+        let data = UserData::new(&launch.dir, launch.browser);
+        let extension =
+            (launch.webrtc && launch.browser == Browser::Edge).then(|| data.extension());
+        let args = browser::args(launch.browser, data.dir(), proxy_port, extension.as_deref());
+        let mut command = Command::new(&launch.program);
+        command
+            .args(args)
+            .args(&self.settings.browser.args)
+            .arg(&launch.url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        job.spawn(&mut command, 0)
+            .map_err(|_| self.broken(launch))?;
+        window::focus(&browser_pids(job, &launch.program));
+        Ok(())
+    }
+
+    /// 登记这次启动。同一个账号只开一个实例
+    fn reserve_browser(&self, launch: &Launch) -> Result<Reserved<'_>, Error> {
         let _flow = lock(&self.flow);
         let mut inner = lock(&self.inner);
         let running = inner.state.status == Status::Running;
@@ -224,10 +272,13 @@ impl Shared {
                 .is_some_and(|web| web.account == launch.account)
         };
         if let Some(app) = session.children.iter().find(same) {
-            if app.stage == Stage::Running {
-                window::focus(&browser_pids(&app.job, &launch.program));
-            }
-            return Ok(None);
+            let open = app.stage == Stage::Running
+                && window::open(&browser_pids(&app.job, &launch.program));
+            return Ok(if open {
+                Reserved::Open(app.job.clone(), session.endpoint.proxy_port)
+            } else {
+                Reserved::Busy
+            });
         }
         let job = session.apps.reserve().map_err(|_| self.broken(launch))?;
         let id = next_instance();
@@ -247,7 +298,7 @@ impl Shared {
         let port = session.endpoint.proxy_port;
         let ticket = Ticket::new(self, session.run_id.clone(), id, job);
         inner.refresh_apps();
-        Ok(Some((ticket, port)))
+        Ok(Reserved::New(ticket, port))
     }
 
     fn broken(&self, launch: &Launch) -> Error {

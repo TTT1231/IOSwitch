@@ -19,7 +19,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ioswitch_terminal::process::{Job as ShellJob, Process as Peer};
+use super::Linker;
+use ioswitch_terminal::{
+    links,
+    process::{Job as ShellJob, Process as Peer},
+};
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessInformation,
 };
@@ -61,7 +65,11 @@ unsafe extern "system" {
 /// 关闭句柄（包括 ioswitch 异常退出）时，系统会结束作业内的全部进程。
 /// 受管终端的 Shell 另有一个作业，见 [`Job::share_shell`]；
 /// 进不了这两个作业的后代进程各有一个，见 [`Tracked`]
-pub struct Job(HANDLE, Mutex<Vec<Tracked>>, OnceLock<ShellJob>);
+pub struct Job(
+    HANDLE,
+    Mutex<Vec<Tracked>>,
+    OnceLock<(ShellJob, Option<links::Watch>)>,
+);
 
 /// 已核实属于本实例的进程。留着句柄，它退出后进程号不会被复用，还能找到它启动的程序：
 /// 商店版 PowerShell 启动的程序会脱离作业，启动后它自己可能马上退出
@@ -176,12 +184,16 @@ impl Job {
 
     /// 另建一个空作业放受管终端的 Shell。微软商店版 PowerShell 创建时自带作业，
     /// Windows 不许它再进已经有窗口助手的作业，空的可以。返回给助手用的句柄，
-    /// 助手创建 Shell 后立即放进去，之后任何一方消失都不会留下 Shell
-    pub fn share_shell(&self, helper: &Peer) -> io::Result<u64> {
+    /// 助手创建 Shell 后立即放进去，之后任何一方消失都不会留下 Shell。
+    /// 给了 `linker` 就拦下里面打开外部网页的日常浏览器
+    pub fn share_shell(&self, helper: &Peer, linker: Option<Linker>) -> io::Result<u64> {
         let job = ShellJob::new()?;
+        let watch = linker
+            .map(|linker| links::watch(job.as_handle(), move |url| linker(&url)))
+            .transpose()?;
         let handle = job.share(helper)?;
         self.2
-            .set(job)
+            .set((job, watch))
             .map_err(|_| io::Error::other("这个实例已经有 Shell"))?;
         Ok(handle)
     }
@@ -211,7 +223,7 @@ impl Job {
     fn handles<'a>(&'a self, tracked: &'a [Tracked]) -> impl Iterator<Item = HANDLE> + 'a {
         [self.0]
             .into_iter()
-            .chain(self.2.get().map(ShellJob::raw))
+            .chain(self.2.get().map(|(job, _)| job.raw()))
             .chain(
                 tracked
                     .iter()

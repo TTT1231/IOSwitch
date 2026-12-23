@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError, RwLock,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -26,6 +26,7 @@ use crate::{
     badge,
     browser::Browser,
     browser::files,
+    links,
     network::{
         self, App, Manager, Profile, Settings, State as NetworkState, Status, clash, latency,
     },
@@ -83,8 +84,10 @@ pub struct Snapshot {
     /// 浏览器数据的存放位置，`browsers_moved` 是用户自己选的
     pub browsers_dir: String,
     pub browsers_moved: bool,
-    /// 换线路后没能重新打开的网页版
+    /// 自动打开时没能打开的网页版
     pub web_failures: Vec<WebFailure>,
+    /// 终端里打开的网页，等用户选账号
+    pub link: Option<links::Pending>,
 }
 
 struct AppTarget {
@@ -141,6 +144,8 @@ pub struct Core {
     /// 用到浏览器数据时拿读锁，换存放位置时拿写锁
     pub(crate) web_data: RwLock<()>,
     pub(crate) inner: Mutex<Inner>,
+    /// 把主窗口显示到前面。测试里没有窗口
+    pub(crate) show: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 pub(crate) struct Inner {
@@ -158,6 +163,7 @@ pub(crate) struct Inner {
     pub reopen: Reopen,
     pub web_failures: Vec<WebFailure>,
     pub web_seq: u64,
+    pub links: links::Links,
 }
 
 /// `all` 为假时只在测档案正在用的那个节点
@@ -496,6 +502,7 @@ impl Core {
             core
         };
         core.update_early();
+        core.take_links();
         Ok(core)
     }
 
@@ -508,6 +515,7 @@ impl Core {
     ) -> Result<Arc<Self>, String> {
         let core = Self::build(data_dir, default, clash_dir, settings);
         core.update_early();
+        core.take_links();
         Ok(core)
     }
 
@@ -526,6 +534,17 @@ impl Core {
                 }
             };
             core.update_proxy(&proxy).is_ok()
+        }));
+    }
+
+    /// 受管终端里打开的网页交给账号网页版
+    fn take_links(self: &Arc<Self>) {
+        let core = Arc::downgrade(self);
+        self.manager.set_linker(Arc::new(move |url: &str| {
+            if let Some(core) = core.upgrade() {
+                // 只有档案刚好停了才会失败，终端也随之关闭
+                let _ = core.open_link(url);
+            }
         }));
     }
 
@@ -567,7 +586,9 @@ impl Core {
                 reopen: Reopen::default(),
                 web_failures: vec![],
                 web_seq: 0,
+                links: links::Links::default(),
             }),
+            show: OnceLock::new(),
             manager: Manager::new(settings),
         });
         core.manager.set_ipapi_key(ipapi_key);
@@ -641,6 +662,7 @@ impl Core {
             browsers_dir: self.browsers_root(&inner.saved).display().to_string(),
             browsers_moved: inner.saved.browsers_dir.is_some(),
             web_failures: inner.web_failures.clone(),
+            link: inner.links.pending.clone(),
         }
     }
 

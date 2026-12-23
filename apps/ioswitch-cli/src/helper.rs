@@ -18,7 +18,7 @@ use std::{
 
 use ioswitch_terminal::{
     check::EXPIRED,
-    env,
+    env, links,
     pipe::{self, Wait},
     process,
     protocol::{Launch, LaunchReply, StartPlan},
@@ -138,6 +138,7 @@ fn spawn(plan: &StartPlan) -> std::io::Result<process::Suspended> {
         Some(shell) => shell::finish_env(shell, &mut environment, &plan.extra),
         None => environment.extend(plan.extra.iter().map(|(k, v)| (k.into(), v.into()))),
     }
+    links::set_browser(&mut environment, &std::env::current_exe()?);
     // SAFETY: 桌面端复制给本进程的句柄，计划只收一次
     let job = unsafe { process::Job::from_shared(plan.job) };
     process::spawn_suspended(

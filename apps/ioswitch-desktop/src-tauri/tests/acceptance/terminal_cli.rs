@@ -2118,3 +2118,6 @@ setTimeout(() => process.exit(), 60000);
     drop(input);
     child.wait().unwrap();
 }
+
+#[path = "links.rs"]
+mod links;

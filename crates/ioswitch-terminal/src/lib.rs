@@ -4,6 +4,8 @@
 pub mod check;
 pub mod env;
 #[cfg(windows)]
+pub mod links;
+#[cfg(windows)]
 pub mod pipe;
 #[cfg(windows)]
 pub mod process;
