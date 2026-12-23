@@ -103,10 +103,11 @@ export function toast(text: string, bad = false) {
     toastTimer = window.setTimeout(() => toastEl.hidePopover(), bad ? 6000 : 2400);
 }
 
-export function openDialog(title: string, body: string, footer = "", cls = "") {
+/** `heading` 是标题要排版时的内容，默认就是 `title` */
+export function openDialog(title: string, body: string, footer = "", cls = "", heading = esc(title)) {
     // 同一个弹窗只更新内容，换成另一个时整体替换，让默认焦点重新生效
     const same = dialog.open && dialog.getAttribute("aria-label") === title;
-    const html = `<div class="dhead"><h2>${esc(title)}</h2>${iconButton("x", "关闭", "close-dialog")}</div>${body}${footer ? `<div class="dfoot">${footer}</div>` : ""}`;
+    const html = `<div class="dhead"><h2>${heading}</h2>${iconButton("x", "关闭", "close-dialog")}</div>${body}${footer ? `<div class="dfoot">${footer}</div>` : ""}`;
     if (same) return morph(dialog, html);
     dialog.className = cls;
     dialog.setAttribute("aria-label", title);

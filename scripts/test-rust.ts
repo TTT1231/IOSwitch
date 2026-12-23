@@ -3,9 +3,10 @@
 // 不带测试名时完整运行，另外分别测共享模块和命令行两个工程；带测试名时只筛选桌面端
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 
 import { buildCli } from "./build-cli.ts";
+import { prepare } from "./terminals.ts";
 
 const root = join(import.meta.dirname, "..");
 const crate = join(root, "apps/ioswitch-desktop/src-tauri");
@@ -23,14 +24,17 @@ function cargo(args: string[], cwd: string, env: NodeJS.ProcessEnv = {}, quiet =
     return status === 0;
 }
 
-/** 没有指定测试名就是完整运行。`--profile` 后面的值不算测试名 */
-function isFullRun(args: string[]): boolean {
-    for (let i = 0; i < args.length; i++) {
-        if (args[i] === "--") return true;
-        if (args[i] === "--profile") i++;
-        else if (!args[i].startsWith("-")) return false;
-    }
-    return true;
+/** 指定的测试名，没有就是完整运行。`--profile` 后面的值不算测试名 */
+function filters(args: string[]): string[] {
+    const end = args.indexOf("--");
+    const own = end < 0 ? args : args.slice(0, end);
+    return own.filter((arg, i) => !arg.startsWith("-") && own[i - 1] !== "--profile");
+}
+
+/** 会不会跑到真实窗口的用例。它们标了 `#[ignore]`，名字都以 windows 开头 */
+export function opensWindows(args: string[]): boolean {
+    const names = filters(args);
+    return args.includes("--ignored") && (!names.length || names.some(name => name.startsWith("windows")));
 }
 
 export function testRust(args: string[]): boolean {
@@ -38,13 +42,21 @@ export function testRust(args: string[]): boolean {
         console.error(`找不到 Mihomo 内核：${core}\n获取方式见 src-tauri/binaries/README.md`);
         return false;
     }
+    if (opensWindows(args)) {
+        try {
+            process.env.PATH = [...prepare(), process.env.PATH].join(delimiter);
+        } catch (error) {
+            console.error(error instanceof Error ? error.message : error);
+            return false;
+        }
+    }
     const cli = buildCli();
     if (!cli) {
         console.error("ioswitch.exe 构建失败");
         return false;
     }
     let ok = true;
-    if (isFullRun(args) && !process.env.IOSWITCH_SKIP_CRATES) {
+    if (!filters(args).length && !process.env.IOSWITCH_SKIP_CRATES) {
         for (const project of [shared, cliCrate]) {
             console.log(`\n== cargo test ${project.slice(root.length + 1)}`);
             ok = cargo(["test", "--manifest-path", join(project, "Cargo.toml")], root) && ok;

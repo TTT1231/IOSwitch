@@ -5,6 +5,7 @@
 use clean_env as _;
 
 pub mod check;
+pub mod claude;
 pub mod env;
 #[cfg(windows)]
 pub mod links;
@@ -15,5 +16,6 @@ pub mod process;
 pub mod protocol;
 pub mod shell;
 pub mod ssh;
+pub mod tools;
 #[cfg(windows)]
 pub mod webrtc;

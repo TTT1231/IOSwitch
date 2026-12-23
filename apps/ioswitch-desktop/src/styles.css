@@ -2170,6 +2170,66 @@ dialog.edit {
     padding: 0 16px 8px;
     overflow: auto;
 }
+/* 选账号打开网页：高度按账号最多的一类留，切换时标签不移位 */
+.link-choices {
+    min-height: max(var(--rows) * 58px + 14px, 132px);
+    padding-top: 6px;
+    outline: 0;
+}
+.link-choices :is(.choice, .logo) {
+    transition: background var(--fast);
+}
+.link-choices .choice:hover {
+    background: var(--soft);
+}
+.link-choices .choice:active {
+    background: var(--active);
+}
+/* 整行变灰时，图标的底块反过来变白，不会糊在一起 */
+.link-choices .choice:hover .logo {
+    background: var(--bg);
+}
+.link-choices .empty {
+    padding: 20px 0;
+}
+.in-browser {
+    display: grid;
+}
+.in-browser .browser-logo {
+    width: 22px;
+    height: 22px;
+}
+.dhead h2:has(.site) {
+    min-width: 0;
+}
+/* 和下面三个标签一样宽，再长的网址也不顶到关闭按钮 */
+.site {
+    display: flex;
+    max-width: 308px;
+    white-space: nowrap;
+}
+.site > span:first-child {
+    flex: none;
+}
+/* 从右往左排，省略号就落在前面 */
+.site .tail {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    direction: rtl;
+}
+/* 先收它，收完了才轮到域名 */
+.site .path {
+    flex: 0 9999 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--muted);
+    font-weight: 400;
+}
+.link-choices .empty p {
+    margin: 0 0 14px;
+}
 .choice {
     width: 100%;
     display: flex;

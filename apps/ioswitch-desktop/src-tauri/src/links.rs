@@ -1,9 +1,7 @@
-//! 终端里打开的网页。按网址认出平台，用对应账号的网页版打开；
-//! 拿不准用哪个账号时让用户在主窗口里选。
+//! 终端里打开的网页。每次都让用户在主窗口里选用哪个账号打开，不替用户决定。
 
 use std::{
     sync::Arc,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -12,12 +10,14 @@ use serde::Serialize;
 use tauri::State;
 
 use crate::{
-    accounts::{Platform, WebFailure},
+    accounts::Platform,
     app::{Core, blocking, lock},
 };
 
 /// 网址的长度上限，登录网址通常不到 2000
 const MAX_URL: usize = 16 * 1024;
+/// 弹窗标题里放得下的长度，多出来的界面也会省略
+const SHOWN_PATH: usize = 80;
 /// 有的程序没等到浏览器会马上再打开一次
 const REPEAT: Duration = Duration::from_secs(3);
 
@@ -27,7 +27,9 @@ pub struct Pending {
     /// 递增的编号，界面凭它判断提示过没有
     pub seq: u64,
     pub host: String,
-    /// 认不出平台时为空，所有账号都可以选
+    /// 域名后面的开头一段，只用来显示。登录网址后面带着一次性的参数，不整条交给界面
+    pub path: String,
+    /// 网址是哪个平台的，这个平台的账号排在前面。认不出时为空
     pub kind: Option<Platform>,
     #[serde(skip)]
     url: String,
@@ -39,6 +41,18 @@ pub struct Pending {
 pub(crate) struct Links {
     pub pending: Option<Pending>,
     last: Option<(String, Instant)>,
+}
+
+/// 网址里域名后面的开头一段，只有一个 `/` 时不显示
+fn shown_path(url: &str) -> String {
+    let rest = url.split_once("://").map_or("", |(_, rest)| rest);
+    let path = rest
+        .find(['/', '?', '#', '\\'])
+        .map_or("", |at| &rest[at..]);
+    match path {
+        "/" => String::new(),
+        _ => path.chars().take(SHOWN_PATH).collect(),
+    }
 }
 
 impl Platform {
@@ -75,15 +89,13 @@ impl Core {
         }
     }
 
-    /// 用当前档案的账号网页版打开终端里来的网页。只有一个合适的账号时直接打开，
-    /// 否则让用户选。返回时网页可能还没打开，没打开的原因显示在主窗口里
-    pub fn open_link(self: &Arc<Self>, url: &str) -> Result<(), String> {
+    /// 终端里来的网页，请用户在主窗口里选用哪个账号打开。返回时网页还没打开
+    pub fn open_link(&self, url: &str) -> Result<(), String> {
         let host = links::host(url)
             .filter(|_| url.len() <= MAX_URL && !url.chars().any(char::is_control))
             .ok_or("网址无效")?;
         let run = self.manager.run().ok_or("请先在 IOSwitch 里激活档案")?;
-        let kind = Platform::of(host);
-        let only = {
+        {
             let mut inner = lock(&self.inner);
             let now = Instant::now();
             let repeated = inner
@@ -95,59 +107,22 @@ impl Core {
                 return Ok(());
             }
             inner.links.last = Some((url.into(), now));
-            let accounts = &inner.saved.find(&run.profile)?.accounts;
-            let mut fit = accounts
-                .iter()
-                .filter(|account| kind.is_none_or(|kind| account.kind == kind));
-            match (fit.next(), fit.next()) {
-                (Some(account), None) => {
-                    let id = account.id.clone();
-                    inner.links.pending = None;
-                    Some(id)
-                }
-                _ => {
-                    inner.web_seq += 1;
-                    inner.links.pending = Some(Pending {
-                        seq: inner.web_seq,
-                        host: host.into(),
-                        kind,
-                        url: url.into(),
-                        profile: run.profile,
-                    });
-                    None
-                }
-            }
-        };
-        match only {
-            Some(account) => self.open_in_background(account, url.into()),
-            None => self.show(),
+            inner.web_seq += 1;
+            inner.links.pending = Some(Pending {
+                seq: inner.web_seq,
+                host: host.into(),
+                path: shown_path(url),
+                kind: Platform::of(host),
+                url: url.into(),
+                profile: run.profile,
+            });
         }
+        self.show();
         Ok(())
     }
 
-    fn open_in_background(self: &Arc<Self>, account: String, url: String) {
-        let core = self.clone();
-        thread::spawn(move || {
-            let Err(message) = core.open_account(&account, Some(&url)) else {
-                return;
-            };
-            {
-                let mut inner = lock(&core.inner);
-                inner.web_seq += 1;
-                let seq = inner.web_seq;
-                inner.web_failures.push(WebFailure {
-                    seq,
-                    account,
-                    message,
-                    link: true,
-                });
-            }
-            core.show();
-        });
-    }
-
     /// 用户选好了账号
-    pub fn choose_link(self: &Arc<Self>, seq: u64, account: &str) -> Result<(), String> {
+    pub fn choose_link(&self, seq: u64, account: &str) -> Result<(), String> {
         let pending = {
             let mut inner = lock(&self.inner);
             let current = inner.saved.current.clone();
@@ -186,6 +161,20 @@ pub fn dismiss_link(core: State<'_, Arc<Core>>, seq: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_start_of_the_path_is_shown() {
+        for (url, path) in [
+            ("https://claude.ai", ""),
+            ("https://claude.ai/", ""),
+            ("https://a.test:8443/x?a=1#b", "/x?a=1#b"),
+            ("https://a.test?q=/x", "?q=/x"),
+        ] {
+            assert_eq!(shown_path(url), path, "{url}");
+        }
+        let long = format!("https://claude.ai/oauth?state={}", "密".repeat(500));
+        assert_eq!(shown_path(&long).chars().count(), SHOWN_PATH);
+    }
 
     #[test]
     fn platform_follows_the_login_site() {

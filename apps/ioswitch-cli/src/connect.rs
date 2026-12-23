@@ -21,13 +21,12 @@ use ioswitch_terminal::{
     process::{self, Job, Process, Suspended},
     protocol::{self, Connected, Launch, LaunchReply, Mode, Prepared, Reply, Request, Stage},
     shell::{self, Context, PLAIN_BADGE},
-    ssh::attach,
 };
 
 use crate::{
     client::{self, Desktop},
     ctrl, detect, open,
-    ssh::shims,
+    ssh::{attach, shims},
 };
 
 /// 用户启动脚本的最长执行时间。只回收卡住的启动，不靠它挡住提前出现的提示符
@@ -162,12 +161,14 @@ fn start(
         std::fs::write(path, text).map_err(|error| error.to_string())?;
     }
     let mut environment = env::build(std::env::vars_os(), prepared.proxy_port);
-    attach(&mut environment, &shims()?);
+    attach(&mut environment, &shims()?).map_err(|error| error.to_string())?;
     environment.push((env::CONNECTION.into(), prepared.marker.clone().into()));
     shell::finish_env(detected.shell, &mut environment, &launch.extra);
     links::set_browser(&mut environment, &check);
 
     let job = Job::new().map_err(|error| error.to_string())?;
+    job.cut_network()
+        .map_err(|error| format!("拦不住绕过档案的程序，没有连接：{error}"))?;
     let marker = prepared.marker.clone();
     // 拦不了也照常连接，进入时已经提醒登录账号用受管终端
     let _links = links::watch(job.as_handle(), move |url| {
@@ -301,9 +302,9 @@ fn serve(
         guard.release();
         eprintln!(
             "已连接 IOSwitch · {} · 节点 {}\n\n\
-             警告  请勿手动或通过启动脚本更改代理设置，否则请求可能改走其他代理或直接联网。\n\
-             当前终端未受管。代理失效时，请求可能失败，部分程序可能自行直连。\n\
-             从这里打开的浏览器可能泄露真实 IP，登录账号请用 ioswitch -c --managed\n\
+             警告  请勿手动或通过启动脚本更改代理设置，否则请求可能改走其他代理。\n\
+             当前终端未受管。代理失效时，请求会失败；不走代理的程序连不上网。\n\
+             在这个窗口里按 Ctrl 点链接会用日常浏览器打开，泄露真实 IP，登录账号请用 ioswitch -c --managed\n\
              切换档案后仍保留原代理地址。原 Shell 临时定义的函数和别名不会带进来。输入 exit 返回原终端。\n",
             connected.profile, connected.node
         );

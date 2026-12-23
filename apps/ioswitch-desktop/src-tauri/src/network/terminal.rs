@@ -21,7 +21,7 @@ use std::{
 
 use super::{
     App, Error, Host, Kind, RunningApp, Shared, Stage as AppStage, instance::Ticket, lock,
-    next_instance, protect,
+    next_instance, protect, window,
 };
 use ioswitch_terminal::{
     check::{self, EXPIRED},
@@ -41,7 +41,7 @@ const REPLY: Duration = Duration::from_secs(10);
 const CHANGED: &str = "档案已停止或切换，终端没有打开，请重试";
 
 /// 现在的时间，和进程创建时间一样用 FILETIME：1601 年起的 100 纳秒数
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     const UNIX_TO_FILETIME: u64 = 11_644_473_600;
     let since_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -112,6 +112,7 @@ impl Shared {
                 stage: AppStage::Starting,
                 child: None,
                 job: job.clone(),
+                window: None,
                 web: None,
             });
             let ticket = Ticket::new(self, session.run_id.clone(), id, job);
@@ -121,6 +122,9 @@ impl Shared {
 
         // 打开窗口，让它运行助手。控制台窗口由桌面直接创建，助手一开始就在作业里
         let helper_args = vec!["__helper".to_string(), report.clone(), token.clone()];
+        let linker = lock(&self.linker).clone();
+        let shared = host.is_some_and(|host| window::is_shared(&host.program));
+        let before = if shared { window::all() } else { vec![] };
         let _launcher = match host {
             None => {
                 let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
@@ -134,19 +138,27 @@ impl Shared {
                 let mut line = vec![cli.as_os_str().to_owned()];
                 line.extend(helper_args.iter().map(OsString::from));
                 // 不给窗口程序档案代理，只有助手创建的 Shell 才有
-                let launcher = Command::new(&host.program)
+                let mut command = Command::new(&host.program);
+                command
                     .args(host.args(line))
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn()
-                    .map_err(|error| {
-                        failed(&format!(
-                            "打不开终端程序 {}（{error}）",
-                            host.program.display()
-                        ))
-                    })?;
+                    .stderr(Stdio::null());
+                let opened = match linker.clone().filter(|_| !shared) {
+                    Some(linker) => window::open(&mut command, CREATE_NO_WINDOW, linker)
+                        .map(|(launcher, guard)| (launcher, Some(guard))),
+                    None => command
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn()
+                        .map(|launcher| (launcher, None)),
+                };
+                let (launcher, guard) = opened.map_err(|error| {
+                    failed(&format!(
+                        "打不开终端程序 {}（{error}）",
+                        host.program.display()
+                    ))
+                })?;
+                ticket.with(|app| app.window = guard);
                 // 有的终端程序本身就是窗口，会一直运行，不等它退出
                 Some(launcher)
             }
@@ -179,7 +191,14 @@ impl Shared {
                 return Err(failed(EXPIRED));
             }
         }
-        let linker = lock(&self.linker).clone();
+        if shared
+            && let Some(linker) = linker.clone()
+            && let Ok(Some(owner)) = terminal_process::parent_of(helper.id())
+        {
+            let title = host.and_then(Host::title);
+            let guard = window::follow(owner, &before, title, linker);
+            ticket.with(|app| app.window = Some(guard));
+        }
         let job = ticket
             .job()
             .share_shell(&helper, linker)

@@ -14,6 +14,7 @@ pub(crate) mod store;
 pub mod subscription;
 pub mod system;
 mod terminal;
+mod window;
 
 use std::{
     ffi::OsString,
@@ -93,6 +94,12 @@ impl Host {
         }
         args.extend(command.into_iter().flatten());
         args
+    }
+
+    /// 参数里固定的窗口标题
+    fn title(&self) -> Option<&str> {
+        let at = self.args.iter().position(|arg| arg == "--title")?;
+        self.args.get(at + 1).map(String::as_str)
     }
 }
 
@@ -376,6 +383,8 @@ struct RunningApp {
     /// 根进程。受管终端是窗口助手，报到前为空
     child: Option<ManagedChild>,
     job: Arc<process::Job>,
+    /// 接管窗口里点击的链接，受管终端才有
+    window: Option<window::Guard>,
     /// 账号网页版才有
     web: Option<browser::Web>,
 }
@@ -1673,6 +1682,7 @@ impl Shared {
             stage: Stage::Running,
             child: Some(child),
             job,
+            window: None,
             web: None,
         });
         inner.refresh_apps();
@@ -1801,11 +1811,12 @@ fn apply_proxy_env(command: &mut Command, at: Endpoint, cli: Option<&Path>) {
     command.env_clear().envs(profile_env(at, cli));
 }
 
-/// 以 ioswitch 自己的环境为底，只改代理相关的变量，再接上 SSH。规则和受管终端、普通连接共用
+/// 以 ioswitch 自己的环境为底，只改代理相关的变量，再接上 SSH 和 Claude Code。规则和受管终端、普通连接共用
 fn profile_env(at: Endpoint, cli: Option<&Path>) -> Vec<(OsString, OsString)> {
     let mut env = ioswitch_terminal::env::build(std::env::vars_os(), at.proxy_port);
     let ssh = cli.map(ioswitch_terminal::ssh::dir);
     if let Some(ssh) = ssh.filter(|dir| dir.join("ssh.exe").is_file()) {
+        ioswitch_terminal::claude::attach(&mut env, &ioswitch_terminal::claude::dir(&ssh));
         ioswitch_terminal::ssh::attach(&mut env, &ssh);
     }
     env

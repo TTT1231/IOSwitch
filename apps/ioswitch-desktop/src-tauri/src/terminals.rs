@@ -188,6 +188,10 @@ pub fn choose(mut found: Vec<Found>, chosen: Option<Window>) -> Found {
     found.swap_remove(at)
 }
 
+/// Alacritty 默认用 `cmd /c start` 打开点击的链接，网址在第一个 `&` 处就断了，登录链接打不开。
+/// 换成系统的打开方式，其余和默认一样。用户自己配过的排在它前面，照用户的来
+const ALACRITTY_LINKS: &str = r#"hints.enabled=[{command={program="rundll32",args=["url.dll,FileProtocolHandler"]},hyperlinks=true,post_processing=true,persist=false,mouse={enabled=true},binding={key="O",mods="Control|Shift"},regex='(mailto:|file:|https?://|ftp://)[^\x00-\x1F\x7F-\x9F<>"\s{-}\^⟨⟩`\\]+'}]"#;
+
 /// 打开这种窗口的程序和参数，控制台窗口不需要。`custom` 是选“其他”时用户填的参数
 pub fn host(
     found: Found,
@@ -205,6 +209,8 @@ pub fn host(
         Window::Alacritty => strings(&[
             "-o",
             "window.dynamic_title=false",
+            "-o",
+            ALACRITTY_LINKS,
             "--title",
             &title,
             "-e",

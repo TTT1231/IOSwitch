@@ -185,9 +185,10 @@ impl Job {
     /// 另建一个空作业放受管终端的 Shell。微软商店版 PowerShell 创建时自带作业，
     /// Windows 不许它再进已经有窗口助手的作业，空的可以。返回给助手用的句柄，
     /// 助手创建 Shell 后立即放进去，之后任何一方消失都不会留下 Shell。
-    /// 给了 `linker` 就拦下里面打开外部网页的日常浏览器
+    /// 里面的程序不能绕过档案直接联网。给了 `linker` 就拦下里面打开外部网页的日常浏览器
     pub fn share_shell(&self, helper: &Peer, linker: Option<Linker>) -> io::Result<u64> {
         let job = ShellJob::new()?;
+        job.cut_network()?;
         let watch = linker
             .map(|linker| links::watch(job.as_handle(), move |url| linker(&url)))
             .transpose()?;
@@ -375,19 +376,28 @@ impl Job {
         if !process_tree()?.contains(&(parent, child)) || created(&c)? < created(&p)? {
             return Ok(false);
         }
-        let mut own = None;
-        // SAFETY: 两个句柄在调用期间由 c 和 self 持有
-        if !self.holds(c.as_raw_handle())?
-            && unsafe { AssignProcessToJobObject(self.0, c.as_raw_handle()) } == 0
-        {
-            // 连空作业也进不了时，停止时还能按句柄结束，IOSwitch 被强制结束时会留下
-            own = ShellJob::new().ok().filter(|job| {
-                // SAFETY: 两个句柄在调用期间由 c 和 job 持有
-                unsafe { AssignProcessToJobObject(job.raw(), c.as_raw_handle()) != 0 }
-            });
-        }
+        let own = match self.holds(c.as_raw_handle())? {
+            true => None,
+            false => self.adopt(c.as_raw_handle()),
+        };
         self.remember(child, c, own);
         Ok(true)
+    }
+
+    /// 把脱离了作业的后代收进来。终端的放进断了网的 Shell 作业，进不去就单独给它建一个，
+    /// 也断网。连空作业也进不了时，停止时还能按句柄结束，IOSwitch 被强制结束时会留下
+    fn adopt(&self, process: HANDLE) -> Option<ShellJob> {
+        // SAFETY: 两个句柄在调用期间由调用者和 self 持有
+        let assign = |job: HANDLE| unsafe { AssignProcessToJobObject(job, process) } != 0;
+        let shell = self.2.get().map(|(job, _)| job);
+        if assign(shell.map_or(self.0, ShellJob::raw)) {
+            return None;
+        }
+        let job = ShellJob::new().ok()?;
+        if shell.is_some() {
+            job.cut_network().ok()?;
+        }
+        assign(job.raw()).then_some(job)
     }
 
     fn tracked(&self) -> MutexGuard<'_, Vec<Tracked>> {
@@ -541,6 +551,24 @@ fn members(job: HANDLE) -> Vec<u32> {
 fn handle_alive(handle: HANDLE) -> bool {
     // SAFETY: handle 是进程句柄
     unsafe { WaitForSingleObject(handle, 0) == WAIT_TIMEOUT }
+}
+
+/// 启动窗口程序，先放进只收通知的作业再运行。放不进去时照样打开
+pub fn spawn_watched(command: &mut Command, flags: u32, job: &ShellJob) -> io::Result<Child> {
+    let _starting = starting();
+    let mut child = command.creation_flags(flags | CREATE_SUSPENDED).spawn()?;
+    let process = child.as_raw_handle() as HANDLE;
+    // SAFETY: 两个句柄在调用期间都有效
+    let status = unsafe {
+        AssignProcessToJobObject(job.raw(), process);
+        NtResumeProcess(process)
+    };
+    if status < 0 {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other(format!("NtResumeProcess {status:#x}")));
+    }
+    Ok(child)
 }
 
 /// 一直等到进程退出
@@ -790,6 +818,15 @@ fn processes() -> io::Result<Vec<Process>> {
         }
         offset += row.NextEntryOffset as usize;
     }
+}
+
+/// `parent` 在 `since` 之后启动的进程。时间是 FILETIME
+pub fn children_since(parent: u32, since: u64) -> io::Result<Vec<u32>> {
+    Ok(processes()?
+        .iter()
+        .filter(|x| x.parent == parent && x.created as u64 >= since)
+        .map(|x| x.pid)
+        .collect())
 }
 
 /// 当前全部的（父进程号，子进程号）

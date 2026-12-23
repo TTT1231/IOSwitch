@@ -4239,7 +4239,7 @@ fn stopping_profile_stops_shell_child() {
 /// conhost，参数留空）里打开。窗口先运行 ioswitch 助手，Shell 由助手创建，
 /// 创建时就带着档案代理；停止档案时全部终端和各自的助手都退出。
 /// 会弹出窗口，需要显式运行：`pnpm test:rust windows_terminal -- --ignored`。
-/// 没装的窗口测不到，把免安装版所在的目录加进 PATH 就能一起测
+/// WezTerm 和 Alacritty 由 scripts/terminals.ts 自动下载，不用装
 #[test]
 #[ignore = "会打开 Windows Terminal 和控制台窗口"]
 fn windows_terminal_shell_is_managed() {

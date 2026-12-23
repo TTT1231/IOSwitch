@@ -31,7 +31,9 @@ use windows_sys::Win32::{
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
             JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            JOB_OBJECT_NET_RATE_CONTROL_ENABLE, JOB_OBJECT_NET_RATE_CONTROL_MAX_BANDWIDTH,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECT_NET_RATE_CONTROL_INFORMATION,
+            JobObjectExtendedLimitInformation, JobObjectNetRateControlInformation,
             SetInformationJobObject, TerminateJobObject,
         },
         RemoteDesktop::ProcessIdToSessionId,
@@ -442,7 +444,32 @@ impl Job {
         unsafe { TerminateJobObject(self.raw(), code) };
     }
 
-    /// 放行普通子 Shell：关闭句柄不再结束进程。之后新建的进程仍在作业里，
+    /// 不让里面的程序绕过档案直接联网：发往外面的网速限到 1 字节/秒，等于连不上。
+    /// 连本机不受影响，档案代理照常全速。不需要管理员权限，也不影响作业外的程序。
+    /// 限制要等里面发过第一个包才完全生效，由启动脚本先运行 [`warm_up`]
+    pub fn cut_network(&self) -> io::Result<()> {
+        let limit = JOBOBJECT_NET_RATE_CONTROL_INFORMATION {
+            MaxBandwidth: 1,
+            ControlFlags: JOB_OBJECT_NET_RATE_CONTROL_ENABLE
+                | JOB_OBJECT_NET_RATE_CONTROL_MAX_BANDWIDTH,
+            DscpTag: 0,
+        };
+        // SAFETY: 结构体按要求填写，长度如实传入
+        if unsafe {
+            SetInformationJobObject(
+                self.raw(),
+                JobObjectNetRateControlInformation,
+                (&raw const limit).cast(),
+                size_of_val(&limit) as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// 关闭句柄不再结束进程，用来放行普通子 Shell。之后新建的进程仍在作业里，
     /// 主动要求脱离作业的可以离开
     pub fn release(&self) -> io::Result<()> {
         self.limit(JOB_OBJECT_LIMIT_BREAKAWAY_OK)
@@ -475,6 +502,14 @@ impl Drop for Suspended {
             self.process.kill(1);
         }
     }
+}
+
+/// 在断了网的作业里发一个包，让限制完全生效。地址是文档专用的，不通向任何机器。
+/// 不能在放进 Shell 之前由别的进程做：商店版 PowerShell 只能进从没放过进程的作业
+pub fn warm_up() -> io::Result<()> {
+    std::net::UdpSocket::bind("0.0.0.0:0")?
+        .send_to(b"ioswitch", "192.0.2.1:9")
+        .map(|_| ())
 }
 
 /// 按 Windows 的规则给参数加引号
