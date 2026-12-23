@@ -7,7 +7,7 @@
 不改系统网络。每个档案起一个 Mihomo 内核，只让受管终端、账号网页版和直接启动的受管应用连到它：
 
 - 新环境以启动方自己的环境为底，写入 `http_proxy`、`https_proxy`、`no_proxy` 和 `NODE_USE_ENV_PROXY=1`，清除 `all_proxy`、`ftp_proxy` 和 npm 的代理变量，各种大小写写法都清。其他环境变量照常继承，子进程继承同一份环境。规则在 `crates/ioswitch-terminal` 的 `env`，桌面端、窗口助手和普通连接共用。
-- 每个受管实例（终端、网页版或应用）一个 Windows 作业对象，设了关闭句柄时结束全部进程。停止档案时结束作业；IOSwitch 被强制结束时句柄随进程关闭，由 Windows 结束作业里的进程。
+- 每个受管实例（终端、网页版或应用）一个 Windows 作业对象，终端的 Shell 另有一个，进不了这两个的后代进程再各有一个，都设了关闭句柄时结束全部进程。停止档案时结束作业；IOSwitch 被强制结束时句柄随进程关闭，由 Windows 结束作业里的进程。
 - 受管的认定只看进程在不在当前运行登记的某个终端作业里（`IsProcessInJob` 指定作业）。代理变量、进程名、提示符、标题和 `IOSWITCH_CONNECTION` 都不算。
 - 受管终端的标识只在启动参数和启动脚本里加，不改 Windows Terminal 和各 shell 的全局配置。Windows Terminal 用 `--title` 设标签页标题，并禁止 shell 改写；Alacritty 和 mintty 同样固定标题，WezTerm 没有这个参数。PowerShell 读完用户配置后把原来的 `prompt` 函数包一层，主题设的提示符照样显示；Cmd 在原 `PROMPT` 前加前缀；Git Bash 改 `PS1` 中输入命令的那一行。
 - 代理入口只监听本机，没有密码，本机其他程序知道端口也能用，但不会因此受管。
@@ -27,7 +27,7 @@
 1. 先在会话里登记实例和它的作业，建一条只给这次启动用的命名管道（名字含 128 位随机请求编号），再打开窗口。等待期间不持有流程锁，停档、切档丢掉会话和作业，等待随即取消。
 2. 窗口运行同版 `ioswitch.exe __helper <管道> <请求编号>`，不执行任何用户配置。控制台窗口由桌面端直接创建（挂起、放进作业、再恢复）；Windows Terminal 和用户选的终端程序只拿到这一条命令，不拿到档案代理。
 3. 助手报到：桌面端用 `GetNamedPipeClientProcessId` 取实际进程，核对程序文件、登录会话、权限级别、创建时间和请求编号，把它放进作业并用 `IsProcessInJob` 复核。核不过就结束本次作业。
-4. 助手以自己的环境为底构造档案环境，创建挂起的 Shell。桌面端核对 Shell 是选的程序、父进程是助手、也在作业里，才让助手 `ResumeThread`。
+4. 助手以自己的环境为底构造档案环境，创建挂起的 Shell，放进桌面端给它的作业。桌面端核对 Shell 是选的程序、父进程是助手、也在作业里，才让助手 `ResumeThread`。
 5. Shell 执行引导脚本（`shell.rs`）：先挡住 Ctrl+C，按原生顺序读用户配置；第一次运行检查程序 `ioswitch __check profile` 报告代理设置，桌面端列出冲突；脚本在当前 Shell 修正代理、回到目标目录、加提示符标识；第二次 `__check final` 必须和档案代理完全一致。检查程序只认本实例作业里的同版 `ioswitch.exe`。
 6. 最终确认：在同一把锁里核对运行编号和实例还在，实例转为运行中，再回复检查程序和助手。之后的 Ctrl+C 交给 Shell。
 
@@ -42,7 +42,16 @@
 - 路径、节点标识和请求编号经 `IOSWITCH_CHECK`、`IOSWITCH_REPORT`、`IOSWITCH_TICKET`、`IOSWITCH_BADGE`、`IOSWITCH_CWD`、`IOSWITCH_RC` 传给脚本，脚本里只有固定指令和端口号。放行后这些变量从 Shell 里删掉。
 - 助手和普通连接的 CLI 在恢复 Shell 前注册控制台事件回调，放行前收到 Ctrl+C、Ctrl+Break 或关闭窗口就结束本次进程；回调前先撤销从父进程继承的“忽略 Ctrl+C”。助手放行前和桌面端断开也结束 Shell。
 - 带 `-Command`、`/c`、`-c` 的 Shell 只执行一条命令，不加引导脚本，Shell 恢复后就做最终确认。
-- **商店版 PowerShell 不用作受管终端**：实测它本身能进作业，但它启动的程序不在作业里，强制结束 IOSwitch 时关不掉。程序是执行别名或在 WindowsApps 包目录里时，在执行用户配置前拒绝。默认用独立安装或解压的 pwsh.exe，没有就用系统自带的 powershell.exe。
+- **Shell 单独用一个作业**，和窗口助手的分开，IOSwitch 两个都拿着。桌面端新建空作业，复制一个只能加进程的句柄给助手，助手创建挂起的 Shell 后马上放进去，中途哪一方消失都不会留下 Shell。
+- **商店版 PowerShell 7**（微软商店和 WinGet 装的 MSIX 包）要靠上一条和一个进程策略才管得住，在 Windows 10 19045 和 PowerShell 7.7.1 上实测：
+    - Windows 创建它时给它自带一个作业，它不继承助手的作业；再加进已经有助手的作业，或用 `PROC_THREAD_ATTRIBUTE_JOB_LIST` 在创建时指定，都报拒绝访问。只有空作业能加。
+    - Windows 默认让它启动的程序脱离包环境，同时脱离全部作业。创建时把 `PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY` 设成 `PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE`，它启动的程序和再往下的后代就都留在作业里。这个策略不影响普通程序，所以各种 Shell 都设。
+    - 留下来的程序带着 PowerShell 的应用身份。它的包清单关掉了文件和注册表的写入重定向，实测写 `AppData` 和 `HKCU` 都落在真实位置。独立安装的没有这层身份，所以自动选择时排在前面。
+    - 在受管终端里再敲 `pwsh` 走的是执行别名，策略会重置，内层启动的程序又会脱离作业。内层自己，外层是商店版时继承外层的作业；外层是 Cmd、Git Bash 或 Windows PowerShell 时不在作业里，也进不了已经有 Shell 的作业。都由下一条收进来。
+- **脱离作业的后代由运行监视收回来**（`Job::track_children`）：每 0.5 秒顺着进程树找一遍，先放进实例的作业，进不去就给它单独建一个空作业，和其他作业一起由 IOSwitch 拿着。
+    - 实例里看到过的进程都留着句柄，退出后再查一次才放掉，所以启动程序后马上退出的内层 PowerShell，它留下的程序也能收进来。
+    - `ioswitch -s` 要判为未受管时先收一次再判断：它在内层 PowerShell 里也是刚启动、还没收进来的程序。
+    - 收不全的情况：内层启动的一个程序在两次检查之间就退出了，它再启动的程序找不到；IOSwitch 恰好在内层打开后、下一次检查前被强制结束，内层会留下。检查和运行监视的其他工作排在同一轮，每分钟查出口的那一轮要等查完。
 - Windows Terminal 1.25 实测：复制标签页按原配置的命令新开普通页，不重放助手；进程退出后按 Enter 重启、恢复旧会话会重跑原来的命令，请求编号已用过，助手提示「这次终端启动请求已失效」后退出，不创建 Shell。正在启动时重放也一样被拒，不影响原来的启动。
 - 提示符标识只在有节点标识时加：Cmd 用带引号的 `set "PROMPT=..."`，`prompt` 命令会把 `&` 前的空格也算进去；Git Bash 加在 PS1 最后一个 `\n` 转义之后。
 

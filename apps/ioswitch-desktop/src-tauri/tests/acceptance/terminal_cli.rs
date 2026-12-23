@@ -623,30 +623,344 @@ fn terminal_cli_failed_startup_leaves_nothing_behind() {
     assert!(launched.is_empty(), "窗口助手没有退出：{launched:?}");
 }
 
-/// 商店版 PowerShell 启动的程序会离开作业，受管终端在执行用户配置前拒绝，提示换独立版
-#[test]
-fn terminal_cli_store_powershell_is_refused_before_any_script() {
+/// 微软商店或 WinGet 装的 PowerShell 7，只能经执行别名启动
+fn store_powershell() -> PathBuf {
     let alias = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
         .join(r"Microsoft\WindowsApps\pwsh.exe");
-    let mut world = World::new();
-    let (desktop, _, _) = desktop(&mut world);
-    let error = desktop
+    assert!(
+        fs::symlink_metadata(&alias).is_ok(),
+        "需要微软商店版 PowerShell 7"
+    );
+    alias
+}
+
+/// 在商店版 PowerShell 的受管终端里，用各种方式各启动一个长时间运行的程序。
+/// 返回 Shell、窗口助手和这些程序；最后一个由内层的商店版 PowerShell 启动
+fn busy_store_terminal(world: &World, desktop: &Desktop) -> Vec<(String, u32)> {
+    let shell = desktop
         .core
         .network()
         .launch_terminal(
-            &shell_app("PowerShell 7", alias, &world.dir),
+            &shell_app("PowerShell 7", store_powershell(), &world.dir),
             Shell::PowerShell,
             None,
-            None,
+            Some("US01"),
         )
-        .expect_err("商店版 PowerShell 不能作为受管终端");
-    assert!(
-        error
-            .to_string()
-            .contains("请在设置里换成系统自带的 PowerShell"),
-        "{error}"
+        .unwrap_or_else(|error| panic!("商店版 PowerShell 没有打开：{error}"));
+    let dir = world.dir.join("pids");
+    fs::create_dir_all(&dir).unwrap();
+    let d = dir.display();
+    let ping = "-ArgumentList '-n','90','127.0.0.1'";
+    let inner = dir.join("inner.ps1");
+    fs::write(
+        &inner,
+        format!(
+            r"$PID | Set-Content '{d}\inner'
+(Start-Process ping {ping} -NoNewWindow -PassThru).Id | Set-Content '{d}\inner-child'
+Start-Sleep 90
+"
+        ),
+    )
+    .unwrap();
+    // Start-Job 的标准输出用来和终端通信，里面的程序要写到别处
+    let script = dir.join("busy.ps1");
+    fs::write(
+        &script,
+        format!(
+            r#"(Start-Process ping {ping} -NoNewWindow -PassThru -RedirectStandardOutput '{d}\out').Id | Set-Content '{d}\same-console'
+(Start-Process ping {ping} -WindowStyle Hidden -PassThru).Id | Set-Content '{d}\shell-execute'
+$null = Start-Job {{ $PID | Set-Content '{d}\job'; (Start-Process ping {ping} -NoNewWindow -PassThru -RedirectStandardOutput '{d}\job-out').Id | Set-Content '{d}\job-child'; Start-Sleep 90 }}
+(Start-Process cmd -ArgumentList '/d','/c','pwsh -NoProfile -ExecutionPolicy Bypass -File "{}"' -WindowStyle Hidden -PassThru).Id | Set-Content '{d}\cmd'
+"#,
+            inner.display()
+        ),
+    )
+    .unwrap();
+    type_into(
+        shell,
+        &format!(
+            ". ([scriptblock]::Create((Get-Content -Raw -LiteralPath '{}')))",
+            script.display()
+        ),
     );
-    assert!(desktop.core.network().state().apps.is_empty());
+    let mut pids = vec![
+        ("Shell".to_string(), shell),
+        ("窗口助手".to_string(), helper_of(shell)),
+    ];
+    for name in [
+        "same-console",
+        "shell-execute",
+        "job",
+        "job-child",
+        "cmd",
+        "inner",
+        "inner-child",
+    ] {
+        let pid = read_when_ready(&dir.join(name), |shown| shown.trim().parse::<u32>().is_ok());
+        pids.push((name.into(), pid.trim().parse().unwrap()));
+    }
+    pids
+}
+
+fn still_open(pids: &[(String, u32)]) -> Vec<&(String, u32)> {
+    pids.iter().filter(|(_, pid)| alive(*pid)).collect()
+}
+
+fn managed(desktop: &Desktop, pid: u32) -> bool {
+    let process = ioswitch_terminal::process::Process::open_query(pid).unwrap();
+    desktop.core.network().owns(&process)
+}
+
+/// 商店版 PowerShell 的受管终端：它和它启动的程序都受管、带着档案代理，停档时一起退出
+#[test]
+#[ignore = "需要微软商店版 PowerShell 7"]
+fn terminal_cli_store_powershell_keeps_everything_it_starts() {
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let core = &desktop.core;
+    let port = running_port(core);
+    let pids = busy_store_terminal(&world, &desktop);
+    let (nested, direct) = pids.split_last().unwrap();
+    let escaped: Vec<_> = direct
+        .iter()
+        .filter(|(_, pid)| !managed(&desktop, *pid))
+        .collect();
+    assert!(escaped.is_empty(), "不受管：{escaped:?}");
+    // 内层是用执行别名打开的，Windows 让它启动的程序脱离作业，由运行监视收进来
+    assert!(
+        wait(|| managed(&desktop, nested.1)),
+        "内层 PowerShell 启动的程序不受管"
+    );
+
+    let shell = pids[0].1;
+    let env = world.dir.join("env.txt");
+    let status = world.dir.join("status.txt");
+    let dump = world.dir.join("dump.cmd");
+    fs::write(
+        &dump,
+        format!("@set > \"{0}\"\r\n@echo done>> \"{0}\"\r\n", env.display()),
+    )
+    .unwrap();
+    type_into(
+        shell,
+        &format!(
+            "& '{}'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; & '{}' -s 2>&1 | Out-File -Encoding utf8 -LiteralPath '{}'",
+            dump.display(),
+            desktop.cli.display(),
+            status.display()
+        ),
+    );
+    let shown = read_when_ready(&status, |shown| shown.contains("断线保护"));
+    assert!(shown.contains("受管状态    已受管"), "{shown}");
+    let dump = read_when_ready(&env, |shown| shown.contains("done"));
+    assert_profile_env(&dump, port, "商店版 PowerShell 启动的程序");
+
+    core.stop().unwrap();
+    assert!(
+        wait(|| still_open(&pids).is_empty()),
+        "停档后仍在运行：{:?}",
+        still_open(&pids)
+    );
+}
+
+/// IOSwitch 被强制结束时来不及清理，商店版 PowerShell 和它启动的程序也不能留在后台
+#[test]
+#[ignore = "需要微软商店版 PowerShell 7"]
+fn terminal_cli_store_powershell_closes_when_ioswitch_is_killed() {
+    nothing_left_when_killed(
+        "terminal_cli_store_powershell_closes_when_ioswitch_is_killed",
+        busy_store_terminal,
+    );
+}
+
+/// 打开终端后强制结束 IOSwitch，`open` 返回的程序必须全部退出。
+/// `test` 是调用它的用例名：用例把自己再启动一遍扮演 IOSwitch
+fn nothing_left_when_killed(test: &str, open: fn(&World, &Desktop) -> Vec<(String, u32)>) {
+    const CHILD: &str = "IOSWITCH_TEST_STORE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        // 由下面的父进程启动，扮演 IOSwitch，打开终端后等着被结束
+        let mut world = World::new();
+        let (desktop, _, _) = desktop(&mut world);
+        let pids = open(&world, &desktop);
+        // 等运行监视把脱离作业的程序收进来。收不进来的，由父进程报告哪些留了下来
+        wait(|| pids.iter().all(|(_, pid)| managed(&desktop, *pid)));
+        let ready = serde_json::json!({ "pids": pids, "mock": world.mock.id(), "dir": world.dir });
+        println!("\nREADY {ready}");
+        thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    let mut host = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("terminal_cli::{test}"),
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = BufReader::new(host.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| serde_json::from_str::<Json>(line.strip_prefix("READY ")?).ok())
+        .expect("子进程没有打开终端");
+    let pids: Vec<(String, u32)> = serde_json::from_value(ready["pids"].clone()).unwrap();
+    assert_eq!(
+        still_open(&pids).len(),
+        pids.len(),
+        "强制结束前就有程序退出了：{pids:?}"
+    );
+
+    host.kill().unwrap();
+    host.wait().unwrap();
+    let stopped = wait(|| still_open(&pids).is_empty());
+    let left = format!("{:?}", still_open(&pids));
+    // 模拟服务不归 IOSwitch 管，由测试自己收尾
+    let _ = Command::new("taskkill")
+        .args(["/F", "/PID", &ready["mock"].to_string()])
+        .output();
+    assert!(stopped, "IOSwitch 被结束后仍在运行：{left}");
+    remove(Path::new(ready["dir"].as_str().unwrap()));
+}
+
+/// 在 Cmd、Git Bash 和 Windows PowerShell 的受管终端里各敲一次 `pwsh`，
+/// 打开商店版 PowerShell，再由它用几种方式启动长时间运行的程序。
+/// 返回三个终端的 Shell、窗口助手、内层 PowerShell 和这些程序
+fn store_powershell_in_other_shells(world: &World, desktop: &Desktop) -> Vec<(String, u32)> {
+    // 电脑上可能还装了独立版，让 `pwsh` 先找到商店版的执行别名
+    let mut path = store_powershell().parent().unwrap().as_os_str().to_owned();
+    path.push(";");
+    path.push(std::env::var_os("PATH").unwrap());
+    // SAFETY: 同上，桌面端把自己的环境交给窗口助手
+    unsafe { std::env::set_var("PATH", path) };
+    bash_home(world, "");
+    let mut pids = vec![];
+    for (name, program, kind) in [
+        ("Cmd", cmd(), Shell::Cmd),
+        ("Git Bash", bash(), Shell::Bash),
+        (
+            "Windows PowerShell",
+            windows_powershell(),
+            Shell::PowerShell,
+        ),
+    ] {
+        let shell = desktop
+            .core
+            .network()
+            .launch_terminal(&shell_app(name, program, &world.dir), kind, None, None)
+            .unwrap_or_else(|error| panic!("{name} 没有打开：{error}"));
+        pids.push((name.to_string(), shell));
+        pids.push((format!("{name} 的窗口助手"), helper_of(shell)));
+        let dir = world.dir.join(name.replace(' ', "-"));
+        fs::create_dir_all(&dir).unwrap();
+        let d = dir.display();
+        let ping = "-ArgumentList '-n','180','127.0.0.1'";
+        // left-behind 由再里面一层的 PowerShell 启动，那一层随后马上退出
+        let last = dir.join("last.ps1");
+        fs::write(
+            &last,
+            format!(
+                r"Start-Sleep 2
+(Start-Process ping {ping} -WindowStyle Hidden -PassThru).Id | Set-Content '{d}\left-behind'
+"
+            ),
+        )
+        .unwrap();
+        let script = dir.join("inner.ps1");
+        fs::write(
+            &script,
+            format!(
+                r#"(Start-Process ping {ping} -NoNewWindow -PassThru -RedirectStandardOutput '{d}\out').Id | Set-Content '{d}\same-console'
+(Start-Process ping {ping} -WindowStyle Hidden -PassThru).Id | Set-Content '{d}\shell-execute'
+$null = Start-Job {{ $PID | Set-Content '{d}\job'; (Start-Process ping {ping} -NoNewWindow -PassThru -RedirectStandardOutput '{d}\job-out').Id | Set-Content '{d}\job-child'; Start-Sleep 180 }}
+pwsh -NoProfile -ExecutionPolicy Bypass -File "{}"
+$PID | Set-Content '{d}\pwsh'
+"#,
+                last.display()
+            ),
+        )
+        .unwrap();
+        type_into(
+            shell,
+            &format!(
+                "pwsh -NoLogo -NoProfile -NoExit -ExecutionPolicy Bypass -File {}",
+                script.display().to_string().replace('\\', "/")
+            ),
+        );
+        let started = [
+            "same-console",
+            "shell-execute",
+            "job",
+            "job-child",
+            "left-behind",
+            "pwsh",
+        ]
+        .map(|started| {
+            let pid = read_when_ready(&dir.join(started), |shown| {
+                shown.trim().parse::<u32>().is_ok()
+            });
+            (format!("{name} {started}"), pid.trim().parse().unwrap())
+        });
+        let inner = started.last().unwrap().1;
+        pids.extend(started);
+        let image = ioswitch_terminal::process::Process::open_query(inner)
+            .and_then(|process| process.image())
+            .unwrap();
+        assert!(
+            ioswitch_terminal::process::packaged(&image),
+            "{name} 里打开的不是商店版：{}",
+            image.display()
+        );
+
+        // 查完状态后让它忙着：停在提示符时，窗口没了它自己就会退出，看不出有没有被关掉
+        let status = dir.join("status.txt");
+        type_into(
+            inner,
+            &format!(
+                "[Console]::OutputEncoding = [Text.Encoding]::UTF8; & '{}' -s 2>&1 | Out-File -Encoding utf8 -LiteralPath '{}'; 1 | Set-Content '{d}\\busy'; Start-Sleep 180",
+                desktop.cli.display(),
+                status.display()
+            ),
+        );
+        read_when_ready(&dir.join("busy"), |shown| shown.contains('1'));
+        let shown = fs::read_to_string(&status).unwrap();
+        assert!(shown.contains("受管状态    已受管"), "{name}：{shown}");
+    }
+    pids
+}
+
+/// 其他 Shell 的受管终端里敲 `pwsh` 打开商店版 PowerShell：它不能加入已经有 Shell 的作业，
+/// 仍然要受管，`ioswitch -s` 认得出来，停档时和它启动的程序一起退出
+#[test]
+#[ignore = "需要微软商店版 PowerShell 7"]
+fn terminal_cli_store_powershell_inside_other_shells_is_managed() {
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let pids = store_powershell_in_other_shells(&world, &desktop);
+    wait(|| pids.iter().all(|(_, pid)| managed(&desktop, *pid)));
+    let escaped: Vec<_> = pids
+        .iter()
+        .filter(|(_, pid)| !managed(&desktop, *pid))
+        .collect();
+    assert!(escaped.is_empty(), "不受管：{escaped:?}");
+
+    desktop.core.stop().unwrap();
+    assert!(
+        wait(|| still_open(&pids).is_empty()),
+        "停档后仍在运行：{:?}",
+        still_open(&pids)
+    );
+}
+
+/// 同上，IOSwitch 被强制结束时也不能留下内层的 PowerShell 和它启动的程序
+#[test]
+#[ignore = "需要微软商店版 PowerShell 7"]
+fn terminal_cli_store_powershell_inside_other_shells_closes_when_ioswitch_is_killed() {
+    nothing_left_when_killed(
+        "terminal_cli_store_powershell_inside_other_shells_closes_when_ioswitch_is_killed",
+        store_powershell_in_other_shells,
+    );
 }
 
 /// 启动期间停档：等待立即取消，不等 20 秒窗口期限，本次启动的进程全部退出

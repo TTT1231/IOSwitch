@@ -2,6 +2,11 @@
 //! 外部内核加载模拟的 clash-verge.yaml，IOSwitch 从订阅提取节点并生成自己的 active.yaml。
 //! 模拟外部应用开启系统代理，两个内核都不开 TUN。
 //! 两边的节点、代理入口、DNS 服务和直连目标都在本机，不读用户的 Clash Verge。
+//!
+//! 两条用例分别从规则模式和全局模式启动外部内核，中途切换模式再切回。要求：
+//! - 档案的运行编号、内核、端口、规则模式和出口始终不变，不复用也不回连外部内核的端口；
+//! - 外部内核只收到对照请求，档案的 HTTP、HTTPS 和 DoH 都经过档案节点；
+//! - 两台 DoH 都失败时不改用机场或系统 DNS；档案节点断开时请求失败，恢复后原档案接着用。
 
 use ioswitch_desktop_lib::network::system;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;

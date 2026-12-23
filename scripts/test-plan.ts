@@ -10,6 +10,7 @@ const e2e = `${tauri}tests/e2e/`;
 
 /** 按这个顺序跑：快的在前，抢焦点、弹 UAC 和打包放最后。 */
 const steps = [
+    "pnpm test:rust store_powershell -- --ignored",
     "pnpm test:rust windows_terminal -- --ignored",
     "pnpm test:rust autorun -- --ignored",
     "cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored",
@@ -34,6 +35,13 @@ const rules: [RegExp, Step[]][] = [
             `^apps/ioswitch-cli/src/(?:helper|ctrl)\\.rs$|^${net}terminal\\.rs$|^${tauri}src/terminals\\.rs$|^${tauri}tests/acceptance/windows\\.rs$`,
         ),
         ["pnpm test:rust windows_terminal -- --ignored"],
+    ],
+    // 受管终端的作业。商店版 PowerShell 和普通 Shell 不一样，CI 的机器没有装
+    [
+        new RegExp(
+            `^apps/ioswitch-cli/src/helper\\.rs$|^${net}(?:terminal|process)\\.rs$|^crates/ioswitch-terminal/src/process\\.rs$`,
+        ),
+        ["pnpm test:rust store_powershell -- --ignored"],
     ],
     // 核对对方权限
     [

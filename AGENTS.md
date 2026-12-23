@@ -79,7 +79,7 @@ docs/
 └── desktop/
     ├── behavior-core.md             行为：用户怎么用，出了问题看到什么、怎么恢复
     ├── design-core.md               设计：内核怎么实现，为什么这样做
-    ├── acceptance.md                网络验收：每条测试验什么，真实线路怎么准备
+    ├── acceptance.md                真实验收：线路怎么准备，跑的时候注意什么，结果怎么看
     └── not-do.md                    明确不做的事
 scripts/                             提交信息、PR 正文和凭据检查，Rust 测试入口、构建 ioswitch.exe、清理
 .github/workflows/                   CI，PR 标题和正文检查

@@ -52,8 +52,7 @@ pub fn client() -> ExitCode {
         return Failed.into();
     };
     let log = data.join("logs/mihomo.log");
-    // 受管终端本身是 Windows PowerShell（商店版 PowerShell 不能作为受管终端），
-    // 业务命令脚本要 PowerShell 7，在终端里另起
+    // 没装 PowerShell 7 时受管终端是 Windows PowerShell，业务命令脚本要 PowerShell 7，在终端里另起
     let pwsh = ioswitch_desktop_lib::app::powershell()
         .map(Path::to_owned)
         .unwrap_or(session.pwsh);
@@ -293,6 +292,10 @@ fn set_up(ui: &Ui, name: &str, input: &Input, report: &mut Report) -> Check {
     Ok(())
 }
 
+/// 按用户的顺序走一遍：导入文件和订阅、新建档案、激活、从「终端」菜单打开 PowerShell、关闭窗口、
+/// 托盘左键和菜单、重复启动、取消退出、确认退出、重新启动、不再提醒。
+/// 关闭窗口和取消退出后，内核、端口和终端都不能变，请求仍走档案线路；确认退出后全部清理干净。
+/// 重新启动时不点激活，要自动恢复原来的档案、出口、端口和密钥。
 pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
     let name = "工作";
     fs::write(dir.join("profiles.json"), "{}").map_err(|_| (Unexecuted, "无法创建临时档案目录"))?;

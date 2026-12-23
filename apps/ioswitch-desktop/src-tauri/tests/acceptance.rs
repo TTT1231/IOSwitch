@@ -4223,19 +4223,7 @@ fn windows_terminal_shell_is_managed() {
     settings.hide_console = false;
     let manager = Manager::new(settings);
     let at = activate(&manager, &world.profile("A"), &[]);
-    // 商店版 PowerShell 不能作为受管终端，用独立安装的 pwsh，没有就用系统自带的 Windows PowerShell
-    let powershell = ioswitch_desktop_lib::app::powershell()
-        .filter(|path| {
-            !path
-                .to_string_lossy()
-                .to_lowercase()
-                .contains("windowsapps")
-        })
-        .map(Path::to_owned)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
-        });
+    let powershell = ioswitch_desktop_lib::app::powershells().remove(0).program;
     let bash = ioswitch_desktop_lib::app::git_bash().expect("需要 Git Bash");
     // 设置里选“其他”、参数留空：命令直接加在终端程序后面
     let other = Host {

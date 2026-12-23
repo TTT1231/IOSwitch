@@ -36,7 +36,6 @@ function shellRow(shell: ShellSettings, menuOpen: boolean): string {
             <div class="shell-text">
                 <div class="shell-name">${esc(shell.name)}</div>
                 <div class="shell-path">${pathLine(shell.id, shell.program, shell.versions.length ? "pick-program" : "settings-shell", "没有找到", shell.versions.length > 0)}</div>
-                ${shell.store ? '<div class="shell-note s-warn" data-key="store">商店版不能用，请换一个</div>' : ""}
                 ${shell.window_missing && pending?.shell !== shell.id ? `<div class="shell-note s-warn" data-key="window">${esc(windowChanged(shell))}</div>` : ""}
             </div>
             <button class="chip select" data-action="pick-window" data-shell="${shell.id}" aria-haspopup="listbox" aria-expanded="${menuOpen}" aria-label="${esc(shell.name)}的窗口" ${saving ? "disabled" : ""}><span class="grow">${windowName(shell, window)}</span>${icon("down")}</button>
@@ -186,11 +185,10 @@ export function programChoices(snapshot: Snapshot, id: string) {
     const browser = snapshot.browsers.find(item => item.id === id);
     if (browser) return browserChoices(browser);
     const shell = snapshot.shells.find(item => item.id === id);
-    const items = (shell?.versions ?? []).map(({ name, program, store }) => ({
+    const items = (shell?.versions ?? []).map(({ name, program }) => ({
         value: program,
         name,
-        used: store ? shell?.store === true : samePath(program, shell?.program ?? ""),
-        note: store ? "不能用" : undefined,
+        used: samePath(program, shell?.program ?? ""),
         divided: false,
     }));
     return [...items, browse(true)];
@@ -255,9 +253,7 @@ export function chooseProgram(id: string, value: string) {
     if (!shell || saving) return;
     if (value === BROWSE) return void pickThen(shell.id, program => ({ program }), changed(shell));
     const version = shell.versions.find(item => item.program === value);
-    if (!version) return;
-    if (version.store) return toast("商店版启动的程序没法随档案一起关闭，不能用", true);
-    if (samePath(value, shell.program)) return;
+    if (!version || samePath(value, shell.program)) return;
     void save(shell.id, { program: value }, `已换成 ${version.name}`);
 }
 

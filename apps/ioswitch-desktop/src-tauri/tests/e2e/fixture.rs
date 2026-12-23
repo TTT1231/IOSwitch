@@ -40,11 +40,6 @@ pub fn show_aside(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-pub fn shell_program() -> PathBuf {
-    PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
-}
-
 // 由真实的“终端”菜单启动。仅传入固定的验收客户端，不向终端发送按键。
 pub fn shell_args() -> Result<Vec<String>, String> {
     let client = env::current_exe()

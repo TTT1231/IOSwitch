@@ -14,11 +14,12 @@ use std::{
     path::Path,
     process::{Child, Command},
     ptr,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     thread,
     time::{Duration, Instant},
 };
 
+use ioswitch_terminal::process::{Job as ShellJob, Process as Peer};
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessInformation,
 };
@@ -57,15 +58,33 @@ unsafe extern "system" {
     fn NtResumeProcess(process: HANDLE) -> i32;
 }
 
-/// 关闭句柄（包括 ioswitch 异常退出）时，系统会结束作业内的全部进程
-pub struct Job(HANDLE, Mutex<Vec<TrackedProcess>>);
+/// 关闭句柄（包括 ioswitch 异常退出）时，系统会结束作业内的全部进程。
+/// 受管终端的 Shell 另有一个作业，见 [`Job::share_shell`]；
+/// 进不了这两个作业的后代进程各有一个，见 [`Tracked`]
+pub struct Job(HANDLE, Mutex<Vec<Tracked>>, OnceLock<ShellJob>);
 
-/// 无法加入作业、但已核实属于受管进程树的子进程。
-/// 保留进程句柄，停止时用句柄终止，避免 PID 复用和作业嵌套限制漏清理。
-struct TrackedProcess {
+/// 已核实属于本实例的进程。留着句柄，它退出后进程号不会被复用，还能找到它启动的程序：
+/// 商店版 PowerShell 启动的程序会脱离作业，启动后它自己可能马上退出
+struct Tracked {
     pid: u32,
-    created: u64,
     handle: OwnedHandle,
+    /// 单独给它建的作业。用执行别名打开的商店版 PowerShell 创建时自带作业，只能再进空作业
+    job: Option<ShellJob>,
+}
+
+impl Tracked {
+    fn alive(&self) -> bool {
+        handle_alive(self.handle.as_raw_handle())
+    }
+
+    /// 它自己或它留在单独作业里的后代还在运行
+    fn active(&self) -> bool {
+        self.alive()
+            || self
+                .job
+                .as_ref()
+                .is_some_and(|job| !members(job.raw()).is_empty())
+    }
 }
 
 // SAFETY: 作业句柄可以在任意线程使用
@@ -99,7 +118,7 @@ impl Job {
             if handle.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let job = Self(handle, Mutex::new(vec![]));
+            let job = Self(handle, Mutex::new(vec![]), OnceLock::new());
             let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             let size = size_of_val(&limits) as u32;
@@ -142,7 +161,7 @@ impl Job {
 
     /// 把别的程序替我们打开的窗口助手放进作业。必须真的进了作业才算成功，
     /// 不能退回只保留句柄：IOSwitch 被强制结束时只有作业能保证关掉它
-    pub fn enroll(&self, process: &ioswitch_terminal::process::Process) -> io::Result<()> {
+    pub fn enroll(&self, process: &Peer) -> io::Result<()> {
         if !process.in_job(self.as_handle())? {
             // SAFETY: 两个句柄在调用期间都有效
             if unsafe { AssignProcessToJobObject(self.0, process.raw()) } == 0 {
@@ -155,33 +174,63 @@ impl Job {
         Ok(())
     }
 
-    pub fn pids(&self) -> Vec<u32> {
-        // 头部是两个 u32（总数和返回数），后面是 PID 数组
-        let mut buffer = vec![0usize; 4096];
-        let size = size_of_val(&buffer[..]) as u32;
-        // SAFETY: 缓冲区按 usize 对齐，长度如实传入
-        let ok = unsafe {
-            QueryInformationJobObject(
-                self.0,
-                JobObjectBasicProcessIdList,
-                buffer.as_mut_ptr().cast::<c_void>(),
-                size,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return vec![];
+    /// 另建一个空作业放受管终端的 Shell。微软商店版 PowerShell 创建时自带作业，
+    /// Windows 不许它再进已经有窗口助手的作业，空的可以。返回给助手用的句柄，
+    /// 助手创建 Shell 后立即放进去，之后任何一方消失都不会留下 Shell
+    pub fn share_shell(&self, helper: &Peer) -> io::Result<u64> {
+        let job = ShellJob::new()?;
+        let handle = job.share(helper)?;
+        self.2
+            .set(job)
+            .map_err(|_| io::Error::other("这个实例已经有 Shell"))?;
+        Ok(handle)
+    }
+
+    /// 进程在不在本实例里
+    pub fn contains(&self, process: &Peer) -> io::Result<bool> {
+        self.holds(process.raw())
+    }
+
+    fn holds(&self, process: HANDLE) -> io::Result<bool> {
+        let tracked = self.tracked();
+        for job in self.handles(&tracked) {
+            let mut inside = 0;
+            // SAFETY: 两个句柄在调用期间有效
+            if unsafe { IsProcessInJob(process, job, &mut inside) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if inside != 0 {
+                return Ok(true);
+            }
         }
-        let count = (buffer[0] >> 32).min(buffer.len() - 1);
-        buffer[1..=count].iter().map(|pid| *pid as u32).collect()
+        Ok(false)
+    }
+
+    /// 本实例的全部作业：先是窗口助手的，再是 Shell 的，最后是单独给后代进程建的。
+    /// 调用者拿着 `tracked` 的锁，用完之前这些作业不会关闭
+    fn handles<'a>(&'a self, tracked: &'a [Tracked]) -> impl Iterator<Item = HANDLE> + 'a {
+        [self.0]
+            .into_iter()
+            .chain(self.2.get().map(ShellJob::raw))
+            .chain(
+                tracked
+                    .iter()
+                    .filter_map(|process| process.job.as_ref())
+                    .map(ShellJob::raw),
+            )
+    }
+
+    pub fn pids(&self) -> Vec<u32> {
+        let tracked = self.tracked();
+        let mut all: Vec<u32> = self.handles(&tracked).flat_map(members).collect();
+        // 一般的 Shell 同时在两个作业里
+        all.sort_unstable();
+        all.dedup();
+        all
     }
 
     fn is_empty(&self) -> bool {
-        self.pids().is_empty()
-            && !self
-                .extra()
-                .iter()
-                .any(|tracked| handle_alive(tracked.handle.as_raw_handle() as HANDLE))
+        self.pids().is_empty() && !self.tracked().iter().any(Tracked::alive)
     }
 
     /// 用新的控制台启动控制台程序。标准句柄由系统绑定到新控制台，
@@ -262,18 +311,21 @@ impl Job {
         })
     }
 
-    /// 有些子进程不在作业里（商店版 PowerShell、嵌套作业）。顺着进程树找出来，
-    /// 能加入的加入作业，不能的留下句柄，停止时按句柄结束
+    /// 有些子进程不在作业里，例如终端里再用执行别名打开的商店版 PowerShell 和它启动的程序。
+    /// 顺着进程树找出来放进作业
     pub fn track_children(&self) -> io::Result<Vec<u32>> {
         let mut missing = Vec::new();
-        self.extra()
-            .retain(|tracked| handle_alive(tracked.handle.as_raw_handle() as HANDLE));
-        let mut members = self.pids();
-        for tracked in self.extra().iter() {
-            if !members.contains(&tracked.pid) {
-                members.push(tracked.pid);
+        for pid in self.pids() {
+            // 打不开的刚好退出了
+            if let Ok(process) = open_process(
+                pid,
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+            ) {
+                self.remember(pid, process, None);
             }
         }
+        // 含上次之后退出的：它启动的程序可能还没收进来，查完这一次再去掉
+        let mut members: Vec<u32> = self.tracked().iter().map(|process| process.pid).collect();
         if members.is_empty() {
             return Ok(missing);
         }
@@ -294,6 +346,7 @@ impl Job {
                 }
             }
         }
+        self.tracked().retain(Tracked::active);
         Ok(missing)
     }
 
@@ -307,45 +360,36 @@ impl Job {
                 | PROCESS_SYNCHRONIZE,
         )?;
         // 持有两个句柄后重查父子关系和创建时间，防止退出后 PID 复用。
-        let child_created = created(&c)?;
-        if !process_tree()?.contains(&(parent, child)) || child_created < created(&p)? {
+        if !process_tree()?.contains(&(parent, child)) || created(&c)? < created(&p)? {
             return Ok(false);
         }
-        let mut managed = 0;
-        // SAFETY: 句柄在调用期间由 p、c 和 self 持有。
-        if unsafe { IsProcessInJob(c.as_raw_handle(), self.0, &mut managed) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if managed != 0 {
-            return Ok(true);
-        }
-        // 有些 Store 应用不允许再次加入作业，改为保留句柄，停止时单独结束
+        let mut own = None;
         // SAFETY: 两个句柄在调用期间由 c 和 self 持有
-        if unsafe { AssignProcessToJobObject(self.0, c.as_raw_handle()) } == 0 {
-            self.remember_extra(child, child_created, c);
+        if !self.holds(c.as_raw_handle())?
+            && unsafe { AssignProcessToJobObject(self.0, c.as_raw_handle()) } == 0
+        {
+            // 连空作业也进不了时，停止时还能按句柄结束，IOSwitch 被强制结束时会留下
+            own = ShellJob::new().ok().filter(|job| {
+                // SAFETY: 两个句柄在调用期间由 c 和 job 持有
+                unsafe { AssignProcessToJobObject(job.raw(), c.as_raw_handle()) != 0 }
+            });
         }
+        self.remember(child, c, own);
         Ok(true)
     }
 
-    fn extra(&self) -> MutexGuard<'_, Vec<TrackedProcess>> {
+    fn tracked(&self) -> MutexGuard<'_, Vec<Tracked>> {
         self.1
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn remember_extra(&self, pid: u32, created: u64, handle: OwnedHandle) {
-        let mut extra = self.extra();
-        if extra
-            .iter()
-            .any(|tracked| tracked.pid == pid && tracked.created == created)
-        {
-            return;
+    /// 已经有它的句柄时不重复留：句柄在，进程号就还是它的
+    fn remember(&self, pid: u32, handle: OwnedHandle, job: Option<ShellJob>) {
+        let mut tracked = self.tracked();
+        if tracked.iter().all(|process| process.pid != pid) {
+            tracked.push(Tracked { pid, handle, job });
         }
-        extra.push(TrackedProcess {
-            pid,
-            created,
-            handle,
-        });
     }
 
     /// 结束作业内和已跟踪的作业外进程，返回超时后仍未退出的 PID
@@ -361,13 +405,16 @@ impl Job {
             .into_iter()
             .filter_map(|pid| Some((pid, open_process(pid, PROCESS_SYNCHRONIZE).ok()?)))
             .collect();
-        // SAFETY: 句柄在 self 存活期间有效
-        unsafe { TerminateJobObject(self.0, code) };
         {
-            let extra = self.extra();
-            for tracked in extra.iter() {
-                // SAFETY: handle 由 remember_extra 持有的进程句柄
-                unsafe { TerminateProcess(tracked.handle.as_raw_handle() as HANDLE, code) };
+            let tracked = self.tracked();
+            // 先结束窗口助手，它就不会再往 Shell 的作业里放进程
+            for job in self.handles(&tracked) {
+                // SAFETY: 句柄在 self 存活期间有效
+                unsafe { TerminateJobObject(job, code) };
+            }
+            for process in tracked.iter() {
+                // SAFETY: 句柄由 remember 留着
+                unsafe { TerminateProcess(process.handle.as_raw_handle(), code) };
             }
         }
         let end = Instant::now() + Duration::from_secs(5);
@@ -378,14 +425,9 @@ impl Job {
                     left.push(*pid);
                 }
             }
-            {
-                let extra = self.extra();
-                for tracked in extra.iter() {
-                    if handle_alive(tracked.handle.as_raw_handle() as HANDLE)
-                        && !left.contains(&tracked.pid)
-                    {
-                        left.push(tracked.pid);
-                    }
+            for process in self.tracked().iter() {
+                if process.alive() && !left.contains(&process.pid) {
+                    left.push(process.pid);
                 }
             }
             left.sort_unstable();
@@ -399,10 +441,10 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
-        // 作业外但已核实的子进程不会随作业句柄关闭而退出，Drop 也必须终止。
-        for tracked in self.extra().iter() {
+        // 没有作业的子进程不会随作业句柄关闭而退出，Drop 也必须终止。
+        for process in self.tracked().iter() {
             // SAFETY: handle 在 self 存活期间有效
-            unsafe { TerminateProcess(tracked.handle.as_raw_handle() as HANDLE, 1) };
+            unsafe { TerminateProcess(process.handle.as_raw_handle(), 1) };
         }
         // SAFETY: 句柄由 new 创建，只关闭一次
         unsafe { CloseHandle(self.0) };
@@ -460,6 +502,28 @@ impl Apps {
     pub fn stop(&self) -> Vec<u32> {
         self.0.iter().flat_map(|job| job.stop_with(0)).collect()
     }
+}
+
+/// 作业里的进程号
+fn members(job: HANDLE) -> Vec<u32> {
+    // 头部是两个 u32（总数和返回数），后面是 PID 数组
+    let mut buffer = vec![0usize; 4096];
+    let size = size_of_val(&buffer[..]) as u32;
+    // SAFETY: 缓冲区按 usize 对齐，长度如实传入
+    let ok = unsafe {
+        QueryInformationJobObject(
+            job,
+            JobObjectBasicProcessIdList,
+            buffer.as_mut_ptr().cast::<c_void>(),
+            size,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return vec![];
+    }
+    let count = (buffer[0] >> 32).min(buffer.len() - 1);
+    buffer[1..=count].iter().map(|pid| *pid as u32).collect()
 }
 
 fn handle_alive(handle: HANDLE) -> bool {
@@ -850,6 +914,7 @@ pub fn process_name(pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
 
     #[test]
     fn reused_pid_does_not_adopt_older_processes() {
@@ -866,6 +931,109 @@ mod tests {
             process(800, 900, 20),
         ];
         assert_eq!(tree(&all), [(500, 1392), (1392, 700), (900, 800)]);
+    }
+
+    /// 和商店版 PowerShell 一样，作业里的进程启动的程序会脱离作业
+    fn leaky_job() -> Job {
+        let job = Job::new().unwrap();
+        // SAFETY: 结构体按要求填写，长度如实传入
+        unsafe {
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+            assert_ne!(
+                SetInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const limits).cast(),
+                    size_of_val(&limits) as u32,
+                ),
+                0
+            );
+        }
+        job
+    }
+
+    /// 在作业里启动 Cmd，按一次回车后它才执行 `line`
+    fn paused_cmd(job: &Job, line: &str) -> Child {
+        let mut command = Command::new("cmd");
+        command
+            .args(["/d", "/s", "/c"])
+            .raw_arg(format!("\"pause >nul & {line}\""))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null());
+        job.spawn(&mut command, 0x0800_0000).unwrap()
+    }
+
+    fn press_enter(cmd: &mut Child) {
+        use std::io::Write;
+        cmd.stdin.take().unwrap().write_all(b"\r\n").unwrap();
+    }
+
+    /// `parent` 启动的 ping
+    fn ping_of(parent: u32) -> Peer {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let found = ioswitch_terminal::process::snapshot()
+                .unwrap()
+                .into_iter()
+                .find(|x| x.parent == parent && x.name.eq_ignore_ascii_case("ping.exe"));
+            if let Some(entry) = found {
+                return Peer::open_for_job(entry.pid).unwrap();
+            }
+            assert!(Instant::now() < end, "ping 没有启动");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn child_that_cannot_join_gets_its_own_job() {
+        let job = leaky_job();
+        let mut cmd = paused_cmd(&job, "ping -n 60 127.0.0.1");
+        press_enter(&mut cmd);
+        let ping = ping_of(cmd.id());
+        // 已经在别的作业里，只能再进空作业
+        let other = ShellJob::new().unwrap();
+        other.assign(&ping).unwrap();
+        assert!(!job.contains(&ping).unwrap());
+        assert!(job.enroll(&ping).is_err(), "主作业本来就进得去，测不出来");
+
+        assert!(job.track_children().unwrap().is_empty());
+        assert!(job.contains(&ping).unwrap());
+        assert!(job.pids().contains(&ping.id()));
+        // 只关掉作业的句柄，和 IOSwitch 被强制结束时一样
+        let own = job
+            .tracked()
+            .iter_mut()
+            .find(|process| process.pid == ping.id())
+            .and_then(|process| process.job.take());
+        assert!(own.is_some(), "没有单独建作业");
+        drop(own);
+        assert!(
+            ping.wait(Some(Duration::from_secs(5))).unwrap().is_some(),
+            "作业关闭后仍在运行"
+        );
+        assert!(job.stop().is_empty());
+        cmd.wait().unwrap();
+    }
+
+    #[test]
+    fn children_of_an_exited_member_are_still_found() {
+        let job = leaky_job();
+        let mut cmd = paused_cmd(&job, "start /b ping -n 60 127.0.0.1");
+        job.track_children().unwrap();
+        press_enter(&mut cmd);
+        let ping = ping_of(cmd.id());
+        cmd.wait().unwrap();
+        assert!(!job.contains(&ping).unwrap());
+
+        assert!(job.track_children().unwrap().is_empty());
+        assert!(job.contains(&ping).unwrap());
+        let known = |pid| job.tracked().iter().any(|process| process.pid == pid);
+        assert!(!known(cmd.id()), "退出的进程查过一次后还留着句柄");
+        assert!(known(ping.id()));
+        assert!(job.stop().is_empty());
+        assert!(!ping.alive());
     }
 
     #[test]

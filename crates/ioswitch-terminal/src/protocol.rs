@@ -287,6 +287,8 @@ pub struct StartPlan {
     pub proxy_port: u16,
     /// 启动脚本用的内部变量
     pub extra: Vec<(String, String)>,
+    /// 放 Shell 的作业，已经复制到助手进程里的句柄
+    pub job: u64,
 }
 
 /// 普通连接留在子 Shell 里的来源标记：档案编号和运行编号
