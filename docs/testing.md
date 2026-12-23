@@ -4,7 +4,9 @@
 
 CI 跑不了的测试，改完在仓库根目录跑 `pnpm verify`，需要 Node 24 或更高版本。它按改动的文件选出真实验收、要真窗口或授权的用例、打包和浏览器看界面，逐个运行；提交后再跑，会把 PR 的「测试」小节写进 `target/pr-tests.md`。没有要在本机跑的，PR 就不写这一节。CI 按同样的规则核对 PR 正文：漏跑的、旧提交上的结果、CI 已经跑过的都过不了。`pnpm verify --list` 只列出要跑哪些。
 
-写代码时只跑相关的：`pnpm test:rust subscription` 只跑名字里带这个词的用例。每条验收命令验什么、真实线路怎么准备，见[网络验收](desktop/acceptance.md)。
+写代码时只跑相关的：`pnpm test:rust subscription` 只跑名字里带这个词的用例，`pnpm test:rust:fast` 跳过两个各约 2 分钟的长用例。Rust 测试用真实的 Mihomo、`ioswitch.exe`、Edge 和 Chrome，其余服务都在本机模拟，不访问外网。需要 Node、Python、PowerShell 7 和 Git Bash，以及一个内网 IPv4 地址，内核文件的获取方式见 [binaries](../apps/ioswitch-desktop/src-tauri/binaries/README.md)。
+
+真实验收的命令、线路准备和结果怎么看，见[真实验收](desktop/acceptance.md)。
 
 ## 脚本判断不了的
 
@@ -15,4 +17,4 @@ CI 跑不了的测试，改完在仓库根目录跑 `pnpm verify`，需要 Node 
 
 ## 结果怎么算
 
-验收命令的退出码：0 是通过，1 是失败，2 是未执行。跳过、缺环境、没有证据都算未执行；只有第三方检测网站拿不到地区数据时只提醒，见[网络验收](desktop/acceptance.md#ip-和-dns-检测)。没有档案时冒烟、完整和订阅验收自动改用模拟线路，这时只能算模拟业务回归通过，真实网络验收仍是未执行。
+验收命令的退出码：0 是通过，1 是失败，2 是未执行。跳过、缺环境、没有证据都算未执行；只有第三方检测网站拿不到地区数据时只提醒，见[真实验收](desktop/acceptance.md#ip-和-dns-检测)。没有档案时冒烟、完整和订阅验收自动改用模拟线路，这时只能算模拟业务回归通过，真实网络验收仍是未执行。
