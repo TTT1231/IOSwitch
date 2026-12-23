@@ -12,7 +12,6 @@ const e2e = `${tauri}tests/e2e/`;
 const steps = [
     "pnpm test:rust store_powershell -- --ignored",
     "pnpm test:rust windows_terminal -- --ignored",
-    "pnpm test:rust autorun -- --ignored",
     "cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored",
     "pnpm test:e2e",
     "pnpm test:e2e:smoke",
@@ -48,17 +47,15 @@ const rules: [RegExp, Step[]][] = [
         /^crates\/ioswitch-terminal\/src\/process\.rs$|^apps\/ioswitch-cli\/src\/client\.rs$/,
         ["pnpm test:rust elevation -- --ignored"],
     ],
-    // Cmd 的启动脚本
-    [/^crates\/ioswitch-terminal\/src\/shell\.rs$/, ["pnpm test:rust autorun -- --ignored"]],
     // 管道的创建
     [
         /^crates\/ioswitch-terminal\/src\/pipe\.rs$/,
         ["cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored"],
     ],
-    // 内核启停、进程管理、档案、节点切换、代理环境、配置生成
+    // 内核启停、进程管理、档案、节点切换、代理环境、SSH、配置生成
     [
         new RegExp(
-            `^${net}(?:mod|process|controller|store|config|clash)\\.rs$|^${tauri}src/app\\.rs$|^crates/ioswitch-terminal/src/env\\.rs$|^${tauri}examples/terminal\\.rs$|^${e2e}(?!desktop\\.rs$|ui\\.rs$)`,
+            `^${net}(?:mod|process|controller|store|config|clash)\\.rs$|^${tauri}src/app\\.rs$|^crates/ioswitch-terminal/src/(?:env|ssh)\\.rs$|^apps/ioswitch-cli/(?:src/ssh\\.rs$|shims/)|^${tauri}examples/terminal\\.rs$|^${e2e}(?!desktop\\.rs$|ui\\.rs$)`,
         ),
         ["pnpm test:e2e"],
     ],

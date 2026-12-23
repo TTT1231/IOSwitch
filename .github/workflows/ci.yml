@@ -76,3 +76,7 @@ jobs:
             - name: Desktop Rust tests
               env: { IOSWITCH_SKIP_CRATES: "1" }
               run: node scripts/test-rust.ts --profile ci
+            # 会改当前用户的注册表，只在这台用完就销毁的机器上跑，放在最后
+            - name: Cmd AutoRun test
+              if: ${{ !cancelled() }}
+              run: node scripts/test-rust.ts --profile ci autorun -- --ignored

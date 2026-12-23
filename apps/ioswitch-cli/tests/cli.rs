@@ -30,8 +30,19 @@ fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+/// 安装时旁边有 `ssh` 目录，缺了不开终端，先生成一次
 fn cli() -> &'static str {
-    env!("CARGO_BIN_EXE_ioswitch")
+    static SHIMS: std::sync::Once = std::sync::Once::new();
+    let cli = env!("CARGO_BIN_EXE_ioswitch");
+    SHIMS.call_once(|| {
+        let made = quiet(cli)
+            .arg("__shims")
+            .arg(ioswitch_terminal::ssh::dir(Path::new(cli)))
+            .status()
+            .unwrap();
+        assert!(made.success());
+    });
+    cli
 }
 
 fn text(bytes: &[u8]) -> String {

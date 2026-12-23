@@ -382,7 +382,7 @@ impl Shared {
             .as_ref()
             .filter(|session| session.run_id == ticket.run)?
             .endpoint;
-        apply_proxy_env(&mut command, endpoint);
+        apply_proxy_env(&mut command, endpoint, self.settings.cli.as_deref());
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())

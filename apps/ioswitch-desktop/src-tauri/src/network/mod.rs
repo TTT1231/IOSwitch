@@ -928,7 +928,7 @@ impl Manager {
         };
         let mut command = Command::new(program);
         command.args(args);
-        apply_proxy_env(&mut command, at);
+        apply_proxy_env(&mut command, at, self.0.settings.cli.as_deref());
         run_observed(command, timeout, || self.state().status == Status::Running)
     }
 
@@ -1635,7 +1635,7 @@ impl Shared {
             return Err(Error::App("当前没有激活的档案".into()));
         };
         let (pid, child, job) = if app.console {
-            let env = profile_env(session.endpoint);
+            let env = profile_env(session.endpoint, self.settings.cli.as_deref());
             let (child, job) = session
                 .apps
                 .launch(|job| {
@@ -1655,7 +1655,7 @@ impl Shared {
             if let Some(cwd) = &app.cwd {
                 command.current_dir(cwd);
             }
-            apply_proxy_env(&mut command, session.endpoint);
+            apply_proxy_env(&mut command, session.endpoint, self.settings.cli.as_deref());
             command
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1797,13 +1797,18 @@ fn provider_index(line: &str) -> Option<usize> {
     rest[..end].parse().ok()
 }
 
-fn apply_proxy_env(command: &mut Command, at: Endpoint) {
-    command.env_clear().envs(profile_env(at));
+fn apply_proxy_env(command: &mut Command, at: Endpoint, cli: Option<&Path>) {
+    command.env_clear().envs(profile_env(at, cli));
 }
 
-/// 以 ioswitch 自己的环境为底，只改代理相关的变量。规则和受管终端、普通连接共用
-fn profile_env(at: Endpoint) -> Vec<(OsString, OsString)> {
-    ioswitch_terminal::env::build(std::env::vars_os(), at.proxy_port)
+/// 以 ioswitch 自己的环境为底，只改代理相关的变量，再接上 SSH。规则和受管终端、普通连接共用
+fn profile_env(at: Endpoint, cli: Option<&Path>) -> Vec<(OsString, OsString)> {
+    let mut env = ioswitch_terminal::env::build(std::env::vars_os(), at.proxy_port);
+    let ssh = cli.map(ioswitch_terminal::ssh::dir);
+    if let Some(ssh) = ssh.filter(|dir| dir.join("ssh.exe").is_file()) {
+        ioswitch_terminal::ssh::attach(&mut env, &ssh);
+    }
+    env
 }
 
 fn controller_healthy(shared: &Shared, at: Endpoint, secret: &str) -> Result<(), String> {

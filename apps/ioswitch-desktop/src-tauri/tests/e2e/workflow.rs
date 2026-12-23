@@ -8,6 +8,8 @@ mod direct;
 mod line;
 #[path = "simulate.rs"]
 mod simulate;
+#[path = "ssh.rs"]
+pub mod ssh;
 use crate::{
     Check, Current,
     clients::{EXTRA, Report, SMOKE, Shell},
@@ -285,6 +287,7 @@ fn workflow(
         return Err((Failed, "两个受管终端未同时存活"));
     }
     report.step("多终端", Passed, "同一档案的两个受管终端同时运行");
+    ssh::check(core, report, "主节点");
     web(core, &id, report);
     // 仅测主节点，不遍历用户配置中的其他线路。用激活后已下载的中转缓存。
     let network = core.network();
@@ -357,6 +360,9 @@ fn workflow(
                 return Err((Failed, "切回原节点后出口与主节点不符"));
             }
             verify_switch(&current, report, phase, simulation.as_deref_mut(), target)?;
+            if target == node {
+                ssh::check(core, report, phase);
+            }
             report.ip_checks(&current, phase);
         }
     } else {

@@ -16,6 +16,24 @@
 - Windows PowerShell 5.1 的 `irm`、`iwr`、`WebClient` 和 `HttpClient` 不读代理变量，没开系统代理时就是直连。启动脚本在读用户配置前后各设一次 `[Net.WebRequest]::DefaultWebProxy`。它只在当前进程有效，终端里再启动的 `powershell.exe` 仍会直连，没有环境变量能管到。PowerShell 7 读代理变量，不用处理。
 - 不读代理环境变量的程序会自行联网，例如 Node 的 `ws` 包。
 
+### SSH
+
+ssh 不读代理变量，只认自己的 `ProxyCommand`，也没有能指定配置的环境变量。所以在 `cli/ssh` 放同名的 `ssh`、`scp`、`sftp`，算好参数后启动用户原来的那个。规则在 `crates/ioswitch-terminal` 的 `ssh`，执行在命令行的 `ssh.rs`。
+
+- 每个名字有两份：exe 是 ioswitch.exe 的副本，按自己的文件名认出要当哪个程序；没有扩展名的脚本给 Git Bash 和 Git 用，算完参数后 `exec` 换成真正的 ssh，终端输入不经过中间进程。都由构建脚本调用 `ioswitch __shims` 生成，随安装包安装。
+- 接上去要改三处，都在新环境里，不碰用户的文件：
+    - PATH 最前面放 `cli/ssh`。PowerShell 和 Git Bash 读完用户配置再放一次。
+    - `git.exe` 启动时把自带的 ssh 排到 PATH 最前，所以另外用 `GIT_CONFIG_COUNT` 那一组设 `core.sshCommand`。它会盖住用户自己的 `core.sshCommand` 和 `GIT_SSH`，由 `cli/ssh` 里的程序查出来接着用。
+    - Git 的 `bin\bash.exe` 和登录 Shell 也把自带目录排到最前，Agent 常用的 `bash -c` 就会直连。非交互的 Bash 只读 `BASH_ENV` 指的文件，用它再换回来；用户原有的 `BASH_ENV` 接着读。
+- 先用 `ssh -G` 查这次连接实际生效的配置，再在命令行最前面加 `ProxyCommand`。ssh 对同一项取第一个值，所以能盖过配置文件：
+    - 有 `ProxyJump` 时，`ProxyCommand` 换成用 `cli/ssh` 里的 ssh 连跳板机，跳板机自己再走一遍同样的规则。命令里的 `-J` 要去掉，ssh 不允许两者同时出现。
+    - 配置里的 `ProxyCommand` 是 `connect`、`nc` 这类只转给代理的程序时换掉，其他的（`ssh -W`、`cloudflared`）保留。命令里直接写的 `ProxyCommand` 以它为准。
+    - 目标是本机、局域网或 Tailscale 的地址时不加，否则会被档案的规则拒绝。没有点的短名和 `.local` 先在本机解析，指向外网的仍走档案；其他域名不在本机查。
+    - 查不到配置时也加，不能因此直连。
+- `ProxyCommand` 是 `ssh.exe __tunnel`，向 `http_proxy` 指的档案代理发 `CONNECT`。内核先答应再去连，连不上就断开，所以一个字节都没收到时提示节点可能不放行。
+- 去掉 `http_proxy` 后和普通的 ssh 一样，和其他读代理变量的程序一致。
+- 受管终端、普通连接和直接启动的受管应用都接了。
+
 ## 运行编号和实例
 
 - 每次启动档案都生成新的随机运行编号，存在会话里：自动恢复、重试、切回、换线路都换号；改名、开终端、原地更新订阅不换号。档案和代理的固定编号由 `new_record_id` 生成，和运行编号无关。

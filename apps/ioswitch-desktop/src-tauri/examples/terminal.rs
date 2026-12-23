@@ -274,6 +274,12 @@ fn main() -> ExitCode {
     if mode.as_deref() == Some("--desktop-client") {
         return workflow::desktop::client();
     }
+    if mode.as_deref() == Some(workflow::ssh::TYPE) {
+        return match workflow::ssh::typist(&args.collect::<Vec<_>>()) {
+            Some(()) => ExitCode::SUCCESS,
+            None => ExitCode::FAILURE,
+        };
+    }
     if args.next().is_some() || matches!(mode.as_deref(), Some("-h" | "--help")) {
         println!(
             "terminal [节点名] | --smoke | --full | --ip | --desktop | --subscription | --failure"

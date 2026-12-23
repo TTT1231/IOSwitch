@@ -14,6 +14,7 @@ use std::path::Path;
 use crate::{
     env::{self, CLEARED, INTERNAL},
     protocol::Shell,
+    ssh,
 };
 
 /// PowerShell 原生加载用户配置的顺序
@@ -53,6 +54,8 @@ pub fn powershell_script(port: u16, profiles: &[&str]) -> String {
     );
     fix.push_str("    ");
     fix.push_str(&web);
+    // 用户配置可能又把别的 ssh 排到前面
+    fix.push_str("    if ($env:IOSWITCH_SSH -and -not $env:PATH.StartsWith(\"$env:IOSWITCH_SSH;\")) { $env:PATH = \"$env:IOSWITCH_SSH;$env:PATH\" }\n");
     format!(
         r#"{web}Write-Host "$(if ($PSVersionTable.PSEdition -eq 'Core') {{ 'PowerShell' }} else {{ 'Windows PowerShell' }}) $($PSVersionTable.PSVersion)"
 $global:__ioswitchCtrlC = $null
@@ -123,6 +126,7 @@ pub fn cmd_line(port: u16, badge: bool) -> String {
 /// Git Bash 的启动文件。
 /// 按 Bash 登录顺序读用户配置：`/etc/profile`，再读第一个可读的登录文件，都没有才读 `.bashrc`。
 /// Git 可能在读 `/etc/profile` 时才生成 `.bash_profile`。
+/// `/etc/profile` 把自带的 ssh 排到 PATH 最前，读完就换回来，用户配置里的 ssh 也走档案。
 /// 默认的 PS1 用 `\n` 分成几行，标识加在最后一行，也就是输入命令的那行
 pub fn bash_rc(port: u16) -> String {
     let exports = env::targets(port)
@@ -134,7 +138,9 @@ pub fn bash_rc(port: u16) -> String {
         r#"echo "GNU bash ${{BASH_VERSION%%(*}}"
 __ioswitch_int="$(trap -p INT)"
 trap '' INT
+__ioswitch_path() {{ case $PATH in "$IOSWITCH_SSH":*) ;; *) PATH="$IOSWITCH_SSH:$PATH" ;; esac; }}
 [ -f /etc/profile ] && . /etc/profile
+__ioswitch_path
 if [ -r ~/.bash_profile ]; then . ~/.bash_profile
 elif [ -r ~/.bash_login ]; then . ~/.bash_login
 elif [ -r ~/.profile ]; then . ~/.profile
@@ -143,6 +149,8 @@ fi
 "$IOSWITCH_CHECK" __check profile || exit 1
 unset {names}
 export {exports}
+__ioswitch_path
+unset -f __ioswitch_path
 [ -n "$IOSWITCH_CWD" ] && cd "$IOSWITCH_CWD"
 if [ -n "$IOSWITCH_BADGE" ]; then
 __ioswitch_nl='\n'
@@ -185,8 +193,16 @@ pub fn extra(
         Shell::Bash => unix_path(path),
         _ => path.to_string_lossy().into_owned(),
     };
+    let ssh = ssh::dir(check);
     let mut extra = vec![
         ("IOSWITCH_CHECK".to_string(), path(check)),
+        (
+            "IOSWITCH_SSH".into(),
+            match shell {
+                Shell::Bash => ssh::msys_path(&ssh),
+                _ => path(&ssh),
+            },
+        ),
         ("IOSWITCH_REPORT".into(), report.into()),
         ("IOSWITCH_TICKET".into(), ticket.into()),
         ("IOSWITCH_BADGE".into(), badge.into()),
@@ -357,6 +373,7 @@ mod tests {
         );
         assert!(extra.contains(&("IOSWITCH_CHECK".into(), "C:/a b/ioswitch.exe".into())));
         assert!(extra.contains(&("IOSWITCH_CWD".into(), "D:/工作".into())));
+        assert!(extra.contains(&("IOSWITCH_SSH".into(), "/c/a b/ssh".into())));
         assert!(extra.contains(&("IOSWITCH_REPORT".into(), r"\\.\pipe\x".into())));
     }
 

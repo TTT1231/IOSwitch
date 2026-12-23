@@ -18,14 +18,16 @@ use ioswitch_desktop_lib::{
     network::{App, Host, Settings, Shell},
 };
 use windows_sys::Win32::System::Console::{
-    AttachConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent,
-    INPUT_RECORD, KEY_EVENT, LEFT_CTRL_PRESSED, SetConsoleCtrlHandler, WriteConsoleInputW,
+    CTRL_BREAK_EVENT, CTRL_C_EVENT, GenerateConsoleCtrlEvent, INPUT_RECORD, KEY_EVENT,
+    LEFT_CTRL_PRESSED, WriteConsoleInputW,
 };
 
+pub use super::console::type_into;
+use super::console::{attach, detach};
 use super::*;
 
 /// 本轮构建的 ioswitch.exe，复制到用例自己的目录，按桌面端的布局放在 cli 子目录
-fn cli(world: &World) -> PathBuf {
+pub fn cli(world: &World) -> PathBuf {
     let built = PathBuf::from(
         std::env::var("IOSWITCH_CLI").expect("未设置 IOSWITCH_CLI，请用 pnpm test:rust 运行"),
     );
@@ -34,14 +36,22 @@ fn cli(world: &World) -> PathBuf {
     fs::create_dir_all(&dir).unwrap();
     let copy = dir.join("ioswitch.exe");
     fs::copy(&built, &copy).unwrap();
+    // 终端用的 ssh、scp 和 sftp，和构建时一样由它自己生成
+    let made = Command::new(&copy)
+        .arg("__shims")
+        .arg(dir.join("ssh"))
+        .creation_flags(NO_WINDOW)
+        .status()
+        .unwrap();
+    assert!(made.success());
     copy
 }
 
 /// 桌面端的管道。终端里的 ioswitch 从环境变量找到它：测试构建才认这两个变量
-struct Desktop {
-    core: Arc<Core>,
+pub struct Desktop {
+    pub core: Arc<Core>,
     server: Option<ipc::Server>,
-    cli: PathBuf,
+    pub cli: PathBuf,
 }
 
 impl Drop for Desktop {
@@ -62,7 +72,7 @@ fn pipe_name() -> String {
 }
 
 /// 两个档案 A、B 共用一个模拟节点，激活 A，打开本地管道
-fn desktop(world: &mut World) -> (Desktop, String, String) {
+pub fn desktop(world: &mut World) -> (Desktop, String, String) {
     let cli = cli(world);
     world.settings.cli = Some(cli.clone());
     let source = world.dir.join("nodes.yaml");
@@ -115,7 +125,7 @@ const NO_WINDOW: u32 = windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 /// 去掉测试进程自己带的各种代理变量，Windows 上按名字不分大小写去掉。
 /// 也让控制台程序不开窗口
-fn without_proxies(command: &mut Command) -> &mut Command {
+pub fn without_proxies(command: &mut Command) -> &mut Command {
     command.creation_flags(NO_WINDOW);
     for name in ioswitch_terminal::env::SET
         .iter()
@@ -139,7 +149,7 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn read_when_ready(path: &Path, done: impl Fn(&str) -> bool) -> String {
+pub fn read_when_ready(path: &Path, done: impl Fn(&str) -> bool) -> String {
     let end = Instant::now() + Duration::from_secs(20);
     loop {
         let shown = fs::read(path).map(|bytes| text(&bytes)).unwrap_or_default();
@@ -149,76 +159,6 @@ fn read_when_ready(path: &Path, done: impl Fn(&str) -> bool) -> String {
         assert!(Instant::now() < end, "{} 没有写完：{shown}", path.display());
         thread::sleep(Duration::from_millis(100));
     }
-}
-
-unsafe extern "system" fn ignore(_kind: u32) -> i32 {
-    1
-}
-
-/// 回到测试进程原来的控制台。不回去的话，之后启动的控制台程序（例如模拟服务的 node）
-/// 会被系统分配一个新的可见窗口
-fn detach() {
-    use windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS;
-    // SAFETY: 只切换本测试进程所在的控制台
-    unsafe {
-        FreeConsole();
-        AttachConsole(ATTACH_PARENT_PROCESS);
-    }
-}
-
-/// 连上终端所在的控制台。测试进程自己的输出是管道，离开原控制台不影响
-fn attach(pid: u32) {
-    // SAFETY: 只切换本测试进程所在的控制台
-    unsafe {
-        FreeConsole();
-        assert!(
-            AttachConsole(pid) != 0,
-            "连不上终端的控制台：{}",
-            std::io::Error::last_os_error()
-        );
-        SetConsoleCtrlHandler(Some(ignore), 1);
-    }
-}
-
-/// 按真实输入路径往终端里打字，最后按回车
-fn type_into(pid: u32, line: &str) {
-    attach(pid);
-    let input = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("CONIN$")
-        .unwrap();
-    let mut records = vec![];
-    for unit in line.encode_utf16().chain(Some(u16::from(b'\r'))) {
-        for down in [1, 0] {
-            // SAFETY: INPUT_RECORD 全零是有效值，再按键盘事件填写
-            let mut record: INPUT_RECORD = unsafe { std::mem::zeroed() };
-            record.EventType = KEY_EVENT as u16;
-            // SAFETY: 写入联合体里的键盘事件
-            unsafe {
-                let key = &mut record.Event.KeyEvent;
-                key.bKeyDown = down;
-                key.wRepeatCount = 1;
-                key.uChar.UnicodeChar = unit;
-                if unit == u16::from(b'\r') {
-                    key.wVirtualKeyCode = 0x0D;
-                }
-            }
-            records.push(record);
-        }
-    }
-    let mut written = 0;
-    // SAFETY: 句柄是控制台输入，记录数组在调用期间有效
-    let ok = unsafe {
-        WriteConsoleInputW(
-            input.as_raw_handle(),
-            records.as_ptr(),
-            records.len() as u32,
-            &mut written,
-        )
-    };
-    assert!(ok != 0, "输入失败：{}", std::io::Error::last_os_error());
-    detach();
 }
 
 /// 怎么打断终端
@@ -334,7 +274,7 @@ fn spawn_hidden_console(line: &str, cwd: &Path) -> std::os::windows::io::OwnedHa
     }
 }
 
-fn shell_app(name: &str, program: PathBuf, cwd: &Path) -> App {
+pub fn shell_app(name: &str, program: PathBuf, cwd: &Path) -> App {
     App {
         name: name.into(),
         program,
@@ -344,21 +284,21 @@ fn shell_app(name: &str, program: PathBuf, cwd: &Path) -> App {
     }
 }
 
-fn cmd() -> PathBuf {
+pub fn cmd() -> PathBuf {
     PathBuf::from(std::env::var_os("ComSpec").unwrap())
 }
 
-fn windows_powershell() -> PathBuf {
+pub fn windows_powershell() -> PathBuf {
     PathBuf::from(std::env::var_os("SystemRoot").unwrap())
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
 }
 
-fn bash() -> PathBuf {
+pub fn bash() -> PathBuf {
     ioswitch_desktop_lib::app::git_bash().expect("需要 Git Bash")
 }
 
 /// Git Bash 用临时 HOME 放用户配置，日常的配置不受影响
-fn bash_home(world: &World, profile: &str) -> PathBuf {
+pub fn bash_home(world: &World, profile: &str) -> PathBuf {
     let home = world.dir.join("home");
     fs::create_dir_all(&home).unwrap();
     fs::write(home.join(".bash_profile"), profile).unwrap();
@@ -1728,38 +1668,36 @@ fn elevation_normal_terminal_is_refused_by_an_admin_desktop() {
     thread::sleep(Duration::from_secs(1));
 }
 
-/// 交给 AutoRun 用例的注册表值：只在 IOSwitch 启动的 Cmd 里生效（这时才有 IOSWITCH_TICKET），
-/// 平时打开的 Cmd 不受影响
+/// AutoRun 用例的注册表值：只在 IOSwitch 启动的 Cmd 里生效，这时才有 IOSWITCH_TICKET
 const AUTORUN_TEST: &str = r#"if defined IOSWITCH_TICKET (set "http_proxy=http://10.0.0.1:1" & set "PROMPT=[autorun] $P$G" & echo IOSWITCH_AUTORUN_TEST>>"%IOSWITCH_CWD%\autorun.txt")"#;
 
 /// Cmd 的 AutoRun 在启动脚本复核之前执行：它改的代理被修正，它设的提示符保留并加上标识，
-/// 只执行一次。受管终端和 ioswitch -c 各验一次。改到 Cmd 的启动脚本时跑。
-/// 先在 PowerShell 里临时设置当前用户的 AutoRun，跑完删掉（原来有值就改回原值）：
-///
-/// ```powershell
-/// $key = 'HKCU:\Software\Microsoft\Command Processor'
-/// Get-ItemProperty $key -Name AutoRun -ErrorAction SilentlyContinue   # 原来有值就先记下来
-/// if (-not (Test-Path $key)) { New-Item $key | Out-Null }
-/// Set-ItemProperty $key -Name AutoRun -Value '<AUTORUN_TEST 的值>'
-/// pnpm test:rust autorun -- --ignored
-/// Remove-ItemProperty $key -Name AutoRun
-/// ```
+/// 只执行一次。受管终端和 ioswitch -c 各验一次。
+/// AutoRun 只能写在当前用户的注册表里，所以只在 CI 用完就销毁的机器上跑，不改开发者的电脑
 #[test]
-#[ignore = "需要先临时设置当前用户的 Cmd AutoRun"]
+#[ignore = "要改当前用户的注册表，只在 CI 跑"]
 fn autorun_cmd_runs_once_before_the_check() {
+    assert!(
+        std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true"),
+        "这个用例会改当前用户的注册表，只在 CI 跑"
+    );
     let configured = Command::new("reg")
         .args([
-            "query",
+            "add",
             r"HKCU\Software\Microsoft\Command Processor",
             "/v",
             "AutoRun",
+            "/d",
+            AUTORUN_TEST,
+            "/f",
         ])
         .creation_flags(NO_WINDOW)
         .output()
         .unwrap();
     assert!(
-        text(&configured.stdout).contains(AUTORUN_TEST),
-        "当前用户的 AutoRun 还没设成测试用的值。在 PowerShell 里执行：\nSet-ItemProperty 'HKCU:\\Software\\Microsoft\\Command Processor' -Name AutoRun -Value '{AUTORUN_TEST}'\n跑完用 Remove-ItemProperty 删掉"
+        configured.status.success(),
+        "AutoRun 没有写进注册表：{}",
+        text(&configured.stderr)
     );
     let mut world = World::new();
     let (desktop, _, _) = desktop(&mut world);

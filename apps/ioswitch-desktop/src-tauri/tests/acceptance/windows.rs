@@ -206,12 +206,7 @@ fn wt() -> PathBuf {
 }
 
 fn cli_path(world: &World) -> PathBuf {
-    let built = PathBuf::from(std::env::var("IOSWITCH_CLI").expect("未设置 IOSWITCH_CLI"));
-    let dir = world.dir.join("cli");
-    fs::create_dir_all(&dir).unwrap();
-    let copy = dir.join("ioswitch.exe");
-    fs::copy(built, &copy).unwrap();
-    copy
+    super::terminal_cli::cli(world)
 }
 
 /// 当前所有进程，用来找出操作之后新出现的
