@@ -2,7 +2,7 @@
 // 用法：node mock.mjs <证书目录> [内网 IPv4]。启动后在 stdout 输出一行端口 JSON。
 // 控制接口：GET /?key=value 修改 mode 并返回目前收到的事件：
 //   airport=<订阅正文>|down|hang、airport_fail=<状态码>|cut（正文照发，cut 在发完声明的长度前断开）、
-//   socks=on|off、doh=on|off、doh_off=cf|google|both、doh_keep=on（DoH 响应后不断开）、exit=<IP>|none、exit_failures=<次数>。
+//   socks=on|off、doh=on|off、doh_off=cf|google|both、doh_keep=on（DoH 响应后不断开）、exit=<IP>|none、exit_failures=<次数>、exit_delay=<毫秒>（出口探测晚这么久才回应）。
 // 中转：fail_relay=<编号> 拒绝连接，hang_relay=<编号> 不回应，relay_key=<密码> 换掉 relay_k 的密码。
 // 出口和 DNS 检查：check_loc=<网站看到的地区>、check_trace=ok|limit、check_delay=<毫秒>、
 //   check_dns=<逗号分开的 DNS 服务器>、check_geo=<IP>=<地区>,…（没列的按 check_loc）、
@@ -42,6 +42,7 @@ const mode = {
     doh_off: "",
     exit: "203.0.113.24",
     exit_failures: "0",
+    exit_delay: "0",
     subscription: "a",
     check_loc: "JP",
     check_trace: "ok",
@@ -244,6 +245,7 @@ const tls = https.createServer(tlsOptions, async (req, res) => {
         return res.end(`${callback}(${JSON.stringify({ ip: mode.web_exit || mode.exit })});`);
     }
     if (url.pathname === "/ip") {
+        await new Promise(ok => setTimeout(ok, Number(mode.exit_delay)));
         const remaining = Number(mode.exit_failures || 0);
         if (remaining > 0) {
             mode.exit_failures = String(remaining - 1);

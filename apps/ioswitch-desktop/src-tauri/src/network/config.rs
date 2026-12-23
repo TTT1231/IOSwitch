@@ -11,6 +11,9 @@ use super::{Error, Profile, Settings, clash::Hop, store};
 const TEMPLATE: &str = include_str!("base.yaml");
 /// 局域网授权必须放在默认拒绝规则之前
 const LAN_DENY_START: &str = "DOMAIN-SUFFIX,local,REJECT";
+/// 放行开关的规则集。出口核对通过前里面没有能匹配的规则，业务请求都被拒绝
+pub(super) const GATE: &str = "ioswitch-gate";
+const GATE_PATH: &str = "./providers/ioswitch-gate.yaml";
 
 pub fn render(
     settings: &Settings,
@@ -59,6 +62,12 @@ pub fn render(
             "rule": "ioswitch-profile",
         }]),
     )?;
+    set(
+        "rule-providers",
+        json!({
+            GATE: { "type": "file", "behavior": "classical", "format": "yaml", "path": GATE_PATH },
+        }),
+    )?;
     bind_chain(&mut config, &profile.chain)?;
 
     let dns = config
@@ -84,7 +93,16 @@ pub fn render(
     }
     rules.push("MATCH,profile-proxy".into());
 
-    let mut allow = vec![];
+    // 留着的子 Shell 在内核启动后马上就能连进来，核对出口时只放行核对本身。
+    // 规则集读不到也算没放行
+    let exit_url: ureq::http::Uri = settings
+        .exit_url
+        .parse()
+        .map_err(|_| invalid("出口检测地址无效"))?;
+    let exit_host = exit_url.host().ok_or_else(|| invalid("出口检测地址无效"))?;
+    let mut allow = vec![Value::from(format!(
+        "AND,((NOT,((RULE-SET,{GATE}))),(NOT,((DOMAIN,{exit_host})))),REJECT"
+    ))];
     for lan in &profile.lan {
         if !lan.ip.is_private() || lan.port == 0 {
             return Err(invalid("局域网授权只接受单个内网 IPv4 地址和端口"));
@@ -161,6 +179,22 @@ pub(super) fn seed_providers(dir: &Path, chain: &[Hop]) -> Result<(), Error> {
     }
     Ok(())
 }
+
+/// 写入放行开关。两种内容的规则条数不同，放行后据此确认内核已经换上
+pub(super) fn write_gate(dir: &Path, open: bool) -> Result<(), Error> {
+    let rules: &[&str] = if open {
+        &["NETWORK,TCP", "NETWORK,UDP"]
+    } else {
+        &["DOMAIN,closed.invalid"]
+    };
+    let text = serde_yaml_ng::to_string(&json!({ "payload": rules })).map_err(yaml)?;
+    fs::create_dir_all(dir.join("providers"))
+        .map_err(|_| Error::Config("无法写入放行开关".into()))?;
+    store::replace(&dir.join(GATE_PATH), &text)
+}
+
+/// 放行开关打开时的规则条数
+pub(super) const GATE_OPEN_COUNT: u64 = 2;
 
 /// 写入只含一个节点的订阅文件，返回写入内容的指纹。内核会监视它，所以先写临时文件再替换
 pub(super) fn write_provider(dir: &Path, index: usize, node: &Value) -> Result<String, Error> {
