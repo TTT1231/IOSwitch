@@ -33,12 +33,11 @@ function isFullRun(args: string[]): boolean {
     return true;
 }
 
-function main(): boolean {
+export function testRust(args: string[]): boolean {
     if (!existsSync(core)) {
         console.error(`找不到 Mihomo 内核：${core}\n获取方式见 src-tauri/binaries/README.md`);
         return false;
     }
-    const args = process.argv.slice(2);
     const cli = buildCli();
     if (!cli) {
         console.error("ioswitch.exe 构建失败");
@@ -77,5 +76,3 @@ function main(): boolean {
     );
     return desktop && ok;
 }
-
-if (import.meta.main && !main()) process.exitCode = 1;

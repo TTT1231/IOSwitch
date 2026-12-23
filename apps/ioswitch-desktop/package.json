@@ -9,14 +9,7 @@
         "tauri": "tauri",
         "build:cli": "node ../../scripts/build-cli.ts",
         "bundle": "tauri build --config src-tauri/tauri.bundle.json",
-        "typecheck": "tsc",
-        "test:acceptance": "node ../../scripts/test-rust.ts",
-        "test:e2e:smoke": "node ../../scripts/build-cli.ts && cargo build --quiet --manifest-path src-tauri/Cargo.toml --example terminal && src-tauri\\target\\debug\\examples\\terminal.exe --smoke",
-        "test:e2e": "node ../../scripts/build-cli.ts && cargo build --quiet --manifest-path src-tauri/Cargo.toml --example terminal && src-tauri\\target\\debug\\examples\\terminal.exe --full",
-        "test:e2e:desktop": "vite build && node ../../scripts/build-cli.ts e2e && cargo build --quiet --manifest-path src-tauri/Cargo.toml --profile e2e --features desktop-e2e --bin ioswitch-desktop && cargo run --quiet --manifest-path src-tauri/Cargo.toml --profile e2e --features desktop-e2e --example terminal -- --desktop",
-        "test:e2e:doh": "cargo run --quiet --manifest-path src-tauri/Cargo.toml --example doh-check -- --env",
-        "test:e2e:subscription": "node ../../scripts/build-cli.ts && cargo build --quiet --manifest-path src-tauri/Cargo.toml --example terminal && src-tauri\\target\\debug\\examples\\terminal.exe --subscription",
-        "test:e2e:failure": "node ../../scripts/build-cli.ts && cargo run --quiet --manifest-path src-tauri/Cargo.toml --example terminal -- --failure"
+        "typecheck": "tsc"
     },
     "dependencies": {
         "@tauri-apps/api": "catalog:",

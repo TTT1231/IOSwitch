@@ -46,6 +46,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+clean-env = { path = "../../../crates/clean-env" }
 rcgen = "0.14"
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 

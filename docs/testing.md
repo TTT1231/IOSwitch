@@ -8,6 +8,20 @@ CI 跑不了的测试，改完在仓库根目录跑 `pnpm verify`，需要 Node 
 
 真实验收的命令、线路准备和结果怎么看，见[真实验收](desktop/acceptance.md)。
 
+## Agent 跑测试
+
+除了 `pnpm test`，测试都用 `pnpm test:clean` 跑，直接跑会被拦下，不要清掉变量绕过：
+
+```powershell
+pnpm test:clean "pnpm test:rust subscription"
+```
+
+- 默认用 PowerShell 7，换 Shell 加 `--shell powershell|cmd|bash`。多行或带引号的命令从标准输入传。
+- 要指定线路，先在自己的终端里设好 `IOSWITCH_E2E_*`，会一起带过去。
+- 卡住了用 `pnpm test:service stop` 关掉，下次自动重开。
+- 提示总测试服务没有启动时，请用户在自己的终端里运行 `pnpm test:service`。
+- `test:e2e:desktop`、`windows_terminal` 和 `elevation` 会抢焦点，不要在两个工作树里同时跑。
+
 ## 脚本判断不了的
 
 - 改了界面，测试表里「浏览器看界面」一行要自己填看过的操作。`pnpm -C apps/ioswitch-desktop dev` 起界面。页面的数据都来自 Tauri 后端，普通浏览器里只有加载动画。给 `window.__TAURI_INTERNALS__` 塞一个返回模拟快照的 `invoke`，快照结构见 [types.ts](../apps/ioswitch-desktop/src/types.ts) 的 `Snapshot`。页面每 0.8 秒取一次快照，塞进去就能显示。

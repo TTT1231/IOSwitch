@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use clean_env as _;
 use ioswitch_terminal::{
     pipe::{self, Listener, Wait},
     protocol::{

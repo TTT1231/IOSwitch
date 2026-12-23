@@ -85,8 +85,8 @@ function table(rows: Row[], commit: string): string {
     ].join("\n");
 }
 
-async function main(): Promise<number> {
-    const { values, positionals } = parseArgs({ options: { list: { type: "boolean" } }, allowPositionals: true });
+export async function verify(args: string[]): Promise<number> {
+    const { values, positionals } = parseArgs({ args, options: { list: { type: "boolean" } }, allowPositionals: true });
     const files = positionals.length ? positionals : changedFiles();
     const steps = plan(files);
     if (values.list) {
@@ -126,5 +126,3 @@ async function main(): Promise<number> {
     }
     return rows.some(row => row.ok === false) ? 1 : 0;
 }
-
-if (import.meta.main) process.exitCode = await main();

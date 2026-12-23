@@ -17,6 +17,8 @@ mod status;
 use std::{ffi::OsString, process::ExitCode, time::Duration};
 
 use args::Command;
+#[cfg(test)]
+use clean_env as _;
 use ioswitch_terminal::{
     env,
     pipe::Wait,

@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use clean_env as _;
 use ioswitch_terminal::{protocol, ssh};
 
 const NO_WINDOW: u32 = 0x0800_0000;
