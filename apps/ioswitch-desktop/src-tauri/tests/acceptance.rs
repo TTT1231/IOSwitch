@@ -2049,7 +2049,7 @@ fn ip_check_runs_after_activation_without_blocking_it() {
     manager.stop().unwrap();
 }
 
-/// 三个 Google 页面同时问，按票数定。和节点地区不同也不影响检查通过
+/// 三个 Google 页面同时问，按票数定，一样多或都查不到时看 ASN 注册地。和节点地区不同也不影响检查通过
 #[test]
 fn ip_check_asks_google_where_the_exit_is() {
     let mut world = World::new();
@@ -2062,9 +2062,10 @@ fn ip_check_asks_google_where_the_exit_is() {
         wait(|| {
             found = manager.state().ip_check.map(|check| check.google);
             found.as_ref().is_some_and(|g| {
-                g.votes
-                    .iter()
-                    .all(|v| v.country.is_some() || v.problem.is_some())
+                g.status != ipcheck::Poll::Checking
+                    && g.votes
+                        .iter()
+                        .all(|v| v.country.is_some() || v.problem.is_some())
             })
         });
         found.unwrap()
@@ -2076,11 +2077,24 @@ fn ip_check_asks_google_where_the_exit_is() {
     assert_eq!(votes, [Some("US"), Some("US"), Some("JP")]);
     assert_eq!(settled(&manager).status, ipcheck::Status::Passed);
 
+    // 模拟的 ASN 注册在 JP
     world.control("check_google=-,US,JP");
     manager.recheck().unwrap();
     let found = google();
-    assert_eq!(found.status, ipcheck::Poll::Split, "{found:?}");
+    assert_eq!(found.country.as_deref(), Some("JP"), "{found:?}");
+    assert!(!found.guessed);
     assert!(found.votes[0].problem.is_some());
+
+    world.control("check_google=-,US,TW");
+    manager.recheck().unwrap();
+    let found = google();
+    assert_eq!(found.status, ipcheck::Poll::Split, "{found:?}");
+
+    world.control("check_google=-,-,-");
+    manager.recheck().unwrap();
+    let found = google();
+    assert_eq!(found.country.as_deref(), Some("JP"), "{found:?}");
+    assert!(found.guessed);
     assert_eq!(settled(&manager).status, ipcheck::Status::Passed);
     manager.stop().unwrap();
 }
