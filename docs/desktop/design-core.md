@@ -6,13 +6,15 @@
 
 不改系统网络。每个档案起一个 Mihomo 内核，只让受管终端、账号网页版和直接启动的受管应用连到它：
 
-- 新环境以启动方自己的环境为底，写入 `http_proxy`、`https_proxy`、`no_proxy` 和 `NODE_USE_ENV_PROXY=1`，清除 `all_proxy`、`ftp_proxy` 和 npm 的代理变量，各种大小写写法都清。其他环境变量照常继承，子进程继承同一份环境。规则在 `crates/ioswitch-terminal` 的 `env`，桌面端、窗口助手和普通连接共用。
+- 新环境以启动方自己的环境为底，写入 `http_proxy`、`https_proxy`、`no_proxy` 和 `NODE_USE_ENV_PROXY=1`，清除 `all_proxy` 和 `ftp_proxy`，各种大小写写法都清。其他环境变量照常继承，子进程继承同一份环境。规则在 `crates/ioswitch-terminal` 的 `env`，桌面端、窗口助手和普通连接共用。
 - 每个受管实例（终端、网页版或应用）一个 Windows 作业对象，终端的 Shell 另有一个，进不了这两个的后代进程再各有一个，都设了关闭句柄时结束全部进程。停止档案时结束作业；IOSwitch 被强制结束时句柄随进程关闭，由 Windows 结束作业里的进程。
 - 受管的认定只看进程在不在当前运行登记的某个终端作业里（`IsProcessInJob` 指定作业）。代理变量、进程名、提示符、标题和 `IOSWITCH_CONNECTION` 都不算。
 - 受管终端的标识只在启动参数和启动脚本里加，不改 Windows Terminal 和各 shell 的全局配置。Windows Terminal 用 `--title` 设标签页标题，并禁止 shell 改写。PowerShell 读完用户配置后把原来的 `prompt` 函数包一层，主题设的提示符照样显示；Cmd 在原 `PROMPT` 前加前缀；Git Bash 改 `PS1` 中输入命令的那一行。
 - 代理入口只监听本机，没有密码，本机其他程序知道端口也能用，但不会因此受管。
 - `no_proxy` 放行 `localhost` 和 `127.0.0.1`，命令行工具访问时通常不经过内核，所以规则里对本机端口的拒绝只管经过内核的请求。
-- 不读代理环境变量的程序会自行联网。工具自己的代理配置（如 Git 的 `http.proxy`）可能盖过环境变量，ioswitch 不修改它。
+- Git、npm 和 pip 优先用自己配置文件里的代理，所以另外写它们专用的变量盖过去，不改用户的文件：npm 用 `npm_config_proxy`、`npm_config_https_proxy`、`npm_config_noproxy`，pip 用 `PIP_PROXY`，Git 用 `GIT_CONFIG_COUNT` 那一组，接在原有的项后面。Git 按最具体的网址选代理，所以除了 `http.proxy` 还单独写了 GitHub 的；给其他网址单独设的代理、`remote.<名称>.proxy` 盖不过。命令里用 `git -c`、`--proxy` 指定的仍然优先，但访问 GitHub 时要写 `git -c http.https://github.com.proxy=<代理>`，只写 `http.proxy` 盖不过。设了 `PIP_PROXY` 后，pip 不再读 `REQUESTS_CA_BUNDLE` 和 `CURL_CA_BUNDLE`，自签证书要用 `PIP_CERT`。
+- Windows PowerShell 5.1 的 `irm`、`iwr`、`WebClient` 和 `HttpClient` 不读代理变量，没开系统代理时就是直连。启动脚本在读用户配置前后各设一次 `[Net.WebRequest]::DefaultWebProxy`。它只在当前进程有效，终端里再启动的 `powershell.exe` 仍会直连，没有环境变量能管到。PowerShell 7 读代理变量，不用处理。
+- 不读代理环境变量的程序会自行联网，例如 Node 的 `ws` 包。
 
 ## 运行编号和实例
 
@@ -224,7 +226,8 @@ Chrome 策略用系统的 `reg.exe` 提权写到 `HKEY_USERS\<SID>`，因为确�
 
 ## 运行中的监视
 
-- 每 0.5 秒检查内核进程和监听端口。内核退出或端口归属变了，立即停掉应用。
+- 单独一个线程等内核进程退出，一退出就停掉应用。不靠下面的定时检查发现：它要先等当前这轮请求结束，Windows 上连一个没人监听的端口就要 2 秒，这期间端口可能被别的程序占用，接走终端里的请求。
+- 每 0.5 秒检查监听端口。端口归属变了，立即停掉应用。
 - 管理接口连续 3 次没响应才停，每次最多等约 3 秒；失败 1–2 次后恢复，计数清零。
 - 每 60 秒经档案线路查一次出口 IP。超时、连不上只写日志，不算出口变化，下个周期再查，所以网络不稳时发现变化会晚于 60 秒。
 - 出口节点的“参数”指地址、端口、密码等，不含节点名和中转。参数变了但 IP 暂时没变时，连续两次核对都一致才以新参数为准。

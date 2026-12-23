@@ -3996,6 +3996,7 @@ fn app_env_points_to_listener() {
         ("npm_config_proxy", "http://127.0.0.1:9"),
         ("npm_config_https_proxy", "http://127.0.0.1:9"),
         ("npm_config_noproxy", "*"),
+        ("PIP_PROXY", "http://127.0.0.1:9"),
         ("NODE_USE_ENV_PROXY", "0"),
     ];
     // SAFETY: 验收测试按单线程运行，此时没有其他线程读写环境变量
@@ -4034,13 +4035,11 @@ fn app_env_points_to_listener() {
         };
         assert_eq!(get("http_proxy"), Some(&*proxy));
         assert_eq!(get("https_proxy"), Some(&*proxy));
-        for name in [
-            "all_proxy",
-            "ftp_proxy",
-            "npm_config_proxy",
-            "npm_config_https_proxy",
-            "npm_config_noproxy",
-        ] {
+        for name in ["npm_config_proxy", "npm_config_https_proxy", "PIP_PROXY"] {
+            assert_eq!(get(name), Some(&*proxy), "{name}");
+        }
+        assert_eq!(get("npm_config_noproxy"), Some("localhost,127.0.0.1"));
+        for name in ["all_proxy", "ftp_proxy"] {
             assert_eq!(get(name), None, "{name}");
         }
         assert_eq!(get("NODE_USE_ENV_PROXY"), Some("1"));

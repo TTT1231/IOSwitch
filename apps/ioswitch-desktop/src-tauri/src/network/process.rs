@@ -43,7 +43,7 @@ use windows_sys::Win32::{
         },
         Threading::{
             CREATE_NEW_CONSOLE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-            GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_INFORMATION,
+            GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_INFORMATION,
             PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE,
             PROCESS_TERMINATE, QueryFullProcessImageNameW, STARTF_USESHOWWINDOW, STARTUPINFOW,
             TerminateProcess, WaitForSingleObject,
@@ -529,6 +529,12 @@ fn members(job: HANDLE) -> Vec<u32> {
 fn handle_alive(handle: HANDLE) -> bool {
     // SAFETY: handle 是进程句柄
     unsafe { WaitForSingleObject(handle, 0) == WAIT_TIMEOUT }
+}
+
+/// 一直等到进程退出
+pub fn wait_exit(process: &OwnedHandle) {
+    // SAFETY: 句柄在调用期间有效，标准库创建的子进程句柄有等待权限
+    unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) };
 }
 
 fn open_process(pid: u32, access: u32) -> io::Result<OwnedHandle> {
