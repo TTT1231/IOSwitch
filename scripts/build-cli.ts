@@ -9,7 +9,7 @@ const root = join(import.meta.dirname, "..");
 const cliCrate = join(root, "apps/ioswitch-cli");
 const desktop = join(root, "apps/ioswitch-desktop/src-tauri");
 
-/** 返回构建出的 ioswitch.exe，失败时返回 undefined */
+/** 返回 cli 子目录里的 ioswitch.exe，旁边有它要用的 ssh 和 claude。失败时返回 undefined */
 export function buildCli(layout = "debug"): string | undefined {
     const release = layout === "release";
     const args = ["build", "--manifest-path", join(cliCrate, "Cargo.toml"), ...(release ? ["--release"] : [])];
@@ -19,10 +19,11 @@ export function buildCli(layout = "debug"): string | undefined {
     const built = join(cliCrate, "target", release ? "release" : "debug", "ioswitch.exe");
     const target = join(desktop, "target", layout, "cli");
     mkdirSync(target, { recursive: true });
-    copyFileSync(built, join(target, "ioswitch.exe"));
+    const cli = join(target, "ioswitch.exe");
+    copyFileSync(built, cli);
     const shims = spawnSync(built, ["__shims", join(target, "ssh")], { stdio: "inherit" });
     if (shims.error) throw shims.error;
-    return shims.status === 0 ? built : undefined;
+    return shims.status === 0 ? cli : undefined;
 }
 
 if (import.meta.main && !buildCli(process.argv[2])) {

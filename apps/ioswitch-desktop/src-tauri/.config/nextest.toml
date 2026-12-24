@@ -4,6 +4,7 @@ test-threads = 8
 # 真实窗口和 UAC 的用例要抢前台、发按键，一次只跑一个
 [test-groups]
 real-desktop = { max-threads = 1 }
+browsers = { max-threads = 2 }
 
 [[profile.default.overrides]]
 filter = "test(windows_terminal) | test(elevation)"
@@ -32,3 +33,8 @@ default-filter = "not (test(line_stays_up_for_two_minutes) | test(line_recovers_
 [profile.ci]
 test-threads = 4
 fail-fast = false
+
+# 三个浏览器一起冷启动，4 核机器偶尔来不及在 20 秒内核对完
+[[profile.ci.overrides]]
+filter = "binary(acceptance) & (test(browser::) | test(links::))"
+test-group = "browsers"
