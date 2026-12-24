@@ -92,24 +92,32 @@ fn main() -> ExitCode {
 fn cleanup(sid: Option<&str>) -> Result<(), Refused> {
     let policy = Policy::default();
     if let Some(sid) = sid {
+        let rules = match close::needed() {
+            Ok(false) => fence::remove(),
+            Ok(true) => Err(std::io::Error::other("还有程序在用断网保护")),
+            Err(error) => Err(error),
+        };
         if sid != "-" {
             policy.erase(sid)?;
         }
-        if close::needed()? {
-            return Err(std::io::Error::other("还有程序在用断网保护").into());
-        }
-        return Ok(fence::remove()?);
+        return Ok(rules?);
     }
     let owned = policy.owned()?;
+    let mut removed = true;
     if owned || fence::present() {
         let sid = if owned {
             process::user_sid()?
         } else {
             "-".into()
         };
-        process::run_elevated(&std::env::current_exe()?, &format!("__cleanup {sid}"))?;
+        removed =
+            process::run_elevated(&std::env::current_exe()?, &format!("__cleanup {sid}"))? == 0;
     }
-    policy.disable()
+    policy.disable()?;
+    match removed {
+        true => Ok(()),
+        false => Err(std::io::Error::other("断网保护没有删掉").into()),
+    }
 }
 
 /// 断网保护：`install` 自己请求管理员确认，已经装好的不再确认；
