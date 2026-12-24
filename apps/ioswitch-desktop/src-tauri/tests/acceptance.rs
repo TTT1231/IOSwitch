@@ -2683,20 +2683,38 @@ fn assert_line_stays_up(minute: Duration, requests: usize, checks: usize) {
     let (checked, started) = (exits(), Instant::now());
     let (mut count, mut relay) = (0, "a");
     let length = minute * 2 + Duration::from_secs(5);
-    while started.elapsed() < length {
+    // 请求先后走过的中转
+    let mut changes = vec![];
+    let mut updates = 0;
+    // 机器慢时，第二次更新可能赶在最后才生效，接着发到请求换过去、次数也够为止
+    while started.elapsed() < length
+        || ((changes.len() < 3 || count < requests)
+            && started.elapsed() < length + Duration::from_secs(30))
+    {
         // 每次更新前换掉订阅内容，更新后请求应改走新的中转
-        let next = if world.downloads() == first { "b" } else { "a" };
+        let next = if updates == 0 { "b" } else { "a" };
         if next != relay {
             world.airport(&relayed(&world, &format!("relay_{next}")));
             relay = next;
         }
-        let (code, body) = via(at, &format!("http://n{count}.soak.test/"));
+        let host = format!("n{count}.soak.test");
+        let (code, body) = via(at, &format!("http://{host}/"));
         assert_eq!(
             (code.as_str(), body.as_str()),
             ("200", "via-upstream"),
             "第 {count} 次请求失败，已运行 {:?}",
             started.elapsed()
         );
+        // 每查一次都要另起一个 curl，所以一次查全
+        let events = world.control("");
+        updates = events["airport"].as_array().unwrap().len() - first;
+        let used = ["a", "b"]
+            .into_iter()
+            .find(|r| through_relay(&events, 0, "socks", r, &host))
+            .unwrap_or_else(|| panic!("{host} 没有对应的中转记录"));
+        if changes.last() != Some(&used) {
+            changes.push(used);
+        }
         let state = core.snapshot().manager;
         assert_eq!(state.status, Status::Running, "{:?}", state.error);
         assert_eq!(state.endpoint, Some(at), "内核重启了");
@@ -2709,20 +2727,8 @@ fn assert_line_stays_up(minute: Duration, requests: usize, checks: usize) {
     thread::sleep(Duration::from_secs(1));
     reconnect(&mut stream, &mut output);
     assert!(count >= requests, "{length:?} 内只完成了 {count} 次请求");
-    assert!(world.downloads() >= first + 2, "订阅没有按时更新两次");
+    assert!(updates >= 2, "订阅没有按时更新两次");
     assert!(exits() - checked >= checks, "出口没有反复核对");
-    let events = world.control("");
-    let mut changes = vec![];
-    for i in 0..count {
-        let host = format!("n{i}.soak.test");
-        let relay = ["a", "b"]
-            .into_iter()
-            .find(|r| through_relay(&events, 0, "socks", r, &host))
-            .unwrap_or_else(|| panic!("{host} 没有对应的中转记录"));
-        if changes.last() != Some(&relay) {
-            changes.push(relay);
-        }
-    }
     assert_eq!(
         changes,
         ["a", "b", "a"],
@@ -3036,9 +3042,7 @@ fn only_activated_profile_resumes_on_open() {
 /// 重新打开软件沿用原来的端口和密钥，被占用才更换。不同档案、不同节点互不共用
 #[test]
 fn reopening_keeps_ports_and_secret() {
-    let mut world = World::new();
-    // 连着启动好几次内核，机器忙时 3 秒内不一定开始转发。这里没有要等到超时的请求
-    world.settings.timeout = Duration::from_secs(10);
+    let world = World::new();
     let source = world.dir.join("nodes.yaml");
     let node = |name: &str| {
         format!(

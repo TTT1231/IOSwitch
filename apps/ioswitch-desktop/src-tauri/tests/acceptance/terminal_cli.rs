@@ -2127,9 +2127,10 @@ fn terminal_cli_programs_cannot_bypass_the_profile() {
     let mut world = World::new();
     let (desktop, _a, _b) = desktop(&mut world);
     // 10013 是 Windows 说不允许连接。没拦住的话要等到超时
+    // 结果攒齐了一次写完：下面在不停地读这个文件，5.1 的 Add-Content 碰上了会丢行
     let line = |who: &str| {
         format!(
-            "curl.exe -sk -m 10 -o nul https://{who}.cut.test/ & cmd /d /c powershell -NoProfile -Command \"foreach ($at in '192.0.2.1', '2001:db8::1') {{ $e = try {{ (New-Object Net.Sockets.Socket ([Net.IPAddress]$at).AddressFamily, Stream, Tcp).Connect($at, 443) }} catch {{ $_.Exception.InnerException.ErrorCode }}; Add-Content {who}.txt $e }}; Add-Content {who}.txt end\""
+            "curl.exe -sk -m 10 -o nul https://{who}.cut.test/ & cmd /d /c powershell -NoProfile -Command \"$all = foreach ($at in '192.0.2.1', '2001:db8::1') {{ $e = try {{ (New-Object Net.Sockets.Socket ([Net.IPAddress]$at).AddressFamily, Stream, Tcp).Connect($at, 443) }} catch {{ $_.Exception.InnerException.ErrorCode }}; [string]$e }}; Set-Content {who}.txt ($all + 'end')\""
         )
     };
     let shell = desktop
