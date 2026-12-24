@@ -1,4 +1,6 @@
 //! 真正启动、退出并重启 ioswitch-desktop.exe。驱动不持有应用的 Core。
+#[path = "taskbar.rs"]
+mod taskbar;
 #[path = "ui.rs"]
 mod ui;
 
@@ -24,7 +26,7 @@ use std::{
     time::Duration,
 };
 use sysinfo::Pid;
-use ui::{ADDRESS, Answer, Com, Overflow, Ui, wait};
+use ui::{ADDRESS, Answer, Com, Ui, wait};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -299,8 +301,10 @@ fn set_up(ui: &Ui, name: &str, input: &Input, report: &mut Report) -> Check {
 pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
     let name = "工作";
     fs::write(dir.join("profiles.json"), "{}").map_err(|_| (Unexecuted, "无法创建临时档案目录"))?;
+    if !taskbar::start() {
+        return Err((Unexecuted, "请使用 pnpm test:e2e:desktop"));
+    }
     let _com = Com::start()?;
-    let _overflow = Overflow::keep();
     let mut app = Desktop::start(&report.work)?;
     let pid = app.0.id();
     let ui = Ui::find(pid)?;

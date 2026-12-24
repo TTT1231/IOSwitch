@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
 import { prepare, shared, type Terminal } from "./terminals.ts";
-import { opensWindows } from "./test-rust.ts";
+import { needsScreen, opensWindows } from "./test-rust.ts";
 
 const windows = { skip: process.platform !== "win32" && "只在 Windows 上用" };
 
@@ -18,6 +18,15 @@ test("只有跑真实窗口的用例才准备终端程序", () => {
     }
     for (const line of ["windows_terminal", "elevation -- --ignored", "--profile ci autorun -- --ignored", "links"]) {
         assert.ok(!opensWindows(line.split(" ")), line);
+    }
+});
+
+test("只有要真实按键和管理员确认的用例占用用户的桌面", () => {
+    for (const line of ["windows_terminal -- --ignored", "elevation -- --ignored", "-- --ignored --skip autorun"]) {
+        assert.ok(needsScreen(line.split(" ")), line);
+    }
+    for (const line of ["windows_terminal", "store_powershell -- --ignored", "browser::", "--profile fast"]) {
+        assert.ok(!needsScreen(line.split(" ")), line);
     }
 });
 

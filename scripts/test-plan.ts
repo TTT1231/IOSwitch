@@ -55,7 +55,7 @@ const rules: [RegExp, Step[]][] = [
     // 内核启停、进程管理、档案、节点切换、代理环境、SSH、配置生成
     [
         new RegExp(
-            `^${net}(?:mod|process|controller|store|config|clash)\\.rs$|^${tauri}src/app\\.rs$|^crates/ioswitch-terminal/src/(?:env|ssh)\\.rs$|^apps/ioswitch-cli/(?:src/(?:ssh|curl)\\.rs$|shims/)|^${tauri}examples/terminal\\.rs$|^${e2e}(?!desktop\\.rs$|ui\\.rs$)`,
+            `^${net}(?:mod|process|controller|store|config|clash)\\.rs$|^${tauri}src/app\\.rs$|^crates/ioswitch-terminal/src/(?:env|ssh)\\.rs$|^apps/ioswitch-cli/(?:src/(?:ssh|curl)\\.rs$|shims/)|^${tauri}examples/terminal\\.rs$|^${e2e}(?!(?:desktop|fixture|taskbar|ui)\\.rs$)`,
         ),
         ["pnpm test:e2e"],
     ],
@@ -75,9 +75,11 @@ const rules: [RegExp, Step[]][] = [
         new RegExp(`^${net}(?:mod|config|clash)\\.rs$|^${e2e}(?:line\\.rs|simulate\\.rs|relay\\.mjs)$`),
         ["pnpm test:e2e:failure"],
     ],
-    // 窗口、托盘、退出、单实例。只同步界面验收里的按钮文字不跑
+    // 窗口、托盘、退出、单实例，界面验收代替的任务栏。只同步界面验收里的按钮文字不跑
     [
-        new RegExp(`^${tauri}src/(?:tray|lib|main|badge)\\.rs$|^${tauri}(?:tauri\\.conf\\.json|capabilities/)`),
+        new RegExp(
+            `^${e2e}(?:fixture|taskbar)\\.rs$|^${tauri}src/(?:tray|lib|main|badge)\\.rs$|^${tauri}(?:tauri\\.conf\\.json|capabilities/)`,
+        ),
         ["pnpm test:e2e:desktop"],
     ],
     // 打包配置、内置内核、图标、安装钩子，安装时维护 PATH、更新和卸载前关掉开着的程序

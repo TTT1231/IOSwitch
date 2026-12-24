@@ -75,7 +75,6 @@ pub fn show(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
-        #[cfg(not(feature = "desktop-e2e"))]
         let _ = window.set_focus();
     }
 }

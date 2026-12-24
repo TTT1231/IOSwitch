@@ -84,6 +84,7 @@ apps/ioswitch-cli/                   命令行 ioswitch.exe，和桌面端同版
 ├── shims/                           cli/ssh 里给 Git Bash 用的脚本
 └── tests/                           cli.rs 测真实 ioswitch.exe 的输出、退出码和子 Shell，ssh.rs 测真实的 ssh 和 Git，curl.rs 测系统自带的 curl，claude.rs 用假的 claude 测参数
 crates/ioswitch-terminal/            桌面端和命令行共用：代理环境、SSH 参数、协议、命名管道、Shell 启动脚本、断网保护、拦下终端里打开的浏览器、Chrome 的 WebRTC 策略
+crates/aside/                        在单独的 Windows 桌面里跑测试，窗口不打扰用户
 crates/clean-env/                    测试程序的护栏：不在干净的终端环境里就不运行
 docs/
 ├── testing.md                       测试策略：pnpm verify 管不了的部分，结果怎么算

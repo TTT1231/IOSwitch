@@ -1,0 +1,18 @@
+[package]
+name = "aside"
+version = "0.1.0"
+edition = "2024"
+description = "在单独的 Windows 桌面里运行测试命令，窗口不出现在用户的桌面上。只给测试用，不进产品"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+] }
+
+[profile.dev]
+debug = "line-tables-only"
