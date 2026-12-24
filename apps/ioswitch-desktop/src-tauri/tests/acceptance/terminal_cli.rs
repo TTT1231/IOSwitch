@@ -1340,6 +1340,8 @@ fn terminal_cli_replayed_launch_request_is_refused() {
                 .to_string_lossy()
                 .eq_ignore_ascii_case("ioswitch.exe")
                 && p.cmd().iter().any(|arg| arg == "__helper")
+                // 同时在跑的其他用例也有助手
+                && p.parent() == Some(Pid::from_u32(std::process::id()))
                 && p.pid().as_u32() != helper_of(shell)
         })
         .map(|p| p.pid().as_u32())

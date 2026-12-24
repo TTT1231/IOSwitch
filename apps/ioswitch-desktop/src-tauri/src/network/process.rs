@@ -347,7 +347,7 @@ impl Job {
         if members.is_empty() {
             return Ok(missing);
         }
-        let tree = process_tree()?;
+        let tree = self.tree()?;
         let mut cursor = 0;
         while cursor < members.len() {
             let parent = members[cursor];
@@ -359,13 +359,23 @@ impl Job {
                 match self.track_child(parent, child) {
                     Ok(true) => members.push(child),
                     Ok(false) => {}
-                    Err(_) if process_tree()?.contains(&(parent, child)) => missing.push(child),
+                    Err(_) if self.tree()?.contains(&(parent, child)) => missing.push(child),
                     Err(_) => {} // 核对过程中子进程已经退出
                 }
             }
         }
         self.tracked().retain(Tracked::active);
         Ok(missing)
+    }
+
+    /// 退出了还拿着句柄的进程不在系统的列表里，它们的启动时间从句柄查
+    fn tree(&self) -> io::Result<Vec<(u32, u32)>> {
+        let known = self
+            .tracked()
+            .iter()
+            .filter_map(|process| Some((process.pid, created(&process.handle).ok()? as i64)))
+            .collect();
+        Ok(tree(&processes()?, known))
     }
 
     fn track_child(&self, parent: u32, child: u32) -> io::Result<bool> {
@@ -378,7 +388,7 @@ impl Job {
                 | PROCESS_SYNCHRONIZE,
         )?;
         // 持有两个句柄后重查父子关系和创建时间，防止退出后 PID 复用。
-        if !process_tree()?.contains(&(parent, child)) || created(&c)? < created(&p)? {
+        if !self.tree()?.contains(&(parent, child)) || created(&c)? < created(&p)? {
             return Ok(false);
         }
         let own = match self.holds(c.as_raw_handle())? {
@@ -849,13 +859,14 @@ pub fn children_since(parent: u32, since: u64) -> io::Result<Vec<u32>> {
 
 /// 当前全部的（父进程号，子进程号）
 fn process_tree() -> io::Result<Vec<(u32, u32)>> {
-    Ok(tree(&processes()?))
+    Ok(tree(&processes()?, HashMap::new()))
 }
 
 /// 父进程退出后，它的进程号可能分给新进程，原来的子进程看起来就成了新进程的子进程。
-/// 真正的子进程不会比父进程启动得早
-fn tree(all: &[Process]) -> Vec<(u32, u32)> {
-    let created: HashMap<u32, i64> = all.iter().map(|x| (x.pid, x.created)).collect();
+/// 真正的子进程不会比父进程启动得早。`created` 是已经退出、不在 `all` 里的父进程的启动时间，
+/// 缺了它，分到旧进程号的程序一退出，早就在运行的系统进程就会被当成它的子进程
+fn tree(all: &[Process], mut created: HashMap<u32, i64>) -> Vec<(u32, u32)> {
+    created.extend(all.iter().map(|x| (x.pid, x.created)));
     all.iter()
         .filter(|x| {
             created
@@ -1003,7 +1014,13 @@ mod tests {
             process(700, 1392, 95),
             process(800, 900, 20),
         ];
-        assert_eq!(tree(&all), [(500, 1392), (1392, 700), (900, 800)]);
+        assert_eq!(
+            tree(&all, HashMap::new()),
+            [(500, 1392), (1392, 700), (900, 800)]
+        );
+        // 900 也分给了应用，应用已经退出，只剩句柄
+        let known = HashMap::from([(900, 50)]);
+        assert_eq!(tree(&all, known), [(500, 1392), (1392, 700)]);
     }
 
     #[test]
