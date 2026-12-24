@@ -72,17 +72,18 @@ jobs:
         if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
         runs-on: windows-latest
         timeout-minutes: 30
-        # 用例把一台机器占满了，分到两台上跑。再多分也快不了多少，有一个用例自己就要两分钟
+        # 用例把一台机器占满了，分到两台上跑。不再多分：每台都要先花一两分钟准备环境和编译
         strategy:
             fail-fast: false
             matrix: { part: [1, 2] }
         steps:
             - uses: actions/checkout@v7
               with: { persist-credentials: false }
-            # 有用例真的运行 pnpm，看它走不走档案
-            - uses: pnpm/action-setup@v6
             - uses: actions/setup-node@v7
               with: { node-version: 24, package-manager-cache: false }
+            # 有用例真的运行 pnpm，看它走不走档案。pnpm/action-setup 要先装旧版再换，在 Windows 上慢
+            - name: Install pnpm
+              run: npm install --global (node -p "require('./package.json').packageManager")
             - uses: Swatinem/rust-cache@v2
               with:
                   workspaces: |

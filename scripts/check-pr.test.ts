@@ -63,7 +63,7 @@ test("CI 跑的测试不写进表", () => {
     for (const row of [
         "| `pnpm check:ci:static` | 通过 | ✅ |",
         "| `pnpm test` | 12 项通过 | ✅ |",
-        "| `pnpm test:rust:fast`（本机模拟） | 240 项通过 | ✅ |",
+        "| `pnpm test:rust`（本机模拟） | 240 项通过 | ✅ |",
         "| `pnpm test:rust line_` | 2 项通过 | ✅ |",
         "| `cargo test --manifest-path apps/ioswitch-cli/Cargo.toml` | 32 项通过 | ✅ |",
         "| CI：title、static & unit、desktop rust | 全部通过 | ✅ |",

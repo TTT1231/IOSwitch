@@ -2635,13 +2635,32 @@ fn open_scheduled(world: &World) -> (Arc<Core>, Endpoint, u32) {
     (core, at, shell)
 }
 
-/// 连续使用两分钟，期间订阅到期更新两次、出口反复核对。每个请求都要成功，
+/// 定时更新 10 秒一轮，两轮更新和一次睡眠不用等满一分钟
+const SHORT_MINUTE: Duration = Duration::from_secs(10);
+const REAL_MINUTE: Duration = Duration::from_secs(60);
+
+/// 连续使用两轮定时更新的时间，期间出口反复核对。每个请求都要成功，
 /// 内核和终端不能断。一直开着的长连接只在中转换了参数时断开
 #[test]
+fn line_stays_up_across_updates() {
+    assert_line_stays_up(SHORT_MINUTE, 20, 8);
+}
+
+/// 同上，按正式版的间隔连续用两分钟，看用久了才会出的问题
+#[test]
+#[ignore = "要两分多钟，发布前跑"]
 fn line_stays_up_for_two_minutes() {
+    assert_line_stays_up(REAL_MINUTE, 60, 15);
+}
+
+/// `requests` 和 `checks` 是期间至少要完成的请求次数和出口核对次数
+fn assert_line_stays_up(minute: Duration, requests: usize, checks: usize) {
     let mut world = World::new();
-    world.settings.exit_interval = Duration::from_secs(5);
+    world.settings.minute = minute;
+    world.settings.exit_interval = minute / 12;
     let (core, at, shell) = open_scheduled(&world);
+    // 机器慢时，打开终端就可能用掉一轮
+    let first = world.downloads();
     let (mut stream, mut output) = long_stream(at);
     // 中转换了参数时旧连接会被断开，重连后继续用
     let mut cut = 0;
@@ -2659,12 +2678,10 @@ fn line_stays_up_for_two_minutes() {
     };
     let (checked, started) = (exits(), Instant::now());
     let (mut count, mut relay) = (0, "a");
-    while started.elapsed() < Duration::from_secs(125) {
+    let length = minute * 2 + Duration::from_secs(5);
+    while started.elapsed() < length {
         // 每次更新前换掉订阅内容，更新后请求应改走新的中转
-        let next = match world.downloads() {
-            1 => "b",
-            _ => "a",
-        };
+        let next = if world.downloads() == first { "b" } else { "a" };
         if next != relay {
             world.airport(&relayed(&world, &format!("relay_{next}")));
             relay = next;
@@ -2683,13 +2700,13 @@ fn line_stays_up_for_two_minutes() {
         assert!(alive(shell), "终端意外关闭");
         reconnect(&mut stream, &mut output);
         count += 1;
-        thread::sleep(Duration::from_secs(1));
+        thread::sleep(minute / 60);
     }
     thread::sleep(Duration::from_secs(1));
     reconnect(&mut stream, &mut output);
-    assert!(count >= 60, "两分钟内只完成了 {count} 次请求");
-    assert!(world.downloads() >= 3, "订阅没有按时更新两次");
-    assert!(exits() - checked >= 15, "出口没有反复核对");
+    assert!(count >= requests, "{length:?} 内只完成了 {count} 次请求");
+    assert!(world.downloads() >= first + 2, "订阅没有按时更新两次");
+    assert!(exits() - checked >= checks, "出口没有反复核对");
     let events = world.control("");
     let mut changes = vec![];
     for i in 0..count {
@@ -2744,14 +2761,27 @@ fn freeze(pid: u32, frozen: bool) {
     assert!(status >= 0, "无法冻结或恢复进程 {pid}：{status:#x}");
 }
 
-/// 模拟电脑睡眠：同时冻结 ioswitch、内核和终端 65 秒，期间断开全部旧连接，
+/// 模拟电脑睡眠：同时冻结 ioswitch、内核和终端，睡过一轮定时更新，期间断开全部旧连接，
 /// 醒来后网络先不可用再恢复。没有让电脑真正睡眠
 #[test]
 fn line_recovers_after_simulated_sleep() {
+    assert_line_recovers("line_recovers_after_simulated_sleep", SHORT_MINUTE);
+}
+
+/// 同上，按正式版的间隔睡 65 秒，看睡久了才会出的问题
+#[test]
+#[ignore = "要一分半钟，发布前跑"]
+fn line_recovers_after_a_minute_of_sleep() {
+    assert_line_recovers("line_recovers_after_a_minute_of_sleep", REAL_MINUTE);
+}
+
+/// `name` 是用例自己的名字，用来启动扮演 ioswitch 的子进程
+fn assert_line_recovers(name: &str, minute: Duration) {
     const CHILD: &str = "IOSWITCH_TEST_SLEEP";
     if std::env::var_os(CHILD).is_some() {
         // 由下面的父进程启动，扮演 ioswitch
         let mut world = World::new();
+        world.settings.minute = minute;
         world.settings.exit_interval = Duration::from_secs(2);
         let (_core, at, shell) = open_scheduled(&world);
         println!(
@@ -2783,11 +2813,7 @@ fn line_recovers_after_simulated_sleep() {
         }
     }
     let host = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "line_recovers_after_simulated_sleep",
-            "--nocapture",
-        ])
+        .args([name, "--exact", "--include-ignored", "--nocapture"])
         .env(CHILD, "1")
         .stdout(Stdio::piped())
         .spawn()
@@ -2833,7 +2859,7 @@ fn line_recovers_after_simulated_sleep() {
     ]);
     let encoded: String = updated.bytes().map(|byte| format!("%{byte:02X}")).collect();
     control(&format!("airport={encoded}"));
-    thread::sleep(Duration::from_secs(65));
+    thread::sleep(minute + Duration::from_secs(5));
     sleeping.iter().rev().for_each(|pid| freeze(*pid, false));
 
     // 刚醒来网络还没恢复：请求报错但不直连，应用不停
