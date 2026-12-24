@@ -5,11 +5,11 @@ mod args;
 mod check;
 mod claude;
 mod client;
+mod close;
 mod connect;
 mod ctrl;
 mod detect;
 mod helper;
-mod inuse;
 mod open;
 mod path;
 mod ssh;
@@ -36,13 +36,13 @@ fn main() -> ExitCode {
     if claude::invoked() {
         return claude::run(args);
     }
-    // 内部入口：窗口助手、脚本后的检查、断网保护、安装维护（PATH 和文件占用）。不出现在帮助里
+    // 内部入口：窗口助手、脚本后的检查、断网保护、安装维护（PATH、关掉开着的程序）。不出现在帮助里
     match args.first().and_then(|arg| arg.to_str()) {
         Some("__helper") => return helper::run(&args[1..]),
         Some("__check") => return check::run(&args[1..]),
         Some(fence::COMMAND) => return fence_run(&args[1..]),
         Some("__path") => return path::run(&args[1..]),
-        Some("__inuse") => return inuse::run(&args[1..]),
+        Some("__close") => return close::run(&args[1..]),
         // 构建时生成 cli/ssh 和旁边的 cli/claude
         Some("__shims") if args.len() == 2 => {
             return match ssh::install(std::path::Path::new(&args[1])) {
@@ -87,26 +87,37 @@ fn main() -> ExitCode {
 }
 
 /// 卸载时删掉断网保护和给 Chrome 写的 WebRTC 策略。两样合起来只请求一次管理员确认：
-/// 提权的那个带着 `sid`，是策略所属的用户，没写过策略时是 `-`
+/// 提权的那个带着 `sid`，是策略所属的用户，没写过策略时是 `-`。
+/// 还有程序要靠断网保护时留着规则：规则一删，它们就能直连外网
 fn cleanup(sid: Option<&str>) -> Result<(), Refused> {
     let policy = Policy::default();
     if let Some(sid) = sid {
-        fence::remove()?;
-        return match sid {
-            "-" => Ok(()),
-            sid => policy.erase(sid),
+        let rules = match close::needed() {
+            Ok(false) => fence::remove(),
+            Ok(true) => Err(std::io::Error::other("还有程序在用断网保护")),
+            Err(error) => Err(error),
         };
+        if sid != "-" {
+            policy.erase(sid)?;
+        }
+        return Ok(rules?);
     }
     let owned = policy.owned()?;
+    let mut removed = true;
     if owned || fence::present() {
         let sid = if owned {
             process::user_sid()?
         } else {
             "-".into()
         };
-        process::run_elevated(&std::env::current_exe()?, &format!("__cleanup {sid}"))?;
+        removed =
+            process::run_elevated(&std::env::current_exe()?, &format!("__cleanup {sid}"))? == 0;
     }
-    policy.disable()
+    policy.disable()?;
+    match removed {
+        true => Ok(()),
+        false => Err(std::io::Error::other("断网保护没有删掉").into()),
+    }
 }
 
 /// 断网保护：`install` 自己请求管理员确认，已经装好的不再确认；

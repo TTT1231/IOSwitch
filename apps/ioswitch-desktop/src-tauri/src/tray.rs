@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use ioswitch_terminal::protocol::QUIT_EVENT;
 use tauri::{
     App, AppHandle, Emitter as _, Manager as _, WindowEvent,
     menu::{Menu, MenuItem},
@@ -63,7 +64,10 @@ pub fn setup(app: &App) -> tauri::Result<()> {
             }
         });
     }
-    wait_for_reopen(app.handle().clone());
+    // 再次打开 IOSwitch 时，把隐藏的窗口显示出来
+    on_event(SHOW, app.handle().clone(), show);
+    // 更新或卸载时已经在安装程序里确认过，不再问
+    on_event(QUIT_EVENT, app.handle().clone(), |app| app.exit(0));
     Ok(())
 }
 
@@ -108,13 +112,13 @@ pub fn single_instance() -> bool {
     false
 }
 
-/// 再次打开 ioswitch 时，把隐藏的窗口显示出来
-fn wait_for_reopen(app: AppHandle) {
+/// 别的进程触发这个事件时执行
+fn on_event(name: &str, app: AppHandle, act: fn(&AppHandle)) {
     struct Event(HANDLE);
     // SAFETY: 事件句柄可以在任意线程等待
     unsafe impl Send for Event {}
     // SAFETY: 名称以 0 结尾，自动重置的事件在进程存活期间保持打开
-    let event = Event(unsafe { CreateEventW(std::ptr::null(), 0, 0, object_name(SHOW).as_ptr()) });
+    let event = Event(unsafe { CreateEventW(std::ptr::null(), 0, 0, object_name(name).as_ptr()) });
     if event.0.is_null() {
         return;
     }
@@ -122,7 +126,7 @@ fn wait_for_reopen(app: AppHandle) {
         let event = event;
         // SAFETY: 句柄一直有效
         while unsafe { WaitForSingleObject(event.0, INFINITE) } == WAIT_OBJECT_0 {
-            show(&app);
+            act(&app);
         }
     });
 }

@@ -295,7 +295,7 @@ fn set_up(ui: &Ui, name: &str, input: &Input, report: &mut Report) -> Check {
 /// 按用户的顺序走一遍：导入文件和订阅、新建档案、激活、从「终端」菜单打开 PowerShell、关闭窗口、
 /// 托盘左键和菜单、重复启动、取消退出、确认退出、重新启动、不再提醒。
 /// 关闭窗口和取消退出后，内核、端口和终端都不能变，请求仍走档案线路；确认退出后全部清理干净。
-/// 重新启动时不点激活，要自动恢复原来的档案、出口、端口和密钥。
+/// 重新启动时不点激活，要自动恢复原来的档案、出口、端口和密钥。最后按更新前的方式关掉。
 pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
     let name = "工作";
     fs::write(dir.join("profiles.json"), "{}").map_err(|_| (Unexecuted, "无法创建临时档案目录"))?;
@@ -374,5 +374,30 @@ pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
     Ui::find(third.0.id())?.quit_now()?;
     third.exited()?;
     report.step("不再提醒", Passed, "勾选后再次打开，从托盘退出不再确认");
+
+    // 只调用安装程序用的命令，不真的更新
+    let mut fourth = Desktop::start(&report.work)?;
+    Ui::find(fourth.0.id())?.launch(name, profile.exit)?;
+    let last = fourth.probe(report, "更新前/终端")?;
+    let exe = env::current_exe().map_err(|_| (Failed, "无法定位桌面程序"))?;
+    let dir = exe.ancestors().nth(2).ok_or((Failed, "无法定位桌面程序"))?;
+    let closed = Command::new(dir.join(r"cli\ioswitch.exe"))
+        .args(["__close", "run"])
+        .arg(dir)
+        .env("IOSWITCH_E2E_RUN", report.work.file_name().unwrap())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|_| (Failed, "无法运行 ioswitch.exe"))?;
+    if !closed.success() {
+        return Err((Failed, "更新前没能关掉 IOSwitch"));
+    }
+    // 退出码是 0 才说明桌面端自己退出，不是被结束的
+    fourth.exited()?;
+    cleaned(last.at, &last.apps)?;
+    report.step(
+        "更新前关闭",
+        Passed,
+        "安装程序用的命令让桌面端正常退出，内核、终端、子进程和监听均已清理",
+    );
     Ok(())
 }
