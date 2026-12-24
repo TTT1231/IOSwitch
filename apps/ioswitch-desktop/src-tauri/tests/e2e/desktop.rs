@@ -12,6 +12,7 @@ use crate::{
     verdict::Verdict::{self, *},
 };
 use ioswitch_desktop_lib::network::Endpoint;
+use ioswitch_terminal::protocol::QUIT_EVENT;
 use std::{
     env,
     ffi::OsStr,
@@ -26,8 +27,11 @@ use std::{
     time::Duration,
 };
 use sysinfo::Pid;
-use ui::{ADDRESS, Answer, Com, Ui, wait};
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use ui::{ADDRESS, Com, Ui, wait};
+use windows_sys::Win32::{
+    Foundation::CloseHandle,
+    System::Threading::{CREATE_NO_WINDOW, EVENT_MODIFY_STATE, OpenEventW, SetEvent},
+};
 
 /// 终端里的客户端中途退出时，把原因写在这个文件里
 const PROBLEM: &str = "problem";
@@ -140,6 +144,23 @@ impl Desktop {
             .spawn()
             .map_err(|_| (Failed, "无法启动桌面程序"))?;
         Ok(Self(child))
+    }
+
+    /// 发退出信号，和托盘里确认退出走同一段代码，但不弹菜单和确认框，免得打扰正在用电脑的人。
+    /// 不用 `ioswitch __close`：它会替桌面端结束没关掉的程序，查不出桌面端自己有没有清理干净
+    fn quit(&self, work: &Path) -> Check {
+        let name = format!("{QUIT_EVENT}-{}\0", work.file_name().unwrap().display());
+        let name: Vec<u16> = name.encode_utf16().collect();
+        // SAFETY: 名称以 0 结尾，句柄检查后使用并关闭
+        let sent = unsafe {
+            let event = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+            !event.is_null() && {
+                let sent = SetEvent(event) != 0;
+                CloseHandle(event);
+                sent
+            }
+        };
+        sent.then_some(()).ok_or((Failed, "无法通知桌面程序退出"))
     }
 
     fn exited(&mut self) -> Check {
@@ -322,9 +343,10 @@ fn set_up(ui: &Ui, name: &str, input: &Input, report: &mut Report) -> Check {
 }
 
 /// 按用户的顺序走一遍：导入文件和订阅、新建档案、激活、从「终端」菜单打开 PowerShell、关闭窗口、
-/// 托盘左键和菜单、重复启动、取消退出、确认退出、重新启动、不再提醒。
-/// 关闭窗口和取消退出后，内核、端口和终端都不能变，请求仍走档案线路；确认退出后全部清理干净。
+/// 托盘左键和菜单、重复启动、退出、重新启动。
+/// 关闭窗口后，内核、端口和终端都不能变，请求仍走档案线路；退出后全部清理干净。
 /// 重新启动时不点激活，要自动恢复原来的档案、出口、端口和密钥。最后按更新前的方式关掉。
+/// 托盘的「退出」和确认框不在这里点，发布前手动看。
 pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
     let name = "工作";
     fs::write(dir.join("profiles.json"), "{}").map_err(|_| (Unexecuted, "无法创建临时档案目录"))?;
@@ -361,24 +383,18 @@ pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
     ui.visible(true)?;
     report.step("重复启动", Passed, "第二个进程退出，原窗口恢复");
 
-    ui.hide()?;
-    ui.quit(true, Answer::Cancel)?;
-    if app.probe(&ui, report, "取消退出后/终端")? != session {
-        return Err((Failed, "取消退出后内核或终端已变化"));
-    }
-    ui.quit(true, Answer::Quit)?;
+    app.quit(&report.work)?;
     app.exited()?;
     cleaned(session.at, &session.apps)?;
     report.step(
-        "确认退出",
+        "退出",
         Passed,
-        "窗口里的退出确认列出 PowerShell，取消后不变，确认后桌面、内核、终端、子进程和监听均已清理",
+        "桌面端正常退出，内核、终端、子进程和监听均已清理",
     );
 
     let mut second = Desktop::start(&report.work)?;
     let next = Ui::find(second.0.id())?;
-    // 不点击激活或重试。此时没有受管应用，提示不应包含上一次的 PowerShell。
-    next.quit(false, Answer::Cancel)?;
+    // 不点击激活或重试
     next.launch(name, profile.exit)?;
     let restarted = second.probe(&next, report, "桌面重启后/终端")?;
     let restored = current(dir).ok_or((Failed, "重启未恢复当前档案"))?;
@@ -392,25 +408,13 @@ pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
     {
         return Err((Failed, "重启后进程、档案、出口、端口或密钥不符"));
     }
-    next.quit(true, Answer::Quiet)?;
-    second.exited()?;
-    cleaned(restarted.at, &restarted.apps)?;
     report.step(
         "真实桌面重启",
         Passed,
-        "新进程自动恢复原档案、出口、端口和密钥，空闲退出提示和最终清理正常",
+        "新进程自动恢复原档案、出口、端口和密钥",
     );
 
-    let mut third = Desktop::start(&report.work)?;
-    Ui::find(third.0.id())?.quit_now()?;
-    third.exited()?;
-    report.step("不再提醒", Passed, "勾选后再次打开，从托盘退出不再确认");
-
     // 只调用安装程序用的命令，不真的更新
-    let mut fourth = Desktop::start(&report.work)?;
-    let latest = Ui::find(fourth.0.id())?;
-    latest.launch(name, profile.exit)?;
-    let last = fourth.probe(&latest, report, "更新前/终端")?;
     let exe = env::current_exe().map_err(|_| (Failed, "无法定位桌面程序"))?;
     let dir = exe.ancestors().nth(2).ok_or((Failed, "无法定位桌面程序"))?;
     let closed = Command::new(dir.join(r"cli\ioswitch.exe"))
@@ -424,8 +428,8 @@ pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
         return Err((Failed, "更新前没能关掉 IOSwitch"));
     }
     // 退出码是 0 才说明桌面端自己退出，不是被结束的
-    fourth.exited()?;
-    cleaned(last.at, &last.apps)?;
+    second.exited()?;
+    cleaned(restarted.at, &restarted.apps)?;
     report.step(
         "更新前关闭",
         Passed,
