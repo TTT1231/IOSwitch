@@ -1,5 +1,5 @@
 // 按改动的文件选 CI 不跑的测试。pnpm verify 照着跑，PR 正文检查照着核对。
-// 静态检查、脚本测试和全部 Rust 用例（含两个长用例）由 CI 跑，结果看 PR 的检查，不在本机重跑，也不写进 PR。
+// 静态检查、脚本测试和全部 Rust 用例由 CI 跑，结果看 PR 的检查，不在本机重跑，也不写进 PR。
 // 完整验收只在发布前跑。平时按改动跑其中的一段，不要因为省事把整套挂到某个文件上。
 import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdtempSync, rmSync, statSync, utimesSync } from "node:fs";
@@ -130,7 +130,7 @@ const rules: [RegExp, Step[]][] = [
 /** CI 跑的命令：静态检查、脚本测试，以及不带 --ignored 的 Rust 测试。 */
 export function inCi(command: string): boolean {
     if (/(?:^|\s)--ignored(?:\s|$)/.test(command)) return false;
-    return /^pnpm (?:test|lint|typecheck|check:[\w:]+)$|^pnpm test:rust(?::fast)?(?:\s|$)|^cargo test(?:\s|$)|^node --test(?:\s|$)/.test(
+    return /^pnpm (?:test|lint|typecheck|check:[\w:]+)$|^pnpm test:rust(?:\s|$)|^cargo test(?:\s|$)|^node --test(?:\s|$)/.test(
         command.trim(),
     );
 }

@@ -127,6 +127,8 @@ pub struct Settings {
     pub log_level: String,
     /// ioswitch 下载订阅的总超时
     pub download_timeout: Duration,
+    /// 定时更新订阅时一分钟有多长，测试会改短
+    pub minute: Duration,
     /// 测延迟访问的地址和每次测试的上限
     pub latency_url: String,
     pub latency_timeout: Duration,
@@ -163,6 +165,7 @@ impl Settings {
             probe_log_file,
             log_level: "info".into(),
             download_timeout: Duration::from_secs(60),
+            minute: Duration::from_secs(60),
             latency_url: "http://cp.cloudflare.com/generate_204".into(),
             latency_timeout: Duration::from_secs(5),
             ip_check: Some(ipcheck::Plan::default()),

@@ -72,7 +72,6 @@ test("区分 CI 跑的命令", () => {
         "pnpm lint",
         "pnpm check:ci:static",
         "pnpm test:rust",
-        "pnpm test:rust:fast",
         "pnpm test:rust line_",
         "cargo test --manifest-path apps/ioswitch-cli/Cargo.toml",
         "node --test scripts/check-pr.test.ts",

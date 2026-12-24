@@ -10,9 +10,9 @@ browsers = { max-threads = 2 }
 filter = "test(windows_terminal) | test(elevation)"
 test-group = "real-desktop"
 
-# 运行两分钟左右，最先启动才不会拖长总时间
+# 单个最慢，最先启动才不会拖长总时间
 [[profile.default.overrides]]
-filter = "test(line_stays_up_for_two_minutes) | test(line_recovers_after_simulated_sleep)"
+filter = "test(line_stays_up_) | test(line_recovers_)"
 priority = 100
 
 # 单元测试先跑完，不和下面占资源的用例挤在一起
@@ -24,10 +24,6 @@ priority = 60
 [[profile.default.overrides]]
 filter = "test(proxies_stalled_) | test(client_script_keeps_status) | test(dead_node_fails)"
 priority = 50
-
-# 提 PR 前在本机用，跳过上面两个长用例，由 CI 补跑
-[profile.fast]
-default-filter = "not (test(line_stays_up_for_two_minutes) | test(line_recovers_after_simulated_sleep))"
 
 # GitHub 的 Windows 机器只有 4 核
 [profile.ci]

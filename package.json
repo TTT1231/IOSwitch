@@ -15,7 +15,6 @@
         "test:service": "node scripts/test-service.ts",
         "test:clean": "node scripts/test-service.ts run",
         "test:rust": "node scripts/run-tests.ts rust",
-        "test:rust:fast": "node scripts/run-tests.ts rust --profile fast",
         "test:e2e:smoke": "node scripts/run-tests.ts e2e:smoke",
         "test:e2e": "node scripts/run-tests.ts e2e",
         "test:e2e:tools": "node scripts/run-tests.ts e2e:tools",

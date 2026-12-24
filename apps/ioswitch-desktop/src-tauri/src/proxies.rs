@@ -24,13 +24,10 @@ use crate::{
 };
 
 const NAME_LIMIT: usize = 30;
-/// 定时器每分钟查一次，时钟校准可能让间隔略短于一分钟，留余量免得漏掉一轮（毫秒）
-const CLOCK_SLACK: u64 = 5_000;
 const DEFAULT_INTERVAL: u32 = 1440;
 const INTERVAL_LIMIT: u32 = 999_999;
-const MINUTE: u64 = 60_000;
-/// 下载失败后隔多久再试。更新间隔更短时按间隔
-const RETRY: u64 = 30 * MINUTE;
+/// 下载失败后隔几分钟再试。更新间隔更短时按间隔
+const RETRY: u32 = 30;
 const SOURCE: &str = "source.yaml";
 const OVERLAY: &str = "overlay.yaml";
 
@@ -169,18 +166,20 @@ impl Proxy {
         matches!(self.source, Source::Url { .. })
     }
 
-    /// 是否到了自动更新的时间。`opening` 表示刚打开软件，不等失败后的间隔
-    fn due(&self, now: u64, opening: bool) -> bool {
+    /// 是否到了自动更新的时间。`opening` 表示刚打开软件，不等失败后的间隔。`minute` 是一分钟的毫秒数
+    fn due(&self, now: u64, opening: bool, minute: u64) -> bool {
         if !self.is_url() || !self.auto_update {
             return false;
         }
-        let now = now + CLOCK_SLACK;
-        let interval = u64::from(self.interval_minutes) * MINUTE;
+        // 定时器每分钟查一次，时钟校准可能让间隔略短于一分钟，留余量免得漏掉一轮
+        let now = now + minute / 12;
+        let interval = u64::from(self.interval_minutes) * minute;
+        let retry = u64::from(self.interval_minutes.min(RETRY)) * minute;
         let stale = self.updated.is_none_or(|at| now >= at + interval);
         let waited = self
             .failure
             .as_ref()
-            .is_none_or(|failure| opening || now >= failure.at + RETRY.min(interval));
+            .is_none_or(|failure| opening || now >= failure.at + retry);
         stale && waited
     }
 
@@ -931,8 +930,9 @@ impl Core {
     pub fn update_due(&self, opening: bool) {
         let due: Vec<String> = {
             let inner = lock(&self.inner);
-            let now = now_ms();
-            let due = inner.saved.proxies.iter().filter(|it| it.due(now, opening));
+            let (now, minute) = (now_ms(), self.manager.settings().minute.as_millis() as u64);
+            let all = inner.saved.proxies.iter();
+            let due = all.filter(|it| it.due(now, opening, minute));
             due.map(|proxy| proxy.id.clone()).collect()
         };
         thread::scope(|scope| {
@@ -950,9 +950,10 @@ impl Core {
             while let Some(core) = core.upgrade() {
                 core.update_due(opening);
                 core.record_exit();
+                let minute = core.manager.settings().minute;
                 drop(core);
                 opening = false;
-                thread::sleep(Duration::from_secs(60));
+                thread::sleep(minute);
             }
         });
     }
@@ -1119,21 +1120,23 @@ mod tests {
         let start = 1_000_000_000_000;
         let mut item = proxy("a");
         item.updated = Some(start);
+        const MINUTE: u64 = 60_000;
         let at = |minutes: u64| start + minutes * MINUTE;
-        assert!(!item.due(at(1439), false));
-        assert!(item.due(at(1440), false));
-        assert!(item.due(at(1440) - 100, false), "时钟校准后漏掉一轮");
+        let due = |item: &Proxy, now, opening| item.due(now, opening, MINUTE);
+        assert!(!due(&item, at(1439), false));
+        assert!(due(&item, at(1440), false));
+        assert!(due(&item, at(1440) - 100, false), "时钟校准后漏掉一轮");
 
         item.failure = Some(Failure {
             at: at(1440),
             reason: String::new(),
         });
-        assert!(!item.due(at(1469), false) && item.due(at(1470), false));
-        assert!(item.due(at(1441), true), "重新打开时立即更新");
+        assert!(!due(&item, at(1469), false) && due(&item, at(1470), false));
+        assert!(due(&item, at(1441), true), "重新打开时立即更新");
         item.interval_minutes = 5;
-        assert!(!item.due(at(1444), false) && item.due(at(1445), false));
+        assert!(!due(&item, at(1444), false) && due(&item, at(1445), false));
         item.auto_update = false;
-        assert!(!item.due(at(9999), true));
+        assert!(!due(&item, at(9999), true));
     }
 
     /// 收到请求后先通知测试，等测试放行再返回内容，用来在下载中途做别的事
