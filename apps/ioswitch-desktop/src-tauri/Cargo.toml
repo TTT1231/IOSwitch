@@ -26,7 +26,8 @@ tauri-plugin-dialog = "2"
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", optional = true, features = [
+# 和 Tauri 用同一版，不然要多编译一份
+windows = { version = "0.62", optional = true, features = [
     "Win32_System_Com",
     "Win32_UI_Accessibility",
 ] }
@@ -48,7 +49,7 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 clean-env = { path = "../../../crates/clean-env" }
 rcgen = "0.14"
-sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+sysinfo = { version = "0.38", default-features = false, features = ["system"] }
 
 # 开发构建只保留行号级调试信息，target 体积明显变小，报错堆栈仍能定位到行
 [profile.dev]

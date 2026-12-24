@@ -14,6 +14,16 @@ test-group = "real-desktop"
 filter = "test(line_stays_up_for_two_minutes) | test(line_recovers_after_simulated_sleep)"
 priority = 100
 
+# 单元测试先跑完，不和下面占资源的用例挤在一起
+[[profile.default.overrides]]
+filter = "kind(lib)"
+priority = 60
+
+# 按名字排在后面的慢用例早点启动，不然最后只剩它们在跑
+[[profile.default.overrides]]
+filter = "test(proxies_stalled_) | test(client_script_keeps_status) | test(dead_node_fails)"
+priority = 50
+
 # 提 PR 前在本机用，跳过上面两个长用例，由 CI 补跑
 [profile.fast]
 default-filter = "not (test(line_stays_up_for_two_minutes) | test(line_recovers_after_simulated_sleep))"

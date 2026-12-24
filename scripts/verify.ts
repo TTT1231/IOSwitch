@@ -1,9 +1,10 @@
 // 按改动选 CI 不跑的测试并逐个运行，最后输出 PR 用的测试结果表。CI 跑的不在这里重跑。
+// 打包和别的测试同时跑，它只占 CPU，优先级调低不抢测试的。
 // 上次测完只改了不影响某项测试的文件，就沿用它的结果。
 // pnpm verify --list 只列出要跑的测试；后面跟文件路径时按这些文件选，不看 Git，也不沿用。
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { version } from "node:os";
+import { constants, getPriority, setPriority, version } from "node:os";
 import { join } from "node:path";
 import { parseArgs, stripVTControlCharacters } from "node:util";
 
@@ -22,9 +23,30 @@ interface Row {
 /** 每项测试最近一次的结果，和它测的提交。 */
 export type Results = Partial<Record<Step, Row & { commit: string }>>;
 
-function run(command: string): Promise<{ code: number; output: string }> {
+const bundle: Step = "pnpm -C apps/ioswitch-desktop bundle";
+
+interface Finished {
+    code: number;
+    output: string;
+}
+
+/** 降低本进程的优先级再启动，子进程会继承，启动后马上恢复。 */
+function low<T>(start: () => T): T {
+    const before = getPriority();
+    setPriority(constants.priority.PRIORITY_BELOW_NORMAL);
+    try {
+        return start();
+    } finally {
+        setPriority(before);
+    }
+}
+
+/** 后台的不直接打印，由调用方等它结束再打印。 */
+function run(command: string, background = false): Promise<Finished> {
     return new Promise(resolve => {
-        const child = spawn(command, { cwd: root, shell: true, stdio: ["inherit", "pipe", "pipe"] });
+        const stdin = background ? "ignore" : "inherit";
+        const start = () => spawn(command, { cwd: root, shell: true, stdio: [stdin, "pipe", "pipe"] });
+        const child = background ? low(start) : start();
         let output = "";
         for (const [stream, sink] of [
             [child.stdout, process.stdout],
@@ -32,7 +54,7 @@ function run(command: string): Promise<{ code: number; output: string }> {
         ] as const) {
             stream.on("data", (chunk: Buffer) => {
                 output += chunk.toString();
-                sink.write(chunk);
+                if (!background) sink.write(chunk);
             });
         }
         child.on("error", error => resolve({ code: 1, output: `${output}\n${error.message}` }));
@@ -140,6 +162,8 @@ export async function verify(args: string[]): Promise<number> {
         return files ? stale(files) : new Set(steps);
     };
     const before = affected();
+    const bundling = steps.includes(bundle) && !kept.has(bundle) ? run(bundle, true) : undefined;
+    if (bundling) console.log(`\n== ${bundle}（在后台同时跑，结果最后显示）`);
     for (const step of steps) {
         if (kept.has(step)) continue;
         if (step === browser) {
@@ -147,7 +171,8 @@ export async function verify(args: string[]): Promise<number> {
             continue;
         }
         console.log(`\n== ${step}`);
-        const { code, output: text } = await run(step);
+        const { code, output: text } = await (step === bundle && bundling ? bundling : run(step));
+        if (step === bundle) console.log(text);
         results[step] = { ...describe(step, code, text), commit: head };
     }
     const after = affected();

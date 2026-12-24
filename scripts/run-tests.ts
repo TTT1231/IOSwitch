@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 
 import { testRust } from "./test-rust.ts";
+import { turn } from "./turn.ts";
 import { verify } from "./verify.ts";
 
 const desktop = join(import.meta.dirname, "../apps/ioswitch-desktop");
@@ -12,18 +13,21 @@ const buildCli = "node ../../scripts/build-cli.ts";
 const buildTerminal = `cargo build ${manifest} --example terminal`;
 const terminal = String.raw`src-tauri\target\debug\examples\terminal.exe`;
 const e2e = `${manifest} --profile e2e --features desktop-e2e`;
+/** 界面验收自己的前端产物，不和同时在跑的打包共用 dist。路径从 src-tauri 算起 */
+const dist = "target/e2e/dist";
 
-/** 真实验收，在桌面端目录里依次执行，有一步失败就停。多出来的参数接在最后一步后面。 */
+/** 真实验收，在桌面端目录里依次执行，有一步失败就停。
+ * 前面的步骤只编译，最后一步才真正跑，跑之前和别的工作树排队。多出来的参数接在最后一步后面。 */
 const suites: Record<string, string[]> = {
     "e2e:smoke": [buildCli, buildTerminal, `${terminal} --smoke`],
     e2e: [buildCli, buildTerminal, `${terminal} --full`],
     "e2e:desktop": [
-        "pnpm exec vite build",
+        `pnpm exec vite build --outDir src-tauri/${dist} --emptyOutDir`,
         `${buildCli} e2e`,
-        `cargo build ${e2e} --bin ioswitch-desktop`,
+        `cargo build ${e2e} --bin ioswitch-desktop --example terminal`,
         `cargo run ${e2e} --example terminal -- --desktop`,
     ],
-    "e2e:doh": [`cargo run ${manifest} --example doh-check -- --env`],
+    "e2e:doh": [`cargo build ${manifest} --example doh-check`, `cargo run ${manifest} --example doh-check -- --env`],
     "e2e:subscription": [buildCli, buildTerminal, `${terminal} --subscription`],
     "e2e:failure": [buildCli, buildTerminal, `${terminal} --failure`],
 };
@@ -35,15 +39,19 @@ export function dirty(env: NodeJS.ProcessEnv): string[] {
         .sort();
 }
 
-function accept(suite: string, args: string[]): number {
+async function accept(suite: string, args: string[]): Promise<number> {
     const steps = suites[suite];
     if (!steps) {
         console.error(`没有这个测试：${suite}`);
         return 1;
     }
+    const env = { ...process.env };
+    if (suite === "e2e:desktop") env.TAURI_CONFIG = JSON.stringify({ build: { frontendDist: dist } });
     for (const [i, step] of steps.entries()) {
-        const command = i === steps.length - 1 ? [step, ...args].join(" ") : step;
-        const { error, status } = spawnSync(command, { cwd: desktop, shell: true, stdio: "inherit" });
+        const last = i === steps.length - 1;
+        const command = last ? [step, ...args].join(" ") : step;
+        if (last) await turn();
+        const { error, status } = spawnSync(command, { cwd: desktop, env, shell: true, stdio: "inherit" });
         if (error) throw error;
         if (status !== 0) return status ?? 1;
     }
@@ -61,7 +69,7 @@ async function main([name = "", ...args]: string[]): Promise<number> {
         return 2;
     }
     if (name === "verify") return verify(args);
-    if (name === "rust") return testRust(args) ? 0 : 1;
+    if (name === "rust") return (await testRust(args)) ? 0 : 1;
     return accept(name, args);
 }
 

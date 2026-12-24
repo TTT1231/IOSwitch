@@ -14,7 +14,7 @@ use crate::{
     Check, Current,
     clients::{EXTRA, Report, SMOKE, Shell},
     saved_profile,
-    verdict::Verdict::*,
+    verdict::Verdict::{self, *},
 };
 use direct::Direct;
 use ioswitch_desktop_lib::{
@@ -33,6 +33,7 @@ use std::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
+    thread,
     time::Duration,
 };
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
@@ -193,10 +194,9 @@ fn verify_switch(
 
 /// 全新的 Edge 目录经真实线路打开网页版：出口检测、WebRTC 防护都在浏览器里实测，
 /// 从核对到打开后 30 秒没有不走代理的连接。不登录任何账号
-fn web(core: &Arc<Core>, profile: &str, report: &mut Report) {
-    const NAME: &str = "网页版";
+fn web(core: &Arc<Core>, profile: &str) -> (Verdict, String) {
     if Browser::Edge.find().is_none() {
-        return report.step(NAME, Unexecuted, "没有安装 Edge");
+        return (Unexecuted, "没有安装 Edge".into());
     }
     let direct = Direct::watch();
     let opened = core
@@ -204,7 +204,7 @@ fn web(core: &Arc<Core>, profile: &str, report: &mut Report) {
         .and_then(|id| core.open_web(&id).map(|_| id));
     let id = match opened {
         Ok(id) => id,
-        Err(error) => return report.step(NAME, Failed, &error),
+        Err(error) => return (Failed, error),
     };
     let found = core
         .network()
@@ -212,31 +212,30 @@ fn web(core: &Arc<Core>, profile: &str, report: &mut Report) {
         .web
         .into_iter()
         .find_map(|web| web.check);
-    std::thread::sleep(Duration::from_secs(30));
+    thread::sleep(Duration::from_secs(30));
     let seen = direct.finish();
     core.network().close_browser(&id);
     if !seen.proxied {
-        return report.step(NAME, Failed, "没有看到浏览器的连接");
+        return (Failed, "没有看到浏览器的连接".into());
     }
     if !seen.peers.is_empty() {
         let peers = seen.peers.into_iter().collect::<Vec<_>>().join("、");
-        return report.step(NAME, Failed, &format!("浏览器没走代理，直接连了 {peers}"));
+        return (Failed, format!("浏览器没走代理，直接连了 {peers}"));
     }
     let shown = |item: &ioswitch_desktop_lib::browser::check::Item| {
         let word = |text: &Option<String>| text.clone().unwrap_or("无".into());
         format!("预期 {}，实际 {}", word(&item.expected), word(&item.actual))
     };
     match found {
-        Some(check) if check.exit.result == Match::Same => report.step(
-            NAME,
+        Some(check) if check.exit.result == Match::Same => (
             Passed,
-            &format!(
+            format!(
                 "出口一致，没有直连；语言{}；时区{}",
                 shown(&check.language),
                 shown(&check.timezone)
             ),
         ),
-        _ => report.step(NAME, Failed, "没有拿到核对结果"),
+        _ => (Failed, "没有拿到核对结果".into()),
     }
 }
 
@@ -269,8 +268,9 @@ fn workflow(
             return Ok(None);
         }
     }
-    report.ip_checks(&session, "主节点");
-    if full {
+    if !full {
+        report.ip_checks(&session, "主节点");
+    } else {
         for case in EXTRA {
             report.check(&session, "开发工具", case);
         }
@@ -288,8 +288,16 @@ fn workflow(
         return Err((Failed, "两个受管终端未同时存活"));
     }
     report.step("多终端", Passed, "同一档案的两个受管终端同时运行");
-    ssh::check(core, report, "主节点");
-    web(core, &id, report);
+    // 三项同时跑，互不影响：IP 检测只看自己启动的命令，SSH 只看 github.com:22，网页版只看浏览器进程
+    let work = report.work.clone();
+    let (ssh, (verdict, reason)) = thread::scope(|scope| {
+        let ssh = scope.spawn(|| ssh::check(core, &work, "主节点"));
+        let web = scope.spawn(|| web(core, &id));
+        report.ip_checks(&session, "主节点");
+        (ssh.join().unwrap(), web.join().unwrap())
+    });
+    ssh::record(report, ssh);
+    report.step("网页版", verdict, &reason);
     // 仅测主节点，不遍历用户配置中的其他线路。用激活后已下载的中转缓存。
     let network = core.network();
     let chain = network.line(&id, &input.node, None);
@@ -361,10 +369,12 @@ fn workflow(
                 return Err((Failed, "切回原节点后出口与主节点不符"));
             }
             verify_switch(&current, report, phase, simulation.as_deref_mut(), target)?;
-            if target == node {
-                ssh::check(core, report, phase);
-            }
-            report.ip_checks(&current, phase);
+            let ssh = thread::scope(|scope| {
+                let ssh = (target == node).then(|| scope.spawn(|| ssh::check(core, &work, phase)));
+                report.ip_checks(&current, phase);
+                ssh.map(|ssh| ssh.join().unwrap())
+            });
+            ssh::record(report, ssh.unwrap_or_default());
         }
     } else {
         report.step("换节点", Unexecuted, "未指定 IOSWITCH_E2E_NODE_2");
