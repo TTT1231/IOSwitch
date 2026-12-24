@@ -20,7 +20,14 @@ const dist = "target/e2e/dist";
  * 前面的步骤只编译，最后一步才真正跑，跑之前和别的工作树排队。多出来的参数接在最后一步后面。 */
 const suites: Record<string, string[]> = {
     "e2e:smoke": [buildCli, buildTerminal, `${terminal} --smoke`],
+    // 完整验收，和它里面能单独跑的几段
     e2e: [buildCli, buildTerminal, `${terminal} --full`],
+    ...Object.fromEntries(
+        ["tools", "ssh", "web", "switch"].map(part => [
+            `e2e:${part}`,
+            [buildCli, buildTerminal, `${terminal} --${part}`],
+        ]),
+    ),
     "e2e:desktop": [
         `pnpm exec vite build --outDir src-tauri/${dist} --emptyOutDir`,
         `${buildCli} e2e`,

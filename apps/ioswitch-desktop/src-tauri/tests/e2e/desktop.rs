@@ -29,6 +29,9 @@ use sysinfo::Pid;
 use ui::{ADDRESS, Answer, Com, Ui, wait};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
+/// 终端里的客户端中途退出时，把原因写在这个文件里
+const PROBLEM: &str = "problem";
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Receipt {
     client: u32,
@@ -45,13 +48,19 @@ pub fn client() -> ExitCode {
     let Ok(run) = env::var("IOSWITCH_E2E_RUN") else {
         return Unexecuted.into();
     };
-    let Ok(session) = terminal() else {
-        return Failed.into();
-    };
     let work = env::temp_dir().join(run);
+    // 这里的输出没有人看，写下原因交给驱动
+    let give_up = |why: &str| {
+        let _ = fs::write(work.join(PROBLEM), why);
+        Failed.into()
+    };
+    let session = match terminal() {
+        Ok(session) => session,
+        Err(why) => return give_up(&why),
+    };
     let data = work.join("desktop");
     let Some(profile) = current(&data) else {
-        return Failed.into();
+        return give_up("读不到当前档案");
     };
     let log = data.join("logs/mihomo.log");
     // 没装 PowerShell 7 时受管终端是 Windows PowerShell，业务命令脚本要 PowerShell 7，在终端里另起
@@ -81,14 +90,12 @@ pub fn client() -> ExitCode {
             status,
             reason,
         };
-        let Ok(body) = serde_json::to_vec(&receipt) else {
-            return Failed.into();
-        };
-        if fs::write(&tmp, body)
-            .and_then(|()| fs::rename(&tmp, work.join("reply")))
-            .is_err()
-        {
-            return Failed.into();
+        let sent = serde_json::to_vec(&receipt)
+            .map_err(Into::into)
+            .and_then(|body| fs::write(&tmp, body))
+            .and_then(|()| fs::rename(&tmp, work.join("reply")));
+        if let Err(error) = sent {
+            return give_up(&format!("写不了结果：{error}"));
         }
     }
     Failed.into()
@@ -145,13 +152,33 @@ impl Desktop {
         Ok(())
     }
 
-    fn probe(&self, report: &mut Report, phase: &str) -> Check<Session> {
-        let reply = report.work.join("reply");
-        fs::File::create_new(report.work.join("request"))
-            .map_err(|_| (Failed, "无法发起终端检查"))?;
-        let bytes = wait(90, "受管终端未返回请求结果", || {
-            fs::read(&reply).ok()
-        })?;
+    fn probe(&self, ui: &Ui, report: &mut Report, phase: &str) -> Check<Session> {
+        let [reply, request, problem] =
+            ["reply", "request", PROBLEM].map(|name| report.work.join(name));
+        fs::File::create_new(&request).map_err(|_| (Failed, "无法发起终端检查"))?;
+        // 终端没打开时，原因只在提示里显示几秒
+        let mut notice = None;
+        let answer = wait(90, "受管终端未返回请求结果", || {
+            notice = ui.notice().or(notice.take());
+            let why = fs::read_to_string(&problem).ok();
+            match why.filter(|why| !why.is_empty()) {
+                Some(why) => Some(Err(why)),
+                None => fs::read(&reply).ok().map(Ok),
+            }
+        });
+        let bytes = match answer {
+            Ok(Ok(bytes)) => bytes,
+            lost => {
+                let why = match lost {
+                    Ok(Err(why)) => format!("终端里的验收程序退出了：{why}"),
+                    _ if request.exists() => "终端没有取走请求".into(),
+                    _ => "终端取走了请求，没有交回结果".into(),
+                };
+                let notice = notice.as_deref().unwrap_or("无");
+                report.step(phase, Failed, &format!("{why}。界面最后的提示：{notice}"));
+                return Err((Failed, "受管终端未返回请求结果"));
+            }
+        };
         fs::remove_file(reply).map_err(|_| (Failed, "无法清理终端检查结果"))?;
         let receipt: Receipt =
             serde_json::from_slice(&bytes).map_err(|_| (Failed, "无效的终端检查结果"))?;
@@ -316,10 +343,10 @@ pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
     }
     ui.launch(name, profile.exit)?;
     let saved = controller(&profile)?;
-    let session = app.probe(report, "桌面启动/终端")?;
+    let session = app.probe(&ui, report, "桌面启动/终端")?;
 
     ui.hide()?;
-    if app.probe(report, "关闭窗口后/终端")? != session {
+    if app.probe(&ui, report, "关闭窗口后/终端")? != session {
         return Err((Failed, "关闭窗口更换了内核或终端"));
     }
     ui.restore()?;
@@ -336,7 +363,7 @@ pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
 
     ui.hide()?;
     ui.quit(true, Answer::Cancel)?;
-    if app.probe(report, "取消退出后/终端")? != session {
+    if app.probe(&ui, report, "取消退出后/终端")? != session {
         return Err((Failed, "取消退出后内核或终端已变化"));
     }
     ui.quit(true, Answer::Quit)?;
@@ -353,7 +380,7 @@ pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
     // 不点击激活或重试。此时没有受管应用，提示不应包含上一次的 PowerShell。
     next.quit(false, Answer::Cancel)?;
     next.launch(name, profile.exit)?;
-    let restarted = second.probe(report, "桌面重启后/终端")?;
+    let restarted = second.probe(&next, report, "桌面重启后/终端")?;
     let restored = current(dir).ok_or((Failed, "重启未恢复当前档案"))?;
     if pid == second.0.id()
         || session.at.core_pid == restarted.at.core_pid
@@ -381,8 +408,9 @@ pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
 
     // 只调用安装程序用的命令，不真的更新
     let mut fourth = Desktop::start(&report.work)?;
-    Ui::find(fourth.0.id())?.launch(name, profile.exit)?;
-    let last = fourth.probe(report, "更新前/终端")?;
+    let latest = Ui::find(fourth.0.id())?;
+    latest.launch(name, profile.exit)?;
+    let last = fourth.probe(&latest, report, "更新前/终端")?;
     let exe = env::current_exe().map_err(|_| (Failed, "无法定位桌面程序"))?;
     let dir = exe.ancestors().nth(2).ok_or((Failed, "无法定位桌面程序"))?;
     let closed = Command::new(dir.join(r"cli\ioswitch.exe"))

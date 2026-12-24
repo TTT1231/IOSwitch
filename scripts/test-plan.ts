@@ -1,6 +1,10 @@
 // 按改动的文件选 CI 不跑的测试。pnpm verify 照着跑，PR 正文检查照着核对。
 // 静态检查、脚本测试和全部 Rust 用例（含两个长用例）由 CI 跑，结果看 PR 的检查，不在本机重跑，也不写进 PR。
+// 完整验收只在发布前跑。平时按改动跑其中的一段，不要因为省事把整套挂到某个文件上。
 import { execFileSync } from "node:child_process";
+import { copyFileSync, mkdtempSync, rmSync, statSync, utimesSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 export const browser = "浏览器看界面（模拟数据）";
 
@@ -13,7 +17,10 @@ const steps = [
     "pnpm test:rust store_powershell -- --ignored",
     "pnpm test:rust windows_terminal -- --ignored",
     "cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored",
-    "pnpm test:e2e",
+    "pnpm test:e2e:ssh",
+    "pnpm test:e2e:switch",
+    "pnpm test:e2e:tools",
+    "pnpm test:e2e:web",
     "pnpm test:e2e:smoke",
     "pnpm test:e2e:subscription",
     "pnpm test:e2e:failure",
@@ -22,9 +29,20 @@ const steps = [
     "pnpm test:rust elevation -- --ignored",
     "pnpm -C apps/ioswitch-desktop bundle",
     browser,
+    "pnpm test:e2e",
 ] as const;
 
 export type Step = (typeof steps)[number];
+
+/** 完整验收和它包含的几段。按改动只会选到段；整套跑过的，段也算跑过。 */
+const full: Step = "pnpm test:e2e";
+const parts: Step[] = [
+    "pnpm test:e2e:smoke",
+    "pnpm test:e2e:tools",
+    "pnpm test:e2e:ssh",
+    "pnpm test:e2e:web",
+    "pnpm test:e2e:switch",
+];
 
 const rules: [RegExp, Step[]][] = [
     [/^apps\/ioswitch-desktop\/src\//, [browser]],
@@ -52,29 +70,49 @@ const rules: [RegExp, Step[]][] = [
         /^crates\/ioswitch-terminal\/src\/pipe\.rs$/,
         ["cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored"],
     ],
-    // 内核启停、进程管理、档案、节点切换、代理环境、SSH、配置生成
+    // 内核启停、进程管理、档案、换节点、重新打开后端
     [
         new RegExp(
-            `^${net}(?:mod|process|controller|store|config|clash)\\.rs$|^${tauri}src/app\\.rs$|^crates/ioswitch-terminal/src/(?:env|ssh)\\.rs$|^apps/ioswitch-cli/(?:src/(?:ssh|curl)\\.rs$|shims/)|^${tauri}examples/terminal\\.rs$|^${e2e}(?!(?:desktop|fixture|taskbar|ui)\\.rs$)`,
+            `^${net}(?:mod|process|controller|store|config|clash)\\.rs$|^${tauri}src/app\\.rs$|^${e2e}workflow\\.rs$`,
         ),
-        ["pnpm test:e2e"],
+        ["pnpm test:e2e:switch"],
+    ],
+    // 代理环境：每种开发工具都要认
+    [
+        new RegExp(`^crates/ioswitch-terminal/src/env\\.rs$|^${e2e}(?:clients\\.rs|client\\.ps1)$`),
+        ["pnpm test:e2e:smoke", "pnpm test:e2e:tools"],
+    ],
+    // 终端里的 ssh 和 git@ 地址
+    [
+        new RegExp(
+            `^crates/ioswitch-terminal/src/ssh\\.rs$|^apps/ioswitch-cli/(?:src/ssh\\.rs$|shims/)|^${e2e}ssh\\.rs$`,
+        ),
+        ["pnpm test:e2e:ssh"],
+    ],
+    // 网页版的启动参数、核对和有没有直连
+    [
+        new RegExp(`^${net}browser\\.rs$|^${tauri}src/browser/(?:mod\\.rs|check\\.)|^${e2e}web\\.rs$`),
+        ["pnpm test:e2e:web"],
     ],
     // 配置生成、线路规则、DNS
     [
         new RegExp(`^${net}(?:config|clash|base\\.yaml|observe)|^${tauri}examples/doh-check\\.rs$`),
         ["pnpm test:e2e:doh"],
     ],
+    // 激活、出口和 DNS 地区，终端里的 curl，验收程序自己
     [
-        new RegExp(`^${net}(?:base\\.yaml|observe\\.rs|ipcheck\\.rs|download\\.rs|subscription\\.rs)$`),
+        new RegExp(
+            `^${net}(?:config\\.rs|clash\\.rs|base\\.yaml|observe\\.rs|ipcheck\\.rs|download\\.rs|subscription\\.rs)$|^apps/ioswitch-cli/src/curl\\.rs$|^${tauri}examples/terminal\\.rs$|^${e2e}(?:evidence\\.rs|verdict\\.rs|simulate\\.)`,
+        ),
         ["pnpm test:e2e:smoke"],
     ],
     // 订阅下载和更新
-    [new RegExp(`^${net}(?:download|subscription)\\.rs$|^${tauri}src/proxies\\.rs$`), ["pnpm test:e2e:subscription"]],
-    // 中转、断线和恢复
     [
-        new RegExp(`^${net}(?:mod|config|clash)\\.rs$|^${e2e}(?:line\\.rs|simulate\\.rs|relay\\.mjs)$`),
-        ["pnpm test:e2e:failure"],
+        new RegExp(`^${net}(?:download|subscription)\\.rs$|^${tauri}src/proxies\\.rs$|^${e2e}line\\.rs$`),
+        ["pnpm test:e2e:subscription"],
     ],
+    // 中转、断线和恢复
+    [new RegExp(`^${net}(?:mod|config|clash)\\.rs$|^${e2e}(?:line\\.rs|relay\\.mjs)$`), ["pnpm test:e2e:failure"]],
     // 窗口、托盘、退出、单实例，界面验收代替的任务栏。只同步界面验收里的按钮文字不跑
     [
         new RegExp(
@@ -82,11 +120,9 @@ const rules: [RegExp, Step[]][] = [
         ),
         ["pnpm test:e2e:desktop"],
     ],
-    // 打包配置、内置内核、图标、安装钩子，安装时维护 PATH、更新和卸载前关掉开着的程序
+    // 打包配置、内置内核、图标、安装钩子。打包只证明安装包做得出来，不会运行钩子调用的命令，改命令不用打
     [
-        new RegExp(
-            `^${tauri}(?:tauri\\.bundle\\.json|tauri\\.conf\\.json|windows/|icons/|build\\.rs)|^apps/ioswitch-cli/src/(?:path|close)\\.rs$`,
-        ),
+        new RegExp(`^${tauri}(?:tauri\\.bundle\\.json|tauri\\.conf\\.json|windows/|icons/|build\\.rs)`),
         ["pnpm -C apps/ioswitch-desktop bundle"],
     ],
 ];
@@ -110,15 +146,13 @@ function pick(files: string[]): Set<Step> {
 /** 改了这些文件要在本机跑的测试，按执行顺序。 */
 export function plan(files: string[]): Step[] {
     const picked = pick(files);
-    // 完整验收已经包含冒烟
-    if (picked.has("pnpm test:e2e")) picked.delete("pnpm test:e2e:smoke");
     return steps.filter(step => picked.has(step));
 }
 
-/** 测完又改了这些文件，结果作废的测试。冒烟作废，包含它的完整验收也作废。 */
+/** 测完又改了这些文件，结果作废的测试。有一段作废，完整验收也作废。 */
 export function stale(files: string[]): Set<Step> {
     const picked = pick(files);
-    if (picked.has("pnpm test:e2e:smoke")) picked.add("pnpm test:e2e");
+    if (parts.some(part => picked.has(part))) picked.add(full);
     return picked;
 }
 
@@ -126,44 +160,121 @@ export function stale(files: string[]): Set<Step> {
 export const stepOf = (name: string) =>
     steps.find(step => (step === browser ? name.startsWith("浏览器") : name.includes(`\`${step}\``)));
 
-function git(...args: string[]): string {
-    return execFileSync("git", args, { encoding: "utf8" });
+/** 跑通了这一项，等于跑通了哪些。 */
+export const covers = (step: Step | undefined): Step[] => (step === full ? [full, ...parts] : step ? [step] : []);
+
+function git(args: string[], env = process.env): string {
+    // 出错时由调用方决定怎么办，不直接打印
+    return execFileSync("git", args, { encoding: "utf8", env, maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "pipe"] });
 }
 
 const lines = (text: string) => text.split(/\r?\n/).filter(Boolean);
+
+/** 一份代码：提交，和它上面的文件内容。没有没提交的改动时，tree 就是这个提交的内容。 */
+export interface Code {
+    commit: string;
+    tree: string;
+}
+
+/** 工作区现在的内容，包括没提交的和新加的文件。用临时的索引算，不动暂存区。 */
+export function current(): Code {
+    const dir = mkdtempSync(join(tmpdir(), "ioswitch-index-"));
+    try {
+        const env = { ...process.env, GIT_INDEX_FILE: join(dir, "index") };
+        const index = git(["rev-parse", "--path-format=absolute", "--git-path", "index"]).trim();
+        copyFileSync(index, env.GIT_INDEX_FILE);
+        // Git 只细看不早于索引的文件。Linux 上复制品的时间会变新，漏掉和索引在同一秒里改、大小没变的文件
+        const second = Math.floor(statSync(index).mtimeMs / 1000);
+        utimesSync(env.GIT_INDEX_FILE, second, second);
+        git(["add", "-A", "--", ":/"], env);
+        return { commit: git(["rev-parse", "HEAD"]).trim(), tree: git(["write-tree"], env).trim() };
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+/** 去掉单元测试和整行的注释。只改这些不影响本机要跑的测试，单元测试由 CI 跑。 */
+export function essence(source: string): string {
+    return source
+        .replace(/\r/g, "")
+        .replace(/^#\[cfg\(test\)\]\nmod \w+ \{\n[\s\S]*?^\}$/gm, "")
+        .replace(/^\s*\/\/.*\n/gm, "")
+        .replace(/\n+/g, "\n");
+}
+
+function content(tree: string, file: string): string | undefined {
+    try {
+        return essence(git(["show", `${tree}:${file}`]));
+    } catch {
+        return undefined; // 这份代码里没有这个文件
+    }
+}
+
+const compared = new Map<string, string[]>();
+
+/** 两份内容之间改了哪些文件。改名算两个，不然只看得到新名字。 */
+function differ(from: string, to: string): string[] {
+    const key = `${from} ${to}`;
+    let files = compared.get(key);
+    if (!files) {
+        files = lines(git(["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", from, to])).filter(
+            file => {
+                if (!/\.(?:rs|ts)$/.test(file) || !pick([file]).size) return true;
+                const before = content(from, file);
+                return before === undefined || before !== content(to, file);
+            },
+        );
+        compared.set(key, files);
+    }
+    return files;
+}
+
+const forks = new Map<string, string>();
+
+/** 分支是从 main 的哪个提交分出来的。CI 用 PR 的目标分支。 */
+function fork(commit: string): string {
+    let found = forks.get(commit);
+    if (!found) {
+        let main = process.env.BASE_SHA || "origin/main";
+        try {
+            git(["rev-parse", "--verify", "--quiet", main]);
+        } catch {
+            main = "main";
+        }
+        found = git(["merge-base", main, commit]).trim();
+        forks.set(commit, found);
+    }
+    return found;
+}
 
 /** CI 用 PR 的两端比较；本机比较 main 的分叉点和工作区，包括没提交的改动。 */
 export function changedFiles(): string[] {
     // 只给脚本测试用，换行分隔
     if (process.env.IOSWITCH_CHANGED_FILES !== undefined) return lines(process.env.IOSWITCH_CHANGED_FILES);
     const { BASE_SHA: base, HEAD_SHA: head } = process.env;
-    if (base && head) return lines(git("diff", "--name-only", `${base}...${head}`));
-    let main = "origin/main";
+    const { commit, tree } = base && head ? { commit: head, tree: head } : current();
+    return differ(fork(commit), tree);
+}
+
+/** 测过的提交还在不在分支里。改写过历史的提交 CI 拿不到。 */
+export function inBranch(commit: string, head: string): boolean {
     try {
-        git("rev-parse", "--verify", "--quiet", main);
+        git(["merge-base", "--is-ancestor", commit, head]);
+        return true;
     } catch {
-        main = "main";
+        return false;
     }
-    const fork = git("merge-base", main, "HEAD").trim();
-    return [
-        ...new Set([
-            ...lines(git("diff", "--name-only", fork)),
-            ...lines(git("ls-files", "--others", "--exclude-standard")),
-        ]),
-    ];
 }
 
 /**
- * 测过的提交之后又改了哪些文件。不写 head 时和工作区比较，包括没提交的改动。
- * 测过的提交不在分支里时返回 undefined：改写过历史的提交 CI 拿不到，没法比较。
+ * 测完之后又改了哪些文件。合并 main 带进来、这个分支没碰过的不算，它们在自己的 PR 里测过。
+ * 测过的内容 Git 已经清掉时返回 undefined，没法比较。
  */
-export function changedSince(tested: string, head?: string): string[] | undefined {
+export function changedSince(tested: Code, now: Code): string[] | undefined {
     try {
-        execFileSync("git", ["merge-base", "--is-ancestor", tested, head ?? "HEAD"], { stdio: "ignore" });
+        const own = new Set([tested, now].flatMap(code => differ(fork(code.commit), code.tree)));
+        return differ(tested.tree, now.tree).filter(file => own.has(file));
     } catch {
         return undefined;
     }
-    // 改名算两个文件，不然只看得到新名字
-    const files = lines(git("diff", "--name-only", "--no-renames", tested, ...(head ? [head] : [])));
-    return head ? files : [...files, ...lines(git("ls-files", "--others", "--exclude-standard"))];
 }

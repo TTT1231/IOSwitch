@@ -436,6 +436,24 @@ impl Ui {
 
     /// 弹窗里的全部文字，去掉空白。弹窗没打开时为 None
     fn dialog_text(&self, title: &str) -> Option<String> {
+        // 弹窗用标题作 aria-label，标题本身是文字
+        self.text_in(|e| {
+            // SAFETY: 只读取元素属性，失效时返回错误
+            unsafe {
+                e.CurrentControlType().ok() != Some(UIA_TextControlTypeId)
+                    && e.CurrentName().is_ok_and(|v| v == title)
+            }
+        })
+    }
+
+    /// 页面底部正在显示的提示
+    pub fn notice(&self) -> Option<String> {
+        // SAFETY: 只读取元素属性，失效时返回错误
+        self.text_in(|e| unsafe { e.CurrentAutomationId().is_ok_and(|v| v == "toast") })
+    }
+
+    /// 第一个符合的元素里的全部文字，去掉空白
+    fn text_in(&self, wanted: impl Fn(&IUIAutomationElement) -> bool) -> Option<String> {
         // SAFETY: 只读取本进程主窗口的可访问性子树，元素可随刷新失效。
         unsafe {
             let root = self
@@ -446,11 +464,7 @@ impl Ui {
             let elements = root.FindAll(TreeScope_Descendants, &all).ok()?;
             (0..elements.Length().ok()?)
                 .filter_map(|i| elements.GetElement(i).ok())
-                // 弹窗用标题作 aria-label，标题本身是文字
-                .filter(|e| {
-                    e.CurrentControlType().ok() != Some(UIA_TextControlTypeId)
-                        && e.CurrentName().is_ok_and(|v| v == title)
-                })
+                .filter(|e| wanted(e))
                 .find_map(|dialog| {
                     let inner = dialog.FindAll(TreeScope_Descendants, &all).ok()?;
                     let text: String = (0..inner.Length().ok()?)

@@ -1,4 +1,5 @@
 //! terminal.exe [节点名] 附着到桌面打开的 PowerShell，--smoke / --full 从普通终端独立运行。
+//! --tools、--ssh、--web、--switch 只跑完整验收里的一段。
 //! --ip 只给开发测试用：准备和收尾与冒烟相同，中间只跑 IP 和 DNS 检测，供稳定性测试连续调用。
 #[path = "../tests/e2e/clients.rs"]
 mod clients;
@@ -231,7 +232,7 @@ fn execute(data: &Path, mode: Option<&str>) -> std::io::Result<Verdict> {
         matches!(
             *s,
             "--smoke" | "--full" | "--ip" | "--desktop" | "--subscription" | "--failure"
-        )
+        ) || workflow::PARTS.contains(s)
     });
     let header = serde_json::json!({
         "run_id": name, "suite": suite.unwrap_or("terminal"), "revision": verdict::revision()
@@ -283,7 +284,8 @@ fn main() -> ExitCode {
     }
     if args.next().is_some() || matches!(mode.as_deref(), Some("-h" | "--help")) {
         println!(
-            "terminal [节点名] | --smoke | --full | --ip | --desktop | --subscription | --failure"
+            "terminal [节点名] | --smoke | --full | --ip | --desktop | --subscription | --failure | {}",
+            workflow::PARTS.join(" | ")
         );
         return if matches!(mode.as_deref(), Some("-h" | "--help")) {
             ExitCode::SUCCESS
