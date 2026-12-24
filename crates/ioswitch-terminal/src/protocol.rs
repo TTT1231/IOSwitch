@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::env::Issue;
 
 pub const VERSION: u32 = 1;
+/// 安装程序用这个事件请桌面端退出
+pub const QUIT_EVENT: &str = r"Local\ioswitch-desktop-quit";
 /// 单条消息的上限。状态和回执都很小，超过就是异常数据
 pub const MAX_FRAME: usize = 64 * 1024;
 

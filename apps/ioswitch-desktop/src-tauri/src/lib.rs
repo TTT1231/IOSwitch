@@ -34,10 +34,8 @@ pub fn run() {
     if !tray::single_instance() {
         return;
     }
-    #[cfg_attr(not(feature = "desktop-e2e"), allow(unused_mut))]
-    let mut context = tauri::generate_context!();
     #[cfg(feature = "desktop-e2e")]
-    fixture::keep_aside(context.config_mut());
+    fixture::fix_cursor();
     let application = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -48,8 +46,6 @@ pub fn run() {
             tray::setup(app)?;
             let handle = app.handle().clone();
             core.set_show(move || tray::show(&handle));
-            #[cfg(feature = "desktop-e2e")]
-            fixture::show_aside(app)?;
             // 启动内核和核对出口要几秒，不能挡住窗口
             let scheduler = core.clone();
             std::thread::spawn(move || core.resume());
@@ -96,7 +92,7 @@ pub fn run() {
             links::choose_link,
             links::dismiss_link,
         ])
-        .build(context)
+        .build(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");
     application.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {

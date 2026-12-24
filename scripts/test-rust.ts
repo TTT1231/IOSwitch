@@ -5,6 +5,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { delimiter, join } from "node:path";
 
+import { runAside } from "./aside.ts";
 import { buildCli } from "./build-cli.ts";
 import { prepare } from "./terminals.ts";
 import { turn } from "./turn.ts";
@@ -14,6 +15,12 @@ const crate = join(root, "apps/ioswitch-desktop/src-tauri");
 const cliCrate = join(root, "apps/ioswitch-cli");
 const shared = join(root, "crates/ioswitch-terminal");
 const core = process.env.IOSWITCH_MIHOMO ?? join(crate, "binaries/mihomo-x86_64-pc-windows-msvc.exe");
+
+/** 在单独的桌面里跑，不影响用户用电脑。 */
+function cargoAside(args: string[], cwd: string, env: NodeJS.ProcessEnv = {}): boolean {
+    const command = ["cargo", ...args].map(arg => (/^[\w:=.\\/-]+$/.test(arg) ? arg : `"${arg}"`)).join(" ");
+    return runAside(command, cwd, { ...process.env, ...env }) === 0;
+}
 
 function cargo(args: string[], cwd: string, env: NodeJS.ProcessEnv = {}, quiet = false): boolean {
     const { error, status } = spawnSync("cargo", args, {
@@ -62,6 +69,13 @@ export function needsTurn(args: string[]): boolean {
     return !filters(args).length || args.includes("--ignored");
 }
 
+/** 要用户的桌面才能跑：发真实按键和鼠标的 windows，要点管理员确认的 elevation。其他用例都在单独的桌面里跑。 */
+export function needsScreen(args: string[]): boolean {
+    return (
+        opensWindows(args) || (args.includes("--ignored") && filters(args).some(name => name.startsWith("elevation")))
+    );
+}
+
 export async function testRust(args: string[]): Promise<boolean> {
     if (!existsSync(core)) {
         console.error(`找不到 Mihomo 内核：${core}\n获取方式见 src-tauri/binaries/README.md`);
@@ -105,11 +119,11 @@ export async function testRust(args: string[]): Promise<boolean> {
         done = await turn();
         for (const test of crates) {
             console.log(`\n== cargo test ${test[2].slice(root.length + 1)}`);
-            ok = cargo(test, root) && ok;
+            ok = cargoAside(test, root) && ok;
         }
     }
     console.log("\n== 桌面端");
-    const desktop = cargo(
+    const desktop = (needsScreen(args) ? cargo : cargoAside)(
         // 按名字筛选却一个用例都没跑到，算失败
         ["nextest", "run", "--no-tests=fail", ...targets, ...args],
         crate,

@@ -1,8 +1,8 @@
 // 测试的总入口：pnpm verify、test:rust 和 test:e2e 都从这里进，先检查环境再分发。
 // 绕过这里直接用 cargo 时，由测试程序自己拦，见 crates/clean-env。
-import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 
+import { runAside } from "./aside.ts";
 import { testRust } from "./test-rust.ts";
 import { turn } from "./turn.ts";
 import { verify } from "./verify.ts";
@@ -51,9 +51,8 @@ async function accept(suite: string, args: string[]): Promise<number> {
         const last = i === steps.length - 1;
         const command = last ? [step, ...args].join(" ") : step;
         if (last) await turn();
-        const { error, status } = spawnSync(command, { cwd: desktop, env, shell: true, stdio: "inherit" });
-        if (error) throw error;
-        if (status !== 0) return status ?? 1;
+        const status = runAside(command, desktop, env);
+        if (status !== 0) return status;
     }
     return 0;
 }

@@ -21,6 +21,8 @@ pnpm test:clean "pnpm test:rust subscription"
 - 卡住了用 `pnpm test:service stop` 关掉，下次自动重开。
 - 提示总测试服务没有启动时，请用户在自己的终端里运行 `pnpm test:service`。
 - 成批的 Rust 测试、真实验收和要真窗口的用例会和别的工作树排队。看到「排队中」就等着，不要停掉重来。
+- 测试在单独的 Windows 桌面里跑，窗口都看不到，用户可以照常用电脑。只有 `windows_terminal` 要发真实按键和鼠标、`elevation` 要点管理员确认，会占用用户的桌面，先问用户现在方不方便。
+- 新加的用例会开窗口时，不要靠移到屏幕外或最小化来躲，确实要用户桌面的才加进 [test-rust.ts](../scripts/test-rust.ts) 的 `needsScreen`。
 
 ## 脚本判断不了的
 
