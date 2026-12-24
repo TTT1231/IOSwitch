@@ -850,6 +850,41 @@ fn close_ends_ioswitch_and_everything_it_opened() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// 放下调试权限，启动的程序也没有。CI 的管理员带着它，能结束任何程序，模拟不出关不掉
+fn drop_debug_privilege() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Security::{
+            AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_DEBUG_NAME,
+            TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    let mut token = std::ptr::null_mut();
+    let mut privileges = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES::default()],
+    };
+    // SAFETY: 输出指针有效，令牌句柄交给 OwnedHandle；属性是 0，只会关掉这一个权限
+    unsafe {
+        assert!(OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) != 0);
+        let token = OwnedHandle::from_raw_handle(token);
+        let luid = &mut privileges.Privileges[0].Luid;
+        assert!(LookupPrivilegeValueW(std::ptr::null(), SE_DEBUG_NAME, luid) != 0);
+        // 本来就没有这个权限时也返回成功
+        assert!(
+            AdjustTokenPrivileges(
+                token.as_raw_handle(),
+                0,
+                &privileges,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ) != 0
+        );
+    }
+}
+
 /// 有一个关不掉就算失败，安装程序据此中止
 #[test]
 fn close_fails_when_something_stays_open() {
@@ -858,6 +893,7 @@ fn close_fails_when_something_stays_open() {
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
         DACL_SECURITY_INFORMATION, SetKernelObjectSecurity,
     };
+    drop_debug_privilege();
     let dir = install_dir("stuck");
     let mut desktop = paused(dir.join("ioswitch-desktop.exe"));
     // 只许查询和等待，不许结束，和以管理员身份运行的一样
