@@ -25,6 +25,7 @@ test("后端改动按模块加上真实验收，完整验收已包含冒烟", ()
     assert.deepEqual(plan([`${net}ipcheck.rs`, `${tauri}src/app.rs`]), ["pnpm test:e2e"]);
     assert.deepEqual(plan([`${tauri}src/proxies.rs`]), ["pnpm test:e2e:subscription"]);
     assert.deepEqual(plan([`${tauri}src/tray.rs`]), ["pnpm test:e2e:desktop"]);
+    assert.deepEqual(plan([`${tauri}tests/e2e/taskbar.rs`]), ["pnpm test:e2e:desktop"]);
     assert.deepEqual(plan([`${tauri}tests\\e2e\\workflow.rs`]), ["pnpm test:e2e"]);
 });
 
