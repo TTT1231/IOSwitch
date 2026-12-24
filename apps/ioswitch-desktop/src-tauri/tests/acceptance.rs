@@ -137,6 +137,8 @@ impl World {
             .to_vec();
         settings.system_dns = vec![format!("udp://127.0.0.1:{}", ports["dns"])];
         settings.timeout = Duration::from_secs(3);
+        // 全新的 CI 机器第一次启动 Chrome 慢，核对实测要 16 到 39 秒，正式版的 20 秒不够
+        settings.browser.check = Duration::from_secs(90);
         // 出口检查会经节点发请求，只在专门的用例里打开，免得干扰其他用例核对的请求
         settings.ip_check = None;
         // 受管终端的窗口助手，由 pnpm test:rust 先构建
