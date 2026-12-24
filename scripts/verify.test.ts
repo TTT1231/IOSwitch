@@ -181,7 +181,7 @@ process.exitCode = failed ? 1 : 0;
     const scripts = { "test:e2e:switch": "node fake.mjs switch", "test:e2e:smoke": "node fake.mjs smoke" };
     write("package.json", JSON.stringify({ type: "module", scripts }));
     write(".gitignore", "target\n");
-    for (const file of ["verify.ts", "test-plan.ts"]) {
+    for (const file of ["verify.ts", "test-plan.ts", "turn.ts"]) {
         write(`scripts/${file}`, "");
         copyFileSync(join(import.meta.dirname, file), at(`scripts/${file}`));
     }

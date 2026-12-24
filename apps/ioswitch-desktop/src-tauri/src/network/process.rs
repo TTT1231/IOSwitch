@@ -22,7 +22,7 @@ use std::{
 use super::Linker;
 use ioswitch_terminal::{
     links,
-    process::{Job as ShellJob, Process as Peer, Suspended},
+    process::{Job as ShellJob, Process as Peer, Suspended, packaged},
 };
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessInformation,
@@ -78,6 +78,8 @@ struct Tracked {
     handle: OwnedHandle,
     /// 单独给它建的作业。用执行别名打开的商店版 PowerShell 创建时自带作业，只能再进空作业
     job: Option<ShellJob>,
+    /// 看到它时还没创建完，先不放进作业，见 [`half_created`]
+    pending: bool,
 }
 
 impl Tracked {
@@ -342,6 +344,7 @@ impl Job {
         for pid in self.pids() {
             self.remember_member(pid);
         }
+        self.adopt_pending();
         // 含上次之后退出的：它启动的程序可能还没收进来，查完这一次再去掉
         let mut members: Vec<u32> = self.tracked().iter().map(|process| process.pid).collect();
         if members.is_empty() {
@@ -391,12 +394,38 @@ impl Job {
         if !self.tree()?.contains(&(parent, child)) || created(&c)? < created(&p)? {
             return Ok(false);
         }
-        let own = match self.holds(c.as_raw_handle())? {
+        let inside = self.holds(c.as_raw_handle())?;
+        // 句柄先留着，这时停档也能结束它
+        let pending = !inside && half_created(child, &c);
+        let own = match inside || pending {
             true => None,
             false => self.adopt(c.as_raw_handle()),
         };
-        self.remember(child, c, own);
+        self.remember(child, c, own, pending);
         Ok(true)
+    }
+
+    /// 上次还没创建完的，创建完了就收进作业
+    fn adopt_pending(&self) {
+        let pending: Vec<(u32, OwnedHandle)> = self
+            .tracked()
+            .iter()
+            .filter(|process| process.pending)
+            .filter_map(|process| Some((process.pid, process.handle.try_clone().ok()?)))
+            .collect();
+        for (pid, handle) in pending {
+            if half_created(pid, &handle) {
+                continue;
+            }
+            let own = match self.holds(handle.as_raw_handle()) {
+                Ok(true) => None,
+                _ => self.adopt(handle.as_raw_handle()),
+            };
+            if let Some(process) = self.tracked().iter_mut().find(|x| x.pid == pid) {
+                process.job = own;
+                process.pending = false;
+            }
+        }
     }
 
     /// 把脱离了作业的后代收进来。终端的放进 Shell 的作业，进不去就单独给它建一个。
@@ -425,15 +454,20 @@ impl Job {
         if let Ok(process) = open_process(pid, access)
             && self.holds(process.as_raw_handle()).unwrap_or(false)
         {
-            self.remember(pid, process, None);
+            self.remember(pid, process, None, false);
         }
     }
 
     /// 已经有它的句柄时不重复留：句柄在，进程号就还是它的
-    fn remember(&self, pid: u32, handle: OwnedHandle, job: Option<ShellJob>) {
+    fn remember(&self, pid: u32, handle: OwnedHandle, job: Option<ShellJob>, pending: bool) {
         let mut tracked = self.tracked();
         if tracked.iter().all(|process| process.pid != pid) {
-            tracked.push(Tracked { pid, handle, job });
+            tracked.push(Tracked {
+                pid,
+                handle,
+                job,
+                pending,
+            });
         }
     }
 
@@ -552,6 +586,23 @@ impl Apps {
     pub fn stop(&self) -> Vec<u32> {
         self.0.iter().flat_map(|job| job.stop_with(0)).collect()
     }
+}
+
+/// 商店版程序创建到一半：进程已经有了，Windows 还没把它放进程序包自带的作业。
+/// 这时抢先放进别的作业，Windows 会报拒绝访问，程序就打不开。
+/// 通常几十毫秒就创建完，一直没有自带作业的不等
+fn half_created(pid: u32, handle: &OwnedHandle) -> bool {
+    const LIMIT: u64 = 10 * 10_000_000;
+    let mut inside = 0;
+    // SAFETY: 句柄有效，空作业表示查它在不在任意作业里
+    let known =
+        unsafe { IsProcessInJob(handle.as_raw_handle(), ptr::null_mut(), &mut inside) } != 0;
+    known
+        && inside == 0
+        && created(handle).is_ok_and(|at| super::terminal::now().saturating_sub(at) < LIMIT)
+        && Peer::open_query(pid)
+            .and_then(|process| process.image())
+            .is_ok_and(|image| packaged(&image))
 }
 
 /// 作业里的进程号

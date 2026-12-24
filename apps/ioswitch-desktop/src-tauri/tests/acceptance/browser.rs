@@ -115,9 +115,12 @@ impl Web {
         self.core.set_webrtc_guard(false).unwrap();
         let id = self.add(Platform::Gpt, browser.name(), browser);
         self.core.open_web(&id).unwrap();
-        let root = self.roots(&id)[0];
+        // 机器忙时，刚打开的进程不一定马上查得到
         assert!(
-            wait_long(|| !titles(root).is_empty()),
+            wait_long(|| self
+                .roots(&id)
+                .first()
+                .is_some_and(|root| !titles(*root).is_empty())),
             "{browser:?} 没有窗口"
         );
         id

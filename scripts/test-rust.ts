@@ -8,7 +8,7 @@ import { delimiter, join } from "node:path";
 import { runAside } from "./aside.ts";
 import { buildCli } from "./build-cli.ts";
 import { prepare } from "./terminals.ts";
-import { turn } from "./turn.ts";
+import { low, turn, type Kind } from "./turn.ts";
 
 const root = join(import.meta.dirname, "..");
 const crate = join(root, "apps/ioswitch-desktop/src-tauri");
@@ -35,7 +35,7 @@ function cargo(args: string[], cwd: string, env: NodeJS.ProcessEnv = {}, quiet =
 /** 只编译。几个工程的产物目录不同，可以同时编译；输出攒到结束再打印，免得混在一起 */
 function build(args: string[], cwd: string): Promise<boolean> {
     return new Promise((resolve, reject) => {
-        const child = spawn("cargo", args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+        const child = low(() => spawn("cargo", args, { cwd, stdio: ["ignore", "pipe", "pipe"] }));
         let output = "";
         for (const stream of [child.stdout, child.stderr]) {
             stream.setEncoding("utf8").on("data", (text: string) => (output += text));
@@ -64,16 +64,17 @@ export function opensWindows(args: string[]): boolean {
     return args.includes("--ignored") && (!names.length || names.some(name => name.startsWith("windows")));
 }
 
-/** 要不要和别的工作树排队：成批跑的，和要真窗口、授权的。按名字跑几个不用 */
-export function needsTurn(args: string[]): boolean {
-    return !filters(args).length || args.includes("--ignored");
-}
-
 /** 要用户的桌面才能跑：发真实按键和鼠标的 windows，要点管理员确认的 elevation。其他用例都在单独的桌面里跑。 */
 export function needsScreen(args: string[]): boolean {
     return (
         opensWindows(args) || (args.includes("--ignored") && filters(args).some(name => name.startsWith("elevation")))
     );
+}
+
+/** 占哪一类的名额：要用户桌面的，和成批跑的。按名字跑几个不用等 */
+export function kindOf(args: string[]): Kind | undefined {
+    if (needsScreen(args)) return "screen";
+    return filters(args).length ? undefined : "rust";
 }
 
 export async function testRust(args: string[]): Promise<boolean> {
@@ -89,15 +90,13 @@ export async function testRust(args: string[]): Promise<boolean> {
             return false;
         }
     }
-    const batch = needsTurn(args);
-    const projects = !batch || filters(args).length || process.env.IOSWITCH_SKIP_CRATES ? [] : [shared, cliCrate];
+    const projects = filters(args).length || process.env.IOSWITCH_SKIP_CRATES ? [] : [shared, cliCrate];
     const crates = projects.map(project => ["test", "--manifest-path", join(project, "Cargo.toml")]);
-    // 成批跑时，和 ioswitch.exe 同时编译全部测试
-    if (batch) console.log("\n== 编译");
+    console.log("\n== 编译");
     const [cli, ...built] = await Promise.all([
-        buildCli(),
+        low(() => buildCli()),
         ...crates.map(test => build([...test, "--no-run"], root)),
-        ...(batch ? [build(["test", "--no-run", ...targets], crate)] : []),
+        build(["test", "--no-run", ...targets], crate),
     ]);
     if (!cli) {
         console.error("ioswitch.exe 构建失败");
@@ -114,15 +113,13 @@ export async function testRust(args: string[]): Promise<boolean> {
         console.log("首次运行，正在安装 cargo-nextest，需要几分钟");
         if (!cargo(["install", "--locked", "cargo-nextest"], crate)) return false;
     }
+    // 编译完才等名额，不让别人干等。逐个跑，不和编译抢 CPU
+    const kind = kindOf(args);
+    const done = kind && (await turn(kind));
     let ok = true;
-    let done: (() => void) | undefined;
-    if (batch) {
-        // 编译完才排队，不让别人干等。逐个跑，不和编译抢 CPU
-        done = await turn();
-        for (const test of crates) {
-            console.log(`\n== cargo test ${test[2].slice(root.length + 1)}`);
-            ok = cargoAside(test, root) && ok;
-        }
+    for (const test of crates) {
+        console.log(`\n== cargo test ${test[2].slice(root.length + 1)}`);
+        ok = cargoAside(test, root) && ok;
     }
     console.log("\n== 桌面端");
     const desktop = (needsScreen(args) ? cargo : cargoAside)(

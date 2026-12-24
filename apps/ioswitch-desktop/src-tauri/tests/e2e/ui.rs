@@ -13,7 +13,7 @@ use windows::Win32::{
         CoUninitialize,
     },
     UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+        CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
         IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationValuePattern,
         TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_EditControlTypeId,
         UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
@@ -121,7 +121,7 @@ pub struct Ui {
     pid: u32,
     main: HWND,
     tray: HWND,
-    automation: IUIAutomation,
+    automation: IUIAutomation2,
 }
 
 impl Ui {
@@ -134,8 +134,13 @@ impl Ui {
 
     pub fn find(pid: u32) -> Check<Self> {
         // SAFETY: 调用方已初始化 COM。
-        let automation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|_| (Unexecuted, "无法连接 Windows UI Automation"))?;
+        let automation: IUIAutomation2 =
+            unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|_| (Unexecuted, "无法连接 Windows UI Automation"))?;
+        // 默认每次点击前先把焦点移过去。验收用的桌面拿不到焦点，每次都要干等 2 秒
+        // SAFETY: 只改这个对象自己的设置
+        unsafe { automation.SetAutoSetFocus(false) }
+            .map_err(|_| (Unexecuted, "无法设置 Windows UI Automation"))?;
         let main = wait(25, "未出现 IOSwitch 主窗口", || {
             window(pid, "IOSwitch")
         })?;
