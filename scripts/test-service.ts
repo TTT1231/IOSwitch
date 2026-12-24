@@ -210,7 +210,7 @@ function run(request: Request, socket: Socket): Promise<number> {
     });
 }
 
-/** 一个工作树的终端。一次只跑一条：两套测试同时跑会互相拖慢，偶尔失败。 */
+/** 一个工作树的终端。一次只跑一条：它们共用编译产物，正在跑的程序换不掉。不同的工作树互不影响。 */
 export function serve(pipe = terminalPipe(root), idle = IDLE): Server {
     let ahead = 0;
     let last: Promise<void> = Promise.resolve();

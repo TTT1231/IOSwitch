@@ -5,7 +5,7 @@
 // pnpm verify --list 只列出要跑的测试；后面跟文件路径时按这些文件选，不看 Git，也不沿用。
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { constants, getPriority, setPriority, version } from "node:os";
+import { version } from "node:os";
 import { join } from "node:path";
 import { parseArgs, stripVTControlCharacters } from "node:util";
 
@@ -20,6 +20,7 @@ import {
     type Code,
     type Step,
 } from "./test-plan.ts";
+import { low } from "./turn.ts";
 
 const root = join(import.meta.dirname, "..");
 const output = join(root, "target/pr-tests.md");
@@ -42,17 +43,6 @@ const bundle: Step = "pnpm -C apps/ioswitch-desktop bundle";
 interface Finished {
     code: number;
     output: string;
-}
-
-/** 降低本进程的优先级再启动，子进程会继承，启动后马上恢复。 */
-function low<T>(start: () => T): T {
-    const before = getPriority();
-    setPriority(constants.priority.PRIORITY_BELOW_NORMAL);
-    try {
-        return start();
-    } finally {
-        setPriority(before);
-    }
 }
 
 /** 后台的不直接打印，由调用方等它结束再打印。 */

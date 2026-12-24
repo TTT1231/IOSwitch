@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { runAside } from "./aside.ts";
 import { testRust } from "./test-rust.ts";
-import { turn } from "./turn.ts";
+import { low, turn } from "./turn.ts";
 import { verify } from "./verify.ts";
 
 const desktop = join(import.meta.dirname, "../apps/ioswitch-desktop");
@@ -17,7 +17,7 @@ const e2e = `${manifest} --profile e2e --features desktop-e2e`;
 const dist = "target/e2e/dist";
 
 /** 真实验收，在桌面端目录里依次执行，有一步失败就停。
- * 前面的步骤只编译，最后一步才真正跑，跑之前和别的工作树排队。多出来的参数接在最后一步后面。 */
+ * 前面的步骤只编译，最后一步才真正跑，跑之前等名额。多出来的参数接在最后一步后面。 */
 const suites: Record<string, string[]> = {
     "e2e:smoke": [buildCli, buildTerminal, `${terminal} --smoke`],
     // 完整验收，和它里面能单独跑的几段
@@ -56,9 +56,10 @@ async function accept(suite: string, args: string[]): Promise<number> {
     if (suite === "e2e:desktop") env.TAURI_CONFIG = JSON.stringify({ build: { frontendDist: dist } });
     for (const [i, step] of steps.entries()) {
         const last = i === steps.length - 1;
-        const command = last ? [step, ...args].join(" ") : step;
-        if (last) await turn();
-        const status = runAside(command, desktop, env);
+        if (last) await turn("e2e");
+        const status = last
+            ? runAside([step, ...args].join(" "), desktop, env)
+            : low(() => runAside(step, desktop, env));
         if (status !== 0) return status;
     }
     return 0;

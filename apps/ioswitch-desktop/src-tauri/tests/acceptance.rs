@@ -513,18 +513,22 @@ fn sub_rules(config: &Yaml) -> Vec<String> {
     rules.iter().map(|x| x.as_str().unwrap().into()).collect()
 }
 
-/// 从运行配置的回连拒绝规则里取出端口列表
+/// 从运行配置的回连拒绝规则里取出端口列表。本机开着的内核多时，端口分在几条规则里
 fn reject_ports(config: &Yaml) -> Vec<u16> {
-    let rule = sub_rules(config)
-        .into_iter()
-        .find(|rule| rule.contains("DST-PORT,") && rule.contains("DOMAIN,localhost"))
-        .expect("缺少回连拒绝规则");
-    let start = rule.find("DST-PORT,").unwrap() + "DST-PORT,".len();
-    let end = start + rule[start..].find(')').unwrap();
-    let mut ports: Vec<u16> = rule[start..end]
-        .split('/')
-        .map(|port| port.parse().unwrap())
-        .collect();
+    let mut ports: Vec<u16> = vec![];
+    for rule in sub_rules(config) {
+        if !rule.contains("DST-PORT,") || !rule.contains("DOMAIN,localhost") {
+            continue;
+        }
+        let start = rule.find("DST-PORT,").unwrap() + "DST-PORT,".len();
+        let end = start + rule[start..].find(')').unwrap();
+        ports.extend(
+            rule[start..end]
+                .split('/')
+                .map(|x| x.parse::<u16>().unwrap()),
+        );
+    }
+    assert!(!ports.is_empty(), "缺少回连拒绝规则");
     ports.sort_unstable();
     ports
 }
