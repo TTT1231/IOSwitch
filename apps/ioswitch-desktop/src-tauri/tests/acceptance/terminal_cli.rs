@@ -153,7 +153,8 @@ fn text(bytes: &[u8]) -> String {
 }
 
 pub fn read_when_ready(path: &Path, done: impl Fn(&str) -> bool) -> String {
-    let end = Instant::now() + Duration::from_secs(20);
+    // 平时几秒就写完，CI 的机器忙时超过 20 秒
+    let end = Instant::now() + Duration::from_secs(60);
     loop {
         let shown = fs::read(path).map(|bytes| text(&bytes)).unwrap_or_default();
         if done(&shown) {
@@ -1960,7 +1961,13 @@ fn terminal_cli_closes_right_after_the_core_exits() {
     assert!(took < Duration::from_millis(1500), "{took:?} 后才关闭");
     assert!(wait(|| core.network().state().error.is_some()));
     let error = core.network().state().error.unwrap();
-    assert!(error.contains("内核意外退出"), "{error}");
+    // 内核退出时系统先收回端口，稍后才标成已退出。正好查到这中间，说的就是端口
+    assert!(
+        ["内核意外退出", "内核端口的归属"]
+            .iter()
+            .any(|reason| error.contains(reason)),
+        "{error}"
+    );
 }
 
 /// 留着的普通子 Shell 用的还是同一个端口。档案重新启动时，出口核对通过之前它的请求都被拒绝：

@@ -1,10 +1,18 @@
 //! 往终端里敲命令：走控制台的真实输入路径，和用户按键盘一样由 Shell 自己读
 #![allow(dead_code)]
 
-use std::{fs, os::windows::io::AsRawHandle};
+use std::{
+    fs,
+    os::windows::io::AsRawHandle,
+    time::{Duration, Instant},
+};
 
-use windows_sys::Win32::System::Console::{
-    AttachConsole, FreeConsole, INPUT_RECORD, KEY_EVENT, SetConsoleCtrlHandler, WriteConsoleInputW,
+use windows_sys::Win32::{
+    Foundation::ERROR_INVALID_FUNCTION,
+    System::Console::{
+        AttachConsole, FreeConsole, INPUT_RECORD, KEY_EVENT, SetConsoleCtrlHandler,
+        WriteConsoleInputW,
+    },
 };
 
 unsafe extern "system" fn ignore(_kind: u32) -> i32 {
@@ -24,14 +32,17 @@ pub fn detach() {
 
 /// 连上终端所在的控制台。测试进程自己的输出是管道，离开原控制台不影响
 pub fn attach(pid: u32) {
+    // 终端刚打开时偶尔连不上，报 ERROR_INVALID_FUNCTION，过一会儿再试。其他错误不重试
+    let end = Instant::now() + Duration::from_secs(5);
     // SAFETY: 只切换本测试进程所在的控制台
     unsafe {
         FreeConsole();
-        assert!(
-            AttachConsole(pid) != 0,
-            "连不上终端的控制台：{}",
-            std::io::Error::last_os_error()
-        );
+        while AttachConsole(pid) == 0 {
+            let error = std::io::Error::last_os_error();
+            let early = error.raw_os_error() == Some(ERROR_INVALID_FUNCTION as i32);
+            assert!(early && Instant::now() < end, "连不上终端的控制台：{error}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
         SetConsoleCtrlHandler(Some(ignore), 1);
     }
 }
