@@ -38,26 +38,58 @@ jobs:
                   echo "$files"
                   echo "rust=$([ -n "$files" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
-    rust:
-        name: desktop rust
+    crates:
+        name: cli & shared rust
         needs: changes
         # 没判断出来时照常运行，避免把出错当成不用跑
         if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
         runs-on: windows-latest
-        timeout-minutes: 30
+        timeout-minutes: 15
         steps:
             - uses: actions/checkout@v7
               with: { persist-credentials: false }
-            # 有用例真的运行 pnpm，看它走不走档案
-            - uses: pnpm/action-setup@v6
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  workspaces: |
+                      apps/ioswitch-cli
+                      crates/ioswitch-terminal
+                  # PR 用 main 存的缓存，自己不存，省下打包上传的时间
+                  save-if: ${{ github.ref == 'refs/heads/main' }}
+            - name: Install the network fence
+              run: cargo run --manifest-path apps/ioswitch-cli/Cargo.toml -- __fence install
+            - name: Shared terminal tests
+              run: cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml
+            - name: CLI tests
+              run: cargo test --manifest-path apps/ioswitch-cli/Cargo.toml
+            # 会删掉整台机器的断网保护，放在最后
+            - name: Network fence test
+              if: ${{ !cancelled() }}
+              run: cargo test --manifest-path apps/ioswitch-cli/Cargo.toml fence -- --ignored
+
+    rust:
+        name: desktop rust (${{ matrix.part }}/2)
+        needs: changes
+        if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+        runs-on: windows-latest
+        timeout-minutes: 30
+        # 用例把一台机器占满了，分到两台上跑。再多分也快不了多少，有一个用例自己就要两分钟
+        strategy:
+            fail-fast: false
+            matrix: { part: [1, 2] }
+        steps:
+            - uses: actions/checkout@v7
+              with: { persist-credentials: false }
             - uses: actions/setup-node@v7
               with: { node-version: 24, package-manager-cache: false }
+            # 有用例真的运行 pnpm，看它走不走档案。pnpm/action-setup 在 Windows 上要半分钟，直接用 npm 装
+            - name: Install pnpm
+              run: npm install --global (Get-Content package.json | ConvertFrom-Json).packageManager
             - uses: Swatinem/rust-cache@v2
               with:
                   workspaces: |
                       apps/ioswitch-desktop/src-tauri
                       apps/ioswitch-cli
-                      crates/ioswitch-terminal
+                  save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 1 }}
             - uses: taiki-e/install-action@v2
               with: { tool: cargo-nextest }
             - name: Download Mihomo
@@ -70,22 +102,11 @@ jobs:
                   if ((Get-FileHash mihomo.zip).Hash -ne $env:SHA256) { throw 'Mihomo 校验失败' }
                   Expand-Archive mihomo.zip .
                   Move-Item mihomo-windows-amd64-v1.exe mihomo-x86_64-pc-windows-msvc.exe
-            # 受管终端和网页版要有它才打得开。这台机器本来就是管理员，不用确认
-            - name: Install the network fence
-              run: cargo run --manifest-path apps/ioswitch-cli/Cargo.toml -- __fence install
-            # 共享模块和命令行各出一个结果；桌面端的测试由 test-rust.ts 先构建本轮的 ioswitch.exe
-            - name: Shared terminal tests
-              run: cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml
-            - name: CLI tests
-              run: cargo test --manifest-path apps/ioswitch-cli/Cargo.toml
+            # test-rust.ts 先构建本轮的 ioswitch.exe 并装上断网保护，这台机器本来就是管理员，不用确认
             - name: Desktop Rust tests
               env: { IOSWITCH_SKIP_CRATES: "1" }
-              run: node scripts/run-tests.ts rust --profile ci
+              run: node scripts/run-tests.ts rust --profile ci --partition=slice:${{ matrix.part }}/2
             # 会改当前用户的注册表，只在这台用完就销毁的机器上跑，放在最后
             - name: Cmd AutoRun test
-              if: ${{ !cancelled() }}
+              if: ${{ !cancelled() && matrix.part == 2 }}
               run: node scripts/run-tests.ts rust --profile ci autorun -- --ignored
-            # 会删掉整台机器的断网保护，跑完再装回去
-            - name: Network fence test
-              if: ${{ !cancelled() }}
-              run: cargo test --manifest-path apps/ioswitch-cli/Cargo.toml fence -- --ignored
