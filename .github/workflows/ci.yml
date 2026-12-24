@@ -79,16 +79,16 @@ jobs:
         steps:
             - uses: actions/checkout@v7
               with: { persist-credentials: false }
+            # 有用例真的运行 pnpm，看它走不走档案
+            - uses: pnpm/action-setup@v6
             - uses: actions/setup-node@v7
               with: { node-version: 24, package-manager-cache: false }
-            # 有用例真的运行 pnpm，看它走不走档案。pnpm/action-setup 在 Windows 上要半分钟，直接用 npm 装
-            - name: Install pnpm
-              run: npm install --global (Get-Content package.json | ConvertFrom-Json).packageManager
             - uses: Swatinem/rust-cache@v2
               with:
                   workspaces: |
                       apps/ioswitch-desktop/src-tauri
                       apps/ioswitch-cli
+                      crates/ioswitch-terminal
                   save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 1 }}
             - uses: taiki-e/install-action@v2
               with: { tool: cargo-nextest }
