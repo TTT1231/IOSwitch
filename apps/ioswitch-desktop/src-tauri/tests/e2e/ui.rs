@@ -14,12 +14,11 @@ use windows::Win32::{
     },
     UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-        IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
-        IUIAutomationValuePattern, ToggleState_On, TreeScope_Descendants, UIA_ButtonControlTypeId,
-        UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId, UIA_EditControlTypeId,
+        IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationValuePattern,
+        TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_EditControlTypeId,
         UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
         UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId,
-        UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId,
+        UIA_TextControlTypeId, UIA_ValuePatternId,
     },
 };
 use windows::core::BSTR;
@@ -98,17 +97,6 @@ fn select(item: &IUIAutomationElement) -> Check {
     }
     .map_err(|_| (Failed, "无法选中界面上的选项"))
 }
-
-/// 退出确认框里怎么选
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Answer {
-    Cancel,
-    Quit,
-    /// 勾上“不再提醒”再退出
-    Quiet,
-}
-
-const QUIT_TITLE: &str = "退出 IOSwitch";
 
 pub struct Com;
 
@@ -477,56 +465,5 @@ impl Ui {
                     (!text.is_empty()).then_some(text)
                 })
         }
-    }
-
-    /// 勾上网页里的复选框
-    fn check(&self, name: &str) -> Check {
-        let element = wait(5, "没有找到复选框", || {
-            self.control(self.main, UIA_CheckBoxControlTypeId, name)
-        })?;
-        // SAFETY: 复选框提供 Toggle 模式，元素失效时返回错误
-        let toggle = unsafe {
-            element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-        }
-        .map_err(|_| (Failed, "无法勾选复选框"))?;
-        // SAFETY: 同上
-        unsafe { toggle.Toggle() }.map_err(|_| (Failed, "无法勾选复选框"))?;
-        wait(3, "复选框没有勾上", || {
-            // SAFETY: 只读取状态
-            (unsafe { toggle.CurrentToggleState() }.ok()? == ToggleState_On).then_some(())
-        })
-    }
-
-    /// 从托盘退出。窗口会显示出来，在窗口里确认
-    pub fn quit(&self, running: bool, answer: Answer) -> Check {
-        self.menu("退出")?;
-        self.visible(true)?;
-        let text = wait(8, "托盘退出没有弹出确认框", || {
-            self.dialog_text(QUIT_TITLE)
-        })?;
-        let lists = text.contains("正在运行的PowerShell会关闭");
-        let quiet = self.control(self.main, UIA_CheckBoxControlTypeId, "不再提醒");
-        if lists != running || quiet.is_none() {
-            eprintln!("退出确认  {text}");
-            return Err((Failed, "退出提示与正在运行的应用不符"));
-        }
-        match answer {
-            Answer::Cancel => {
-                self.press("取消")?;
-                wait(5, "点击取消后退出确认框没有关闭", || {
-                    self.dialog_text(QUIT_TITLE).is_none().then_some(())
-                })
-            }
-            Answer::Quit => self.press("退出"),
-            Answer::Quiet => {
-                self.check("不再提醒")?;
-                self.press("退出")
-            }
-        }
-    }
-
-    /// 勾过“不再提醒”后从托盘退出，不应再确认
-    pub fn quit_now(&self) -> Check {
-        self.menu("退出")
     }
 }
