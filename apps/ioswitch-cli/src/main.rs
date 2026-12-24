@@ -8,6 +8,7 @@ mod client;
 mod close;
 mod connect;
 mod ctrl;
+mod curl;
 mod detect;
 mod helper;
 mod open;
@@ -35,6 +36,9 @@ fn main() -> ExitCode {
     }
     if claude::invoked() {
         return claude::run(args);
+    }
+    if curl::invoked() {
+        return curl::run(args);
     }
     // 内部入口：窗口助手、脚本后的检查、断网保护、安装维护（PATH、关掉开着的程序）。不出现在帮助里
     match args.first().and_then(|arg| arg.to_str()) {
