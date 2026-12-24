@@ -908,6 +908,61 @@ fn terminal_cli_store_powershell_inside_other_shells_closes_when_ioswitch_is_kil
     );
 }
 
+/// 运行监视会把不在作业里的程序收进来，不能抢在 Windows 创建完商店版 PowerShell 之前，
+/// 否则报拒绝访问：从「终端」菜单打不开，在终端里敲 `pwsh` 也打不开
+#[test]
+#[ignore = "需要微软商店版 PowerShell 7"]
+fn terminal_cli_store_powershell_starts_while_being_watched() {
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let core = desktop.core.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    // 平时的监视半秒查一次，很少撞上。这里接连不断地查，中间让一下，不然别的步骤拿不到锁
+    let watching = {
+        let (core, done) = (core.clone(), done.clone());
+        thread::spawn(move || {
+            let own = ioswitch_terminal::process::Process::current();
+            while !done.load(Ordering::Relaxed) {
+                core.network().owns(&own);
+                thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
+    let shell = core
+        .network()
+        .launch_terminal(&shell_app("Cmd", cmd(), &world.dir), Shell::Cmd, None, None)
+        .unwrap();
+    let result = world.dir.join("nested.txt");
+    type_into(
+        shell,
+        &format!(
+            r#"(for /l %i in (1,1,10) do @"{}" -NoProfile -Command "'started'") > "{1}" 2>&1 & echo done >> "{1}""#,
+            store_powershell().display(),
+            result.display()
+        ),
+    );
+    let opened: Vec<_> = (0..5)
+        .map(|_| {
+            core.network().launch_terminal(
+                &shell_app("PowerShell 7", store_powershell(), &world.dir),
+                Shell::PowerShell,
+                None,
+                None,
+            )
+        })
+        .collect();
+    let nested = read_when_ready(&result, |shown| shown.contains("done"));
+    done.store(true, Ordering::Relaxed);
+    watching.join().unwrap();
+
+    let failed: Vec<_> = opened.iter().filter_map(|x| x.as_ref().err()).collect();
+    assert!(failed.is_empty(), "打不开：{failed:?}");
+    assert_eq!(nested.matches("started").count(), 10, "{nested}");
+    for shell in opened.into_iter().flatten() {
+        assert!(managed(&desktop, shell), "创建完以后没有收进来");
+    }
+}
+
 /// 启动期间停档：等待立即取消，不等 20 秒窗口期限，本次启动的进程全部退出
 #[test]
 fn terminal_cli_stopping_while_scripts_run_cancels_the_launch() {
