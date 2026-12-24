@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -54,6 +54,20 @@ test("没提交时测过的，提交或改写提交之后内容一样就接着�
     write(`${net}process.rs`, "fn c() {}\n");
     assert.deepEqual(changedSince(tested, current()), [`${net}process.rs`]);
     assert.equal(changedSince({ commit: git("rev-parse", "HEAD"), tree: "0".repeat(40) }, current()), undefined);
+});
+
+test("和提交在同一秒里改的文件也看得到，哪怕大小没变", t => {
+    const { git, write } = repo(t);
+    // Linux 上还会比较改不了的 ctime，关掉才能固定复现
+    git("config", "core.trustctime", "false");
+    const file = `${net}process.rs`;
+    const second = new Date("2026-01-01T00:00:00Z");
+    utimesSync(file, second, second);
+    git("add", "-A");
+    write(file, "fn b() {}\n");
+    utimesSync(file, second, second);
+    utimesSync(join(".git", "index"), second, second);
+    assert.deepEqual(changedFiles(), [file]);
 });
 
 test("合并 main 带进来的改动不让测过的作废，自己改的和两边都改的照算", t => {

@@ -2,7 +2,7 @@
 // 静态检查、脚本测试和全部 Rust 用例（含两个长用例）由 CI 跑，结果看 PR 的检查，不在本机重跑，也不写进 PR。
 // 完整验收只在发布前跑。平时按改动跑其中的一段，不要因为省事把整套挂到某个文件上。
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -181,7 +181,11 @@ export function current(): Code {
     const dir = mkdtempSync(join(tmpdir(), "ioswitch-index-"));
     try {
         const env = { ...process.env, GIT_INDEX_FILE: join(dir, "index") };
-        copyFileSync(git(["rev-parse", "--path-format=absolute", "--git-path", "index"]).trim(), env.GIT_INDEX_FILE);
+        const index = git(["rev-parse", "--path-format=absolute", "--git-path", "index"]).trim();
+        copyFileSync(index, env.GIT_INDEX_FILE);
+        // Git 只细看不早于索引的文件。Linux 上复制品的时间会变新，漏掉和索引在同一秒里改、大小没变的文件
+        const second = Math.floor(statSync(index).mtimeMs / 1000);
+        utimesSync(env.GIT_INDEX_FILE, second, second);
         git(["add", "-A", "--", ":/"], env);
         return { commit: git(["rev-parse", "HEAD"]).trim(), tree: git(["write-tree"], env).trim() };
     } finally {
