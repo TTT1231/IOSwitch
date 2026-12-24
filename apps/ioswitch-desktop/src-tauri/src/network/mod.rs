@@ -296,6 +296,8 @@ impl fmt::Display for Error {
 pub type Stopper = Box<dyn Fn() -> Vec<u32> + Send + Sync>;
 
 const START_ATTEMPTS: usize = 3;
+/// 内核从监听端口到开始转发最多等多久。和单次请求的时限分开，测试会把那个改短
+const FORWARD_WAIT: Duration = Duration::from_secs(10);
 /// 订阅下载请求的最长等待
 const DOWNLOAD_WAIT: Duration = Duration::from_secs(30);
 /// 内核日志写到这么大就换新文件
@@ -1448,7 +1450,7 @@ impl Shared {
         let mut session = self.start_core(profile)?;
         session.run_id = new_run_id();
         let mut checks = verify_core(&session, profile, self.settings.timeout)?;
-        wait_forwarding(&mut session, self.settings.timeout)?;
+        wait_forwarding(&mut session)?;
         let Session {
             subscriptions, dir, ..
         } = &mut session;
@@ -2401,8 +2403,8 @@ fn verify_core(
 
 /// 内核先监听端口，加载完才开始转发，其间会直接断开连接，不能当成线路不通。
 /// 请求一个本机临时端口，收到连接就说明已经开始转发，不访问外网。
-fn wait_forwarding(session: &mut Session, timeout: Duration) -> Result<(), Error> {
-    let end = Instant::now() + timeout;
+fn wait_forwarding(session: &mut Session) -> Result<(), Error> {
+    let end = Instant::now() + FORWARD_WAIT;
     while Instant::now() < end {
         session.healthy().map_err(Error::Core)?;
         if forwards(session.endpoint.proxy_port).unwrap_or(false) {
