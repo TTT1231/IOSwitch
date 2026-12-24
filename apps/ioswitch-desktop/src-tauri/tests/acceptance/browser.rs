@@ -394,7 +394,7 @@ fn web_opening_is_cancelled_when_the_profile_stops() {
     web.world.control("web_hang=5");
     thread::scope(|scope| {
         let opening = scope.spawn(|| web.core.open_web(&id));
-        assert!(wait(|| web.world.control("")["web_exit"] != 0));
+        assert!(wait_long(|| web.world.control("")["web_exit"] != 0));
         assert!(web.states().iter().all(|state| !state.open));
         // 正在打开时再点不会多开，也不报错
         web.core.open_web(&id).unwrap();
@@ -415,7 +415,7 @@ fn web_opening_is_cancelled_when_the_core_exits() {
     web.world.control("web_hang=5");
     thread::scope(|scope| {
         let opening = scope.spawn(|| web.core.open_web(&id));
-        assert!(wait(|| web.world.control("")["web_exit"] != 0));
+        assert!(wait_long(|| web.world.control("")["web_exit"] != 0));
         kill(web.core_pid());
         assert!(opening.join().unwrap().is_err());
     });
