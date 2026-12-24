@@ -8,6 +8,8 @@ pub mod check;
 pub mod claude;
 pub mod env;
 #[cfg(windows)]
+pub mod fence;
+#[cfg(windows)]
 pub mod links;
 #[cfg(windows)]
 pub mod pipe;

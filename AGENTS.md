@@ -15,6 +15,7 @@ apps/ioswitch-desktop/               桌面端，Tauri
 │   ├── registration.ts              检查结果里的登记信息和 Google 地图
 │   ├── google.ts                    Google 把出口认成哪里：标签和检查结果里的一栏
 │   ├── errors.ts                    后端报错转成人话
+│   ├── fence.ts                     没装断网保护时请用户授权安装
 │   ├── types.ts                     后端快照的结构
 │   ├── ui.ts                        图标、弹窗、提示和时间格式
 │   ├── dom.ts                       局部更新页面、悬停提示和菜单位置
@@ -60,7 +61,7 @@ apps/ioswitch-desktop/               桌面端，Tauri
     ├── tests/support/               自动化测试用的模拟服务
     ├── tests/e2e/                   真实验收和桌面界面验收
     ├── examples/                    真实验收的入口：terminal、doh-check
-    ├── windows/hooks.nsh            安装包钩子：维护用户 PATH、检查旧命令行是否占用、卸载时删 WebRTC 策略
+    ├── windows/hooks.nsh            安装包钩子：维护用户 PATH、检查旧命令行是否占用、装断网保护，卸载时删掉它和 WebRTC 策略
     ├── tauri.bundle.json            打安装包时合并的配置：带上 cli/ioswitch.exe
     └── binaries/                    内置的 Mihomo，不提交
 apps/ioswitch-cli/                   命令行 ioswitch.exe，和桌面端同版安装
@@ -70,13 +71,12 @@ apps/ioswitch-cli/                   命令行 ioswitch.exe，和桌面端同版
 │   ├── client.rs                    连接桌面端并核对对方
 │   ├── detect.rs                    找出发起命令的 Shell
 │   ├── ctrl.rs                      启动期间的 Ctrl+C 和关闭窗口
-│   ├── connect.rs                   ioswitch -c：普通子 Shell 和受管连接
+│   ├── connect.rs                   ioswitch -c：普通子 Shell 和受管连接，子 Shell 开着时核对断网保护
 │   ├── status.rs                    ioswitch -s 的输出
 │   ├── helper.rs                    受管终端的窗口助手
 │   ├── open.rs                      ioswitch <网址>：终端里的网页交给桌面端
 │   ├── check.rs                     启动脚本执行完后的检查程序
 │   ├── ssh.rs                       终端用的 ssh、scp、sftp：启动真正的程序，经档案代理转发
-│   ├── lan.rs                       局域网 SSH 的转发口，终端里的程序不能直接连外面
 │   ├── claude.rs                    终端用的 claude：设置里写了别的代理时加参数盖过去
 │   ├── path.rs                      安装时维护用户 PATH
 │   └── inuse.rs                     更新和卸载前查询旧命令行是否占用

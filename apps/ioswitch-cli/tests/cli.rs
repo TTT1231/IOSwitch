@@ -399,6 +399,43 @@ fn plain_connection_enters_cmd_and_returns_its_exit_code() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// 真的装上、删掉规则：开着的子 Shell 自己关掉，没有规则时进不去
+#[test]
+#[ignore = "会删掉这台电脑的断网保护，要管理员，只在用完就销毁的机器上跑"]
+fn fence_removed_midway_closes_the_plain_connection() {
+    use ioswitch_terminal::fence;
+    fence::install().unwrap();
+    assert!(fence::installed().unwrap());
+    let desktop = plain_desktop();
+    let dir = temp_dir("fence");
+    let marker = dir.join("ready.txt");
+    let input = format!(
+        "echo x > \"{}\"\r\nping -n 60 127.0.0.1 > nul\r\n",
+        marker.display()
+    );
+    let output = thread::scope(|scope| {
+        let running = scope.spawn(|| run(&["-c"], Some(&desktop.name), &input, &[]));
+        let end = Instant::now() + Duration::from_secs(20);
+        while !marker.exists() {
+            assert!(Instant::now() < end, "没有进入子 Shell");
+            thread::sleep(Duration::from_millis(50));
+        }
+        fence::remove().unwrap();
+        assert!(!fence::present() && !fence::installed().unwrap());
+        running.join().unwrap()
+    });
+    let err = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("断网保护失效，已关闭代理环境"), "{err}");
+
+    let output = run(&["-c"], Some(&desktop.name), "exit 0\r\n", &[]);
+    let err = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("没有连接：还没有安装断网保护"), "{err}");
+    fence::install().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn plain_connection_fails_cleanly_when_profile_changes_before_commit() {
     let desktop = Desktop::new(|request| match request {

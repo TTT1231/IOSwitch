@@ -1,0 +1,836 @@
+//! 断网保护：IOSwitch 打开的终端和浏览器带一个标记，Windows 筛选平台（WFP）里的规则
+//! 按标记拦下直连外网的。规则装一次长期有效，要管理员；打标记、查规则和试连都不用。
+//!
+//! 标记是把令牌里的一个组设成「只用于拒绝」，子进程自动继承，自己去不掉。
+
+use std::{
+    io,
+    mem::zeroed,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    path::Path,
+    ptr,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+
+use windows_sys::{
+    Win32::{
+        Foundation::{
+            ERROR_ACCESS_DENIED, FWP_E_FILTER_NOT_FOUND, FWP_E_PROVIDER_NOT_FOUND,
+            FWP_E_SUBLAYER_NOT_FOUND, HANDLE, LocalFree,
+        },
+        NetworkManagement::WindowsFilteringPlatform::{
+            FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_CONDITION_FLAG_IS_LOOPBACK,
+            FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT8,
+            FWP_UINT16, FWP_UINT32, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK,
+            FWP_V6_ADDR_MASK, FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_FLAGS,
+            FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
+            FWPM_FILTER_CONDITION0, FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT, FWPM_FILTER_FLAG_DISABLED,
+            FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_PROVIDER0,
+            FWPM_SESSION0, FWPM_SUBLAYER_FLAG_PERSISTENT, FWPM_SUBLAYER0, FwpmEngineClose0,
+            FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0, FwpmFilterDeleteByKey0,
+            FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFilterGetByKey0, FwpmFreeMemory0,
+            FwpmProviderAdd0, FwpmProviderDeleteByKey0, FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0,
+            FwpmSubLayerGetByKey0, FwpmTransactionAbort0, FwpmTransactionBegin0,
+            FwpmTransactionCommit0,
+        },
+        Networking::WinSock::{
+            WSAEACCES, WSAEADDRNOTAVAIL, WSAEHOSTUNREACH, WSAENETDOWN, WSAENETUNREACH,
+        },
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+                SDDL_REVISION_1,
+            },
+            CreateRestrictedToken, EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR,
+            SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+            TOKEN_GROUPS, TOKEN_QUERY, TokenGroups,
+        },
+        System::{
+            Rpc::RPC_C_AUTHN_WINNT,
+            SystemServices::{SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY},
+            Threading::{GetCurrentProcess, OpenProcessToken},
+        },
+    },
+    core::GUID,
+};
+
+use crate::process::{self, Process, Refused};
+
+/// 当标记的组：This Organization。常见的登录方式都有它，几乎没有程序拿它授权
+const MARK: &str = "S-1-5-15";
+/// 日常浏览器的沙箱进程把所有组都设成只用于拒绝。这个组还启用着的，才是我们标记的
+const LOCAL: &str = "S-1-2-0";
+const PROVIDER: GUID = GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a10);
+const SUBLAYER: GUID = GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a11);
+/// 管理员和系统可以改，登录的用户只能读，用来查规则还在不在
+const ACCESS: &str = "O:BAG:BAD:(A;;0xf07ff;;;BA)(A;;0xf07ff;;;SY)(A;;0x20080;;;AU)";
+
+/// 试连的目标是文档专用的地址，不通向任何机器
+const OUTSIDE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443);
+/// 拦住时立即报错，等到这么久就是没拦住
+const ATTEMPT: Duration = Duration::from_millis(800);
+/// 试连的程序从启动到退出。机器忙时启动本身就要一两秒
+const PROBE: Duration = Duration::from_secs(5);
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+const PROBE_EVERY: Duration = Duration::from_secs(10);
+
+/// 内部入口：`ioswitch __fence install|probe`
+pub const COMMAND: &str = "__fence";
+
+#[derive(Debug)]
+pub enum Problem {
+    /// 规则没装，或者是别的版本装的
+    Missing,
+    /// 规则在，但带标记的程序仍能直连
+    Open,
+    /// 查不了规则
+    Failed(io::Error),
+    /// 试连的程序没跑起来或没跑完，例如机器太忙。不知道拦没拦住
+    Unfinished,
+}
+
+impl Problem {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Missing => "还没有安装断网保护，请在 IOSwitch 里打开终端，按提示授权安装".into(),
+            Self::Open => "断网保护没有生效，可能被其他安全软件影响".into(),
+            Self::Failed(error) => format!("断网保护检查失败：{error}"),
+            Self::Unfinished => "断网保护没有检查完，请重试".into(),
+        }
+    }
+}
+
+impl From<io::Error> for Problem {
+    fn from(error: io::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+// ---- 规则 ----
+
+#[derive(Debug)]
+enum When {
+    /// 令牌通过这份访问控制
+    User(String),
+    Loopback,
+    Port(u16),
+    V4(Ipv4Addr, u32),
+    V6(Ipv6Addr, u8),
+}
+
+/// 同一层里从权重高的开始比，第一条符合的说了算。同一种条件写多个是「或」
+#[derive(Debug)]
+struct Rule {
+    name: &'static str,
+    v6: bool,
+    weight: u8,
+    block: bool,
+    when: Vec<When>,
+}
+
+impl Rule {
+    /// 编号由内容算出。改了规则编号就变，旧的认不出来，会请用户重新授权
+    fn key(&self) -> GUID {
+        let mut hash = 0x6c62272e07bb014262b821756295c58d_u128;
+        for byte in format!("{self:?}").bytes() {
+            hash = (hash ^ u128::from(byte)).wrapping_mul(0x0000000001000000000000000000013b);
+        }
+        GUID::from_u128(hash)
+    }
+}
+
+fn rules() -> Vec<Rule> {
+    let user = |aces: &str| When::User(format!("O:SYG:SYD:{aces}"));
+    let ours = || user(&format!("(A;;CC;;;{LOCAL})"));
+    let v4 = |a, b, prefix: u32| When::V4(Ipv4Addr::new(a, b, 0, 0), prefix);
+    let v6 = |head, prefix| When::V6(Ipv6Addr::new(head, 0, 0, 0, 0, 0, 0, 0), prefix);
+    [false, true]
+        .into_iter()
+        .flat_map(|is_v6| {
+            let lan = match is_v6 {
+                true => vec![v6(0xfe80, 10), v6(0xfc00, 7)],
+                false => vec![
+                    v4(10, 0, 8),
+                    v4(172, 16, 12),
+                    v4(192, 168, 16),
+                    v4(169, 254, 16),
+                    // Tailscale
+                    v4(100, 64, 10),
+                ],
+            };
+            let rule = move |name, weight, block, when| Rule {
+                name,
+                v6: is_v6,
+                weight,
+                block,
+                when,
+            };
+            [
+                // 组还启用着，或者根本没有这个组，都不是我们打开的
+                rule(
+                    "IOSwitch 其他程序",
+                    15,
+                    false,
+                    vec![user(&format!("(A;;CC;;;{MARK})"))],
+                ),
+                rule(
+                    "IOSwitch 系统程序",
+                    14,
+                    false,
+                    vec![user(&format!("(D;;CC;;;{MARK})(A;;CC;;;WD)(A;;CC;;;AC)"))],
+                ),
+                rule("IOSwitch 本机", 12, false, vec![When::Loopback]),
+                // 路由器会把域名查询转到外网
+                rule(
+                    "IOSwitch 局域网里的 DNS",
+                    11,
+                    true,
+                    vec![ours(), When::Port(53), When::Port(853)],
+                ),
+                rule("IOSwitch 局域网", 10, false, lan),
+                rule("IOSwitch 外网", 1, true, vec![ours()]),
+            ]
+        })
+        .collect()
+}
+
+// ---- WFP ----
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
+fn check(code: u32) -> io::Result<()> {
+    match code {
+        0 => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    }
+}
+
+fn same(a: &GUID, b: &GUID) -> bool {
+    (a.data1, a.data2, a.data3, a.data4) == (b.data1, b.data2, b.data3, b.data4)
+}
+
+/// 由文字转换出来、要用 `LocalFree` 释放的内存
+struct Local(*mut core::ffi::c_void);
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        // SAFETY: 由系统的转换函数分配，只释放一次
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+fn descriptor(text: &str) -> io::Result<(Local, u32)> {
+    let mut found: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    let mut size = 0;
+    // SAFETY: 文字以 0 结尾，输出指针有效
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide(text).as_ptr(),
+            SDDL_REVISION_1,
+            &mut found,
+            &mut size,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((Local(found), size))
+}
+
+struct Engine(HANDLE);
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // SAFETY: 由 open 打开，只关闭一次
+        unsafe { FwpmEngineClose0(self.0) };
+    }
+}
+
+impl Engine {
+    fn open() -> io::Result<Self> {
+        let session = FWPM_SESSION0 {
+            txnWaitTimeoutInMSec: 5000,
+            ..Default::default()
+        };
+        let mut handle = ptr::null_mut();
+        // SAFETY: 会话结构体和输出指针有效
+        check(unsafe {
+            FwpmEngineOpen0(
+                ptr::null(),
+                RPC_C_AUTHN_WINNT,
+                ptr::null(),
+                &session,
+                &mut handle,
+            )
+        })?;
+        Ok(Self(handle))
+    }
+
+    /// 一次改完，中途失败就全部不改
+    fn change(&self, work: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        // SAFETY: 句柄有效
+        check(unsafe { FwpmTransactionBegin0(self.0, 0) })?;
+        // SAFETY: 事务由上面开始
+        let result = work().and_then(|()| check(unsafe { FwpmTransactionCommit0(self.0) }));
+        if result.is_err() {
+            // SAFETY: 提交失败时事务仍然开着
+            unsafe { FwpmTransactionAbort0(self.0) };
+        }
+        result
+    }
+
+    /// 删掉自己的全部规则，包括别的版本装的
+    fn clear(&self) -> io::Result<()> {
+        let mut keys = vec![];
+        let mut list = ptr::null_mut();
+        // SAFETY: 枚举得到的数组由 FwpmFreeMemory0 释放，枚举句柄用完关闭
+        unsafe {
+            check(FwpmFilterCreateEnumHandle0(self.0, ptr::null(), &mut list))?;
+            let result = loop {
+                let (mut found, mut count) = (ptr::null_mut(), 0);
+                let code = FwpmFilterEnum0(self.0, list, 256, &mut found, &mut count);
+                if code != 0 || count == 0 {
+                    break check(code);
+                }
+                for filter in std::slice::from_raw_parts(found, count as usize) {
+                    if same(&(**filter).subLayerKey, &SUBLAYER) {
+                        keys.push((**filter).filterKey);
+                    }
+                }
+                FwpmFreeMemory0((&raw mut found).cast());
+            };
+            FwpmFilterDestroyEnumHandle0(self.0, list);
+            result?;
+            for key in &keys {
+                check(FwpmFilterDeleteByKey0(self.0, key))?;
+            }
+            let gone = |code: u32, missing: i32| match code {
+                code if code == missing as u32 => Ok(()),
+                code => check(code),
+            };
+            gone(
+                FwpmSubLayerDeleteByKey0(self.0, &SUBLAYER),
+                FWP_E_SUBLAYER_NOT_FOUND,
+            )?;
+            gone(
+                FwpmProviderDeleteByKey0(self.0, &PROVIDER),
+                FWP_E_PROVIDER_NOT_FOUND,
+            )
+        }
+    }
+
+    fn add(&self, rule: &Rule, access: PSECURITY_DESCRIPTOR) -> io::Result<()> {
+        // 条件里的指针指向这几个列表，要活到添加完
+        let mut descriptors = vec![];
+        let mut blobs = vec![];
+        let mut v4 = vec![];
+        let mut v6 = vec![];
+        let mut conditions = vec![];
+        for when in &rule.when {
+            let mut condition = FWPM_FILTER_CONDITION0 {
+                matchType: FWP_MATCH_EQUAL,
+                // SAFETY: 全 0 是有效的空条件
+                ..unsafe { zeroed() }
+            };
+            let value = &mut condition.conditionValue;
+            match when {
+                When::User(text) => {
+                    let (data, size) = descriptor(text)?;
+                    let mut blob = Box::new(FWP_BYTE_BLOB {
+                        size,
+                        data: data.0.cast(),
+                    });
+                    value.r#type = FWP_SECURITY_DESCRIPTOR_TYPE;
+                    value.Anonymous.sd = &mut *blob;
+                    condition.fieldKey = FWPM_CONDITION_ALE_USER_ID;
+                    descriptors.push(data);
+                    blobs.push(blob);
+                }
+                When::Loopback => {
+                    value.r#type = FWP_UINT32;
+                    value.Anonymous.uint32 = FWP_CONDITION_FLAG_IS_LOOPBACK;
+                    condition.fieldKey = FWPM_CONDITION_FLAGS;
+                    condition.matchType = FWP_MATCH_FLAGS_ALL_SET;
+                }
+                When::Port(port) => {
+                    value.r#type = FWP_UINT16;
+                    value.Anonymous.uint16 = *port;
+                    condition.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+                }
+                When::V4(address, prefix) => {
+                    let mut net = Box::new(FWP_V4_ADDR_AND_MASK {
+                        addr: (*address).into(),
+                        mask: u32::MAX << (32 - prefix),
+                    });
+                    value.r#type = FWP_V4_ADDR_MASK;
+                    value.Anonymous.v4AddrMask = &mut *net;
+                    condition.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
+                    v4.push(net);
+                }
+                When::V6(address, prefix) => {
+                    let mut net = Box::new(FWP_V6_ADDR_AND_MASK {
+                        addr: address.octets(),
+                        prefixLength: *prefix,
+                    });
+                    value.r#type = FWP_V6_ADDR_MASK;
+                    value.Anonymous.v6AddrMask = &mut *net;
+                    condition.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
+                    v6.push(net);
+                }
+            }
+            conditions.push(condition);
+        }
+        let mut name = wide(rule.name);
+        let mut provider = PROVIDER;
+        // SAFETY: 全 0 是有效的空规则
+        let mut filter: FWPM_FILTER0 = unsafe { zeroed() };
+        filter.filterKey = rule.key();
+        filter.displayData.name = name.as_mut_ptr();
+        filter.providerKey = &mut provider;
+        filter.subLayerKey = SUBLAYER;
+        filter.layerKey = match rule.v6 {
+            false => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            true => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        };
+        filter.flags = FWPM_FILTER_FLAG_PERSISTENT;
+        filter.action.r#type = FWP_ACTION_PERMIT;
+        if rule.block {
+            // 不让别的软件的规则改成放行
+            filter.flags |= FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT;
+            filter.action.r#type = FWP_ACTION_BLOCK;
+        }
+        filter.weight.r#type = FWP_UINT8;
+        filter.weight.Anonymous.uint8 = rule.weight;
+        filter.numFilterConditions = conditions.len() as u32;
+        filter.filterCondition = conditions.as_mut_ptr();
+        // SAFETY: 规则里的指针都指向上面还活着的数据
+        check(unsafe { FwpmFilterAdd0(self.0, &filter, access, ptr::null_mut()) })
+    }
+}
+
+/// 装上规则，已有的先删掉。长期有效，要管理员
+pub fn install() -> io::Result<()> {
+    let engine = Engine::open()?;
+    let (access, _) = descriptor(ACCESS)?;
+    let mut name = wide("IOSwitch");
+    // SAFETY: 全 0 是有效的空结构体
+    let (mut provider, mut layer): (FWPM_PROVIDER0, FWPM_SUBLAYER0) = unsafe { zeroed() };
+    let mut owner = PROVIDER;
+    provider.providerKey = PROVIDER;
+    provider.displayData.name = name.as_mut_ptr();
+    provider.flags = FWPM_PROVIDER_FLAG_PERSISTENT;
+    layer.subLayerKey = SUBLAYER;
+    layer.displayData.name = name.as_mut_ptr();
+    layer.flags = FWPM_SUBLAYER_FLAG_PERSISTENT;
+    layer.providerKey = &mut owner;
+    // 比其他软件的先判断
+    layer.weight = u16::MAX;
+    engine.change(|| {
+        engine.clear()?;
+        // SAFETY: 结构体里的指针都活到调用结束
+        unsafe {
+            check(FwpmProviderAdd0(engine.0, &provider, access.0))?;
+            check(FwpmSubLayerAdd0(engine.0, &layer, access.0))?;
+        }
+        rules()
+            .iter()
+            .try_for_each(|rule| engine.add(rule, access.0))
+    })
+}
+
+/// 删掉规则，要管理员
+pub fn remove() -> io::Result<()> {
+    let engine = Engine::open()?;
+    engine.change(|| engine.clear())
+}
+
+/// 装过规则，不管是哪个版本的
+pub fn present() -> bool {
+    let mut found = ptr::null_mut();
+    // SAFETY: 查到的子层由 FwpmFreeMemory0 释放
+    Engine::open().is_ok_and(|engine| unsafe {
+        let code = FwpmSubLayerGetByKey0(engine.0, &SUBLAYER, &mut found);
+        FwpmFreeMemory0((&raw mut found).cast());
+        code != FWP_E_SUBLAYER_NOT_FOUND as u32
+    })
+}
+
+/// 这一版的规则都在。普通权限就能查，不产生拦截记录
+pub fn installed() -> io::Result<bool> {
+    let engine = Engine::open()?;
+    for rule in rules() {
+        let mut found: *mut FWPM_FILTER0 = ptr::null_mut();
+        // SAFETY: 查到的规则由 FwpmFreeMemory0 释放
+        let disabled = unsafe {
+            let code = FwpmFilterGetByKey0(engine.0, &rule.key(), &mut found);
+            if code == FWP_E_FILTER_NOT_FOUND as u32 {
+                return Ok(false);
+            }
+            check(code)?;
+            let flags = (*found).flags;
+            FwpmFreeMemory0((&raw mut found).cast());
+            flags & FWPM_FILTER_FLAG_DISABLED != 0
+        };
+        if disabled {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// ---- 标记 ----
+
+fn sid(text: &str) -> io::Result<Local> {
+    let mut found = ptr::null_mut();
+    // SAFETY: 文字以 0 结尾，输出指针有效
+    if unsafe { ConvertStringSidToSidW(wide(text).as_ptr(), &mut found) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Local(found))
+}
+
+/// 标记组设成了只用于拒绝，而且是我们设的，不是浏览器的沙箱
+fn has_mark(token: HANDLE) -> io::Result<bool> {
+    let mut size = 0;
+    // SAFETY: 第一次只查询长度，第二次的缓冲区按 usize 对齐、长度不小于 size
+    let buffer = unsafe {
+        GetTokenInformation(token, TokenGroups, ptr::null_mut(), 0, &mut size);
+        let mut buffer = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+        if GetTokenInformation(
+            token,
+            TokenGroups,
+            buffer.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        buffer
+    };
+    let (mark, local) = (sid(MARK)?, sid(LOCAL)?);
+    let mut marked = false;
+    let mut enabled = false;
+    // SAFETY: 系统按 GroupCount 填好了数组，里面的 SID 指向同一个缓冲区
+    unsafe {
+        let groups = buffer.as_ptr().cast::<TOKEN_GROUPS>();
+        let first = (&raw const (*groups).Groups).cast::<SID_AND_ATTRIBUTES>();
+        for group in std::slice::from_raw_parts(first, (*groups).GroupCount as usize) {
+            let on = |flag: i32| group.Attributes & flag as u32 != 0;
+            if EqualSid(group.Sid, mark.0) != 0 {
+                marked = on(SE_GROUP_USE_FOR_DENY_ONLY);
+            } else if EqualSid(group.Sid, local.0) != 0 {
+                enabled = on(SE_GROUP_ENABLED);
+            }
+        }
+    }
+    Ok(marked && enabled)
+}
+
+fn open_token(process: HANDLE, access: u32) -> io::Result<OwnedHandle> {
+    let mut token = ptr::null_mut();
+    // SAFETY: 输出指针有效，成功后句柄交给 OwnedHandle
+    unsafe {
+        if OpenProcessToken(process, access, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedHandle::from_raw_handle(token))
+    }
+}
+
+/// 这个进程带着标记，规则管得到它
+pub fn marked(process: &Process) -> io::Result<bool> {
+    has_mark(open_token(process.raw(), TOKEN_QUERY)?.as_raw_handle())
+}
+
+fn make_token() -> io::Result<OwnedHandle> {
+    let own = open_token(
+        // SAFETY: 伪句柄不用关闭
+        unsafe { GetCurrentProcess() },
+        TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+    )?;
+    let mark = sid(MARK)?;
+    let disable = SID_AND_ATTRIBUTES {
+        Sid: mark.0,
+        Attributes: 0,
+    };
+    let mut token = ptr::null_mut();
+    // SAFETY: 只给一个要禁用的组，其余为空；成功后句柄交给 OwnedHandle
+    let token = unsafe {
+        if CreateRestrictedToken(
+            own.as_raw_handle(),
+            0,
+            1,
+            &disable,
+            0,
+            ptr::null(),
+            0,
+            ptr::null(),
+            &mut token,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        OwnedHandle::from_raw_handle(token)
+    };
+    if !has_mark(token.as_raw_handle())? {
+        return Err(io::Error::other("这种登录方式用不了断网保护"));
+    }
+    Ok(token)
+}
+
+/// 带标记的令牌，用来创建进程
+pub(crate) fn token() -> io::Result<&'static OwnedHandle> {
+    static TOKEN: OnceLock<OwnedHandle> = OnceLock::new();
+    if let Some(token) = TOKEN.get() {
+        return Ok(token);
+    }
+    let token = make_token()?;
+    Ok(TOKEN.get_or_init(|| token))
+}
+
+// ---- 核对 ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Blocked,
+    /// 没有网络，直连也出不去
+    Offline,
+    Open,
+}
+
+impl Answer {
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Blocked => 0,
+            Self::Open => 1,
+            Self::Offline => 2,
+        }
+    }
+
+    fn from_code(code: u32) -> Option<Self> {
+        [Self::Blocked, Self::Open, Self::Offline]
+            .into_iter()
+            .find(|answer| u32::from(answer.code()) == code)
+    }
+}
+
+/// 直连一次外网。由带标记的 `ioswitch __fence probe` 执行
+pub fn attempt() -> Answer {
+    match TcpStream::connect_timeout(&OUTSIDE, ATTEMPT) {
+        Err(error) => match error.raw_os_error() {
+            Some(WSAEACCES) => Answer::Blocked,
+            Some(WSAENETUNREACH | WSAEHOSTUNREACH | WSAENETDOWN | WSAEADDRNOTAVAIL) => {
+                Answer::Offline
+            }
+            _ => Answer::Open,
+        },
+        Ok(_) => Answer::Open,
+    }
+}
+
+/// 真的启动一个带标记的程序去连，看拦不拦得住
+fn probe(cli: &Path) -> Result<(), Problem> {
+    let run = || {
+        let args = [COMMAND.into(), "probe".into()];
+        let env: Vec<_> = std::env::vars_os().collect();
+        let mut child = process::spawn_detached(cli, &args, &env)?;
+        child.resume()?;
+        let code = child.process.wait(Some(PROBE))?;
+        if code.is_none() {
+            child.process.kill(1);
+        }
+        io::Result::Ok(code.and_then(Answer::from_code))
+    };
+    match run() {
+        Ok(Some(Answer::Blocked | Answer::Offline)) => Ok(()),
+        Ok(Some(Answer::Open)) => Err(Problem::Open),
+        Ok(None) | Err(_) => Err(Problem::Unfinished),
+    }
+}
+
+fn look() -> Result<(), Problem> {
+    match installed()? {
+        true => Ok(()),
+        false => Err(Problem::Missing),
+    }
+}
+
+type Check = Arc<dyn Fn() -> Result<(), Problem> + Send + Sync>;
+
+/// 怎么核对断网保护还管用
+#[derive(Clone)]
+pub struct Fence {
+    /// 查规则在不在，很快
+    look: Check,
+    /// 真的连一次
+    probe: Check,
+}
+
+impl Fence {
+    /// `cli` 是同版的 ioswitch.exe，试连时由它带着标记去连
+    pub fn new(cli: &Path) -> Self {
+        let cli = cli.to_path_buf();
+        Self {
+            look: Arc::new(look),
+            probe: Arc::new(move || probe(&cli)),
+        }
+    }
+
+    /// 测试用：模拟保护没装或失效
+    pub fn testing(check: impl Fn() -> Result<(), Problem> + Send + Sync + 'static) -> Self {
+        Self {
+            look: Arc::new(check),
+            probe: Arc::new(|| Ok(())),
+        }
+    }
+
+    /// 打开终端或网页版前核对：规则都在，而且真的拦得住
+    pub fn verify(&self) -> Result<(), Problem> {
+        (self.look)()?;
+        (self.probe)()
+    }
+}
+
+/// 现在从哪个地址出去。只查路由，不发包
+fn route() -> Option<IpAddr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect(OUTSIDE).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// 开着的时候接着核对：每秒查规则在不在，每 10 秒和换了网络后试连一次
+pub struct Watch {
+    fence: Fence,
+    look: Instant,
+    probe: Instant,
+    route: Option<IpAddr>,
+    failed: bool,
+}
+
+impl Watch {
+    pub fn new(fence: Fence) -> Self {
+        Self {
+            fence,
+            look: Instant::now(),
+            probe: Instant::now() + PROBE_EVERY,
+            route: route(),
+            failed: false,
+        }
+    }
+
+    /// 随时可以调用，没到时间什么也不做。连续两次都不对才返回原因。
+    /// 试连没跑完不算不对，下次再试：关掉终端会丢没保存的内容，要确定失效了才关
+    pub fn poll(&mut self) -> Option<Problem> {
+        let now = Instant::now();
+        if now < self.look {
+            return None;
+        }
+        self.look = now + LOOK_EVERY;
+        let route = route();
+        let moved = std::mem::replace(&mut self.route, route) != route;
+        let result = if self.failed || moved || now >= self.probe {
+            self.probe = now + PROBE_EVERY;
+            self.fence.verify()
+        } else {
+            (self.fence.look)()
+        };
+        if matches!(result, Err(Problem::Unfinished)) {
+            return None;
+        }
+        let before = std::mem::replace(&mut self.failed, result.is_err());
+        result.err().filter(|_| before)
+    }
+}
+
+/// 请求管理员确认后装上。用户取消时返回 [`Refused::Cancelled`]
+pub fn request_install(cli: &Path) -> Result<(), Refused> {
+    if process::current_elevated() {
+        return Ok(install()?);
+    }
+    let code = process::run_elevated(cli, &format!("{COMMAND} install"))?;
+    if code != 0 || !installed()? {
+        return Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32).into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::PathBuf, sync::Mutex};
+
+    use super::*;
+
+    #[test]
+    fn every_rule_has_its_own_key() {
+        let mut keys: Vec<_> = rules()
+            .iter()
+            .map(|rule| {
+                let key = rule.key();
+                (key.data1, key.data2, key.data3, key.data4)
+            })
+            .collect();
+        let count = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!((keys.len(), count), (12, 12));
+    }
+
+    /// 不要管理员就能打标记，子进程再启动的程序也带着
+    #[test]
+    fn children_carry_the_mark_and_this_process_does_not() {
+        assert!(!marked(&Process::current()).unwrap());
+        let cmd = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+        let env: Vec<_> = std::env::vars_os().collect();
+        let args = ["/d", "/c", "cmd /d /c ping -n 9 127.0.0.1"].map(Into::into);
+        let mut child = process::spawn_detached(&cmd, &args, &env).unwrap();
+        assert!(marked(&child.process).unwrap());
+        child.resume().unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        let inner = loop {
+            let all = process::snapshot().unwrap();
+            // 另外还有一个 conhost.exe
+            let inner = all.iter().find(|entry| {
+                entry.parent == child.process.id() && entry.name.eq_ignore_ascii_case("cmd.exe")
+            });
+            if let Some(inner) = inner {
+                break Process::open(inner.pid).unwrap();
+            }
+            assert!(Instant::now() < end, "子进程没有启动");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(marked(&inner).unwrap());
+        inner.kill(1);
+        child.process.kill(1);
+    }
+
+    /// 失效一次可能是碰巧，连续两次才算，恢复后重新计。没跑完的不计
+    #[test]
+    fn watch_needs_two_failures_in_a_row() {
+        let missing = || Err(Problem::Missing);
+        let slow = || Err(Problem::Unfinished);
+        let answers = [
+            Ok(()),
+            missing(),
+            Ok(()),
+            slow(),
+            slow(),
+            missing(),
+            slow(),
+            missing(),
+        ];
+        let expected = [false, false, false, false, false, false, false, true];
+        let left = Mutex::new(answers.into_iter());
+        let mut watch = Watch::new(Fence::testing(move || left.lock().unwrap().next().unwrap()));
+        for (at, expected) in expected.into_iter().enumerate() {
+            watch.look = Instant::now();
+            assert_eq!(watch.poll().is_some(), expected, "第 {at} 次");
+            assert!(watch.poll().is_none(), "没到时间不查");
+        }
+    }
+}

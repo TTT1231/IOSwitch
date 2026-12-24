@@ -2029,6 +2029,11 @@ dialog.edit {
 .switch:checked::after {
     translate: 16px 0;
 }
+/* 一直开着，不能关 */
+.switch.locked {
+    background: var(--line-strong);
+    cursor: default;
+}
 /* 整个弹窗只有一条滚动条，节点标题滚到顶部后停住 */
 .node-list {
     margin-top: 16px;

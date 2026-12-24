@@ -122,7 +122,7 @@ impl Core {
     }
 
     /// 用户选好了账号
-    pub fn choose_link(&self, seq: u64, account: &str) -> Result<(), String> {
+    pub fn choose_link(&self, seq: u64, account: &str) -> Result<bool, String> {
         let pending = {
             let mut inner = lock(&self.inner);
             let current = inner.saved.current.clone();
@@ -149,7 +149,7 @@ pub async fn choose_link(
     core: State<'_, Arc<Core>>,
     seq: u64,
     account: String,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     blocking(core, move |core| core.choose_link(seq, &account)).await
 }
 

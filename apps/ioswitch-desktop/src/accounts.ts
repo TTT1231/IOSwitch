@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 import { browserLogo, browserName, browserPicker, defaultBrowser } from "./browsers";
+import { offerFence } from "./fence";
 import type { BrowserId, Platform, Profile, SavedAccount, Snapshot, WebState } from "./types";
 import {
     closeDialog,
@@ -133,15 +134,22 @@ async function openWeb(account: Account) {
     opening.add(account.id);
     host?.draw();
     let problem = "";
+    let wrote = false;
     try {
-        await invoke("open_web", { id: account.id });
+        wrote = await invoke<boolean>("open_web", { id: account.id });
     } catch (error) {
         problem = String(error);
     }
     await host?.refresh();
     opening.delete(account.id);
     host?.draw();
+    if (!offerFence(problem, () => void openWeb(account))) opened(problem, wrote);
+}
+
+/** `wrote` 是第一次给 Chrome 写了系统策略。日常用的 Chrome 也会显示那句话，要说明是怎么来的 */
+function opened(problem: string, wrote: boolean) {
     if (problem) toast(problem, true);
+    else if (wrote) toast("已开启 WebRTC 防护，Chrome 会显示「由贵单位管理」");
 }
 
 /** 自动打开时没通过的，逐个提示一次 */
@@ -207,15 +215,16 @@ async function openLink(link: NonNullable<Snapshot["link"]>, id: string) {
     opening.add(id);
     host?.draw();
     let problem = "";
+    let wrote = false;
     try {
-        await invoke("choose_link", { seq: link.seq, account: id });
+        wrote = await invoke<boolean>("choose_link", { seq: link.seq, account: id });
     } catch (error) {
         problem = String(error);
     }
     await host?.refresh();
     opening.delete(id);
     host?.draw();
-    if (problem) toast(problem, true);
+    opened(problem, wrote);
 }
 
 /** `locked` 表示同类的另一个账号正在启动或停止。断网时不能启动，只能停止 */

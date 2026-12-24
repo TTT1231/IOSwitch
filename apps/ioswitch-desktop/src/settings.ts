@@ -131,7 +131,7 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
             <div class="row group-head" data-key="head">${icon("globe")}<h2>浏览器</h2></div>
             ${snapshot.browsers.map(browserRow).join("")}
             <label class="row pref" data-key="language">语言跟随出口<input type="checkbox" role="switch" class="switch" id="follow-language" ${snapshot.follow_language ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
-            <label class="row pref" data-key="webrtc">WebRTC 防护<input type="checkbox" role="switch" class="switch" id="webrtc-guard" ${snapshot.webrtc_guard ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
+            <label class="row pref" data-key="webrtc">WebRTC 防护<input type="checkbox" role="switch" class="switch locked" checked disabled /></label>
             ${placeRow(snapshot)}
         </section>
         <section class="card group" data-key="quit">
@@ -349,12 +349,6 @@ export function bindSettings(next: Host) {
                 input,
                 "set_follow_language",
                 on ? "语言会跟随出口，下次打开网页版时生效" : "语言不再跟随出口，下次打开网页版时生效",
-            );
-        if (input.id === "webrtc-guard")
-            return setSwitch(
-                input,
-                "set_webrtc_guard",
-                on ? "WebRTC 防护已开启，下次打开网页版时生效" : "WebRTC 防护已关闭，下次打开网页版时生效",
             );
         if (input.name !== "terminal-args") return;
         const shell = findShell(input.dataset.shell);

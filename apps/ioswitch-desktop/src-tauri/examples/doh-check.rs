@@ -343,7 +343,6 @@ fn load_profile(args: &Args) -> Check<(Profile, Vec<u16>)> {
         name: "DoH E2E".into(),
         chain,
         exit_ip: None,
-        lan: vec![],
     };
     Ok((profile, config.ports()))
 }

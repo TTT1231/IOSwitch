@@ -17,6 +17,7 @@ use ioswitch_desktop_lib::{
     ipc,
     network::{App, Host, Settings, Shell},
 };
+use ioswitch_terminal::fence::{Fence, Problem};
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, GenerateConsoleCtrlEvent, INPUT_RECORD, KEY_EVENT,
     LEFT_CTRL_PRESSED, WriteConsoleInputW,
@@ -1768,7 +1769,7 @@ fn autorun_cmd_runs_once_before_the_check() {
 }
 
 /// Windows PowerShell 5.1 的联网命令默认不读代理变量。受管终端和普通连接里都要经过档案，
-/// 局域网地址上的服务收到请求就是直连了
+/// 局域网和本机照常能用
 #[test]
 fn terminal_cli_windows_powershell_requests_use_the_profile() {
     use std::io::Write as _;
@@ -1844,11 +1845,7 @@ $lines = foreach ($way in $ways.Keys) {{ foreach ($u in 'http://{ip}:{}/', 'http
                     .unwrap_or_else(|| panic!("{who} {way} 没有结果：{shown}"))
                     .to_string()
             };
-            assert_eq!(
-                result(&ip.to_string()),
-                "failed",
-                "{who} {way} 直连了局域网"
-            );
+            assert_eq!(result(&ip.to_string()), "lan", "{who} {way} 连不上局域网");
             assert_eq!(result("probe.test"), "via-upstream", "{who} {way}：{shown}");
             assert_eq!(result("localhost"), "direct", "{who} {way} 连不上本机服务");
         }
@@ -2059,20 +2056,16 @@ setTimeout(() => process.exit(), 60000);
     child.wait().unwrap();
 }
 
-/// 不认代理变量的程序也绕不过档案：受管终端、普通连接里往外发的数据都卡住，
-/// 经档案的请求照常。地址是文档专用的，不会发给谁
+/// 不认代理变量的程序也绕不过档案：受管终端、普通连接里直连外网立即被拒绝，
+/// 它们启动的程序也一样，经档案的请求照常。地址是文档专用的，不通向任何机器
 #[test]
 fn terminal_cli_programs_cannot_bypass_the_profile() {
-    const COUNT: usize = 20;
-    let outside = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    for _ in 0..COUNT {
-        outside.send_to(&[0; 1000], "192.0.2.1:9").unwrap();
-    }
     let mut world = World::new();
     let (desktop, _a, _b) = desktop(&mut world);
+    // 10013 是 Windows 说不允许连接。没拦住的话要等到超时
     let line = |who: &str| {
         format!(
-            "curl.exe -sk -m 10 -o nul https://{who}.cut.test/ & powershell -NoProfile -Command \"$ErrorActionPreference = 'Stop'; Add-Content {who}.txt begin; $u = New-Object Net.Sockets.UdpClient; 1..{COUNT} | ForEach-Object {{ [void]$u.Send((New-Object byte[] 1000), 1000, '192.0.2.1', 9); Add-Content {who}.txt sent }}\""
+            "curl.exe -sk -m 10 -o nul https://{who}.cut.test/ & cmd /d /c powershell -NoProfile -Command \"foreach ($at in '192.0.2.1', '2001:db8::1') {{ $e = try {{ (New-Object Net.Sockets.Socket ([Net.IPAddress]$at).AddressFamily, Stream, Tcp).Connect($at, 443) }} catch {{ $_.Exception.InnerException.ErrorCode }}; Add-Content {who}.txt $e }}; Add-Content {who}.txt end\""
         )
     };
     let shell = desktop
@@ -2091,23 +2084,64 @@ fn terminal_cli_programs_cannot_bypass_the_profile() {
     write!(child.stdin.as_mut().unwrap(), "{}\r\n", line("plain")).unwrap();
     for who in ["managed", "plain"] {
         let file = world.dir.join(format!("{who}.txt"));
-        read_when_ready(&file, |text| text.contains("begin"));
+        let text = read_when_ready(&file, |text| text.contains("end"));
+        let codes: Vec<_> = text.lines().map(str::trim).collect();
+        // 电脑没有 IPv6 时报的是没有路由
+        let [v4, v6, "end"] = codes[..] else {
+            panic!("{who}：{text}");
+        };
+        assert!(
+            v4 == "10013" && ["10013", "10051"].contains(&v6),
+            "{who}：{text}"
+        );
         assert!(
             world.saw("socks", &format!("{who}.cut.test")),
             "{who} 走不了档案"
         );
-    }
-    thread::sleep(Duration::from_secs(3));
-    for who in ["managed", "plain"] {
-        let sent = fs::read_to_string(world.dir.join(format!("{who}.txt"))).unwrap();
-        let sent = sent.matches("sent").count();
-        assert!(sent < COUNT, "{who} 里的程序能直接往外发数据");
     }
     let _ = Command::new("taskkill")
         .creation_flags(NO_WINDOW)
         .args(["/F", "/T", "/PID", &child.id().to_string()])
         .output();
     child.wait().unwrap();
+}
+
+/// 断网保护没装好就不打开，开着的时候失效了就全部关掉
+#[test]
+fn terminal_cli_needs_the_fence_all_the_time() {
+    let mut world = World::new();
+    let up = Arc::new(AtomicBool::new(false));
+    let state = up.clone();
+    world.settings.fence = Some(Fence::testing(move || {
+        match state.load(Ordering::Relaxed) {
+            true => Ok(()),
+            false => Err(Problem::Missing),
+        }
+    }));
+    let (desktop, _a, _b) = desktop(&mut world);
+    let open = || {
+        desktop.core.network().launch_terminal(
+            &shell_app("Cmd", cmd(), &world.dir),
+            Shell::Cmd,
+            None,
+            None,
+        )
+    };
+    let error = open().unwrap_err().to_string();
+    assert!(error.contains("还没有安装断网保护"), "{error}");
+    assert_eq!(desktop.core.snapshot().manager.status, Status::Running);
+
+    up.store(true, Ordering::Relaxed);
+    let shell = open().unwrap();
+    assert!(alive(shell));
+    up.store(false, Ordering::Relaxed);
+    assert!(wait(|| !alive(shell)), "失效后终端还开着");
+    let mut error = None;
+    assert!(wait(|| {
+        error = desktop.core.snapshot().manager.error;
+        error.is_some()
+    }));
+    assert!(error.unwrap().contains("断网保护失效"));
 }
 
 /// 工具自己的配置里写了别的代理：能用变量盖过去的照样走档案，盖不过去的在进入时提醒

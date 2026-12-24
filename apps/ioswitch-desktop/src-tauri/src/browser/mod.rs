@@ -11,6 +11,8 @@ use std::{ffi::OsString, fs, io, path::Path, path::PathBuf, time::Duration};
 use ioswitch_terminal::webrtc::{Policy, Root, read_text};
 use serde::{Deserialize, Serialize};
 
+use crate::network::WEB_HOST;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Browser {
@@ -162,7 +164,7 @@ pub fn args(
     };
     let mut args = vec![
         with("--user-data-dir=", dir),
-        format!("--proxy-server=http://127.0.0.1:{proxy_port}").into(),
+        format!("--proxy-server=http://{WEB_HOST}:{proxy_port}").into(),
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
         // 关掉最后一个窗口后不留在后台

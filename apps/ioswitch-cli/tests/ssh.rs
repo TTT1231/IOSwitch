@@ -37,9 +37,10 @@ fn serve(stream: TcpStream, seen: &Mutex<Vec<String>>) -> std::io::Result<()> {
     }
     let target = request.split_whitespace().nth(1).unwrap_or("?").to_string();
     let mut stream = stream;
-    // 模拟节点不放行端口：Mihomo 先答应，连不上再断开
+    // 模拟节点不放行端口：Mihomo 先答应，连不上再断开。ssh 发来的数据没人收，连接是被重置的
     stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")?;
     if target.starts_with("blocked.test") {
+        stream.peek(&mut [0])?;
         seen.lock().unwrap().push(target);
         return Ok(());
     }
@@ -453,32 +454,4 @@ fn bash_commands_use_the_profile() {
             .ends_with(r"'a.test' '/usr/bin/it'\''s here'"),
         "{shown}"
     );
-}
-
-/// 终端里的程序不能直接连外面，局域网经转发口连，不经过档案
-#[test]
-fn lan_hosts_go_through_the_relay() {
-    let world = World::new();
-    let lan = Proxy::start();
-    for path in both() {
-        for host in ["10.9.8.7", "git@192.168.250.1"] {
-            finish(
-                world
-                    .shim("ssh", &path)
-                    .env(ssh::LAN, format!("127.0.0.1:{}", lan.port))
-                    .args(QUIET)
-                    .arg(host),
-            );
-        }
-    }
-    assert_eq!(
-        lan.targets(4),
-        [
-            "10.9.8.7:22",
-            "10.9.8.7:22",
-            "192.168.250.1:22",
-            "192.168.250.1:22"
-        ]
-    );
-    assert!(world.seen().is_empty(), "局域网经过了档案");
 }

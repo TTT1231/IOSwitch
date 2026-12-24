@@ -8,7 +8,11 @@ use ioswitch_desktop_lib::{
     browser::{Browser, check::Match},
     network::WebState,
 };
-use ioswitch_terminal::webrtc::Policy;
+use ioswitch_terminal::{
+    fence::{self, Fence, Problem},
+    process::Process,
+    webrtc::Policy,
+};
 
 use super::{direct::Direct, poll::Poll, *};
 
@@ -206,6 +210,15 @@ fn preferences(dir: &Path) -> Json {
     serde_json::from_slice(&fs::read(dir.join("Default/Preferences")).unwrap()).unwrap()
 }
 
+#[test]
+fn web_stays_closed_without_the_fence() {
+    let web = Web::with(|settings| {
+        settings.fence = Some(Fence::testing(|| Err(Problem::Open)));
+    });
+    let id = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    web.assert_blocked(&id, "断网保护没有生效");
+}
+
 /// 同一档案里 Edge 和 Chrome 一起开：核对通过才访问网站，重复点不多开，停档时自己退出
 #[test]
 fn web_opens_each_account_in_its_own_browser() {
@@ -230,6 +243,11 @@ fn web_opens_each_account_in_its_own_browser() {
         let check = web.check.unwrap();
         assert_eq!(check.exit.result, Match::Same);
         assert_eq!(check.exit.actual.as_deref(), Some(EXIT));
+    }
+    // 直连外网由断网保护按标记拦下
+    for account in [&gpt, &claude] {
+        let root = Process::open_query(web.roots(account)[0]).unwrap();
+        assert!(fence::marked(&root).unwrap(), "浏览器没有带标记");
     }
     let root = web.roots(&gpt);
     assert_eq!(root.len(), 1);

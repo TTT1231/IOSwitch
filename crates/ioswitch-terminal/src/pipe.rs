@@ -32,7 +32,7 @@ use windows_sys::Win32::{
             GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
         },
-        Threading::{CreateEventW, ResetEvent, WaitForSingleObject},
+        Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject},
     },
 };
 
@@ -423,12 +423,16 @@ impl Listener {
         let event = Event::new()?;
         let connected = pipe.overlapped(&event, wait, |overlapped| {
             // SAFETY: 句柄和 OVERLAPPED 都有效
-            let ok = unsafe { ConnectNamedPipe(pipe.handle.as_raw_handle(), overlapped) };
-            // SAFETY: 读取刚才调用的错误码
-            if ok == 0 && unsafe { GetLastError() } == ERROR_PIPE_CONNECTED {
-                return 1;
+            unsafe {
+                let ok = ConnectNamedPipe(pipe.handle.as_raw_handle(), overlapped);
+                if ok == 0 && GetLastError() == ERROR_PIPE_CONNECTED {
+                    // 对方抢先连上了。这时系统既不改状态也不通知，不自己补上就会一直等
+                    (*overlapped).Internal = 0;
+                    SetEvent((*overlapped).hEvent);
+                    return 1;
+                }
+                ok
             }
-            ok
         });
         match connected {
             Ok(_) => {
@@ -498,6 +502,21 @@ mod tests {
             default_name().unwrap(),
             crate::protocol::ticket()
         )
+    }
+
+    /// 对方可能抢在 `accept` 之前就连上了，这时系统不会再通知一次
+    #[test]
+    fn client_may_connect_before_accept() {
+        let name = test_name("early");
+        let listener = Listener::bind(&name).unwrap();
+        for _ in 0..3 {
+            let _client = connect(&name, Wait::up_to(Duration::from_secs(5))).unwrap();
+            let begun = Instant::now();
+            listener
+                .accept(Wait::up_to(Duration::from_secs(5)))
+                .unwrap();
+            assert!(begun.elapsed() < Duration::from_secs(1));
+        }
     }
 
     #[test]

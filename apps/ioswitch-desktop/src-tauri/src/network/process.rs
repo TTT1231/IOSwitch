@@ -22,7 +22,7 @@ use std::{
 use super::Linker;
 use ioswitch_terminal::{
     links,
-    process::{Job as ShellJob, Process as Peer},
+    process::{Job as ShellJob, Process as Peer, Suspended},
 };
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessInformation,
@@ -167,6 +167,18 @@ impl Job {
         }
     }
 
+    /// 放进作业再让它运行。用于带断网标记的程序
+    pub fn start(&self, program: impl FnOnce() -> io::Result<Suspended>) -> io::Result<Peer> {
+        let _starting = starting();
+        let mut child = program()?;
+        // SAFETY: 两个句柄在调用期间都有效。放不进去时丢弃 child，挂起的进程随之结束
+        if unsafe { AssignProcessToJobObject(self.0, child.process.raw()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        child.resume()?;
+        child.process.try_clone()
+    }
+
     /// 把别的程序替我们打开的窗口助手放进作业。必须真的进了作业才算成功，
     /// 不能退回只保留句柄：IOSwitch 被强制结束时只有作业能保证关掉它
     pub fn enroll(&self, process: &Peer) -> io::Result<()> {
@@ -185,10 +197,9 @@ impl Job {
     /// 另建一个空作业放受管终端的 Shell。微软商店版 PowerShell 创建时自带作业，
     /// Windows 不许它再进已经有窗口助手的作业，空的可以。返回给助手用的句柄，
     /// 助手创建 Shell 后立即放进去，之后任何一方消失都不会留下 Shell。
-    /// 里面的程序不能绕过档案直接联网。给了 `linker` 就拦下里面打开外部网页的日常浏览器
+    /// 给了 `linker` 就拦下里面打开外部网页的日常浏览器
     pub fn share_shell(&self, helper: &Peer, linker: Option<Linker>) -> io::Result<u64> {
         let job = ShellJob::new()?;
-        job.cut_network()?;
         let watch = linker
             .map(|linker| links::watch(job.as_handle(), move |url| linker(&url)))
             .transpose()?;
@@ -384,8 +395,8 @@ impl Job {
         Ok(true)
     }
 
-    /// 把脱离了作业的后代收进来。终端的放进断了网的 Shell 作业，进不去就单独给它建一个，
-    /// 也断网。连空作业也进不了时，停止时还能按句柄结束，IOSwitch 被强制结束时会留下
+    /// 把脱离了作业的后代收进来。终端的放进 Shell 的作业，进不去就单独给它建一个。
+    /// 连空作业也进不了时，停止时还能按句柄结束，IOSwitch 被强制结束时会留下
     fn adopt(&self, process: HANDLE) -> Option<ShellJob> {
         // SAFETY: 两个句柄在调用期间由调用者和 self 持有
         let assign = |job: HANDLE| unsafe { AssignProcessToJobObject(job, process) } != 0;
@@ -394,9 +405,6 @@ impl Job {
             return None;
         }
         let job = ShellJob::new().ok()?;
-        if shell.is_some() {
-            job.cut_network().ok()?;
-        }
         assign(job.raw()).then_some(job)
     }
 
@@ -510,6 +518,11 @@ impl Apps {
         self.0.retain(|job| {
             Arc::strong_count(job) > 1 || job.track_children().is_err() || !job.is_empty()
         });
+    }
+
+    /// 还有程序在运行，包括窗口关掉后留下的
+    pub fn active(&self) -> bool {
+        self.0.iter().any(|job| !job.is_empty())
     }
 
     pub fn track_children(&self) -> io::Result<Vec<u32>> {

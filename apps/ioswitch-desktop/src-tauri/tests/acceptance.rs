@@ -23,8 +23,8 @@ use clean_env as _;
 use ioswitch_desktop_lib::{
     app::{Core, ShellId, ShellPatch},
     network::{
-        App, ControllerProbe, Endpoint, Error, Host, LanRule, Manager, Profile, Settings, Shell,
-        Stall, Status, clash::ClashConfig, ipcheck, render,
+        App, ControllerProbe, Endpoint, Error, Host, Manager, Profile, Settings, Shell, Stall,
+        Status, clash::ClashConfig, ipcheck, render,
     },
     proxies::ProxyInfo,
     terminals::{self, Finder, Window},
@@ -163,7 +163,6 @@ impl World {
             name: name.into(),
             chain: vec![serde_yaml_ng::from_str::<Yaml>(&node).unwrap().into()],
             exit_ip: Some(EXIT.parse().unwrap()),
-            lan: vec![],
         }
     }
 
@@ -244,9 +243,14 @@ impl World {
 
     /// 经 Listener 请求，返回响应和本次新增的内核日志
     fn rejected(&self, at: Endpoint, url: &str, target: &str) {
+        self.rejected_by("127.0.0.1", at, url, target);
+    }
+
+    /// `host` 是入口的本机地址，终端和网页版各一个
+    fn rejected_by(&self, host: &str, at: Endpoint, url: &str, target: &str) {
         let read = || fs::read_to_string(&self.settings.log_file).unwrap();
         let before = read().len();
-        let (code, body) = via(at, url);
+        let (code, body) = via_host(host, at, url);
         assert!(
             !matches!(code.as_bytes()[0], b'2' | b'4'),
             "{url} 没有被拒绝：{code} {body}"
@@ -317,11 +321,15 @@ fn curl(args: &[&str]) -> (String, String) {
 }
 
 fn via(at: Endpoint, url: &str) -> (String, String) {
+    via_host("127.0.0.1", at, url)
+}
+
+fn via_host(host: &str, at: Endpoint, url: &str) -> (String, String) {
     curl(&[
         "--noproxy",
         "",
         "-x",
-        &format!("http://127.0.0.1:{}", at.proxy_port),
+        &format!("http://{host}:{}", at.proxy_port),
         url,
     ])
 }
@@ -527,7 +535,6 @@ fn node_profile(name: &str, kind: &str, port: u16) -> Profile {
         name: name.into(),
         chain: vec![serde_yaml_ng::from_str::<Yaml>(&node).unwrap().into()],
         exit_ip: None,
-        lan: vec![],
     }
 }
 
@@ -571,7 +578,6 @@ rules: ['MATCH,DIRECT']
         name: name.into(),
         chain: config.chain(name).unwrap(),
         exit_ip: Some(EXIT.parse().unwrap()),
-        lan: vec![],
     }
 }
 
@@ -3539,13 +3545,18 @@ fn generated_config_is_complete() {
 
     let config: Yaml = serde_yaml_ng::from_str(&text).unwrap();
     let entry = config["listeners"].as_sequence().unwrap();
-    assert_eq!(entry.len(), 1);
-    assert_eq!(entry[0]["type"], "mixed");
-    assert_eq!(entry[0]["listen"], "127.0.0.1");
-    assert_eq!(entry[0]["port"], 17990);
-    assert_eq!(entry[0]["udp"], false);
-    assert!(entry[0]["users"].as_sequence().unwrap().is_empty());
-    assert_eq!(entry[0]["rule"], "ioswitch-profile");
+    assert_eq!(entry.len(), 2);
+    for (entry, listen, rule) in [
+        (&entry[0], "127.0.0.1", "ioswitch-profile"),
+        (&entry[1], "127.0.0.2", "ioswitch-web"),
+    ] {
+        assert_eq!(entry["type"], "mixed");
+        assert_eq!(entry["listen"], listen);
+        assert_eq!(entry["port"], 17990);
+        assert_eq!(entry["udp"], false);
+        assert!(entry["users"].as_sequence().unwrap().is_empty());
+        assert_eq!(entry["rule"], rule);
+    }
     assert_eq!(config["external-controller"], "127.0.0.1:17991");
     assert_eq!(
         config["log-level"].as_str(),
@@ -3802,7 +3813,12 @@ fn listeners_belong_to_core() {
         .filter(|(_, pid)| *pid == at.core_pid)
         .map(|x| x.0)
         .collect();
-    let mut expected = [at.proxy_port, at.controller_port].map(|port| format!("127.0.0.1:{port}"));
+    let mut expected = [
+        format!("127.0.0.1:{}", at.proxy_port),
+        format!("127.0.0.1:{}", at.controller_port),
+        // 网页版的入口
+        format!("127.0.0.2:{}", at.proxy_port),
+    ];
     owned.sort();
     expected.sort();
     assert_eq!(owned, expected);
@@ -4080,9 +4096,9 @@ fn app_env_points_to_listener() {
     manager.stop().unwrap();
 }
 
-/// 不传代理参数。若客户端没有使用 Listener，本机内网地址上的服务会返回 lan。
+/// 不传代理参数，访问局域网也经过 Listener
 #[test]
-fn ordinary_node_requests_obey_lan_policy() {
+fn ordinary_node_requests_reach_the_lan_through_the_listener() {
     let ip = lan_ip();
     let world = World::with_lan(Some(ip));
     let manager = Manager::new(world.settings.clone());
@@ -4103,23 +4119,19 @@ fn ordinary_node_requests_obey_lan_policy() {
             )
             .unwrap();
         assert_eq!(output.code, Some(0), "{}", output.stderr);
-        assert_ne!(
-            output.stdout.trim(),
-            "lan",
-            "Node 直接访问了未授权的内网服务"
-        );
+        assert_eq!(output.stdout.trim(), "lan");
         assert!(
             wait(|| manager
                 .route_since(offset, &target)
-                .is_some_and(|line| line.contains("REJECT"))),
-            "没看到本次请求被 Listener 拒绝"
+                .is_some_and(|line| line.contains("DIRECT"))),
+            "没看到本次请求经过 Listener"
         );
     }
 }
 
-/// 对照：同一 Node 命令在关闭环境代理时直连内网服务，开启时被 Listener 拒绝
+/// 对照：同一 Node 命令在关闭环境代理时绕过 Listener，开启时经过它
 #[test]
-fn node_env_off_reaches_lan_but_env_on_is_blocked() {
+fn node_env_decides_whether_the_listener_is_used() {
     let ip = lan_ip();
     let world = World::with_lan(Some(ip));
     let manager = Manager::new(world.settings.clone());
@@ -4175,22 +4187,18 @@ fn node_env_off_reaches_lan_but_env_on_is_blocked() {
             !manager
                 .log_since(offset)
                 .lines()
-                .any(|line| line.contains(&target) && line.contains("REJECT")),
+                .any(|line| line.contains(&target)),
             "NODE_USE_ENV_PROXY=0 时请求仍进了 Listener"
         );
 
         let (offset, on) = run("1");
         assert_eq!(on.code, Some(0), "{}", on.stderr);
-        assert_ne!(
-            on.stdout.trim(),
-            "lan",
-            "NODE_USE_ENV_PROXY=1 时 Node 绕过了 Listener"
-        );
+        assert_eq!(on.stdout.trim(), "lan");
         assert!(
             wait(|| manager
                 .route_since(offset, &target)
-                .is_some_and(|line| line.contains("REJECT"))),
-            "NODE_USE_ENV_PROXY=1 时没看到本次请求被 Listener 拒绝"
+                .is_some_and(|line| line.contains("DIRECT"))),
+            "NODE_USE_ENV_PROXY=1 时 Node 绕过了 Listener"
         );
         assert!(!world.saw("socks", &target), "上游收到了内网目标 {target}");
     }
@@ -4868,50 +4876,21 @@ fn ipv6_target_is_rejected() {
     );
 }
 
+/// 局域网只给终端用，不经过节点。DNS 端口除外；网页版的入口一律拒绝
 #[test]
-fn lan_is_denied_by_default() {
+fn only_terminals_reach_the_lan() {
     let ip = lan_ip();
     let world = World::with_lan(Some(ip));
     let manager = Manager::new(world.settings.clone());
     let at = activate(&manager, &world.profile("A"), &[]);
     let target = format!("{ip}:{}", world.port("lan_a"));
     let url = format!("http://{target}/");
-    assert_eq!(curl(&["--noproxy", "*", &url]).1, "lan");
-    world.rejected(at, &url, &target);
-    assert!(!world.saw("socks", &target));
-}
-
-#[test]
-fn lan_allowlist_is_exact() {
-    let ip = lan_ip();
-    let world = World::with_lan(Some(ip));
-    let manager = Manager::new(world.settings.clone());
-    let [open, closed] = ["lan_a", "lan_b"].map(|name| format!("{ip}:{}", world.port(name)));
-    let mut profile = world.profile("A");
-    profile.lan = vec![LanRule {
-        ip,
-        port: world.port("lan_a"),
-    }];
-
-    let at = activate(&manager, &profile, &[]);
-    assert_eq!(via(at, &format!("http://{open}/")).1, "lan");
-    assert_eq!(
-        curl(&["--noproxy", "*", &format!("http://{closed}/")]).1,
-        "lan"
-    );
-    world.rejected(at, &format!("http://{closed}/"), &closed);
-    // 同一端口、同一网段的另一个地址
-    let [a, b, c, d] = ip.octets();
-    let neighbor = format!("{}:{}", Ipv4Addr::new(a, b, c, d ^ 1), world.port("lan_a"));
-    world.rejected(at, &format!("http://{neighbor}/"), &neighbor);
-    assert!(
-        sub_rules(&world.running_config())
-            .iter()
-            .any(|r| r.contains("NETWORK,TCP") && r.contains(&ip.to_string()))
-    );
-
-    let at = activate(&manager, &world.profile("B"), &[]);
-    world.rejected(at, &format!("http://{open}/"), &open);
+    assert_eq!(via(at, &url).1, "lan");
+    for port in [53, 853] {
+        world.rejected(at, &format!("http://{ip}:{port}/"), &format!("{ip}:{port}"));
+    }
+    world.rejected_by("127.0.0.2", at, &url, &target);
+    assert!(!world.saw("socks", &ip.to_string()));
 }
 
 #[test]

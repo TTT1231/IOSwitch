@@ -16,6 +16,7 @@ use std::{
 use ioswitch_terminal::{
     check,
     env::{self, Fit},
+    fence::{Fence, Watch},
     links,
     pipe::{self, Listener, Wait},
     process::{self, Job, Process, Suspended},
@@ -135,13 +136,17 @@ fn start(
     prepared: &Prepared,
     cwd: &Path,
 ) -> Result<u32, String> {
+    let check = std::env::current_exe().map_err(|error| error.to_string())?;
+    let fence = Fence::new(&check);
+    fence
+        .verify()
+        .map_err(|problem| format!("没有连接：{}", problem.message()))?;
     let ticket = protocol::ticket();
     if ticket.is_empty() {
         return Err("无法生成随机数".into());
     }
     let report = pipe::launch_name(&ticket).map_err(|error| error.to_string())?;
     let listener = Listener::bind(&report).map_err(|error| error.to_string())?;
-    let check = std::env::current_exe().map_err(|error| error.to_string())?;
     let temp = std::env::temp_dir();
     let launch = shell::launch(
         detected.shell,
@@ -161,14 +166,12 @@ fn start(
         std::fs::write(path, text).map_err(|error| error.to_string())?;
     }
     let mut environment = env::build(std::env::vars_os(), prepared.proxy_port);
-    attach(&mut environment, &shims()?).map_err(|error| error.to_string())?;
+    attach(&mut environment, &shims()?);
     environment.push((env::CONNECTION.into(), prepared.marker.clone().into()));
     shell::finish_env(detected.shell, &mut environment, &launch.extra);
     links::set_browser(&mut environment, &check);
 
     let job = Job::new().map_err(|error| error.to_string())?;
-    job.cut_network()
-        .map_err(|error| format!("拦不住绕过档案的程序，没有连接：{error}"))?;
     let marker = prepared.marker.clone();
     // 拦不了也照常连接，进入时已经提醒登录账号用受管终端
     let _links = links::watch(job.as_handle(), move |url| {
@@ -205,11 +208,20 @@ fn start(
         return Err(message);
     }
     drop(listener);
-    let code = child
-        .process
-        .wait(None)
-        .map_err(|error| error.to_string())?
-        .unwrap_or(1);
+    let mut watch = Watch::new(fence);
+    let code = loop {
+        let exit = child.process.wait(Some(Duration::from_secs(1)));
+        if let Some(code) = exit.map_err(|error| error.to_string())? {
+            break code;
+        }
+        if let Some(problem) = watch.poll() {
+            job.terminate(1);
+            return Err(format!(
+                "断网保护失效，已关闭代理环境：{}",
+                problem.message()
+            ));
+        }
+    };
     drop(guard);
     Ok(code)
 }

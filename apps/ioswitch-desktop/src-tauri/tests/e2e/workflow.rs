@@ -138,7 +138,8 @@ fn verify_switch(
     let at = session.at;
     let ports = listeners().map_err(|_| (Unexecuted, "无法读取新内核监听"))?;
     let owned: Vec<_> = ports.iter().filter(|r| r.pid == at.core_pid).collect();
-    if owned.len() != 2
+    // 终端和网页版的入口端口相同，本机地址不同
+    if owned.len() != 3
         || ![at.proxy_port, at.controller_port]
             .iter()
             .all(|p| owned.iter().any(|r| r.port == *p && r.ip.is_loopback()))
@@ -200,7 +201,7 @@ fn web(core: &Arc<Core>, profile: &str, report: &mut Report) {
     let direct = Direct::watch();
     let opened = core
         .add_account(profile, Platform::Gpt, "验收", Browser::Edge)
-        .and_then(|id| core.open_web(&id).map(|()| id));
+        .and_then(|id| core.open_web(&id).map(|_| id));
     let id = match opened {
         Ok(id) => id,
         Err(error) => return report.step(NAME, Failed, &error),

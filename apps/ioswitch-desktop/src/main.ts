@@ -13,6 +13,7 @@ import {
 import { bindEnvironment, environmentSection } from "./browsers";
 import { bindTips, morph, placeMenu } from "./dom";
 import { needsNode, plainError } from "./errors";
+import { offerFence } from "./fence";
 import { googleChip, googleDownChip, googleSection } from "./google";
 import {
     bindProxies,
@@ -1009,6 +1010,7 @@ async function openTerminal(id: string) {
     await refresh(true);
     S.opening = false;
     draw();
+    if (offerFence(problem, () => void openTerminal(id))) return;
     const changed = windowChanged(S.snapshot?.shells.find(shell => shell.id === id));
     toast(problem || changed || "已打开终端", Boolean(problem));
 }

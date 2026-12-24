@@ -10,7 +10,6 @@ mod ctrl;
 mod detect;
 mod helper;
 mod inuse;
-mod lan;
 mod open;
 mod path;
 mod ssh;
@@ -22,9 +21,11 @@ use args::Command;
 #[cfg(test)]
 use clean_env as _;
 use ioswitch_terminal::{
-    env,
+    env, fence,
     pipe::Wait,
+    process::{self, Refused},
     protocol::{Reply, Request},
+    webrtc::Policy,
 };
 
 fn main() -> ExitCode {
@@ -35,15 +36,11 @@ fn main() -> ExitCode {
     if claude::invoked() {
         return claude::run(args);
     }
-    // 内部入口：窗口助手、脚本后的检查、安装维护（PATH 和文件占用）。不出现在帮助里
+    // 内部入口：窗口助手、脚本后的检查、断网保护、安装维护（PATH 和文件占用）。不出现在帮助里
     match args.first().and_then(|arg| arg.to_str()) {
         Some("__helper") => return helper::run(&args[1..]),
         Some("__check") => return check::run(&args[1..]),
-        // 启动脚本的第一步，见 process::warm_up
-        Some("__warm") => {
-            let _ = ioswitch_terminal::process::warm_up();
-            return ExitCode::SUCCESS;
-        }
+        Some(fence::COMMAND) => return fence_run(&args[1..]),
         Some("__path") => return path::run(&args[1..]),
         Some("__inuse") => return inuse::run(&args[1..]),
         // 构建时生成 cli/ssh 和旁边的 cli/claude
@@ -56,9 +53,8 @@ fn main() -> ExitCode {
                 }
             };
         }
-        // 卸载时删掉 IOSwitch 给 Chrome 写的 WebRTC 策略
-        Some("__policy") if args.len() == 2 && args[1] == "remove" => {
-            return match ioswitch_terminal::webrtc::Policy::default().disable() {
+        Some("__cleanup") => {
+            return match cleanup(args.get(1).and_then(|sid| sid.to_str())) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => ExitCode::from(1),
             };
@@ -88,6 +84,43 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// 卸载时删掉断网保护和给 Chrome 写的 WebRTC 策略。两样合起来只请求一次管理员确认：
+/// 提权的那个带着 `sid`，是策略所属的用户，没写过策略时是 `-`
+fn cleanup(sid: Option<&str>) -> Result<(), Refused> {
+    let policy = Policy::default();
+    if let Some(sid) = sid {
+        fence::remove()?;
+        return match sid {
+            "-" => Ok(()),
+            sid => policy.erase(sid),
+        };
+    }
+    let owned = policy.owned()?;
+    if owned || fence::present() {
+        let sid = if owned {
+            process::user_sid()?
+        } else {
+            "-".into()
+        };
+        process::run_elevated(&std::env::current_exe()?, &format!("__cleanup {sid}"))?;
+    }
+    policy.disable()
+}
+
+/// 断网保护：`install` 自己请求管理员确认，已经装好的不再确认；
+/// `probe` 由带标记的本程序执行，结果看退出码
+fn fence_run(args: &[OsString]) -> ExitCode {
+    let done = match args.first().and_then(|arg| arg.to_str()) {
+        Some("install") => {
+            fence::installed().unwrap_or(false)
+                || std::env::current_exe().is_ok_and(|exe| fence::request_install(&exe).is_ok())
+        }
+        Some("probe") => return ExitCode::from(fence::attempt().code()),
+        _ => false,
+    };
+    ExitCode::from(u8::from(!done))
 }
 
 fn status() -> ExitCode {
