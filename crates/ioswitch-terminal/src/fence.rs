@@ -59,7 +59,7 @@ use windows_sys::{
 
 use crate::process::{self, Process, Refused};
 
-/// 当标记的组：This Organization。各种登录方式都有它，几乎没有程序拿它授权
+/// 当标记的组：This Organization。常见的登录方式都有它，几乎没有程序拿它授权
 const MARK: &str = "S-1-5-15";
 /// 日常浏览器的沙箱进程把所有组都设成只用于拒绝。这个组还启用着的，才是我们标记的
 const LOCAL: &str = "S-1-2-0";
@@ -86,8 +86,10 @@ pub enum Problem {
     Missing,
     /// 规则在，但带标记的程序仍能直连
     Open,
-    /// 查不了
+    /// 查不了规则
     Failed(io::Error),
+    /// 试连的程序没跑起来或没跑完，例如机器太忙。不知道拦没拦住
+    Unfinished,
 }
 
 impl Problem {
@@ -96,6 +98,7 @@ impl Problem {
             Self::Missing => "还没有安装断网保护，请在 IOSwitch 里打开终端，按提示授权安装".into(),
             Self::Open => "断网保护没有生效，可能被其他安全软件影响".into(),
             Self::Failed(error) => format!("断网保护检查失败：{error}"),
+            Self::Unfinished => "断网保护没有检查完，请重试".into(),
         }
     }
 }
@@ -633,18 +636,21 @@ pub fn attempt() -> Answer {
 
 /// 真的启动一个带标记的程序去连，看拦不拦得住
 fn probe(cli: &Path) -> Result<(), Problem> {
-    let args = [COMMAND.into(), "probe".into()];
-    let env: Vec<_> = std::env::vars_os().collect();
-    let mut child = process::spawn_detached(cli, &args, &env)?;
-    child.resume()?;
-    let code = child.process.wait(Some(PROBE))?;
-    match code.and_then(Answer::from_code) {
-        Some(Answer::Blocked | Answer::Offline) => Ok(()),
-        Some(Answer::Open) => Err(Problem::Open),
-        None => {
+    let run = || {
+        let args = [COMMAND.into(), "probe".into()];
+        let env: Vec<_> = std::env::vars_os().collect();
+        let mut child = process::spawn_detached(cli, &args, &env)?;
+        child.resume()?;
+        let code = child.process.wait(Some(PROBE))?;
+        if code.is_none() {
             child.process.kill(1);
-            Err(io::Error::other("试连没有完成").into())
         }
+        io::Result::Ok(code.and_then(Answer::from_code))
+    };
+    match run() {
+        Ok(Some(Answer::Blocked | Answer::Offline)) => Ok(()),
+        Ok(Some(Answer::Open)) => Err(Problem::Open),
+        Ok(None) | Err(_) => Err(Problem::Unfinished),
     }
 }
 
@@ -718,7 +724,8 @@ impl Watch {
         }
     }
 
-    /// 随时可以调用，没到时间什么也不做。连续两次都不对才返回原因
+    /// 随时可以调用，没到时间什么也不做。连续两次都不对才返回原因。
+    /// 试连没跑完不算不对，下次再试：关掉终端会丢没保存的内容，要确定失效了才关
     pub fn poll(&mut self) -> Option<Problem> {
         let now = Instant::now();
         if now < self.look {
@@ -733,6 +740,9 @@ impl Watch {
         } else {
             (self.fence.look)()
         };
+        if matches!(result, Err(Problem::Unfinished)) {
+            return None;
+        }
         let before = std::mem::replace(&mut self.failed, result.is_err());
         result.err().filter(|_| before)
     }
@@ -799,23 +809,28 @@ mod tests {
         child.process.kill(1);
     }
 
-    /// 失效一次可能是碰巧，连续两次才算。恢复后重新计
+    /// 失效一次可能是碰巧，连续两次才算，恢复后重新计。没跑完的不计
     #[test]
     fn watch_needs_two_failures_in_a_row() {
-        let answers = Arc::new(Mutex::new(vec![false, false, true, false, true]));
-        let left = answers.clone();
-        let mut watch = Watch::new(Fence::testing(move || {
-            match left.lock().unwrap().pop().unwrap() {
-                true => Ok(()),
-                false => Err(Problem::Missing),
-            }
-        }));
-        let mut found = vec![];
-        for _ in 0..5 {
+        let missing = || Err(Problem::Missing);
+        let slow = || Err(Problem::Unfinished);
+        let answers = [
+            Ok(()),
+            missing(),
+            Ok(()),
+            slow(),
+            slow(),
+            missing(),
+            slow(),
+            missing(),
+        ];
+        let expected = [false, false, false, false, false, false, false, true];
+        let left = Mutex::new(answers.into_iter());
+        let mut watch = Watch::new(Fence::testing(move || left.lock().unwrap().next().unwrap()));
+        for (at, expected) in expected.into_iter().enumerate() {
             watch.look = Instant::now();
-            found.push(watch.poll().is_some());
+            assert_eq!(watch.poll().is_some(), expected, "第 {at} 次");
             assert!(watch.poll().is_none(), "没到时间不查");
         }
-        assert_eq!(found, [false, false, false, false, true]);
     }
 }

@@ -2086,7 +2086,14 @@ fn terminal_cli_programs_cannot_bypass_the_profile() {
         let file = world.dir.join(format!("{who}.txt"));
         let text = read_when_ready(&file, |text| text.contains("end"));
         let codes: Vec<_> = text.lines().map(str::trim).collect();
-        assert_eq!(codes, ["10013", "10013", "end"], "{who}");
+        // 电脑没有 IPv6 时报的是没有路由
+        let [v4, v6, "end"] = codes[..] else {
+            panic!("{who}：{text}");
+        };
+        assert!(
+            v4 == "10013" && ["10013", "10051"].contains(&v6),
+            "{who}：{text}"
+        );
         assert!(
             world.saw("socks", &format!("{who}.cut.test")),
             "{who} 走不了档案"
