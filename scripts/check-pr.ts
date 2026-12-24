@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 
-import { changedFiles, changedSince, inCi, plan, stale, stepOf } from "./test-plan.ts";
+import { changedFiles, changedSince, covers, inBranch, inCi, plan, stale, stepOf } from "./test-plan.ts";
 
 const heading = "## 测试";
 const columns = ["测试", "运行结果", "符合预期"];
@@ -13,7 +13,7 @@ const example = [
     "",
     `| ${columns.join(" | ")} |`,
     "| --- | --- | --- |",
-    "| `pnpm test:e2e`（真实线路） | 49 项通过、0 失败、0 未执行 | ✅ |",
+    "| `pnpm test:e2e:switch`（真实线路） | 13 项通过、0 失败、0 未执行 | ✅ |",
     "| `pnpm test:e2e:doh` | 通过 | ✅ |",
 ].join("\n");
 
@@ -30,7 +30,7 @@ function cells(line: string): string[] | undefined {
 /** 测完只改了不影响这项测试的文件，结果继续有效。 */
 function outdated(name: string, commit: string, sha: string): string | undefined {
     if (sha.startsWith(commit)) return;
-    const files = changedSince(commit, sha);
+    const files = inBranch(commit, sha) && changedSince({ commit, tree: commit }, { commit: sha, tree: sha });
     if (!files)
         return `测试的提交 ${commit} 不在这个分支里，要重跑测试并更新结果。测完再改要新加提交，不要改写测过的提交。`;
     const step = stepOf(name);
@@ -85,8 +85,8 @@ function check(body: string, sha: string, required: string[]): string | undefine
         if (error) return error;
     }
 
-    const done = rows.filter(row => row[2] === "✅").map(row => row[0]);
-    const missing = required.filter(step => done.every(name => stepOf(name) !== step));
+    const done = new Set<string>(rows.filter(row => row[2] === "✅").flatMap(row => covers(stepOf(row[0]))));
+    const missing = required.filter(step => !done.has(step));
     if (missing.length) return `按改动还要跑通这些测试并写进表：${missing.join("、")}。用 pnpm verify 跑并生成测试表。`;
 }
 
