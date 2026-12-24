@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 
-import { inCi, plan } from "./test-plan.ts";
-import { describe, table, valid } from "./verify.ts";
+import { covers, inCi, plan } from "./test-plan.ts";
+import { describe, filled, table, valid } from "./verify.ts";
 
 const tauri = "apps/ioswitch-desktop/src-tauri/";
 const net = `${tauri}src/network/`;
@@ -19,14 +23,30 @@ test("界面改动在浏览器里看，只同步界面验收的文字不跑桌�
     assert.deepEqual(plan([`${tauri}tests/e2e/ui.rs`, `${tauri}tests/e2e/desktop.rs`]), []);
 });
 
-test("后端改动按模块加上真实验收，完整验收已包含冒烟", () => {
-    assert.deepEqual(plan([`${net}config.rs`]), ["pnpm test:e2e", "pnpm test:e2e:failure", "pnpm test:e2e:doh"]);
-    assert.deepEqual(plan([`${net}ipcheck.rs`]), ["pnpm test:e2e:smoke"]);
-    assert.deepEqual(plan([`${net}ipcheck.rs`, `${tauri}src/app.rs`]), ["pnpm test:e2e"]);
+test("后端改动只跑完整验收里相关的一段，不跑整套", () => {
+    const smoke = "pnpm test:e2e:smoke";
+    const change = "pnpm test:e2e:switch";
+    assert.deepEqual(plan([`${tauri}src/app.rs`, `${net}process.rs`]).slice(-1), [change]);
+    assert.deepEqual(plan([`${net}mod.rs`]), [change, "pnpm test:e2e:failure"]);
+    assert.deepEqual(plan([`${net}config.rs`]), [change, smoke, "pnpm test:e2e:failure", "pnpm test:e2e:doh"]);
+    assert.deepEqual(plan([`${net}ipcheck.rs`]), [smoke]);
+    assert.deepEqual(plan([`${net}browser.rs`, `${tauri}src/browser/check.html`]), ["pnpm test:e2e:web"]);
+    assert.deepEqual(plan(["crates/ioswitch-terminal/src/env.rs"]), ["pnpm test:e2e:tools", smoke]);
+    assert.deepEqual(plan(["crates/ioswitch-terminal/src/ssh.rs", "apps/ioswitch-cli/shims/ssh"]), [
+        "pnpm test:e2e:ssh",
+    ]);
     assert.deepEqual(plan([`${tauri}src/proxies.rs`]), ["pnpm test:e2e:subscription"]);
     assert.deepEqual(plan([`${tauri}src/tray.rs`]), ["pnpm test:e2e:desktop"]);
     assert.deepEqual(plan([`${tauri}tests/e2e/taskbar.rs`]), ["pnpm test:e2e:desktop"]);
-    assert.deepEqual(plan([`${tauri}tests\\e2e\\workflow.rs`]), ["pnpm test:e2e"]);
+    assert.deepEqual(plan([`${tauri}tests\\e2e\\web.rs`]), ["pnpm test:e2e:web"]);
+});
+
+test("没有哪个文件会选到完整验收，它包含的段都选得到", () => {
+    const root = join(import.meta.dirname, "..");
+    const files = execFileSync("git", ["ls-files"], { cwd: root, encoding: "utf8" }).split("\n");
+    const picked = plan(files);
+    assert.ok(!picked.includes("pnpm test:e2e"));
+    for (const part of covers("pnpm test:e2e").slice(1)) assert.ok(picked.includes(part), part);
 });
 
 test("命令行和共享模块加上要真窗口、UAC 和本机服务的用例，以及打包", () => {
@@ -42,8 +62,8 @@ test("命令行和共享模块加上要真窗口、UAC 和本机服务的用例�
     assert.deepEqual(plan(["crates/ioswitch-terminal/src/shell.rs"]), []);
     assert.deepEqual(plan(["crates/ioswitch-terminal/src/pipe.rs", "apps/ioswitch-cli/src/path.rs"]), [
         "cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored",
-        "pnpm -C apps/ioswitch-desktop bundle",
     ]);
+    assert.deepEqual(plan([`${tauri}windows/hooks.nsh`]), ["pnpm -C apps/ioswitch-desktop bundle"]);
 });
 
 test("区分 CI 跑的命令", () => {
@@ -100,10 +120,14 @@ test("从各种测试的输出里读出用例数", () => {
 test("只重跑测完之后受影响的测试，沿用的结果写明是哪个提交", () => {
     const steps = plan([`${net}config.rs`]);
     const old = (step: string) => ({ name: `\`${step}\``, result: "通过", ok: true, commit: "aaaaaaa" });
-    const results = Object.fromEntries(steps.map(step => [step, old(step)]));
+    const tested = { commit: "aaaaaaa", tree: "aaaaaaa" };
+    const results = Object.fromEntries(steps.map(step => [step, { ...old(step), tested }]));
     const after = (files: string[] | undefined) => [...valid(steps, results, () => files)];
     assert.deepEqual(after(["docs/testing.md", "scripts/check-pr.ts"]), steps);
-    assert.deepEqual(after([`${net}ipcheck.rs`]), ["pnpm test:e2e:failure", "pnpm test:e2e:doh"]);
+    assert.deepEqual(
+        after([`${net}ipcheck.rs`]),
+        steps.filter(step => step !== "pnpm test:e2e:smoke"),
+    );
     assert.deepEqual(after([`${net}config.rs`]), []);
     assert.deepEqual(after(undefined), []);
     assert.deepEqual([...valid(steps, {}, () => [])], []);
@@ -112,5 +136,89 @@ test("只重跑测完之后受影响的测试，沿用的结果写明是哪个�
     assert.match(table([first, second], "bbbbbbb"), /^测试的提交：aaaaaaa(?![\s\S]*沿用)/);
     const mixed = table([{ ...first, commit: "bbbbbbb" }, second], "bbbbbbb");
     assert.match(mixed, /^测试的提交：bbbbbbb/);
-    assert.match(mixed, /failure` \| 通过（沿用 aaaaaaa） \| ✅/);
+    assert.match(mixed, /smoke` \| 通过（沿用 aaaaaaa） \| ✅/);
+});
+
+test("重新生成测试表时，带上人填过的界面结果", () => {
+    const row = (result: string, mark: string) => `| 测试 |\n| 浏览器看界面（模拟数据） | ${result} | ${mark} |\n`;
+    assert.deepEqual(filled(row("切档、换节点", "✅")), { result: "切档、换节点", ok: true });
+    assert.deepEqual(filled(row("切档（沿用 aaaaaaa）", "✅")), { result: "切档", ok: true });
+    assert.equal(filled(row("待填：看过的操作", "待填")), undefined);
+    assert.equal(filled(""), undefined);
+});
+
+test("从没提交到提交、改写提交，每项测试只在失败或受影响时重跑", t => {
+    const dir = mkdtempSync(join(tmpdir(), "verify repo-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const at = (file: string) => join(dir, file);
+    const write = (file: string, text: string) => {
+        mkdirSync(dirname(at(file)), { recursive: true });
+        writeFileSync(at(file), text);
+    };
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const name of ["IOSWITCH_CHANGED_FILES", "BASE_SHA", "HEAD_SHA"]) delete env[name];
+    const git = (...args: string[]) =>
+        execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+            cwd: dir,
+            encoding: "utf8",
+            env,
+        }).trim();
+    const commit = (...args: string[]) => {
+        git("add", "-A");
+        git("commit", "-q", "--no-verify", "-m", "x", ...args);
+    };
+
+    // 假的验收：记下跑了哪项，target/fail 里写的那项失败
+    write(
+        "fake.mjs",
+        `import { appendFileSync, readFileSync } from "node:fs";
+const name = process.argv[2];
+appendFileSync("target/ran", name + " ");
+const failed = readFileSync("target/fail", "utf8") === name;
+console.log(failed ? "通过 1，失败 1，未执行 0" : "通过 2，失败 0，未执行 0");
+process.exitCode = failed ? 1 : 0;
+`,
+    );
+    const scripts = { "test:e2e:switch": "node fake.mjs switch", "test:e2e:smoke": "node fake.mjs smoke" };
+    write("package.json", JSON.stringify({ type: "module", scripts }));
+    write(".gitignore", "target\n");
+    for (const file of ["verify.ts", "test-plan.ts"]) {
+        write(`scripts/${file}`, "");
+        copyFileSync(join(import.meta.dirname, file), at(`scripts/${file}`));
+    }
+    git("init", "-q", "-b", "main");
+    git("config", "core.autocrlf", "false");
+    commit();
+    git("checkout", "-q", "-b", "work");
+
+    const verify = (status: number, ran: string) => {
+        write("target/ran", "");
+        const code = 'process.exitCode = await (await import("./scripts/verify.ts")).verify([]);';
+        const found = spawnSync(process.execPath, ["--input-type=module", "-e", code], {
+            cwd: dir,
+            encoding: "utf8",
+            env,
+        });
+        assert.equal(found.status, status, found.stdout + found.stderr);
+        assert.equal(readFileSync(at("target/ran"), "utf8").trim(), ran, found.stdout);
+    };
+    const tested = () => /^测试的提交：(\w+)/m.exec(readFileSync(at("target/pr-tests.md"), "utf8"))?.[1];
+
+    write(`${tauri}src/app.rs`, "fn a() {}\n");
+    write(`${net}ipcheck.rs`, "fn broken() {}\n");
+    write("target/fail", "smoke");
+    verify(1, "switch smoke");
+    write("target/fail", "");
+    write(`${net}ipcheck.rs`, "fn fixed() {}\n");
+    verify(0, "smoke");
+    assert.ok(!existsSync(at("target/pr-tests.md")), "还没提交，不生成测试表");
+
+    commit();
+    verify(0, "");
+    assert.equal(tested(), git("rev-parse", "--short", "HEAD"));
+    commit("--amend", "--allow-empty", "--date=2020-01-01T00:00:00");
+    verify(0, "");
+    assert.equal(tested(), git("rev-parse", "--short", "HEAD"));
+    write(`${tauri}src/app.rs`, "fn b() {}\n");
+    verify(0, "switch");
 });

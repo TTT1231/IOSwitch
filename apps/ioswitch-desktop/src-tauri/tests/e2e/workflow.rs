@@ -10,17 +10,16 @@ mod line;
 mod simulate;
 #[path = "ssh.rs"]
 pub mod ssh;
+#[path = "web.rs"]
+mod web;
 use crate::{
     Check, Current,
     clients::{EXTRA, Report, SMOKE, Shell},
     saved_profile,
     verdict::Verdict::{self, *},
 };
-use direct::Direct;
 use ioswitch_desktop_lib::{
-    accounts::Platform,
     app::{Core, Snapshot, powershell},
-    browser::{Browser, check::Match},
     network::{Endpoint, Settings, Status, latency, listeners},
 };
 use simulate::Simulation;
@@ -45,6 +44,9 @@ struct Input {
     providers: Option<PathBuf>,
     expected: Option<std::net::Ipv4Addr>,
 }
+
+/// 完整验收里能单独跑的几段。改了哪块就跑哪段，见 scripts/test-plan.ts
+pub const PARTS: [&str; 4] = ["--tools", "--ssh", "--web", "--switch"];
 
 type Var<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
@@ -192,54 +194,7 @@ fn verify_switch(
     Ok(())
 }
 
-/// 全新的 Edge 目录经真实线路打开网页版：出口检测、WebRTC 防护都在浏览器里实测，
-/// 从核对到打开后 30 秒没有不走代理的连接。不登录任何账号
-fn web(core: &Arc<Core>, profile: &str) -> (Verdict, String) {
-    if Browser::Edge.find().is_none() {
-        return (Unexecuted, "没有安装 Edge".into());
-    }
-    let direct = Direct::watch();
-    let opened = core
-        .add_account(profile, Platform::Gpt, "验收", Browser::Edge)
-        .and_then(|id| core.open_web(&id).map(|_| id));
-    let id = match opened {
-        Ok(id) => id,
-        Err(error) => return (Failed, error),
-    };
-    let found = core
-        .network()
-        .state()
-        .web
-        .into_iter()
-        .find_map(|web| web.check);
-    thread::sleep(Duration::from_secs(30));
-    let seen = direct.finish();
-    core.network().close_browser(&id);
-    if !seen.proxied {
-        return (Failed, "没有看到浏览器的连接".into());
-    }
-    if !seen.peers.is_empty() {
-        let peers = seen.peers.into_iter().collect::<Vec<_>>().join("、");
-        return (Failed, format!("浏览器没走代理，直接连了 {peers}"));
-    }
-    let shown = |item: &ioswitch_desktop_lib::browser::check::Item| {
-        let word = |text: &Option<String>| text.clone().unwrap_or("无".into());
-        format!("预期 {}，实际 {}", word(&item.expected), word(&item.actual))
-    };
-    match found {
-        Some(check) if check.exit.result == Match::Same => (
-            Passed,
-            format!(
-                "出口一致，没有直连；语言{}；时区{}",
-                shown(&check.language),
-                shown(&check.timezone)
-            ),
-        ),
-        _ => (Failed, "没有拿到核对结果".into()),
-    }
-}
-
-/// 只有走到完整验收末尾才返回重开后端要核对的快照。
+/// 只有走到切换这一段的末尾才返回重开后端要核对的快照。
 fn workflow(
     core: &Arc<Core>,
     input: &Input,
@@ -263,41 +218,58 @@ fn workflow(
         return Ok(None);
     }
     let full = mode == "--full";
-    for case in SMOKE {
+    let part = |name| full || mode == name;
+    // 单独跑的几段也先看一眼代理环境，不对就不用往下跑了
+    let first: &[&str] = if part("--smoke") { SMOKE } else { &SMOKE[..1] };
+    for case in first {
         if report.check(&session, "冒烟", case) != Passed && *case == "env" {
             return Ok(None);
         }
     }
-    if !full {
-        report.ip_checks(&session, "主节点");
-    } else {
+    if part("--tools") {
         for case in EXTRA {
             report.check(&session, "开发工具", case);
         }
-        report.local_dns(&session, "主节点");
     }
-    report.check(&session, "下载后", "curl");
-    if !full {
-        return Ok(None);
+    if full {
+        report.local_dns(&session, "主节点");
+    } else if part("--smoke") {
+        report.ip_checks(&session, "主节点");
+    }
+    if part("--smoke") {
+        report.check(&session, "下载后", "curl");
     }
 
     // 多终端用 Cmd 验，各机器都一样
     let launch = || core.launch("cmd").map_err(|_| (Failed, "受管终端启动失败"));
-    let terminals = [launch()?, launch()?];
-    if terminals[0] == terminals[1] || !terminals.into_iter().all(alive) {
-        return Err((Failed, "两个受管终端未同时存活"));
+    let mut terminals = vec![];
+    if part("--switch") {
+        terminals = vec![launch()?, launch()?];
+        if terminals[0] == terminals[1] || !terminals.iter().copied().all(alive) {
+            return Err((Failed, "两个受管终端未同时存活"));
+        }
+        report.step("多终端", Passed, "同一档案的两个受管终端同时运行");
     }
-    report.step("多终端", Passed, "同一档案的两个受管终端同时运行");
     // 三项同时跑，互不影响：IP 检测只看自己启动的命令，SSH 只看 github.com:22，网页版只看浏览器进程
     let work = report.work.clone();
-    let (ssh, (verdict, reason)) = thread::scope(|scope| {
-        let ssh = scope.spawn(|| ssh::check(core, &work, "主节点"));
-        let web = scope.spawn(|| web(core, &id));
-        report.ip_checks(&session, "主节点");
-        (ssh.join().unwrap(), web.join().unwrap())
+    let (ssh, web) = thread::scope(|scope| {
+        let ssh = part("--ssh").then(|| scope.spawn(|| ssh::check(core, &work, "主节点")));
+        let web = part("--web").then(|| scope.spawn(|| web::check(core, &id)));
+        if full {
+            report.ip_checks(&session, "主节点");
+        }
+        (
+            ssh.map(|ssh| ssh.join().unwrap()),
+            web.map(|web| web.join().unwrap()),
+        )
     });
-    ssh::record(report, ssh);
-    report.step("网页版", verdict, &reason);
+    ssh::record(report, ssh.unwrap_or_default());
+    if let Some((verdict, reason)) = web {
+        report.step("网页版", verdict, &reason);
+    }
+    if !part("--switch") {
+        return Ok(None);
+    }
     // 仅测主节点，不遍历用户配置中的其他线路。用激活后已下载的中转缓存。
     let network = core.network();
     let chain = network.line(&id, &input.node, None);
@@ -309,7 +281,7 @@ fn workflow(
         &latency::Run::default(),
         |_, ms| delay.store(ms, Ordering::Relaxed),
     );
-    if network.state().endpoint != Some(session.at) || !terminals.into_iter().all(alive) {
+    if network.state().endpoint != Some(session.at) || !terminals.iter().copied().all(alive) {
         return Err((Failed, "测速影响了正在使用的档案或终端"));
     }
     match delay.into_inner() {
@@ -369,6 +341,10 @@ fn workflow(
                 return Err((Failed, "切回原节点后出口与主节点不符"));
             }
             verify_switch(&current, report, phase, simulation.as_deref_mut(), target)?;
+            // 各节点的地区和 SSH 由完整验收看，这里只看切换本身
+            if !full {
+                continue;
+            }
             let ssh = thread::scope(|scope| {
                 let ssh = (target == node).then(|| scope.spawn(|| ssh::check(core, &work, phase)));
                 report.ip_checks(&current, phase);
@@ -408,7 +384,9 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
     let mut simulation = None;
     let input = match chosen {
         Some(input) => input,
-        None if matches!(mode, "--smoke" | "--full" | "--subscription") => {
+        None if matches!(mode, "--smoke" | "--full" | "--subscription")
+            || PARTS.contains(&mode) =>
+        {
             println!(
                 "模拟线路  没有指定配置，也没有已激活档案。节点、中转和订阅由本机模拟，业务请求访问真实网站"
             );
@@ -601,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn only_three_commands_are_simulated() {
+    fn other_commands_are_not_simulated() {
         for mode in ["--failure", "--desktop", "--ip"] {
             let dir = temp();
             let mut report = report(&dir.0);

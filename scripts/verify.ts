@@ -1,14 +1,25 @@
 // 按改动选 CI 不跑的测试并逐个运行，最后输出 PR 用的测试结果表。CI 跑的不在这里重跑。
 // 打包和别的测试同时跑，它只占 CPU，优先级调低不抢测试的。
-// 上次测完只改了不影响某项测试的文件，就沿用它的结果。
+// 结果按测的代码内容记，跑完一项存一项。内容没变就不重跑：没提交时测过的，提交后接着算；
+// 只改注释、单元测试或不相关的文件，合并 main，中途被打断，都不用从头再来。
 // pnpm verify --list 只列出要跑的测试；后面跟文件路径时按这些文件选，不看 Git，也不沿用。
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { constants, getPriority, setPriority, version } from "node:os";
 import { join } from "node:path";
 import { parseArgs, stripVTControlCharacters } from "node:util";
 
-import { browser, changedFiles, changedSince, plan, stale, type Step } from "./test-plan.ts";
+import {
+    browser,
+    changedFiles,
+    changedSince,
+    current,
+    inBranch,
+    plan,
+    stale,
+    type Code,
+    type Step,
+} from "./test-plan.ts";
 
 const root = join(import.meta.dirname, "..");
 const output = join(root, "target/pr-tests.md");
@@ -20,8 +31,11 @@ interface Row {
     ok: boolean | undefined;
 }
 
-/** 每项测试最近一次的结果，和它测的提交。 */
-export type Results = Partial<Record<Step, Row & { commit: string }>>;
+/** 测的是哪份代码。测的时候还没提交的，提交以后才有 commit。 */
+export type Result = Row & { tested: Code; commit?: string };
+
+/** 每项测试最近一次通过的结果。 */
+export type Results = Partial<Record<Step, Result>>;
 
 const bundle: Step = "pnpm -C apps/ioswitch-desktop bundle";
 
@@ -117,84 +131,115 @@ export function table(rows: (Row & { commit: string })[], head: string): string 
     ].join("\n");
 }
 
+/** 从测过的代码到现在，没有改过影响这项测试的文件。 */
+const holds = (step: Step, files: string[] | undefined) => files !== undefined && !stale(files).has(step);
+
 /** 不用重跑的测试。 */
-export function valid(steps: Step[], results: Results, since: (commit: string) => string[] | undefined): Set<Step> {
-    return new Set(
-        steps.filter(step => {
-            const files = results[step] && since(results[step].commit);
-            return files && !stale(files).has(step);
-        }),
-    );
+export function valid(steps: Step[], results: Results, since: (tested: Code) => string[] | undefined): Set<Step> {
+    return new Set(steps.filter(step => results[step]?.tested && holds(step, since(results[step].tested))));
 }
 
-function load(): Results {
-    try {
-        return JSON.parse(readFileSync(record, "utf8")) as Results;
-    } catch {
-        return {};
+/** 结果算在哪个提交上：原来的还在分支里就不变，不在的换成内容一样的当前提交。还没提交就没有。 */
+function anchor(step: Step, { commit, tested }: Result, head: Code, short: string): string | undefined {
+    if (commit && inBranch(commit, head.commit) && holds(step, changedSince({ commit, tree: commit }, head))) {
+        return commit;
     }
+    return holds(step, changedSince(tested, head)) ? short : undefined;
+}
+
+/** 界面看过什么是人填进表里的，重新生成时带上。 */
+export function filled(markdown: string): Pick<Row, "result" | "ok"> | undefined {
+    const row = /^\| 浏览器看界面[^|]*\| (.+?)(?:（沿用 [0-9a-f]+）)? \| (✅|❌) \|$/m.exec(markdown);
+    return row ? { result: row[1].replace(/\\\|/g, "|"), ok: row[2] === "✅" } : undefined;
+}
+
+function read(file: string): string {
+    try {
+        return readFileSync(file, "utf8");
+    } catch {
+        return "";
+    }
+}
+
+function save(results: Results) {
+    mkdirSync(join(root, "target"), { recursive: true });
+    writeFileSync(record, JSON.stringify(results, undefined, 4));
 }
 
 export async function verify(args: string[]): Promise<number> {
     const { values, positionals } = parseArgs({ args, options: { list: { type: "boolean" } }, allowPositionals: true });
     const steps = plan(positionals.length ? positionals : changedFiles());
-    const results = load();
-    const kept = positionals.length ? new Set<Step>() : valid(steps, results, changedSince);
-    if (values.list) {
-        console.log(steps.map(step => (kept.has(step) ? `${step}（上次的结果还有效）` : step)).join("\n"));
-        return 0;
-    }
     if (!steps.length) {
+        if (values.list) return 0;
         rmSync(output, { force: true });
         console.log("这次改动要跑的测试 CI 都会跑，PR 正文不用写测试小节。");
         return 0;
     }
-    if (kept.size === steps.length && existsSync(output)) {
-        console.log(`${readFileSync(output, "utf8")}\n测完之后的改动不影响这些测试，结果继续有效，不用重跑。`);
+    const start = current();
+    const results = JSON.parse(read(record) || "{}") as Results;
+    const kept = positionals.length ? new Set<Step>() : valid(steps, results, tested => changedSince(tested, start));
+    if (values.list) {
+        console.log(steps.map(step => (kept.has(step) ? `${step}（上次的结果还有效）` : step)).join("\n"));
         return 0;
     }
+    const old = read(output);
+    if (kept.has(browser)) Object.assign(results[browser]!, filled(old));
     rmSync(output, { force: true });
 
-    const head = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
-    /** 没提交的改动影响了哪些测试，这些测的不是 head。中途换了提交时都算 */
-    const affected = () => {
-        const files = changedSince(head);
-        return files ? stale(files) : new Set(steps);
+    const rows: Results = {};
+    /** 跑的时候又改了相关代码的，测的不是任何一份完整的代码 */
+    const moved = new Set<Step>();
+    const finish = (step: Step, row: Row, tested: Code) => {
+        rows[step] = { ...row, tested };
+        if (!holds(step, changedSince(tested, current()))) moved.add(step);
+        // 失败的下次重跑
+        if (row.ok === false || moved.has(step)) delete results[step];
+        else results[step] = rows[step];
+        save(results);
     };
-    const before = affected();
     const bundling = steps.includes(bundle) && !kept.has(bundle) ? run(bundle, true) : undefined;
     if (bundling) console.log(`\n== ${bundle}（在后台同时跑，结果最后显示）`);
     for (const step of steps) {
-        if (kept.has(step)) continue;
+        if (kept.has(step)) {
+            rows[step] = results[step];
+            continue;
+        }
+        const tested = step === bundle ? start : current();
         if (step === browser) {
-            results[step] = { name: browser, result: "待填：看过的操作", ok: undefined, commit: head };
+            finish(step, { name: browser, result: "待填：看过的操作", ok: undefined }, tested);
             continue;
         }
         console.log(`\n== ${step}`);
         const { code, output: text } = await (step === bundle && bundling ? bundling : run(step));
         if (step === bundle) console.log(text);
-        results[step] = { ...describe(step, code, text), commit: head };
+        finish(step, describe(step, code, text), tested);
     }
-    const after = affected();
-    const rows = steps.map(step => results[step]!);
-    const failed = rows.some(row => row.ok === false);
-    const dirty = steps.filter(step => !kept.has(step) && (before.has(step) || after.has(step)));
+
+    const { commit } = current();
+    const head = { commit, tree: commit };
+    const short = execFileSync("git", ["rev-parse", "--short", commit], { cwd: root, encoding: "utf8" }).trim();
+    for (const step of steps) {
+        const row = rows[step]!;
+        row.commit = moved.has(step) ? undefined : anchor(step, row, head, short);
+    }
+    save(results);
+    const all = steps.map(step => rows[step]!);
+    const failed = all.some(row => row.ok === false);
 
     console.log("\n== 测试结果\n");
-    if (dirty.length) {
-        for (const row of rows) console.log(`${mark(row.ok)}  ${row.name}  ${row.result}`);
-        console.log("\n有影响这些测试的改动没提交，测的不是某个提交，不生成 PR 测试表。提交后再跑 pnpm verify。");
-    } else {
-        const markdown = table(rows, head);
-        mkdirSync(join(root, "target"), { recursive: true });
+    if (all.every(row => row.commit)) {
+        const markdown = table(all as (Row & { commit: string })[], short);
         writeFileSync(output, `## 测试\n\n${markdown}\n`);
-        console.log(
-            `${markdown}\n\n已写入 target/pr-tests.md，原样放进 PR 正文。之后再改要新加提交，改写了这个提交就得重跑。`,
-        );
+        const again = kept.size === steps.length ? "测完之后的改动不影响这些测试，没有重跑。" : "";
+        console.log(`${markdown}\n\n${again}已写入 target/pr-tests.md，原样放进 PR 正文。`);
+    } else {
+        for (const step of steps) {
+            const row = rows[step]!;
+            console.log(
+                `${mark(row.ok)}  ${row.name}  ${row.result}${moved.has(step) ? "（跑的时候又改了，要重跑）" : ""}`,
+            );
+        }
+        console.log("\n有影响这些测试的改动还没提交，先不生成 PR 测试表。提交后再跑 pnpm verify，通过的不会重测。");
     }
-    // 失败的和测的不是某个提交的，下次都要重跑
-    for (const step of steps) if (results[step]?.ok === false || dirty.includes(step)) delete results[step];
-    mkdirSync(join(root, "target"), { recursive: true });
-    writeFileSync(record, JSON.stringify(results, undefined, 4));
-    return failed ? 1 : 0;
+    return failed || moved.size ? 1 : 0;
 }

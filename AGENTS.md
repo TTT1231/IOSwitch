@@ -101,7 +101,7 @@ scripts/                             提交信息、PR 正文、凭据和文档�
 
 - 改功能前读[内核行为](docs/desktop/behavior-core.md)，改了行为同步更新它。改内核前再读[内核设计](docs/desktop/design-core.md)。
 - [明确不做](docs/desktop/not-do.md)里的事不要自行加回开发或验收，涉及 Agent 联网时先读。
-- 改完跑 `pnpm test:clean "pnpm verify"`，再看[测试策略](docs/testing.md)里脚本判断不了的部分。
+- 写代码时只跑相关的用例，准备提 PR 时才跑 `pnpm test:clean "pnpm verify"`。哪层跑什么、脚本判断不了的部分见[测试策略](docs/testing.md)。
 
 ## 注意事项
 

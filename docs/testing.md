@@ -1,10 +1,18 @@
 # 测试策略
 
-静态检查、脚本测试和全部 Rust 测试由 CI 跑，结果看 PR 的检查，不在本机重跑，也不写进 PR。要改注册表的 Cmd AutoRun 用例和要删掉断网保护的用例只在 CI 跑，用完就销毁的机器改了没有影响。
+| 什么时候        | 跑什么                                                                               |
+| --------------- | ------------------------------------------------------------------------------------ |
+| 写代码、修 bug  | 只跑相关的用例：`pnpm test:rust subscription` 只跑名字里带这个词的                   |
+| 改完，准备提 PR | `pnpm verify`：按改动选出 CI 跑不了的，跑一次                                        |
+| 推送以后        | CI 跑静态检查、脚本测试和全部 Rust 测试，结果看 PR 的检查，不在本机重跑，也不写进 PR |
+| 发布前          | [全部跑一遍](#脚本判断不了的)，包括完整验收 `pnpm test:e2e`                          |
 
-CI 跑不了的测试，改完在仓库根目录跑 `pnpm verify`，需要 Node 24 或更高版本。它按改动的文件选出真实验收、要真窗口、授权或商店版 PowerShell 7 的用例、打包和浏览器看界面，逐个运行，打包在后台同时跑；提交后再跑，会把 PR 的「测试」小节写进 `target/pr-tests.md`。没有要在本机跑的，PR 就不写这一节。CI 按同样的规则核对 PR 正文：漏跑的、测完又改了相关代码的、CI 已经跑过的都过不了。`pnpm verify --list` 只列出要跑哪些。
+- 修一个失败的用例，就反复跑这一个，过了再往下走。不要每改一处就跑 `pnpm verify`，也不要用整套 Rust 测试或完整验收代替相关的用例。
+- `pnpm verify` 里有一项失败，修好后再跑 `pnpm verify`，只补跑失败的和受影响的。测过的内容没变就不重跑：先测后提交、只改注释或单元测试、合并 main、中途被打断都不用重来。
+- 提交后再跑一次 `pnpm verify`，把 PR 的「测试」小节写进 `target/pr-tests.md`。没有要在本机跑的，PR 就不写这一节。CI 按同样的规则核对：漏跑的、测完又改了相关代码的、CI 已经跑过的都过不了。
+- `pnpm verify --list` 只列出要跑哪些。觉得选多了，改 [test-plan.ts](../scripts/test-plan.ts) 的规则。
 
-写代码时只跑相关的：`pnpm test:rust subscription` 只跑名字里带这个词的用例，`pnpm test:rust:fast` 跳过两个各约 2 分钟的长用例。Rust 测试用真实的 Mihomo、`ioswitch.exe`、Edge 和 Chrome，其余服务都在本机模拟，不访问外网。需要 Node、pnpm、Python、PowerShell 7 和 Git Bash，以及一个内网 IPv4 地址。没装过断网保护的电脑第一次跑会弹一次管理员确认。内核文件的获取方式见 [binaries](../apps/ioswitch-desktop/src-tauri/binaries/README.md)。
+需要 Node 24 或更高版本、pnpm、Python、PowerShell 7 和 Git Bash，以及一个内网 IPv4 地址。Rust 测试用真实的 Mihomo、`ioswitch.exe`、Edge 和 Chrome，其余服务都在本机模拟，不访问外网。没装过断网保护的电脑第一次跑会弹一次管理员确认。内核文件的获取方式见 [binaries](../apps/ioswitch-desktop/src-tauri/binaries/README.md)。要改注册表的 Cmd AutoRun 用例和要删掉断网保护的用例只在 CI 跑，用完就销毁的机器改了没有影响。
 
 真实验收的命令、线路准备和结果怎么看，见[真实验收](desktop/acceptance.md)。
 

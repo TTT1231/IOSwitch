@@ -10,7 +10,7 @@ const script = fileURLToPath(new URL("./check-pr.ts", import.meta.url));
 const sha = "4e01e78a1b2c3d4e5f60718293a4b5c6d7e8f901";
 const head = "| 测试 | 运行结果 | 符合预期 |\n| --- | --- | --- |";
 const e2e = "| `pnpm test:e2e`（模拟线路） | 49 项通过、0 失败、0 未执行 | ✅ |";
-// 改了内核配置：要跑完整验收、断线和 DoH
+// 改了内核配置：要跑切换、冒烟、断线和 DoH。整套完整验收包含前两段
 const config = "apps/ioswitch-desktop/src-tauri/src/network/config.rs";
 const rows = [
     e2e,
@@ -42,7 +42,11 @@ test("只需要 CI 测试的改动不用写测试小节", () => {
 });
 
 test("要在本机跑的测试缺了测试小节时，列出要跑什么", () => {
-    check(1, "## 改动\n\n- 改配置\n", "按改动要在本机跑：pnpm test:e2e、pnpm test:e2e:failure、pnpm test:e2e:doh。");
+    check(
+        1,
+        "## 改动\n\n- 改配置\n",
+        "按改动要在本机跑：pnpm test:e2e:switch、pnpm test:e2e:smoke、pnpm test:e2e:failure、pnpm test:e2e:doh。",
+    );
     check(1, "## 改动\n\n- 改界面\n", "浏览器看界面", "apps/ioswitch-desktop/src/main.ts");
 });
 
@@ -146,7 +150,9 @@ test("按改动核对该跑的测试，只认跑通的行和完整命令", () =>
     const without = (name: string) => rows.filter(row => !row.includes(`\`${name}\``));
     check(1, pr(head, e2e), "pnpm test:e2e:failure、pnpm test:e2e:doh。");
     check(1, pr(head, "| `pnpm test:e2e:doh` | 失败 | ❌ |", ...without("pnpm test:e2e:doh")), "pnpm test:e2e:doh。");
-    check(1, pr(head, ...without("pnpm test:e2e"), "| `pnpm test:e2e:smoke` | 通过 | ✅ |"), "pnpm test:e2e。");
+    const smoke = "| `pnpm test:e2e:smoke` | 通过 | ✅ |";
+    check(1, pr(head, ...without("pnpm test:e2e"), smoke), "写进表：pnpm test:e2e:switch。");
+    check(0, pr(head, ...without("pnpm test:e2e"), smoke, "| `pnpm test:e2e:switch` | 通过 | ✅ |"));
     const ui = "apps/ioswitch-desktop/src/main.ts";
     check(1, pr(head, e2e), "浏览器看界面", ui);
     check(0, pr(head, "| 浏览器看界面（模拟数据） | 切档、换节点 | ✅ |"), undefined, ui);
