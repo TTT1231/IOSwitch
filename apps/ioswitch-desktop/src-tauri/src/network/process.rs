@@ -340,13 +340,7 @@ impl Job {
     pub fn track_children(&self) -> io::Result<Vec<u32>> {
         let mut missing = Vec::new();
         for pid in self.pids() {
-            // 打不开的刚好退出了
-            if let Ok(process) = open_process(
-                pid,
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
-            ) {
-                self.remember(pid, process, None);
-            }
+            self.remember_member(pid);
         }
         // 含上次之后退出的：它启动的程序可能还没收进来，查完这一次再去掉
         let mut members: Vec<u32> = self.tracked().iter().map(|process| process.pid).collect();
@@ -412,6 +406,17 @@ impl Job {
         self.1
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 留下作业里一个进程的句柄。打不开的刚好退出了；它的进程号也可能已经分给别的程序，
+    /// 打开后要再核对一次，否则停止时会结束不相干的程序
+    fn remember_member(&self, pid: u32) {
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+        if let Ok(process) = open_process(pid, access)
+            && self.holds(process.as_raw_handle()).unwrap_or(false)
+        {
+            self.remember(pid, process, None);
+        }
     }
 
     /// 已经有它的句柄时不重复留：句柄在，进程号就还是它的
@@ -999,6 +1004,23 @@ mod tests {
             process(800, 900, 20),
         ];
         assert_eq!(tree(&all), [(500, 1392), (1392, 700), (900, 800)]);
+    }
+
+    #[test]
+    fn process_outside_the_job_is_not_remembered() {
+        let (job, other) = (Job::new().unwrap(), Job::new().unwrap());
+        let mut mine = paused_cmd(&job, "exit");
+        let mut stranger = paused_cmd(&other, "exit");
+        job.remember_member(mine.id());
+        // 和进程号被别的程序用上时一样
+        job.remember_member(stranger.id());
+        let known: Vec<_> = job.tracked().iter().map(|process| process.pid).collect();
+        assert_eq!(known, [mine.id()]);
+        assert!(job.stop().is_empty());
+        assert!(stranger.try_wait().unwrap().is_none(), "结束了不相干的程序");
+        assert!(other.stop().is_empty());
+        mine.wait().unwrap();
+        stranger.wait().unwrap();
     }
 
     /// 和商店版 PowerShell 一样，作业里的进程启动的程序会脱离作业

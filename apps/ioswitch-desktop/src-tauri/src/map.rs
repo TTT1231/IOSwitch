@@ -191,11 +191,14 @@ mod tests {
         let seen = heads.clone();
         thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                let head = read_head(&mut stream).unwrap();
-                seen.lock().unwrap().push(head);
-                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
-                let mut reader = stream.try_clone().unwrap();
-                io::copy(&mut reader, &mut stream).unwrap();
+                let seen = seen.clone();
+                thread::spawn(move || -> io::Result<()> {
+                    let head = read_head(&mut stream)?;
+                    seen.lock().unwrap().push(head);
+                    stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n")?;
+                    io::copy(&mut stream.try_clone()?, &mut stream)?;
+                    Ok(())
+                });
             }
         });
         (port, heads)
@@ -204,6 +207,8 @@ mod tests {
     #[test]
     fn map_traffic_goes_through_the_profile_entry() {
         let (upstream, heads) = entry();
+        // 别的程序误连上来、一直不说话，不能挡住后面的请求
+        let _idle = TcpStream::connect((Ipv4Addr::LOCALHOST, upstream)).unwrap();
         let port = serve(move || Some(upstream)).unwrap();
         let reply = ask(port, "CONNECT maps.googleapis.com:443 HTTP/1.1", "tiles");
         assert_eq!(reply, "HTTP/1.1 200 OK\r\n\r\ntiles");
