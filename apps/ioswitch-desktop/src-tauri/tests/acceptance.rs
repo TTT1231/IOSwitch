@@ -3038,9 +3038,7 @@ fn only_activated_profile_resumes_on_open() {
 /// 重新打开软件沿用原来的端口和密钥，被占用才更换。不同档案、不同节点互不共用
 #[test]
 fn reopening_keeps_ports_and_secret() {
-    let mut world = World::new();
-    // 连着启动好几次内核，机器忙时 3 秒内不一定开始转发。这里没有要等到超时的请求
-    world.settings.timeout = Duration::from_secs(10);
+    let world = World::new();
     let source = world.dir.join("nodes.yaml");
     let node = |name: &str| {
         format!(
