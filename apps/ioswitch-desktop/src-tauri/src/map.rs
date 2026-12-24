@@ -112,17 +112,19 @@ fn forward(mut client: TcpStream, entry: &dyn Fn() -> Option<u16>) -> io::Result
         "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n"
     )?;
     client.set_read_timeout(None)?;
-    // 入口的回答原样交回去，之后两边互相转
-    let (mut from_client, mut to_upstream) = (client.try_clone()?, upstream.try_clone()?);
-    let up = thread::spawn(move || {
-        let _ = io::copy(&mut from_client, &mut to_upstream);
-        let _ = to_upstream.shutdown(Shutdown::Write);
+    // 入口的回答原样交回去，之后两边互相转。不能复制句柄：机器忙时，刚连上的连接复制出来的那份
+    // 会一直以为没有连上，关不掉发送方向，入口等不到结束
+    let (client, upstream) = (&client, &upstream);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = io::copy(&mut &*client, &mut &*upstream);
+            let _ = upstream.shutdown(Shutdown::Write);
+        });
+        let _ = io::copy(&mut &*upstream, &mut &*client);
+        // 入口关了就两边都断开，另一个方向的读取随之结束
+        let _ = client.shutdown(Shutdown::Both);
+        let _ = upstream.shutdown(Shutdown::Both);
     });
-    let _ = io::copy(&mut upstream, &mut client);
-    // 入口关了就两边都断开，另一个方向的读取随之结束
-    let _ = client.shutdown(Shutdown::Both);
-    let _ = upstream.shutdown(Shutdown::Both);
-    let _ = up.join();
     Ok(())
 }
 
