@@ -2,7 +2,7 @@
 
 静态检查、脚本测试和全部 Rust 测试由 CI 跑，结果看 PR 的检查，不在本机重跑，也不写进 PR。要改注册表的 Cmd AutoRun 用例和要删掉断网保护的用例只在 CI 跑，用完就销毁的机器改了没有影响。
 
-CI 跑不了的测试，改完在仓库根目录跑 `pnpm verify`，需要 Node 24 或更高版本。它按改动的文件选出真实验收、要真窗口、授权或商店版 PowerShell 7 的用例、打包和浏览器看界面，逐个运行；提交后再跑，会把 PR 的「测试」小节写进 `target/pr-tests.md`。没有要在本机跑的，PR 就不写这一节。CI 按同样的规则核对 PR 正文：漏跑的、测完又改了相关代码的、CI 已经跑过的都过不了。`pnpm verify --list` 只列出要跑哪些。
+CI 跑不了的测试，改完在仓库根目录跑 `pnpm verify`，需要 Node 24 或更高版本。它按改动的文件选出真实验收、要真窗口、授权或商店版 PowerShell 7 的用例、打包和浏览器看界面，逐个运行，打包在后台同时跑；提交后再跑，会把 PR 的「测试」小节写进 `target/pr-tests.md`。没有要在本机跑的，PR 就不写这一节。CI 按同样的规则核对 PR 正文：漏跑的、测完又改了相关代码的、CI 已经跑过的都过不了。`pnpm verify --list` 只列出要跑哪些。
 
 写代码时只跑相关的：`pnpm test:rust subscription` 只跑名字里带这个词的用例，`pnpm test:rust:fast` 跳过两个各约 2 分钟的长用例。Rust 测试用真实的 Mihomo、`ioswitch.exe`、Edge 和 Chrome，其余服务都在本机模拟，不访问外网。需要 Node、pnpm、Python、PowerShell 7 和 Git Bash，以及一个内网 IPv4 地址。没装过断网保护的电脑第一次跑会弹一次管理员确认。内核文件的获取方式见 [binaries](../apps/ioswitch-desktop/src-tauri/binaries/README.md)。
 
@@ -20,7 +20,8 @@ pnpm test:clean "pnpm test:rust subscription"
 - 要指定线路，先在自己的终端里设好 `IOSWITCH_E2E_*`，会一起带过去。
 - 卡住了用 `pnpm test:service stop` 关掉，下次自动重开。
 - 提示总测试服务没有启动时，请用户在自己的终端里运行 `pnpm test:service`。
-- 测试在单独的 Windows 桌面里跑，窗口都看不到，用户可以照常用电脑。只有 `windows_terminal` 要发真实按键和鼠标、`elevation` 要点管理员确认，会占用用户的桌面：先问用户现在方不方便，也不要在两个工作树里同时跑。
+- 成批的 Rust 测试、真实验收和要真窗口的用例会和别的工作树排队。看到「排队中」就等着，不要停掉重来。
+- 测试在单独的 Windows 桌面里跑，窗口都看不到，用户可以照常用电脑。只有 `windows_terminal` 要发真实按键和鼠标、`elevation` 要点管理员确认，会占用用户的桌面，先问用户现在方不方便。
 - 新加的用例会开窗口时，不要靠移到屏幕外或最小化来躲，确实要用户桌面的才加进 [test-rust.ts](../scripts/test-rust.ts) 的 `needsScreen`。
 
 ## 脚本判断不了的

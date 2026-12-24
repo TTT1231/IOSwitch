@@ -1776,64 +1776,109 @@ fn proxies_key_change_closes_old_connections() {
     assert_eq!(cores(), NONE);
 }
 
-/// 线路连续连不上时分段测：出口节点不通只提示；机场节点不通先提前更新一次订阅，
-/// 下载失败或节点没变才提示，节点换了参数就自动恢复，节点没了就断网。全程不直连，不停应用
-#[test]
-fn proxies_stalled_line_updates_early_once() {
-    let mut world = World::new();
-    world.settings.exit_interval = Duration::from_secs(1);
-    world.settings.latency_url = "http://probe.test/".into();
-    world.airport(&relayed(&world, "relay_a"));
-    let core = world.open();
-    let id = core
-        .import_proxies(&[], &world.airport_url())
-        .unwrap()
-        .remove(0);
-    let work = core.create_profile("工作", &id, "出口").unwrap();
-    core.activate(&work).unwrap();
-    let at = core.snapshot().manager.endpoint.unwrap();
-    let shell = core.launch("cmd").unwrap();
-    let stalled = || core.snapshot().manager.stalled;
-    let running = || {
-        let state = core.snapshot().manager;
-        assert_eq!(state.status, Status::Running, "{:?}", state.error);
-        assert_eq!(state.endpoint, Some(at), "内核重启了");
-        assert!(alive(shell), "停掉了应用");
-    };
+/// 每秒查一次出口的线路，用来看连不上时怎么处理
+struct Stalling {
+    world: World,
+    core: Arc<Core>,
+    at: Endpoint,
+    shell: u32,
+    /// 激活后机场收到过的下载次数
+    downloads: usize,
+}
 
-    // 出口节点不通、机场节点通：不更新订阅
-    let downloads = world.downloads();
-    world.control("socks=off");
+impl Stalling {
+    fn start() -> Self {
+        let mut world = World::new();
+        world.settings.exit_interval = Duration::from_secs(1);
+        world.settings.latency_url = "http://probe.test/".into();
+        world.airport(&relayed(&world, "relay_a"));
+        let core = world.open();
+        let id = core
+            .import_proxies(&[], &world.airport_url())
+            .unwrap()
+            .remove(0);
+        let work = core.create_profile("工作", &id, "出口").unwrap();
+        core.activate(&work).unwrap();
+        let at = core.snapshot().manager.endpoint.unwrap();
+        let shell = core.launch("cmd").unwrap();
+        let downloads = world.downloads();
+        Self {
+            world,
+            core,
+            at,
+            shell,
+            downloads,
+        }
+    }
+
+    fn stalled(&self) -> Option<Stall> {
+        self.core.snapshot().manager.stalled
+    }
+
+    fn assert_running(&self) {
+        let state = self.core.snapshot().manager;
+        assert_eq!(state.status, Status::Running, "{:?}", state.error);
+        assert_eq!(state.endpoint, Some(self.at), "内核重启了");
+        assert!(alive(self.shell), "停掉了应用");
+    }
+
+    fn finish(self) {
+        for kind in ["direct", "dns"] {
+            assert!(!self.world.saw(kind, "stall.test"), "{kind} 收到了业务请求");
+        }
+        assert!(!self.world.saw("direct", ""));
+        self.core.stop().unwrap();
+        assert_eq!(cores(), NONE);
+    }
+}
+
+/// 出口节点不通、机场节点通：只提示，不更新订阅
+#[test]
+fn proxies_stalled_exit_does_not_update() {
+    let line = Stalling::start();
+    line.world.control("socks=off");
     assert!(
-        wait_long(|| stalled() == Some(Stall::Exit)),
+        wait_long(|| line.stalled() == Some(Stall::Exit)),
         "没有提示出口节点连不上"
     );
-    assert_eq!(world.downloads(), downloads, "出口节点的问题不该更新订阅");
-    world.control("socks=on");
-    assert!(wait_long(|| stalled().is_none()), "恢复后提示没有消失");
-    running();
+    assert_eq!(
+        line.world.downloads(),
+        line.downloads,
+        "出口节点的问题不该更新订阅"
+    );
+    line.world.control("socks=on");
+    assert!(wait_long(|| line.stalled().is_none()), "恢复后提示没有消失");
+    line.assert_running();
+    line.finish();
+}
 
-    // 机场节点不通，提前更新时下载失败：继续用旧节点，提示连不上和更新失败
+/// 机场节点不通：每次连不上只提前更新一次，没换来能用的节点就提示
+#[test]
+fn proxies_stalled_line_updates_early_once() {
+    let line = Stalling::start();
+    let (world, downloads) = (&line.world, line.downloads);
+
+    // 提前更新时下载失败：继续用旧节点，提示连不上和更新失败
     world.control("fail_relay=a");
     world.airport("down");
     assert!(
-        wait_long(|| stalled() == Some(Stall::Node)),
+        wait_long(|| line.stalled() == Some(Stall::Node)),
         "没有提示节点连不上"
     );
     assert_eq!(world.downloads(), downloads + 1);
-    let subs = core.snapshot().manager.subscriptions;
+    let subs = line.core.snapshot().manager.subscriptions;
     assert!(
         subs.iter().any(|sub| sub.failure.is_some()),
         "没有提示订阅更新失败"
     );
-    world.airport(&relayed(&world, "relay_a"));
+    world.airport(&relayed(world, "relay_a"));
     world.control("fail_relay=none");
-    assert!(wait_long(|| stalled().is_none()));
-    running();
+    assert!(wait_long(|| line.stalled().is_none()));
+    line.assert_running();
 
     // 下载成功但机场节点没变：提示连不上，这次连不上期间不再提前更新
     world.control("fail_relay=a");
-    assert!(wait_long(|| stalled() == Some(Stall::Node)));
+    assert!(wait_long(|| line.stalled() == Some(Stall::Node)));
     thread::sleep(Duration::from_secs(4));
     assert_eq!(
         world.downloads(),
@@ -1841,13 +1886,20 @@ fn proxies_stalled_line_updates_early_once() {
         "同一次连不上更新了不止一次"
     );
     world.control("fail_relay=none");
-    assert!(wait_long(|| stalled().is_none()));
-    running();
+    assert!(wait_long(|| line.stalled().is_none()));
+    line.assert_running();
+    line.finish();
+}
 
-    // 机场节点换了参数：自动换上，不提示
+/// 机场节点不通，提前更新换来了新参数就自动用上，不提示；节点没了就断网
+#[test]
+fn proxies_stalled_line_follows_the_update() {
+    let line = Stalling::start();
+    let (world, at, downloads) = (&line.world, line.at, line.downloads);
+
     world.control("fail_relay=a");
-    world.airport(&relayed(&world, "relay_b"));
-    assert!(wait_long(|| world.downloads() == downloads + 3));
+    world.airport(&relayed(world, "relay_b"));
+    assert!(wait_long(|| world.downloads() == downloads + 1));
     assert!(
         wait_long(|| {
             let host = format!("moved-{}.stall.test", world.downloads());
@@ -1855,30 +1907,25 @@ fn proxies_stalled_line_updates_early_once() {
         }),
         "换了中转没有恢复"
     );
-    assert_subscription_route(&world, at, "socks", "b", "after.stall.test");
+    assert_subscription_route(world, at, "socks", "b", "after.stall.test");
     thread::sleep(Duration::from_secs(3));
-    assert_eq!(stalled(), None);
-    running();
+    assert_eq!(line.stalled(), None);
+    line.assert_running();
 
     // 机场节点没了：断网，不再提示连不上
     world.control("fail_relay=b");
     world.airport(&proxies(&[node("别的", "http", 1)]));
     assert!(
         wait_long(|| {
-            let state = core.snapshot().manager;
+            let state = line.core.snapshot().manager;
             state.subscriptions.iter().any(|sub| sub.missing)
         }),
         "节点没了没有断网"
     );
-    assert_eq!(stalled(), None);
-    assert_chain_blocked(&world, at, "gone.stall.test");
-    running();
-    for kind in ["direct", "dns"] {
-        assert!(!world.saw(kind, "stall.test"), "{kind} 收到了业务请求");
-    }
-    assert!(!world.saw("direct", ""));
-    core.stop().unwrap();
-    assert_eq!(cores(), NONE);
+    assert_eq!(line.stalled(), None);
+    assert_chain_blocked(world, at, "gone.stall.test");
+    line.assert_running();
+    line.finish();
 }
 
 /// 出口节点的参数被订阅更新改变时接受新 IP，没变而 IP 变了照旧停应用

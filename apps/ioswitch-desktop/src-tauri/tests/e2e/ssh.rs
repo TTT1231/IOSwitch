@@ -10,7 +10,7 @@ use ioswitch_desktop_lib::{
     app::git_bash,
     network::{App, Shell as Kind, observe::is_profile_proxy},
 };
-use std::{fs, thread, time::Instant};
+use std::{fs, time::Instant};
 
 const GITHUB: &str =
     "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n";
@@ -40,9 +40,18 @@ pub fn typist(args: &[String]) -> Option<()> {
     Some(())
 }
 
-pub fn check(core: &Core, report: &mut Report, phase: &str) {
+/// 用例名、结论和原因
+type Outcome = (String, Verdict, String);
+
+pub fn record(report: &mut Report, outcomes: Vec<Outcome>) {
+    for (name, verdict, reason) in outcomes {
+        report.step(&name, verdict, &reason);
+    }
+}
+
+pub fn check(core: &Core, work: &Path, phase: &str) -> Vec<Outcome> {
     let system = PathBuf::from(env::var_os("SystemRoot").unwrap_or_default()).join("System32");
-    for (name, program, kind) in [
+    [
         ("Cmd", Some(system.join("cmd.exe")), Kind::Cmd),
         (
             "Windows PowerShell",
@@ -50,18 +59,17 @@ pub fn check(core: &Core, report: &mut Report, phase: &str) {
             Kind::PowerShell,
         ),
         ("Git Bash", git_bash(), Kind::Bash),
-    ] {
+    ]
+    .into_iter()
+    .map(|(name, program, kind)| {
         let (verdict, reason) = match program {
-            Some(program) => run(core, &report.work, phase, name, program, kind)
+            Some(program) => run(core, work, phase, name, program, kind)
                 .unwrap_or_else(|reason| (Failed, reason)),
             None => (Unexecuted, "没有安装".into()),
         };
-        report.step(
-            &format!("{phase}/受管终端里的 SSH/{name}"),
-            verdict,
-            &reason,
-        );
-    }
+        (format!("{phase}/受管终端里的 SSH/{name}"), verdict, reason)
+    })
+    .collect()
 }
 
 fn run(
@@ -71,7 +79,7 @@ fn run(
     name: &str,
     program: PathBuf,
     kind: Kind,
-) -> Result<(crate::verdict::Verdict, String), String> {
+) -> Result<(Verdict, String), String> {
     let dir = work.join(format!("ssh-{phase}-{name}"));
     let failed = |error: std::io::Error| error.to_string();
     fs::create_dir(&dir).map_err(failed)?;
