@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { delimiter, join } from "node:path";
 
+import { runAside } from "./aside.ts";
 import { buildCli } from "./build-cli.ts";
 import { prepare } from "./terminals.ts";
 
@@ -13,6 +14,12 @@ const crate = join(root, "apps/ioswitch-desktop/src-tauri");
 const cliCrate = join(root, "apps/ioswitch-cli");
 const shared = join(root, "crates/ioswitch-terminal");
 const core = process.env.IOSWITCH_MIHOMO ?? join(crate, "binaries/mihomo-x86_64-pc-windows-msvc.exe");
+
+/** 在单独的桌面里跑，不影响用户用电脑。 */
+function cargoAside(args: string[], cwd: string, env: NodeJS.ProcessEnv = {}): boolean {
+    const command = ["cargo", ...args].map(arg => (/^[\w:=.\\/-]+$/.test(arg) ? arg : `"${arg}"`)).join(" ");
+    return runAside(command, cwd, { ...process.env, ...env }) === 0;
+}
 
 function cargo(args: string[], cwd: string, env: NodeJS.ProcessEnv = {}, quiet = false): boolean {
     const { error, status } = spawnSync("cargo", args, {
@@ -35,6 +42,13 @@ function filters(args: string[]): string[] {
 export function opensWindows(args: string[]): boolean {
     const names = filters(args);
     return args.includes("--ignored") && (!names.length || names.some(name => name.startsWith("windows")));
+}
+
+/** 要用户的桌面才能跑：发真实按键和鼠标的 windows，要点管理员确认的 elevation。其他用例都在单独的桌面里跑。 */
+export function needsScreen(args: string[]): boolean {
+    return (
+        opensWindows(args) || (args.includes("--ignored") && filters(args).some(name => name.startsWith("elevation")))
+    );
 }
 
 export function testRust(args: string[]): boolean {
@@ -64,7 +78,7 @@ export function testRust(args: string[]): boolean {
     if (!filters(args).length && !process.env.IOSWITCH_SKIP_CRATES) {
         for (const project of [shared, cliCrate]) {
             console.log(`\n== cargo test ${project.slice(root.length + 1)}`);
-            ok = cargo(["test", "--manifest-path", join(project, "Cargo.toml")], root) && ok;
+            ok = cargoAside(["test", "--manifest-path", join(project, "Cargo.toml")], root) && ok;
         }
     }
     // Cargo 不能在 Cargo.toml 里声明命令行工具，缺少时在这里安装
@@ -73,7 +87,7 @@ export function testRust(args: string[]): boolean {
         if (!cargo(["install", "--locked", "cargo-nextest"], crate)) return false;
     }
     console.log("\n== 桌面端");
-    const desktop = cargo(
+    const desktop = (needsScreen(args) ? cargo : cargoAside)(
         // 按名字筛选却一个用例都没跑到，算失败
         [
             "nextest",

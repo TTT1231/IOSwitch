@@ -1,5 +1,6 @@
 //! 仅操作本轮启动的 PID。窗口、托盘和菜单走 Win32 消息，网页里的按钮和弹窗走 UI Automation。
-//! 不移动鼠标，不向前台窗口发全局按键。图标被折叠时临时展开通知区。
+//! 不移动鼠标，不向前台窗口发全局按键。
+use super::taskbar;
 use crate::{Check, verdict::Verdict::*};
 use std::{
     ptr, thread,
@@ -23,27 +24,14 @@ use windows::Win32::{
 };
 use windows::core::BSTR;
 use windows_sys::{
-    Win32::{
-        Foundation::{HWND, RECT, S_OK},
-        UI::{
-            Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect},
-            WindowsAndMessaging::*,
-        },
-    },
+    Win32::{Foundation::HWND, UI::WindowsAndMessaging::*},
     core::w,
 };
 
-// tray-icon 0.27 在 Windows 上注册的通知区回调消息。库会先向 Explorer 查询
-// 自己的图标位置，图标不存在时不会派发点击，也不会弹出 TrackPopupMenu。
-const TRAY_CALLBACK: u32 = 6002;
-// 同一个计数器先给图标字符串编号，再给窗口图标编号，首个图标的编号固定是 2。
-const TRAY_ID: u32 = 2;
-// Windows 10 任务栏“显示隐藏的图标”按钮的控件编号。
-const CHEVRON_ID: i32 = 1502;
 // 系统文件选择器里文件名组合框的控件编号。
 const FILE_NAME_ID: i32 = 1148;
 pub const ADDRESS: &str = "订阅地址或文件路径";
-// 系统菜单窗口按序号选中和执行菜单项的消息。用户正在别的窗口工作时，菜单拿不到前台，
+// 系统菜单窗口按序号选中和执行菜单项的消息。验收用的桌面不接收输入，菜单拿不到前台，
 // UI Automation 的 Invoke 会没有效果，这两个消息不受影响。
 const MN_SELECTITEM: u32 = 0x01E5;
 const MN_DBLCLK: u32 = 0x01F1;
@@ -141,56 +129,6 @@ impl Drop for Com {
     }
 }
 
-/// 通知区的“显示隐藏的图标”。点菜单时收起它会冲掉菜单命令，所以整轮保持展开，
-/// 结束时再恢复成开始时的样子。
-pub struct Overflow(bool);
-
-impl Overflow {
-    pub fn keep() -> Self {
-        Self(Self::shown())
-    }
-
-    fn shown() -> bool {
-        // SAFETY: 类名以 0 结尾，窗口不存在时返回空句柄。
-        unsafe {
-            let flyout = FindWindowW(w!("NotifyIconOverflowWindow"), ptr::null());
-            !flyout.is_null() && IsWindowVisible(flyout) != 0
-        }
-    }
-
-    fn set(show: bool) -> Check {
-        if Self::shown() == show {
-            return Ok(());
-        }
-        // SAFETY: 类名以 0 结尾，逐级查找任务栏的子窗口，找不到时返回空句柄。
-        let chevron = unsafe {
-            let taskbar = FindWindowW(w!("Shell_TrayWnd"), ptr::null());
-            let area = FindWindowExW(taskbar, ptr::null_mut(), w!("TrayNotifyWnd"), ptr::null());
-            if area.is_null() {
-                ptr::null_mut()
-            } else {
-                FindWindowExW(area, ptr::null_mut(), w!("Button"), ptr::null())
-            }
-        };
-        // SAFETY: 句柄来自上面的查找，失效时返回 0。只投递不含指针的按钮点击。
-        unsafe {
-            if chevron.is_null() || GetDlgCtrlID(chevron) != CHEVRON_ID {
-                return Err((Unexecuted, "找不到任务栏通知区的展开按钮"));
-            }
-            PostMessageW(chevron, BM_CLICK, 0, 0);
-        }
-        wait(2, "通知区没有展开或收起", || {
-            (Self::shown() == show).then_some(())
-        })
-    }
-}
-
-impl Drop for Overflow {
-    fn drop(&mut self) {
-        let _ = Self::set(self.0);
-    }
-}
-
 pub struct Ui {
     pid: u32,
     main: HWND,
@@ -199,26 +137,11 @@ pub struct Ui {
 }
 
 impl Ui {
-    /// 图标折叠时 Explorer 查不到位置，tray-icon 会丢弃点击，需要先展开通知区。
-    fn reveal(&self) -> Check {
-        let icon = NOTIFYICONIDENTIFIER {
-            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
-            hWnd: self.tray,
-            uID: TRAY_ID,
-            ..Default::default()
-        };
-        let located = || {
-            let mut rect = RECT::default();
-            // SAFETY: 两个结构在调用期间有效，cbSize 与类型一致。
-            unsafe { Shell_NotifyIconGetRect(&icon, &mut rect) == S_OK }
-        };
-        if located() {
-            return Ok(());
-        }
-        Overflow::set(true)?;
-        wait(3, "通知区没有显示验收图标", || {
-            located().then_some(())
-        })
+    /// 像任务栏那样，把鼠标消息发给图标登记的窗口
+    fn click_tray(&self, down: u32, up: u32) -> Check {
+        let icon = wait(3, "没有登记托盘图标", || taskbar::icon(self.tray))?;
+        post(self.pid, self.tray, icon.callback, 0, down as isize)?;
+        post(self.pid, self.tray, icon.callback, 0, up as isize)
     }
 
     pub fn find(pid: u32) -> Check<Self> {
@@ -476,15 +399,7 @@ impl Ui {
     }
 
     pub fn restore(&self) -> Check {
-        self.reveal()?;
-        post(
-            self.pid,
-            self.tray,
-            TRAY_CALLBACK,
-            0,
-            WM_LBUTTONDOWN as isize,
-        )?;
-        post(self.pid, self.tray, TRAY_CALLBACK, 0, WM_LBUTTONUP as isize)?;
+        self.click_tray(WM_LBUTTONDOWN, WM_LBUTTONUP)?;
         self.visible(true)
     }
 
@@ -505,15 +420,7 @@ impl Ui {
     }
 
     pub fn menu(&self, item: &str) -> Check {
-        self.reveal()?;
-        post(
-            self.pid,
-            self.tray,
-            TRAY_CALLBACK,
-            0,
-            WM_RBUTTONDOWN as isize,
-        )?;
-        post(self.pid, self.tray, TRAY_CALLBACK, 0, WM_RBUTTONUP as isize)?;
+        self.click_tray(WM_RBUTTONDOWN, WM_RBUTTONUP)?;
         let menu = wait(6, "托盘未弹出系统菜单", || {
             window(self.pid, "#32768")
         })?;
