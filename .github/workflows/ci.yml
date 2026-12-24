@@ -34,7 +34,7 @@ jobs:
               with: { fetch-depth: 2, persist-credentials: false }
             - id: diff
               run: |
-                  files=$(git diff --name-only HEAD^1 HEAD -- apps/ioswitch-desktop/src-tauri apps/ioswitch-cli crates scripts/test-rust.ts scripts/run-tests.ts scripts/aside.ts scripts/build-cli.ts apps/ioswitch-desktop/package.json package.json pnpm-lock.yaml .github/workflows/ci.yml)
+                  files=$(git diff --name-only HEAD^1 HEAD -- apps/ioswitch-desktop/src-tauri apps/ioswitch-cli crates scripts/test-rust.ts scripts/run-tests.ts scripts/aside.ts scripts/turn.ts scripts/build-cli.ts apps/ioswitch-desktop/package.json package.json pnpm-lock.yaml .github/workflows/ci.yml)
                   echo "$files"
                   echo "rust=$([ -n "$files" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
