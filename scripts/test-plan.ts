@@ -80,10 +80,10 @@ const rules: [RegExp, Step[]][] = [
         new RegExp(`^${tauri}src/(?:tray|lib|main|badge)\\.rs$|^${tauri}(?:tauri\\.conf\\.json|capabilities/)`),
         ["pnpm test:e2e:desktop"],
     ],
-    // 打包配置、内置内核、图标、安装钩子，安装时维护 PATH、查旧命令行是否占用
+    // 打包配置、内置内核、图标、安装钩子，安装时维护 PATH、更新和卸载前关掉开着的程序
     [
         new RegExp(
-            `^${tauri}(?:tauri\\.bundle\\.json|tauri\\.conf\\.json|windows/|icons/|build\\.rs)|^apps/ioswitch-cli/src/(?:path|inuse)\\.rs$`,
+            `^${tauri}(?:tauri\\.bundle\\.json|tauri\\.conf\\.json|windows/|icons/|build\\.rs)|^apps/ioswitch-cli/src/(?:path|close)\\.rs$`,
         ),
         ["pnpm -C apps/ioswitch-desktop bundle"],
     ],

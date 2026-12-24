@@ -61,7 +61,7 @@ apps/ioswitch-desktop/               桌面端，Tauri
     ├── tests/support/               自动化测试用的模拟服务
     ├── tests/e2e/                   真实验收和桌面界面验收
     ├── examples/                    真实验收的入口：terminal、doh-check
-    ├── windows/hooks.nsh            安装包钩子：维护用户 PATH、检查旧命令行是否占用、装断网保护，卸载时删掉它和 WebRTC 策略
+    ├── windows/hooks.nsh            安装包钩子：维护用户 PATH、更新和卸载前关掉开着的程序、装断网保护，卸载时删掉它和 WebRTC 策略
     ├── tauri.bundle.json            打安装包时合并的配置：带上 cli/ioswitch.exe
     └── binaries/                    内置的 Mihomo，不提交
 apps/ioswitch-cli/                   命令行 ioswitch.exe，和桌面端同版安装
@@ -79,7 +79,7 @@ apps/ioswitch-cli/                   命令行 ioswitch.exe，和桌面端同版
 │   ├── ssh.rs                       终端用的 ssh、scp、sftp：启动真正的程序，经档案代理转发
 │   ├── claude.rs                    终端用的 claude：设置里写了别的代理时加参数盖过去
 │   ├── path.rs                      安装时维护用户 PATH
-│   └── inuse.rs                     更新和卸载前查询旧命令行是否占用
+│   └── close.rs                     更新和卸载前关掉 IOSwitch、终端和网页版
 ├── shims/                           cli/ssh 里给 Git Bash 用的脚本
 └── tests/                           cli.rs 测真实 ioswitch.exe 的输出、退出码和子 Shell，ssh.rs 测真实的 ssh 和 Git，claude.rs 用假的 claude 测参数
 crates/ioswitch-terminal/            桌面端和命令行共用：代理环境、SSH 参数、协议、命名管道、Shell 启动脚本、断网保护、拦下终端里打开的浏览器、Chrome 的 WebRTC 策略

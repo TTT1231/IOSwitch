@@ -22,6 +22,8 @@ use ioswitch_terminal::{
 };
 
 const PORT: u16 = 47890;
+/// 会删断网保护的用例不能同时跑
+static FENCE: Mutex<()> = Mutex::new(());
 
 /// 控制台程序不开窗口，测试时不打扰正在用电脑的人
 fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -404,6 +406,7 @@ fn plain_connection_enters_cmd_and_returns_its_exit_code() {
 #[ignore = "会删掉这台电脑的断网保护，要管理员，只在用完就销毁的机器上跑"]
 fn fence_removed_midway_closes_the_plain_connection() {
     use ioswitch_terminal::fence;
+    let _alone = FENCE.lock().unwrap_or_else(|error| error.into_inner());
     fence::install().unwrap();
     assert!(fence::installed().unwrap());
     let desktop = plain_desktop();
@@ -709,29 +712,247 @@ fn startup_script_changes_are_reported_fixed_and_user_setup_kept() {
     assert!(out.contains("[(IOSwitch) mine$ ]"), "{out}");
 }
 
-/// 更新前查询旧 CLI 是否还在用：只看这个文件，按确切路径查
-#[test]
-fn maintenance_copy_reports_whether_the_old_cli_is_in_use() {
-    let dir = temp_dir("inuse");
-    let held = dir.join("held.exe");
-    std::fs::copy(std::env::var_os("ComSpec").unwrap(), &held).unwrap();
-    let idle = dir.join("idle.exe");
-    std::fs::copy(std::env::var_os("ComSpec").unwrap(), &idle).unwrap();
-    let mut running = quiet(&held)
+/// 临时的安装目录：真实的命令行，其他程序用 Cmd 的副本代替
+fn install_dir(tag: &str) -> PathBuf {
+    let dir = temp_dir(tag);
+    let cmd = std::env::var_os("ComSpec").unwrap();
+    for name in ["ioswitch-desktop.exe", "cmd.exe", "other.exe"] {
+        std::fs::copy(&cmd, dir.join(name)).unwrap();
+    }
+    // 测试构建只关这个目录里的程序，终端里运行的 ping 也用副本
+    let ping = Path::new(&cmd).with_file_name("ping.exe");
+    std::fs::copy(ping, dir.join("ping.exe")).unwrap();
+    let copy = dir.join(r"cli\ioswitch.exe");
+    std::fs::create_dir_all(dir.join("cli")).unwrap();
+    std::fs::copy(cli(), &copy).unwrap();
+    let made = quiet(&copy)
+        .arg("__shims")
+        .arg(dir.join(r"cli\ssh"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    dir
+}
+
+fn read_ini(file: &Path) -> String {
+    let bytes = std::fs::read(file).unwrap();
+    let wide: Vec<u16> = bytes
+        .as_chunks()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    String::from_utf16(&wide).unwrap()
+}
+
+/// 查开着哪些，返回退出码和要显示的文字
+fn list_open(dir: &Path, all: bool) -> (Option<i32>, String) {
+    let file = dir.join("close.ini");
+    let mut command = quiet(cli());
+    command.args(["__close", "list"]).args([dir, &file]);
+    if all {
+        command.env("IOSWITCH_CLOSE_ALL", "1");
+    }
+    let output = command.arg("uninstall").output().unwrap();
+    (output.status.code(), read_ini(&file))
+}
+
+fn close_all(dir: &Path, all: bool) -> Option<i32> {
+    let mut command = quiet(cli());
+    if all {
+        command.env("IOSWITCH_CLOSE_ALL", "1");
+    }
+    let output = command.args(["__close", "run"]).arg(dir).output().unwrap();
+    output.status.code()
+}
+
+fn paused(program: PathBuf) -> std::process::Child {
+    quiet(program)
         .args(["/d", "/c", "pause"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
-        .unwrap();
-    let busy = quiet(cli()).arg("__inuse").arg(&held).output().unwrap();
-    assert_eq!(busy.status.code(), Some(3), "{}", text(&busy.stderr));
-    assert!(text(&busy.stderr).contains("输入 exit"));
-    let free = quiet(cli()).arg("__inuse").arg(&idle).output().unwrap();
-    assert_eq!(free.status.code(), Some(0), "{}", text(&free.stderr));
-    running.kill().unwrap();
-    running.wait().unwrap();
-    let released = quiet(cli()).arg("__inuse").arg(&held).output().unwrap();
-    assert_eq!(released.status.code(), Some(0));
+        .unwrap()
+}
+
+/// 带标记、启动它的程序已经不管的进程，例如脱离作业的
+fn stray(program: &Path, args: &[&str]) -> ioswitch_terminal::process::Process {
+    let env: Vec<_> = std::env::vars_os().collect();
+    let args: Vec<_> = args.iter().map(Into::into).collect();
+    let mut child = ioswitch_terminal::process::spawn_detached(program, &args, &env).unwrap();
+    child.resume().unwrap();
+    child.process.try_clone().unwrap()
+}
+
+/// 在安装目录的 Cmd 里执行 `ioswitch -c`，进入子 Shell 后运行 `during`，返回子 Shell 的输出
+fn while_connected(dir: &Path, during: impl FnOnce()) -> Output {
+    let desktop = plain_desktop();
+    let marker = dir.join("ready.txt");
+    let input = format!(
+        "echo x > \"{}\"\r\n.\\ping.exe -n 60 127.0.0.1 > nul\r\n",
+        marker.display()
+    );
+    thread::scope(|scope| {
+        let running = scope.spawn(|| {
+            let mut shell = quiet(dir.join("cmd.exe"));
+            shell.current_dir(dir);
+            run_in(
+                shell,
+                &["/d", "/c", r"cli\ioswitch.exe -c"],
+                Some(&desktop.name),
+                &input,
+                &[],
+            )
+        });
+        let end = Instant::now() + Duration::from_secs(20);
+        while !marker.exists() {
+            assert!(Instant::now() < end, "没有进入子 Shell");
+            thread::sleep(Duration::from_millis(50));
+        }
+        during();
+        running.join().unwrap()
+    })
+}
+
+/// 更新和卸载前：列出开着的，全部关掉，不碰别的程序
+#[test]
+fn close_ends_ioswitch_and_everything_it_opened() {
+    let dir = install_dir("close");
+    assert_eq!(list_open(&dir, false).0, Some(0));
+
+    // 没有退出事件的桌面端直接结束；同一目录里没有标记的程序不归它管
+    let mut desktop = paused(dir.join("ioswitch-desktop.exe"));
+    let mut other = paused(dir.join("other.exe"));
+    let (code, shown) = list_open(&dir, false);
+    assert_eq!(code, Some(4), "{shown}");
+    assert!(shown.contains("title=卸载 IOSwitch\r\n"), "{shown}");
+    assert!(shown.contains("body=会退出 IOSwitch。\r\n"), "{shown}");
+
+    let left = stray(&dir.join("ping.exe"), &["-n", "60", "127.0.0.1"]);
+    let output = while_connected(&dir, || {
+        let (code, shown) = list_open(&dir, false);
+        assert_eq!(code, Some(3), "{shown}");
+        assert!(
+            shown.contains("body=会退出 IOSwitch，关闭全部终端，没保存的内容会丢失。"),
+            "{shown}"
+        );
+        assert!(left.alive(), "只查不关");
+        assert_eq!(close_all(&dir, false), Some(0));
+        assert!(!left.alive());
+    });
+    // ioswitch -c 自己退出，回到原来的终端
+    assert!(text(&output.stderr).trim_end().ends_with("已退出代理环境"));
+    assert!(desktop.try_wait().unwrap().is_some());
+    assert!(other.try_wait().unwrap().is_none(), "关掉了别的程序");
+    assert_eq!(list_open(&dir, false).0, Some(0));
+    other.kill().unwrap();
+    other.wait().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 有一个关不掉就算失败，安装程序据此中止
+#[test]
+fn close_fails_when_something_stays_open() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Security::{
+        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+        DACL_SECURITY_INFORMATION, SetKernelObjectSecurity,
+    };
+    let dir = install_dir("stuck");
+    let mut desktop = paused(dir.join("ioswitch-desktop.exe"));
+    // 只许查询和等待，不许结束，和以管理员身份运行的一样
+    let access: Vec<u16> = "D:(A;;0x101000;;;WD)\0".encode_utf16().collect();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: 文字以 0 结尾；描述符很小，随测试进程一起释放
+    unsafe {
+        assert!(
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                access.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            ) != 0
+        );
+        assert!(
+            SetKernelObjectSecurity(
+                desktop.as_raw_handle(),
+                DACL_SECURITY_INFORMATION,
+                descriptor
+            ) != 0
+        );
+    }
+    assert_eq!(list_open(&dir, false).0, Some(4));
+    assert_eq!(close_all(&dir, false), Some(3));
+    assert!(desktop.try_wait().unwrap().is_none());
+    desktop.kill().unwrap();
+    desktop.wait().unwrap();
+    assert_eq!(close_all(&dir, false), Some(0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 安装程序自己带着标记时不关，不然会连自己一起结束
+#[test]
+fn close_refuses_an_installer_opened_from_a_terminal() {
+    let dir = install_dir("inside");
+    let file = dir.join("close.ini");
+    let asked = stray(
+        Path::new(cli()),
+        &[
+            "__close",
+            "list",
+            dir.to_str().unwrap(),
+            file.to_str().unwrap(),
+            "install",
+        ],
+    );
+    assert_eq!(asked.wait(Some(Duration::from_secs(20))).unwrap(), Some(1));
+    let shown = read_ini(&file);
+    assert!(shown.contains("title=更新 IOSwitch\r\n"), "{shown}");
+    assert!(shown.contains("failed=安装程序是从 IOSwitch 的终端或网页版里打开的"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 按卸载的顺序走一遍：开着时不删规则；全部关掉、一个带标记的都不剩，才删得掉。
+/// 会关掉这台电脑上全部带标记的程序
+#[test]
+#[ignore = "会关掉全部终端和网页版、删掉断网保护，要管理员，只在用完就销毁的机器上跑"]
+fn fence_is_only_removed_after_everything_is_closed() {
+    use ioswitch_terminal::{fence, process};
+    let _alone = FENCE.lock().unwrap_or_else(|error| error.into_inner());
+    let marked = || {
+        process::snapshot()
+            .unwrap()
+            .into_iter()
+            .filter(|entry| {
+                process::Process::open_query(entry.pid)
+                    .and_then(|process| fence::marked(&process))
+                    .unwrap_or(false)
+            })
+            .map(|entry| entry.name)
+            .collect::<Vec<_>>()
+    };
+    let cleanup = || quiet(cli()).arg("__cleanup").status().unwrap().success();
+    fence::install().unwrap();
+    let dir = install_dir("uninstall");
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let left = stray(&system.join("ping.exe"), &["-n", "60", "127.0.0.1"]);
+    let edge = PathBuf::from(std::env::var_os("ProgramFiles(x86)").unwrap())
+        .join(r"Microsoft\Edge\Application\msedge.exe");
+    let data = format!("--user-data-dir={}", dir.join("edge").display());
+    let web = stray(&edge, &["--headless=new", &data, "about:blank"]);
+    while_connected(&dir, || {
+        let (code, shown) = list_open(&dir, true);
+        assert_eq!(code, Some(3), "{shown}");
+        assert!(shown.contains("body=会关闭全部终端和网页版"), "{shown}");
+        assert!(!cleanup(), "还开着就删了规则");
+        assert!(fence::installed().unwrap());
+        assert_eq!(close_all(&dir, true), Some(0));
+        assert_eq!(marked(), Vec::<String>::new());
+        assert!(!left.alive() && !web.alive());
+        assert!(cleanup());
+        assert!(!fence::present());
+    });
+    fence::install().unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
 
