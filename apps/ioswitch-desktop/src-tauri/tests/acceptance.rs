@@ -4829,6 +4829,26 @@ fn known_proxy_ports_are_rejected() {
     }
 }
 
+/// 本机的代理程序多时端口也多。内核一条规则装不下，仍要能激活，而且一个都不漏
+#[test]
+fn many_known_proxy_ports_are_all_rejected() {
+    let mut world = World::new();
+    let known = world.port("direct");
+    world.settings.known_proxies = (1..=80).chain([known]).collect();
+    let manager = Manager::new(world.settings.clone());
+    let at = activate(&manager, &world.profile("A"), &[]);
+    for port in [1, 28, 29, 80, known, at.proxy_port, at.controller_port] {
+        for host in ["127.0.0.1", "localhost"] {
+            world.rejected(
+                at,
+                &format!("http://{host}:{port}/"),
+                &format!("{host}:{port}"),
+            );
+        }
+    }
+    manager.stop().unwrap();
+}
+
 /// 配置来源变化后更新已知代理端口：下一次生成运行配置立即生效，旧端口恢复普通本机放行
 #[test]
 fn known_proxies_update_applies_to_next_activation() {

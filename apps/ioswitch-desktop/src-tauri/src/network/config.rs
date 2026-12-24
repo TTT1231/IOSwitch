@@ -26,6 +26,8 @@ const LAN: [&str; 5] = [
 /// 网页版单独一个入口，端口和终端的一样，只是换了本机地址
 pub(crate) const WEB_HOST: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 const WEB_RULES: &str = "ioswitch-web";
+/// 内核一条规则最多收这么多个端口，超了整份配置都不接受
+const RULE_PORTS: usize = 28;
 /// 放行开关的规则集。出口核对通过前里面没有能匹配的规则，业务请求都被拒绝
 pub(super) const GATE: &str = "ioswitch-gate";
 const GATE_PATH: &str = "./providers/ioswitch-gate.yaml";
@@ -137,16 +139,16 @@ pub fn render(
     ports.extend([proxy_port, controller_port]);
     ports.sort_unstable();
     ports.dedup();
-    let ports = ports
-        .iter()
-        .map(u16::to_string)
-        .collect::<Vec<_>>()
-        .join("/");
-    rules.splice(
-        1..1,
+    let deny = ports.chunks(RULE_PORTS).flat_map(|ports| {
+        let ports = ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join("/");
         ["(DOMAIN,localhost)", "(IP-CIDR,127.0.0.0/8,no-resolve)"]
-            .map(|host| Value::from(format!("AND,((DST-PORT,{ports}),{host}),REJECT"))),
-    );
+            .map(|host| Value::from(format!("AND,((DST-PORT,{ports}),{host}),REJECT")))
+    });
+    rules.splice(1..1, deny);
 
     // 网页版照上面的规则，网页访问不了局域网。终端可以，除了 DNS：路由器会把查询转到外网
     let web = rules.clone();
