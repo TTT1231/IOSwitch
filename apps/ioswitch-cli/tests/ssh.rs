@@ -37,9 +37,10 @@ fn serve(stream: TcpStream, seen: &Mutex<Vec<String>>) -> std::io::Result<()> {
     }
     let target = request.split_whitespace().nth(1).unwrap_or("?").to_string();
     let mut stream = stream;
-    // 模拟节点不放行端口：Mihomo 先答应，连不上再断开
+    // 模拟节点不放行端口：Mihomo 先答应，连不上再断开。ssh 发来的数据没人收，连接是被重置的
     stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")?;
     if target.starts_with("blocked.test") {
+        stream.peek(&mut [0])?;
         seen.lock().unwrap().push(target);
         return Ok(());
     }

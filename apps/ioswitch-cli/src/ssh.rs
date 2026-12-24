@@ -25,6 +25,8 @@ use windows_sys::Win32::System::{Console::GetConsoleCP, Threading::CREATE_NO_WIN
 
 use crate::ctrl;
 
+/// 转发时一次最多读多少字节
+const BUFFER: usize = 64 * 1024;
 const SCRIPT: &str = include_str!("../shims/ssh.sh");
 const BASH_SCRIPT: &str = include_str!("../shims/bash-env.sh");
 
@@ -279,13 +281,27 @@ fn tunnel(args: &[OsString]) -> Result<(), String> {
     let mut output = raw(io::stdout())?;
     let mut sending = server.try_clone().map_err(|error| error.to_string())?;
     thread::spawn(move || {
-        let _ = io::copy(&mut input, &mut sending);
+        let mut buffer = vec![0; BUFFER];
+        while let Ok(size @ 1..) = input.read(&mut buffer) {
+            // 对方先断开了。不能在这里退出，要留给下面说明原因
+            if sending.write_all(&buffer[..size]).is_err() {
+                return;
+            }
+        }
         // ssh 已经退出，不用再等服务器
         let _ = sending.shutdown(Shutdown::Both);
         std::process::exit(0);
     });
-    let received = io::copy(&mut server, &mut output).unwrap_or(1);
-    if received == 0 {
+    let mut buffer = vec![0; BUFFER];
+    let mut received = false;
+    // 被重置的连接读出来是错误，也算断开
+    while let Ok(size @ 1..) = server.read(&mut buffer) {
+        received = true;
+        if output.write_all(&buffer[..size]).is_err() {
+            break;
+        }
+    }
+    if !received {
         return Err(format!("经档案线路连不上 {target}，节点可能不放行这个端口"));
     }
     Ok(())
