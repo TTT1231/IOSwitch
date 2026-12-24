@@ -27,6 +27,10 @@ pub const CLEARED: [&str; 2] = ["all_proxy", "ftp_proxy"];
 /// 用环境变量盖过 Git 配置文件里的代理。Git 按最具体的网址选代理，
 /// 很多人只给 GitHub 设，所以单独盖一次
 const GIT_PROXIES: [&str; 2] = ["http.proxy", "http.https://github.com.proxy"];
+/// 不让 Git 和 Cargo 查证书有没有被吊销。查询不走代理，会被断网保护拦下，HTTPS 就连不上。
+/// curl 没有这样的变量，由 `cli/ssh/curl.exe` 加参数
+const GIT_REVOCATION: &str = "http.schannelCheckRevoke";
+const CARGO_REVOCATION: &str = "CARGO_HTTP_CHECK_REVOKE";
 /// 只放行本机，访问本机服务不经过内核
 pub const NO_PROXY: &str = "localhost,127.0.0.1";
 /// 普通连接留在子 Shell 里的来源标记，只用于显示和避免重复嵌套，不代表受管
@@ -133,10 +137,12 @@ fn git_config(base: &[(OsString, OsString)], port: u16) -> Vec<(OsString, OsStri
             let key = key.to_string_lossy();
             !GIT_PROXIES
                 .iter()
+                .chain([&GIT_REVOCATION])
                 .any(|name| key.eq_ignore_ascii_case(name))
         })
         .collect();
     items.extend(GIT_PROXIES.map(|name| (name.into(), proxy_url(port).into())));
+    items.push((GIT_REVOCATION.into(), "false".into()));
     let mut env = vec![("GIT_CONFIG_COUNT".into(), items.len().to_string().into())];
     for (index, (key, value)) in items.into_iter().enumerate() {
         env.push((format!("GIT_CONFIG_KEY_{index}").into(), key));
@@ -160,9 +166,13 @@ where
     let git = git_config(&env, port);
     env.retain(|(key, _)| {
         let key = key.to_string_lossy();
-        !is_proxy_name(&key) && !is_internal(&key) && !is_git_config(&key)
+        !is_proxy_name(&key)
+            && !is_internal(&key)
+            && !is_git_config(&key)
+            && !key.eq_ignore_ascii_case(CARGO_REVOCATION)
     });
     env.extend(git);
+    env.push((CARGO_REVOCATION.into(), "false".into()));
     env.extend(
         targets(port)
             .into_iter()
@@ -484,6 +494,7 @@ mod tests {
             ("IOSWITCH_CONNECTION", "v1:a:b"),
             ("ioswitch_ticket", "x"),
             ("PIP_PROXY", "http://wrong:3"),
+            ("cargo_http_check_revoke", "true"),
             ("JAVA_HOME", "C:\\jdk"),
         ]);
         let env: Vec<_> = build(base, 7890)
@@ -499,6 +510,7 @@ mod tests {
             [
                 "Path",
                 "JAVA_HOME",
+                "CARGO_HTTP_CHECK_REVOKE",
                 "http_proxy",
                 "https_proxy",
                 "no_proxy",
@@ -552,13 +564,15 @@ mod tests {
             assert_eq!(
                 git,
                 pairs(&[
-                    ("GIT_CONFIG_COUNT", "3"),
+                    ("GIT_CONFIG_COUNT", "4"),
                     ("GIT_CONFIG_KEY_0", "core.longpaths"),
                     ("GIT_CONFIG_KEY_1", "http.proxy"),
                     ("GIT_CONFIG_KEY_2", "http.https://github.com.proxy"),
+                    ("GIT_CONFIG_KEY_3", "http.schannelCheckRevoke"),
                     ("GIT_CONFIG_VALUE_0", "true"),
                     ("GIT_CONFIG_VALUE_1", proxy),
                     ("GIT_CONFIG_VALUE_2", proxy),
+                    ("GIT_CONFIG_VALUE_3", "false"),
                 ])
             );
         }

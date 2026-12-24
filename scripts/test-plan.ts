@@ -55,7 +55,7 @@ const rules: [RegExp, Step[]][] = [
     // 内核启停、进程管理、档案、节点切换、代理环境、SSH、配置生成
     [
         new RegExp(
-            `^${net}(?:mod|process|controller|store|config|clash)\\.rs$|^${tauri}src/app\\.rs$|^crates/ioswitch-terminal/src/(?:env|ssh)\\.rs$|^apps/ioswitch-cli/(?:src/ssh\\.rs$|shims/)|^${tauri}examples/terminal\\.rs$|^${e2e}(?!(?:desktop|fixture|taskbar|ui)\\.rs$)`,
+            `^${net}(?:mod|process|controller|store|config|clash)\\.rs$|^${tauri}src/app\\.rs$|^crates/ioswitch-terminal/src/(?:env|ssh)\\.rs$|^apps/ioswitch-cli/(?:src/(?:ssh|curl)\\.rs$|shims/)|^${tauri}examples/terminal\\.rs$|^${e2e}(?!(?:desktop|fixture|taskbar|ui)\\.rs$)`,
         ),
         ["pnpm test:e2e"],
     ],

@@ -23,7 +23,7 @@ use ioswitch_terminal::{
 };
 use windows_sys::Win32::System::{Console::GetConsoleCP, Threading::CREATE_NO_WINDOW};
 
-use crate::ctrl;
+use crate::{ctrl, curl};
 
 /// 转发时一次最多读多少字节
 const BUFFER: usize = 64 * 1024;
@@ -40,7 +40,7 @@ pub fn invoked() -> Option<&'static str> {
 }
 
 /// 构建时生成 `cli/ssh`：每个程序一份 exe 给 Windows 程序用，一份脚本给 Git Bash 用。
-/// 旁边的 `cli/claude` 只要 exe
+/// curl 和旁边的 `cli/claude` 只要 exe
 pub fn install(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let own = std::env::current_exe()?;
@@ -48,6 +48,7 @@ pub fn install(dir: &Path) -> io::Result<()> {
         std::fs::copy(&own, dir.join(name).with_extension("exe"))?;
         std::fs::write(dir.join(name), SCRIPT)?;
     }
+    std::fs::copy(&own, dir.join(curl::NAME).with_extension("exe"))?;
     let claude = claude::dir(dir);
     std::fs::create_dir_all(&claude)?;
     std::fs::copy(&own, claude.join("claude.exe"))?;
