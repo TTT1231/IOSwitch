@@ -7,6 +7,10 @@ bind-address: 127.0.0.1
 tun:
     enable: false
 
+# 不恢复上次选的节点，每组只有一条线路。默认会恢复，内核要先建好 cache.db 并写进磁盘才开始转发，磁盘忙时要等好几秒
+profile:
+    store-selected: false
+
 # 激活时填入控制端口，并在顶层加上随机生成的 secret
 external-controller: ""
 
