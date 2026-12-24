@@ -35,10 +35,10 @@ const rules: [RegExp, Step[]][] = [
         ),
         ["pnpm test:rust windows_terminal -- --ignored"],
     ],
-    // 受管终端的作业。商店版 PowerShell 和普通 Shell 不一样，CI 的机器没有装
+    // 受管终端的作业和断网标记。商店版 PowerShell 和普通 Shell 不一样，CI 的机器没有装
     [
         new RegExp(
-            `^apps/ioswitch-cli/src/helper\\.rs$|^${net}(?:terminal|process)\\.rs$|^crates/ioswitch-terminal/src/process\\.rs$`,
+            `^apps/ioswitch-cli/src/helper\\.rs$|^${net}(?:terminal|process)\\.rs$|^crates/ioswitch-terminal/src/(?:process|fence)\\.rs$`,
         ),
         ["pnpm test:rust store_powershell -- --ignored"],
     ],

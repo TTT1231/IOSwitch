@@ -10,7 +10,7 @@ tun:
 # 激活时填入控制端口，并在顶层加上随机生成的 secret
 external-controller: ""
 
-# 激活时填入唯一的 mixed 入口
+# 激活时填入 mixed 入口：终端一个，网页版一个
 listeners: []
 
 # 内核解析目标域名时经档案代理查 DoH，解析节点域名用系统 DNS
@@ -46,8 +46,7 @@ sub-rules:
         - "DOMAIN,localhost,DIRECT"
         - "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"
 
-
-        # 默认拒绝局域网、链路本地和组播等地址，档案授权的内网服务插在这段前面。
+        # 默认拒绝局域网、链路本地和组播等地址，config.rs 会给终端放行其中的局域网网段。
         # no-resolve 避免为了分流去解析域名
         - "DOMAIN-SUFFIX,local,REJECT"
         - "DOMAIN-SUFFIX,home.arpa,REJECT"

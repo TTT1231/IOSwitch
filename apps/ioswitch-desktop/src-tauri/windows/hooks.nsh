@@ -28,6 +28,11 @@
 !macro NSIS_HOOK_POSTINSTALL
   nsExec::ExecToLog '"$INSTDIR\cli\ioswitch.exe" __path add "$INSTDIR\cli"'
   Pop $0
+  ; 装断网保护，要管理员确认。装过的不再问；没确认的，打开终端时 IOSwitch 会再问
+  ${IfNot} ${Silent}
+    nsExec::ExecToLog '"$INSTDIR\cli\ioswitch.exe" __fence install'
+    Pop $0
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
@@ -35,14 +40,14 @@
 !macroend
 
 ; 文件删除后用维护副本删掉安装时加的那一项。升级时新版安装完会重新加上。
-; IOSwitch 给 Chrome 写过策略时也删掉，要管理员确认；没写过不弹，升级时保留
+; 断网保护和给 Chrome 写过的策略也删掉，一起只要一次管理员确认；都没有就不弹，升级时保留
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} ${FileExists} "$PLUGINSDIR\ioswitch-maint.exe"
   ${AndIfNot} ${FileExists} "$INSTDIR\cli\ioswitch.exe"
     nsExec::ExecToLog '"$PLUGINSDIR\ioswitch-maint.exe" __path remove'
     Pop $0
     ${If} $UpdateMode <> 1
-      nsExec::ExecToLog '"$PLUGINSDIR\ioswitch-maint.exe" __policy remove'
+      nsExec::ExecToLog '"$PLUGINSDIR\ioswitch-maint.exe" __cleanup'
       Pop $0
     ${EndIf}
   ${EndIf}

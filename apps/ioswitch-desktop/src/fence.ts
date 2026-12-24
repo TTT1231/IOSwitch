@@ -1,0 +1,40 @@
+import { invoke } from "@tauri-apps/api/core";
+
+import { closeDialog, dialog, openDialog, toast } from "./ui";
+
+/** 装好后接着做的事 */
+let next = () => {};
+
+function draw(waiting: boolean) {
+    openDialog(
+        "安装断网保护",
+        '<div class="dbody"><p>装好后才能打开终端和网页版，只需要一次</p></div>',
+        `<button type="button" class="btn" data-action="close-dialog">取消</button><button type="button" class="btn primary" autofocus data-action="fence-install" ${waiting ? "disabled" : ""}>${waiting ? "等待管理员确认" : "授权安装"}</button>`,
+    );
+}
+
+/** 没装断网保护时问要不要装，装好后执行 `again`。是别的问题时返回假 */
+export function offerFence(problem: string, again: () => void): boolean {
+    if (!problem.includes("还没有安装断网保护")) return false;
+    next = again;
+    draw(false);
+    return true;
+}
+
+async function install() {
+    draw(true);
+    try {
+        await invoke("install_fence");
+    } catch (error) {
+        // 等的时候可能已经关掉了弹窗
+        if (dialog.open) draw(false);
+        return toast(String(error), true);
+    }
+    closeDialog();
+    next();
+}
+
+dialog.addEventListener("click", event => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-action="fence-install"]');
+    if (button && !button.disabled) void install();
+});

@@ -19,11 +19,11 @@ use std::{
 use ioswitch_terminal::{
     claude,
     process::{Job, Process},
-    ssh::{self, BASH_ENV, GIT, LAN, LAN_TUNNEL, NAMES, PLAN, TUNNEL, Tools},
+    ssh::{self, BASH_ENV, GIT, NAMES, PLAN, TUNNEL, Tools},
 };
 use windows_sys::Win32::System::{Console::GetConsoleCP, Threading::CREATE_NO_WINDOW};
 
-use crate::{ctrl, lan};
+use crate::ctrl;
 
 const SCRIPT: &str = include_str!("../shims/ssh.sh");
 const BASH_SCRIPT: &str = include_str!("../shims/bash-env.sh");
@@ -52,13 +52,10 @@ pub fn install(dir: &Path) -> io::Result<()> {
     std::fs::write(dir.join(BASH_ENV), BASH_SCRIPT)
 }
 
-/// 在构造好的环境上接上 `cli/ssh`、`cli/claude` 和局域网转发。启动脚本靠 PATH 里的顺序认出它们
-pub fn attach(env: &mut Vec<(OsString, OsString)>, dir: &Path) -> io::Result<()> {
+/// 在构造好的环境上接上 `cli/ssh` 和 `cli/claude`。启动脚本靠 PATH 里的顺序认出它们
+pub fn attach(env: &mut Vec<(OsString, OsString)>, dir: &Path) {
     claude::attach(env, &claude::dir(dir));
     ssh::attach(env, dir);
-    env.retain(|(key, _)| !key.eq_ignore_ascii_case(LAN));
-    env.push((LAN.into(), lan::serve()?.into()));
-    Ok(())
 }
 
 /// 新环境要用的 `cli/ssh`。缺了就不打开终端，否则 SSH 连不上
@@ -74,8 +71,7 @@ pub fn shims() -> Result<PathBuf, String> {
 pub fn run(name: &str, args: &[OsString]) -> ExitCode {
     let first = args.first().and_then(|arg| arg.to_str());
     let result = match first {
-        Some(TUNNEL) => tunnel(&args[1..], false).map(|()| 0),
-        Some(LAN_TUNNEL) => tunnel(&args[1..], true).map(|()| 0),
+        Some(TUNNEL) => tunnel(&args[1..]).map(|()| 0),
         Some(PLAN) => prepare(name, &args[1..]).map(|(program, args)| {
             let words: Vec<String> = std::iter::once(unix(&program))
                 .chain(args.iter().map(|arg| arg.to_string_lossy().into_owned()))
@@ -141,12 +137,10 @@ fn prepare(name: &str, args: &[OsString]) -> Result<(PathBuf, Vec<OsString>), St
         args.splice(0..0, ["-S".into(), next.into()]);
         return Ok((program, args));
     }
-    let lan = variable(LAN);
     let tools = Tools {
         ssh: &next,
         tunnel: &tunnel,
         proxy: &proxy,
-        lan: (!lan.is_empty()).then_some(&lan),
     };
     let args = ssh::plan(&args, &tools, || shown(&program, &args), lookup)?;
     Ok((program, args))
@@ -242,9 +236,8 @@ fn raw(handle: impl AsHandle) -> Result<File, String> {
         .map_err(|error| error.to_string())
 }
 
-/// `__tunnel <代理> <主机> <端口>`：经档案代理连到目标，标准输入输出就是这条连接。
-/// `lan` 是经局域网转发口
-fn tunnel(args: &[OsString], lan: bool) -> Result<(), String> {
+/// `__tunnel <代理> <主机> <端口>`：经档案代理连到目标，标准输入输出就是这条连接
+fn tunnel(args: &[OsString]) -> Result<(), String> {
     let args: Option<Vec<&str>> = args.iter().map(|arg| OsStr::to_str(arg)).collect();
     let Some([proxy, host, port]) = args.as_deref() else {
         return Err("参数不对".into());
@@ -257,17 +250,8 @@ fn tunnel(args: &[OsString], lan: bool) -> Result<(), String> {
     if target.contains(|c: char| c.is_control() || c.is_whitespace()) {
         return Err("主机名不对".into());
     }
-    let unreachable = |_| {
-        match lan {
-            true => "局域网转发已经停止，请重新打开终端",
-            false => "连不上档案代理，SSH 没有连接",
-        }
-        .to_string()
-    };
-    let refused = || match lan {
-        true => format!("连不上局域网里的 {target}"),
-        false => format!("档案代理没有接受到 {target} 的连接"),
-    };
+    let unreachable = |_| "连不上档案代理，SSH 没有连接".to_string();
+    let refused = || format!("档案代理没有接受到 {target} 的连接");
     let mut server = TcpStream::connect(proxy).map_err(unreachable)?;
     let _ = server.set_nodelay(true);
     write!(
@@ -301,7 +285,7 @@ fn tunnel(args: &[OsString], lan: bool) -> Result<(), String> {
         std::process::exit(0);
     });
     let received = io::copy(&mut server, &mut output).unwrap_or(1);
-    if received == 0 && !lan {
+    if received == 0 {
         return Err(format!("经档案线路连不上 {target}，节点可能不放行这个端口"));
     }
     Ok(())

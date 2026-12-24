@@ -385,13 +385,14 @@ impl Core {
         })
     }
 
-    /// 打开当前档案里一个账号的网页版。已经打开时唤起原窗口
-    pub fn open_web(&self, id: &str) -> Result<(), String> {
+    /// 打开当前档案里一个账号的网页版。已经打开时唤起原窗口。
+    /// 返回真是第一次给 Chrome 写了 WebRTC 策略，要告诉用户
+    pub fn open_web(&self, id: &str) -> Result<bool, String> {
         self.open_account(id, None)
     }
 
     /// 给了 `link` 就打开这个网页，不打开账号的官网。已经开着时在原窗口里新开标签页
-    pub(crate) fn open_account(&self, id: &str, link: Option<&str>) -> Result<(), String> {
+    pub(crate) fn open_account(&self, id: &str, link: Option<&str>) -> Result<bool, String> {
         let (account, program, follow_language, webrtc) = {
             let inner = lock(&self.inner);
             let current = inner.saved.current.as_deref().unwrap_or_default();
@@ -521,7 +522,7 @@ pub async fn set_account_browser(
 }
 
 #[tauri::command]
-pub async fn open_web(core: State<'_, Arc<Core>>, id: String) -> Result<(), String> {
+pub async fn open_web(core: State<'_, Arc<Core>>, id: String) -> Result<bool, String> {
     blocking(core, move |core| core.open_web(&id)).await
 }
 

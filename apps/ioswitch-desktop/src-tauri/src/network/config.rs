@@ -1,6 +1,10 @@
 //! 从模板生成完整的 Mihomo 运行配置。
 
-use std::{fs, net::Ipv6Addr, path::Path};
+use std::{
+    fs,
+    net::{Ipv4Addr, Ipv6Addr},
+    path::Path,
+};
 
 use serde_json::json;
 use serde_yaml_ng::{Mapping, Value};
@@ -9,8 +13,19 @@ use sha2::{Digest, Sha256};
 use super::{Error, Profile, Settings, clash::Hop, store};
 
 const TEMPLATE: &str = include_str!("base.yaml");
-/// 局域网授权必须放在默认拒绝规则之前
+/// 放行开关插在局域网的规则前面
 const LAN_DENY_START: &str = "DOMAIN-SUFFIX,local,REJECT";
+/// 终端可以直接访问的局域网，和断网保护放行的一致
+const LAN: [&str; 5] = [
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+];
+/// 网页版单独一个入口，端口和终端的一样，只是换了本机地址
+pub(crate) const WEB_HOST: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+const WEB_RULES: &str = "ioswitch-web";
 /// 放行开关的规则集。出口核对通过前里面没有能匹配的规则，业务请求都被拒绝
 pub(super) const GATE: &str = "ioswitch-gate";
 const GATE_PATH: &str = "./providers/ioswitch-gate.yaml";
@@ -52,15 +67,23 @@ pub fn render(
     set("log-level", json!(log_level))?;
     set(
         "listeners",
-        json!([{
-            "name": "ioswitch",
-            "type": "mixed",
-            "listen": "127.0.0.1",
-            "port": proxy_port,
-            "udp": false,
-            "users": [],
-            "rule": "ioswitch-profile",
-        }]),
+        json!(
+            [
+                ("ioswitch", Ipv4Addr::LOCALHOST, "ioswitch-profile"),
+                ("ioswitch-web", WEB_HOST, WEB_RULES),
+            ]
+            .map(|(name, listen, rule)| {
+                json!({
+                    "name": name,
+                    "type": "mixed",
+                    "listen": listen,
+                    "port": proxy_port,
+                    "udp": false,
+                    "users": [],
+                    "rule": rule,
+                })
+            })
+        ),
     )?;
     set(
         "rule-providers",
@@ -100,23 +123,14 @@ pub fn render(
         .parse()
         .map_err(|_| invalid("出口检测地址无效"))?;
     let exit_host = exit_url.host().ok_or_else(|| invalid("出口检测地址无效"))?;
-    let mut allow = vec![Value::from(format!(
+    let gate = Value::from(format!(
         "AND,((NOT,((RULE-SET,{GATE}))),(NOT,((DOMAIN,{exit_host})))),REJECT"
-    ))];
-    for lan in &profile.lan {
-        if !lan.ip.is_private() || lan.port == 0 {
-            return Err(invalid("局域网授权只接受单个内网 IPv4 地址和端口"));
-        }
-        let (ip, port) = (lan.ip, lan.port);
-        allow.push(Value::from(format!(
-            "AND,((NETWORK,TCP),(DST-PORT,{port}),(IP-CIDR,{ip}/32,no-resolve)),DIRECT"
-        )));
-    }
+    ));
     let at = rules
         .iter()
         .position(|rule| rule == LAN_DENY_START)
         .ok_or_else(|| invalid("模板缺少内网拒绝规则"))?;
-    rules.splice(at..at, allow);
+    rules.insert(at, gate);
 
     // 拒绝回连必须早于本机放行，所以紧跟第一条 IPv6 规则
     let mut ports = settings.known_proxies.clone();
@@ -133,6 +147,22 @@ pub fn render(
         ["(DOMAIN,localhost)", "(IP-CIDR,127.0.0.0/8,no-resolve)"]
             .map(|host| Value::from(format!("AND,((DST-PORT,{ports}),{host}),REJECT"))),
     );
+
+    // 网页版照上面的规则，网页访问不了局域网。终端可以，除了 DNS：路由器会把查询转到外网
+    let web = rules.clone();
+    for net in LAN {
+        let deny = format!("IP-CIDR,{net},REJECT,no-resolve");
+        let at = rules
+            .iter()
+            .position(|rule| *rule == deny)
+            .ok_or_else(|| invalid("模板缺少内网拒绝规则"))?;
+        rules[at] = format!("IP-CIDR,{net},DIRECT,no-resolve").into();
+        rules.insert(
+            at,
+            format!("AND,((DST-PORT,53/853),(IP-CIDR,{net},no-resolve)),REJECT").into(),
+        );
+    }
+    config["sub-rules"][WEB_RULES] = Value::Sequence(web);
     serde_yaml_ng::to_string(&config).map_err(yaml)
 }
 

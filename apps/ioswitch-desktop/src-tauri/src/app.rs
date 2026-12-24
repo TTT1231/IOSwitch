@@ -14,6 +14,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use ioswitch_terminal::{fence, process::Refused};
 use serde::{Deserialize, Serialize};
 #[cfg(not(feature = "desktop-e2e"))]
 use tauri::Manager as _;
@@ -839,6 +840,16 @@ impl Core {
         Ok(())
     }
 
+    /// 请求管理员确认，装上断网保护
+    pub fn install_fence(&self) -> Result<(), String> {
+        let cli = self.manager.settings().cli.as_deref();
+        let cli = cli.ok_or("缺少 ioswitch.exe，请重新安装 IOSwitch")?;
+        fence::request_install(cli).map_err(|refused| match refused {
+            Refused::Cancelled => "没有管理员确认，断网保护没有安装".into(),
+            Refused::Failed(_) => "断网保护没有装上，请重试".into(),
+        })
+    }
+
     /// 按设置打开受管终端。`cwd` 是 CLI 发起命令时的目录，桌面菜单打开时用用户目录
     pub fn launch_shell(&self, shell: ShellId, cwd: Option<PathBuf>) -> Result<u32, String> {
         let target = self
@@ -1080,7 +1091,6 @@ impl Core {
                 .get(&key)
                 .filter(|exit| Some(&exit.print) == print.as_ref())
                 .map(|exit| exit.ip),
-            lan: vec![],
         };
         self.note_open_web(id, line.is_some(), saved.current.as_deref() == Some(id));
         self.manager
@@ -1621,6 +1631,12 @@ pub async fn activate(core: State<'_, Arc<Core>>, id: String) -> Result<(), Stri
 #[tauri::command]
 pub async fn launch_app(core: State<'_, Arc<Core>>, id: String) -> Result<u32, String> {
     blocking(core, move |core| core.launch(&id)).await
+}
+
+/// 等用户在管理员确认窗口里点完，不能占着界面线程
+#[tauri::command]
+pub async fn install_fence(core: State<'_, Arc<Core>>) -> Result<(), String> {
+    blocking(core, |core| core.install_fence()).await
 }
 
 /// 进入设置页和切回来时找一次终端窗口，不用一直查

@@ -55,6 +55,11 @@ export function testRust(args: string[]): boolean {
         console.error("ioswitch.exe 构建失败");
         return false;
     }
+    // 受管终端和网页版要有断网保护才打得开。装过的马上返回，没装过的弹一次管理员确认
+    if (spawnSync(cli, ["__fence", "install"], { stdio: "inherit" }).status !== 0) {
+        console.error("断网保护没有装上，要在 Windows 的管理员确认里点「是」");
+        return false;
+    }
     let ok = true;
     if (!filters(args).length && !process.env.IOSWITCH_SKIP_CRATES) {
         for (const project of [shared, cliCrate]) {

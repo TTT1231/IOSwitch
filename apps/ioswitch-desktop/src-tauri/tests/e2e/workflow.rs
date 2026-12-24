@@ -200,7 +200,7 @@ fn web(core: &Arc<Core>, profile: &str, report: &mut Report) {
     let direct = Direct::watch();
     let opened = core
         .add_account(profile, Platform::Gpt, "验收", Browser::Edge)
-        .and_then(|id| core.open_web(&id).map(|()| id));
+        .and_then(|id| core.open_web(&id).map(|_| id));
     let id = match opened {
         Ok(id) => id,
         Err(error) => return report.step(NAME, Failed, &error),

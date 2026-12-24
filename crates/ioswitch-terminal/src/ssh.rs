@@ -20,10 +20,6 @@ pub const GIT: &str = "__git";
 pub const PLAN: &str = "__plan";
 /// 当 ProxyCommand 用，经档案代理连到目标
 pub const TUNNEL: &str = "__tunnel";
-/// 同上，经局域网转发口
-pub const LAN_TUNNEL: &str = "__lan";
-/// 局域网转发口的地址。终端里的程序不能直接连外面，局域网的 SSH 由它转发
-pub const LAN: &str = "IOSWITCH_LAN";
 
 const GIT_SETTING: &str = "core.sshCommand";
 /// 带值的 ssh 选项
@@ -311,7 +307,7 @@ fn setting<'a>(shown: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// 本机和局域网地址。档案会拒绝它们，SSH 不走档案
-pub fn is_local(ip: IpAddr) -> bool {
+fn is_local(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
@@ -380,8 +376,6 @@ pub struct Tools<'a> {
     pub tunnel: &'a str,
     /// 档案代理，`主机:端口`
     pub proxy: &'a str,
-    /// 局域网转发口，`主机:端口`。没有时局域网直接连
-    pub lan: Option<&'a str>,
 }
 
 /// 给 ssh 的参数加上档案代理。`query` 用 `ssh -G` 查用户的配置，`lookup` 在本机解析名字。
@@ -401,14 +395,9 @@ pub fn plan(
         args.extend(parsed.kept.iter().cloned());
         Ok(args)
     };
-    let through = |mode: &str, proxy: &str, host: &str| {
+    let tunnel = |host: &str| {
         let program = command_word(tools.tunnel)?;
-        Ok::<_, String>(format!("{program} {mode} {proxy} {host} %p"))
-    };
-    let tunnel = |host: &str| through(TUNNEL, tools.proxy, host);
-    let direct = |ip: IpAddr| match tools.lan {
-        Some(lan) if !ip.is_loopback() => with(through(LAN_TUNNEL, lan, &ip.to_string())?),
-        _ => Ok(args.to_vec()),
+        Ok::<_, String>(format!("{program} {TUNNEL} {} {host} %p", tools.proxy))
     };
     // 查不到配置时也接上代理：参数有问题 ssh 会自己报错，不能因此直连
     let Some(shown) = query() else {
@@ -429,12 +418,11 @@ pub fn plan(
     let host = setting(&shown, "hostname").unwrap_or_default();
     let literal = host.trim_matches(['[', ']']).parse::<IpAddr>().ok();
     match literal {
-        Some(ip) if is_local(ip) => direct(ip),
+        Some(ip) if is_local(ip) => Ok(args.to_vec()),
         // hosts 文件里的短名可能指向外网，按解析出的地址决定；解析不了让 ssh 自己报错
         None if is_local_name(host) => match lookup(host) {
-            Some(ip) if is_local(ip) => direct(ip),
-            Some(ip) => with(tunnel(&ip.to_string())?),
-            None => Ok(args.to_vec()),
+            Some(ip) if !is_local(ip) => with(tunnel(&ip.to_string())?),
+            _ => Ok(args.to_vec()),
         },
         _ => with(tunnel("%h")?),
     }
@@ -448,7 +436,6 @@ mod tests {
         ssh: "C:/a b/ssh/ssh",
         tunnel: "C:/a b/ssh/ssh.exe",
         proxy: "127.0.0.1:7890",
-        lan: None,
     };
     const TUNNELED: &str = r#"ProxyCommand="C:/a b/ssh/ssh.exe" __tunnel 127.0.0.1:7890 %h %p"#;
 
@@ -489,31 +476,6 @@ mod tests {
             let shown = format!("hostname {host}\nproxycommand connect -S 127.0.0.1:1 %h %p\n");
             assert_eq!(planned(&["x"], &shown), ["x"], "{host}");
         }
-    }
-
-    /// 终端里的程序不能直接连外面时，局域网经转发口，本机照旧
-    #[test]
-    fn lan_hosts_use_the_relay_when_there_is_one() {
-        let tools = Tools {
-            lan: Some("127.0.0.1:5000"),
-            ..TOOLS
-        };
-        let run = |host: &str| {
-            let shown = format!("hostname {host}\n");
-            let found = |name: &str| (name == "nas.local").then(|| "10.0.0.2".parse().unwrap());
-            plan(&os(&["x"]), &tools, || Some(shown), found).unwrap()
-        };
-        for (host, ip) in [
-            ("192.168.1.9", "192.168.1.9"),
-            ("nas.local", "10.0.0.2"),
-            ("fd00::1", "fd00::1"),
-        ] {
-            let command =
-                format!(r#"ProxyCommand="C:/a b/ssh/ssh.exe" __lan 127.0.0.1:5000 {ip} %p"#);
-            assert_eq!(run(host), os(&["-o", &command, "x"]), "{host}");
-        }
-        assert_eq!(run("127.0.0.1"), os(&["x"]));
-        assert_eq!(run("github.com")[1], *TUNNELED);
     }
 
     /// 短名在本机解析：指向外网的照样走档案，直接用解析出的地址

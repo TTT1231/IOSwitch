@@ -15,14 +15,15 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{
-        DuplicateHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, GetLastError, HANDLE, LocalFree,
-        WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, DuplicateHandle, ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER, FILETIME,
+        GetLastError, HANDLE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::{
         Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY,
         TOKEN_USER, TokenElevation, TokenUser,
     },
     System::{
+        Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
         Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -31,15 +32,13 @@ use windows_sys::Win32::{
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
             JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOB_OBJECT_NET_RATE_CONTROL_ENABLE, JOB_OBJECT_NET_RATE_CONTROL_MAX_BANDWIDTH,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECT_NET_RATE_CONTROL_INFORMATION,
-            JobObjectExtendedLimitInformation, JobObjectNetRateControlInformation,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject, TerminateJobObject,
         },
         RemoteDesktop::ProcessIdToSessionId,
         SystemServices::JOB_OBJECT_ASSIGN_PROCESS,
         Threading::{
-            CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
             GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes,
             InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
@@ -51,7 +50,30 @@ use windows_sys::Win32::{
         },
         WindowsProgramming::PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE,
     },
+    UI::{
+        Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+        WindowsAndMessaging::SW_HIDE,
+    },
 };
+
+use crate::fence;
+
+/// 提权运行的程序都是几下就做完的
+const ELEVATED_LIMIT_MS: u32 = 15_000;
+
+/// 没能以管理员身份运行
+#[derive(Debug)]
+pub enum Refused {
+    /// 用户取消了管理员确认
+    Cancelled,
+    Failed(io::Error),
+}
+
+impl From<io::Error> for Refused {
+    fn from(error: io::Error) -> Self {
+        Self::Failed(error)
+    }
+}
 
 /// 已打开句柄的进程。持有句柄期间进程号不会被复用
 pub struct Process {
@@ -444,31 +466,6 @@ impl Job {
         unsafe { TerminateJobObject(self.raw(), code) };
     }
 
-    /// 不让里面的程序绕过档案直接联网：发往外面的网速限到 1 字节/秒，等于连不上。
-    /// 连本机不受影响，档案代理照常全速。不需要管理员权限，也不影响作业外的程序。
-    /// 限制要等里面发过第一个包才完全生效，由启动脚本先运行 [`warm_up`]
-    pub fn cut_network(&self) -> io::Result<()> {
-        let limit = JOBOBJECT_NET_RATE_CONTROL_INFORMATION {
-            MaxBandwidth: 1,
-            ControlFlags: JOB_OBJECT_NET_RATE_CONTROL_ENABLE
-                | JOB_OBJECT_NET_RATE_CONTROL_MAX_BANDWIDTH,
-            DscpTag: 0,
-        };
-        // SAFETY: 结构体按要求填写，长度如实传入
-        if unsafe {
-            SetInformationJobObject(
-                self.raw(),
-                JobObjectNetRateControlInformation,
-                (&raw const limit).cast(),
-                size_of_val(&limit) as u32,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
     /// 关闭句柄不再结束进程，用来放行普通子 Shell。之后新建的进程仍在作业里，
     /// 主动要求脱离作业的可以离开
     pub fn release(&self) -> io::Result<()> {
@@ -487,7 +484,7 @@ impl Suspended {
         let Some(thread) = self.thread.take() else {
             return Ok(());
         };
-        // SAFETY: 线程句柄由 CreateProcessW 创建
+        // SAFETY: 线程句柄由 create 创建
         if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
             return Err(io::Error::last_os_error());
         }
@@ -504,12 +501,51 @@ impl Drop for Suspended {
     }
 }
 
-/// 在断了网的作业里发一个包，让限制完全生效。地址是文档专用的，不通向任何机器。
-/// 不能在放进 Shell 之前由别的进程做：商店版 PowerShell 只能进从没放过进程的作业
-pub fn warm_up() -> io::Result<()> {
-    std::net::UdpSocket::bind("0.0.0.0:0")?
-        .send_to(b"ioswitch", "192.0.2.1:9")
-        .map(|_| ())
+/// 请求管理员确认后运行，返回退出码
+pub fn run_elevated(program: &Path, args: &str) -> Result<u32, Refused> {
+    let (verb, file, args) = (
+        wide(OsStr::new("runas")),
+        wide(program.as_os_str()),
+        wide(OsStr::new(args)),
+    );
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: args.as_ptr(),
+        nShow: SW_HIDE,
+        ..Default::default()
+    };
+    // SAFETY: 字符串都以 0 结尾并活到调用结束；进程句柄只关闭一次
+    unsafe {
+        let com = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let started = ShellExecuteExW(&mut info);
+        let error = io::Error::last_os_error();
+        if com >= 0 {
+            CoUninitialize();
+        }
+        if started == 0 {
+            return Err(if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+                Refused::Cancelled
+            } else {
+                error.into()
+            });
+        }
+        if info.hProcess.is_null() {
+            return Err(io::Error::other("没有启动").into());
+        }
+        let mut code = 1;
+        let done = WaitForSingleObject(info.hProcess, ELEVATED_LIMIT_MS) == WAIT_OBJECT_0;
+        if done {
+            GetExitCodeProcess(info.hProcess, &mut code);
+        }
+        CloseHandle(info.hProcess);
+        if !done {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
+        Ok(code)
+    }
 }
 
 /// 按 Windows 的规则给参数加引号
@@ -554,7 +590,86 @@ fn environment_block(env: &[(OsString, OsString)]) -> Vec<u16> {
     block
 }
 
-/// 用给定的环境创建挂起的进程，沿用当前控制台和标准输入输出。`raw` 原样接在命令行后面，
+fn wide(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain(Some(0)).collect()
+}
+
+/// 创建带断网标记的挂起进程，见 [`fence`]。它的子进程也都带着
+///
+/// # Safety
+///
+/// `startup` 里的句柄和属性表要有效，`flags` 要和它的实际类型一致
+unsafe fn create(
+    program: &[u16],
+    line: &mut [u16],
+    env: &[u16],
+    cwd: Option<&[u16]>,
+    startup: &STARTUPINFOW,
+    flags: u32,
+    inherit: bool,
+) -> io::Result<Suspended> {
+    let token = fence::token()?;
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: 文字和环境都以 0 结尾，其余由调用者保证；两个句柄只交给 OwnedHandle 一次
+    unsafe {
+        if CreateProcessAsUserW(
+            token.as_raw_handle(),
+            program.as_ptr(),
+            line.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            i32::from(inherit),
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | flags,
+            env.as_ptr().cast(),
+            cwd.map_or(ptr::null(), <[u16]>::as_ptr),
+            startup,
+            &mut info,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Suspended {
+            process: Process {
+                handle: OwnedHandle::from_raw_handle(info.hProcess),
+                pid: info.dwProcessId,
+            },
+            thread: Some(OwnedHandle::from_raw_handle(info.hThread)),
+        })
+    }
+}
+
+/// 创建挂起的程序，不给它任何句柄，也不弹控制台窗口。用于浏览器和断网保护的试连
+pub fn spawn_detached(
+    program: &Path,
+    args: &[OsString],
+    env: &[(OsString, OsString)],
+) -> io::Result<Suspended> {
+    let mut line = vec![];
+    push_arg(&mut line, program.as_os_str());
+    for arg in args {
+        line.push(b' ' as u16);
+        push_arg(&mut line, arg);
+    }
+    line.push(0);
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: 启动信息里没有句柄和属性表
+    unsafe {
+        create(
+            &wide(program.as_os_str()),
+            &mut line,
+            &environment_block(env),
+            None,
+            &startup,
+            CREATE_NO_WINDOW,
+            false,
+        )
+    }
+}
+
+/// 用给定的环境创建挂起的 Shell，沿用当前控制台和标准输入输出。`raw` 原样接在命令行后面，
 /// 用于 Cmd 的 `/k`，它不认反斜杠转义的引号。给了 `job` 就在恢复前放进去，后代进程也留在里面：
 /// 微软商店版 PowerShell 创建时自带作业，只能再进空作业，所以 `job` 里不能有别的进程；
 /// Windows 默认让它启动的程序脱离作业，要用进程策略关掉。
@@ -578,13 +693,8 @@ pub fn spawn_suspended(
         line.extend(raw.encode_utf16());
     }
     line.push(0);
-    let application: Vec<u16> = program.as_os_str().encode_wide().chain(Some(0)).collect();
-    let directory = cwd.map(|path| {
-        path.as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect::<Vec<_>>()
-    });
+    let application = wide(program.as_os_str());
+    let directory = cwd.map(|path| wide(path.as_os_str()));
     let block = environment_block(env);
     let policy = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE;
     let mut attributes = vec![];
@@ -625,34 +735,20 @@ pub fn spawn_suspended(
             }
             extended = EXTENDED_STARTUPINFO_PRESENT;
         }
-        let mut info = PROCESS_INFORMATION::default();
-        let ok = CreateProcessW(
-            application.as_ptr(),
-            line.as_mut_ptr(),
-            ptr::null(),
-            ptr::null(),
-            1,
-            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | extended,
-            block.as_ptr().cast(),
-            directory.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
+        let child = create(
+            &application,
+            &mut line,
+            &block,
+            directory.as_deref(),
             &startup.StartupInfo,
-            &mut info,
+            extended,
+            true,
         );
-        let error = io::Error::last_os_error();
         if !startup.lpAttributeList.is_null() {
             DeleteProcThreadAttributeList(startup.lpAttributeList);
         }
         drop(attributes);
-        if ok == 0 {
-            return Err(error);
-        }
-        let child = Suspended {
-            process: Process {
-                handle: OwnedHandle::from_raw_handle(info.hProcess),
-                pid: info.dwProcessId,
-            },
-            thread: Some(OwnedHandle::from_raw_handle(info.hThread)),
-        };
+        let child = child?;
         // 放不进去时丢弃 child，挂起的进程随之结束
         if let Some(job) = job {
             job.assign(&child.process)?;

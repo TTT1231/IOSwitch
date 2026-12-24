@@ -11,33 +11,24 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{
-        CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND,
-        WAIT_OBJECT_0,
-    },
+    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND},
     System::{
-        Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
         Registry::{
             HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW,
             RegGetValueW, RegSetKeyValueW,
         },
-        Threading::{CREATE_NO_WINDOW, GetExitCodeProcess, WaitForSingleObject},
-    },
-    UI::{
-        Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
-        WindowsAndMessaging::SW_HIDE,
+        Threading::CREATE_NO_WINDOW,
     },
 };
 
-use crate::process::user_sid;
+pub use crate::process::Refused as Problem;
+use crate::process::{run_elevated, user_sid};
 
 const NAME: &str = "WebRtcIPHandling";
 const VALUE: &str = "disable_non_proxied_udp";
 const CHROME: &str = r"SOFTWARE\Policies\Google\Chrome";
 const OWNER: &str = r"Software\IOSwitch";
 const OWNER_NAME: &str = "ChromeWebRtcPolicy";
-/// reg.exe 只写一个值，正常一秒内结束
-const REG_LIMIT_MS: u32 = 15_000;
 
 fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain(Some(0)).collect()
@@ -98,19 +89,6 @@ pub enum State {
     Taken,
 }
 
-#[derive(Debug)]
-pub enum Problem {
-    /// 用户取消了管理员确认
-    Cancelled,
-    Failed(io::Error),
-}
-
-impl From<io::Error> for Problem {
-    fn from(error: io::Error) -> Self {
-        Self::Failed(error)
-    }
-}
-
 /// 策略写在哪里。测试换成普通的键，不碰真正的策略
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -160,7 +138,7 @@ impl Policy {
         if self.state()? != State::Missing {
             return Ok(self.state()?);
         }
-        self.reg("add", &["/t", "REG_SZ", "/d", VALUE])?;
+        self.reg("add", &user_sid()?, &["/t", "REG_SZ", "/d", VALUE])?;
         let state = self.state()?;
         if state == State::Guarded {
             self.own(true)?;
@@ -168,13 +146,21 @@ impl Policy {
         Ok(state)
     }
 
+    /// 现在的策略是自己写的
+    pub fn owned(&self) -> io::Result<bool> {
+        Ok(read_text(Root::User, &self.owner, OWNER_NAME)?.is_some()
+            && read_text(Root::User, &self.key, NAME)?.as_deref() == Some(VALUE))
+    }
+
+    /// 删掉这个用户的策略，由已经提权的程序调用
+    pub fn erase(&self, sid: &str) -> Result<(), Problem> {
+        self.reg("delete", sid, &[])
+    }
+
     /// 删掉自己写的策略。不是自己写的，或者值被改过，都保留
     pub fn disable(&self) -> Result<(), Problem> {
-        if read_text(Root::User, &self.owner, OWNER_NAME)?.is_none() {
-            return Ok(());
-        }
-        if read_text(Root::User, &self.key, NAME)?.as_deref() == Some(VALUE) {
-            self.reg("delete", &[])?;
+        if self.owned()? {
+            self.reg("delete", &user_sid()?, &[])?;
             if read_text(Root::User, &self.key, NAME)?.is_some() {
                 return Err(io::Error::other("策略没有删掉").into());
             }
@@ -208,11 +194,11 @@ impl Policy {
 
     /// 用系统自带的 reg.exe 改策略。确认时输入的可能是另一个管理员账号，
     /// 所以写到当前用户的 SID 下，不写 HKCU
-    fn reg(&self, action: &str, rest: &[&str]) -> Result<(), Problem> {
+    fn reg(&self, action: &str, sid: &str, rest: &[&str]) -> Result<(), Problem> {
         let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into()))
             .join(r"System32\reg.exe");
         let key = if self.real {
-            format!(r"HKU\{}\{}", user_sid()?, self.key)
+            format!(r"HKU\{sid}\{}", self.key)
         } else {
             format!(r"HKCU\{}", self.key)
         };
@@ -222,7 +208,7 @@ impl Policy {
         let code = if self.real {
             // 参数里没有空格和引号以外的特殊字符，逐个加引号即可
             let line: Vec<String> = args.iter().map(|arg| format!("\"{arg}\"")).collect();
-            elevated(&program, &line.join(" "))?
+            run_elevated(&program, &line.join(" "))?
         } else {
             Command::new(&program)
                 .args(&args)
@@ -236,49 +222,6 @@ impl Policy {
             return Err(io::Error::other(format!("reg.exe 退出码 {code}")).into());
         }
         Ok(())
-    }
-}
-
-/// 请求管理员确认后运行，返回退出码
-fn elevated(program: &std::path::Path, args: &str) -> Result<u32, Problem> {
-    let (verb, file, args) = (wide("runas"), wide(program), wide(args));
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-        lpVerb: verb.as_ptr(),
-        lpFile: file.as_ptr(),
-        lpParameters: args.as_ptr(),
-        nShow: SW_HIDE,
-        ..Default::default()
-    };
-    // SAFETY: 字符串都以 0 结尾并活到调用结束；进程句柄只关闭一次
-    unsafe {
-        let com = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
-        let started = ShellExecuteExW(&mut info);
-        let error = io::Error::last_os_error();
-        if com >= 0 {
-            CoUninitialize();
-        }
-        if started == 0 {
-            return Err(if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
-                Problem::Cancelled
-            } else {
-                error.into()
-            });
-        }
-        if info.hProcess.is_null() {
-            return Err(io::Error::other("没有启动 reg.exe").into());
-        }
-        let mut code = 1;
-        let done = WaitForSingleObject(info.hProcess, REG_LIMIT_MS) == WAIT_OBJECT_0;
-        if done {
-            GetExitCodeProcess(info.hProcess, &mut code);
-        }
-        CloseHandle(info.hProcess);
-        if !done {
-            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
-        }
-        Ok(code)
     }
 }
 

@@ -231,7 +231,7 @@ fn check_profile_config(world: &World, other: &OtherCore, at: Endpoint) {
     for key in ["port", "socks-port", "mixed-port"] {
         assert!(cfg.get(key).is_none(), "继承了订阅的 {key}");
     }
-    assert_eq!(cfg["listeners"].as_sequence().unwrap().len(), 1);
+    assert_eq!(cfg["listeners"].as_sequence().unwrap().len(), 2);
     assert_eq!(
         cfg["listeners"][0]["port"].as_u64(),
         Some(at.proxy_port.into())

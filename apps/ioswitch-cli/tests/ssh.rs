@@ -454,31 +454,3 @@ fn bash_commands_use_the_profile() {
         "{shown}"
     );
 }
-
-/// 终端里的程序不能直接连外面，局域网经转发口连，不经过档案
-#[test]
-fn lan_hosts_go_through_the_relay() {
-    let world = World::new();
-    let lan = Proxy::start();
-    for path in both() {
-        for host in ["10.9.8.7", "git@192.168.250.1"] {
-            finish(
-                world
-                    .shim("ssh", &path)
-                    .env(ssh::LAN, format!("127.0.0.1:{}", lan.port))
-                    .args(QUIET)
-                    .arg(host),
-            );
-        }
-    }
-    assert_eq!(
-        lan.targets(4),
-        [
-            "10.9.8.7:22",
-            "10.9.8.7:22",
-            "192.168.250.1:22",
-            "192.168.250.1:22"
-        ]
-    );
-    assert!(world.seen().is_empty(), "局域网经过了档案");
-}

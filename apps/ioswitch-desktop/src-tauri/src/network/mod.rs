@@ -26,7 +26,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -34,11 +34,13 @@ use std::{
 
 pub use browser::{Launch as BrowserLaunch, WebState};
 use clash::Download;
+pub(crate) use config::WEB_HOST;
 pub use config::render;
+use ioswitch_terminal::fence::{Fence, Watch};
 pub use ioswitch_terminal::protocol::Shell;
 use process::{Apps, Job};
 pub use process::{Connection, UdpEndpoint, connections, listeners, stop_starting, udp_endpoints};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_yaml_ng::Value;
 pub use subscription::{Failure, SubscriptionStatus};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -52,14 +54,6 @@ pub struct Profile {
     pub chain: Vec<clash::Hop>,
     /// 已记录的出口。首次激活时为空，核对成功后由调用方保存。
     pub exit_ip: Option<Ipv4Addr>,
-    pub lan: Vec<LanRule>,
-}
-
-/// 允许当前档案访问的局域网 TCP 服务
-#[derive(Clone, Serialize, Deserialize)]
-pub struct LanRule {
-    pub ip: Ipv4Addr,
-    pub port: u16,
 }
 
 #[derive(Clone)]
@@ -140,6 +134,8 @@ pub struct Settings {
     pub ip_check: Option<ipcheck::Plan>,
     /// 同版的 ioswitch.exe：受管终端的窗口助手和启动脚本里的检查程序
     pub cli: Option<PathBuf>,
+    /// 测试用：替换断网保护的核对
+    pub fence: Option<Fence>,
     /// 账号网页版的浏览器
     pub browser: crate::browser::Options,
 }
@@ -171,6 +167,7 @@ impl Settings {
             latency_timeout: Duration::from_secs(5),
             ip_check: Some(ipcheck::Plan::default()),
             cli: None,
+            fence: None,
             browser: crate::browser::Options::default(),
         }
     }
@@ -326,6 +323,8 @@ struct Shared {
     /// 线路连不上时提前更新订阅。没有设置时只提示
     updater: Mutex<Option<Updater>>,
     linker: Mutex<Option<Linker>>,
+    /// 给 Chrome 写了 WebRTC 策略，还没告诉用户
+    chrome_policy: AtomicBool,
 }
 
 struct Inner {
@@ -357,6 +356,8 @@ struct Session {
     /// 本次运行的编号，每次启动都换新，用来识别过期请求
     run_id: String,
     apps: Apps,
+    /// 打开过受管终端或网页版，要一直看着断网保护
+    fenced: bool,
     children: Vec<RunningApp>,
     core: Child,
     core_job: Job,
@@ -520,6 +521,7 @@ impl Manager {
             inner: Mutex::new(inner),
             updater: Mutex::new(None),
             linker: Mutex::new(None),
+            chrome_policy: AtomicBool::new(false),
         }))
     }
 
@@ -609,6 +611,7 @@ impl Manager {
             .map(|session| session.run_id.clone())
             .unwrap_or_default();
         watch_core(shared, &run);
+        watch_fence(Arc::downgrade(shared), run.clone());
         watch(Arc::downgrade(shared), endpoint, run);
         // 先放开锁：`if let` 里的临时锁会一直持有到分支结束，`check` 还要再锁一次
         let exit = lock(&shared.inner).state.exit_ip;
@@ -673,9 +676,11 @@ impl Manager {
         self.0.launch_terminal(app, shell, host, badge)
     }
 
-    /// 打开账号的网页版。先在后台核对出口，一致才打开窗口。已经打开时只唤起原窗口
-    pub fn open_browser(&self, launch: &BrowserLaunch) -> Result<(), Error> {
-        self.0.open_browser(launch)
+    /// 打开账号的网页版。先在后台核对出口，一致才打开窗口。已经打开时只唤起原窗口。
+    /// 返回真是第一次给 Chrome 写了 WebRTC 策略，要告诉用户
+    pub fn open_browser(&self, launch: &BrowserLaunch) -> Result<bool, Error> {
+        self.0.open_browser(launch)?;
+        Ok(self.0.chrome_policy.swap(false, Ordering::Relaxed))
     }
 
     /// 正常关闭一个账号的网页版，没打开时什么也不做
@@ -1298,6 +1303,21 @@ impl Shared {
         });
     }
 
+    fn fence(&self) -> Option<Fence> {
+        let own = || self.settings.cli.as_deref().map(Fence::new);
+        self.settings.fence.clone().or_else(own)
+    }
+
+    /// 断网保护没装或拦不住，就不打开受管终端和网页版
+    fn check_fence(&self) -> Result<(), Error> {
+        let fence = self
+            .fence()
+            .ok_or_else(|| Error::Command("缺少 ioswitch.exe，请重新安装 IOSwitch".into()))?;
+        fence
+            .verify()
+            .map_err(|problem| Error::Command(problem.message()))
+    }
+
     /// 运行中发现线路不可靠，立即停掉应用和内核。调用时要拿着流程锁
     fn stop_apps(&self, problem: &str) {
         self.fail(match self.clean(false) {
@@ -1619,6 +1639,7 @@ impl Shared {
         Ok(Session {
             run_id: String::new(),
             apps: Apps::default(),
+            fenced: false,
             children: vec![],
             core,
             core_job,
@@ -1841,7 +1862,7 @@ fn controller_healthy(shared: &Shared, at: Endpoint, secret: &str) -> Result<(),
 }
 
 /// 断开经过线路的连接，让程序立即重连、用上新节点。内核经线路访问 DoH 的连接、
-/// 中转那一层的连接也在列表里，一起断开。本机和授权内网的直连不经过线路，不受影响
+/// 中转那一层的连接也在列表里，一起断开。本机和局域网的直连不经过线路，不受影响
 fn close_line(at: Endpoint, secret: &str) {
     let Ok(reply) = controller::request(at, Some(secret), "GET", "/connections") else {
         return;
@@ -1932,6 +1953,47 @@ fn watch_core(shared: &Arc<Shared>, run: &str) {
             .is_some_and(|session| session.run_id == run);
         if ours {
             shared.stop_apps("内核意外退出");
+        }
+    });
+}
+
+/// 开着受管终端或网页版时，一直看着断网保护。失效就全部关掉
+fn watch_fence(shared: Weak<Shared>, run: String) {
+    thread::spawn(move || {
+        let mut watch: Option<Watch> = None;
+        loop {
+            thread::sleep(WATCH_INTERVAL);
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let fenced = {
+                let inner = lock(&shared.inner);
+                match &inner.session {
+                    Some(session) if session.run_id == run => {
+                        session.fenced && session.apps.active()
+                    }
+                    _ => return,
+                }
+            };
+            let Some(fence) = shared.fence().filter(|_| fenced) else {
+                watch = None;
+                continue;
+            };
+            let watch = watch.get_or_insert_with(|| Watch::new(fence));
+            let Some(problem) = watch.poll() else {
+                continue;
+            };
+            let _flow = lock(&shared.flow);
+            let current = lock(&shared.inner)
+                .session
+                .as_ref()
+                .is_some_and(|session| session.run_id == run);
+            if current {
+                let message = problem.message();
+                record_probe(&shared.settings, "断网保护", "失效", &message);
+                shared.stop_apps("断网保护失效");
+            }
+            return;
         }
     });
 }
@@ -2137,12 +2199,16 @@ fn owns_ports(at: Endpoint) -> std::io::Result<bool> {
     let mut owned: Vec<_> = process::listeners()?
         .into_iter()
         .filter(|x| x.pid == at.core_pid)
+        .map(|x| (x.ip, x.port))
         .collect();
-    owned.sort_by_key(|x| x.port);
-    let mut expected = [at.proxy_port, at.controller_port];
+    owned.sort_unstable();
+    let mut expected = [
+        (Ipv4Addr::LOCALHOST, at.proxy_port),
+        (Ipv4Addr::LOCALHOST, at.controller_port),
+        (WEB_HOST, at.proxy_port),
+    ];
     expected.sort_unstable();
-    Ok(owned.iter().map(|x| x.port).eq(expected)
-        && owned.iter().all(|x| x.ip == Ipv4Addr::LOCALHOST))
+    Ok(owned == expected)
 }
 
 /// 把配置和 `/proxies` 里的节点类型归一到同一个名字。不认识的类型返回 None，

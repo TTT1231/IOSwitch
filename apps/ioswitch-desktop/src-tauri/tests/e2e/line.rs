@@ -131,7 +131,7 @@ impl Web {
             webrtc: browser == Browser::Edge,
         });
         match opened {
-            Ok(()) => Some(Self { name, poll }),
+            Ok(_) => Some(Self { name, poll }),
             Err(error) => {
                 report.step(&case, Failed, &error.to_string());
                 None
@@ -252,7 +252,6 @@ pub(super) fn run(
         name: "专项".into(),
         chain,
         exit_ip: input.expected,
-        lan: vec![],
     };
     let at = manager
         .activate(&profile, &[])

@@ -9,24 +9,27 @@
 
 use std::{
     ffi::OsString,
+    io,
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::{Arc, Weak},
+    sync::{Arc, Weak, atomic::Ordering},
     thread,
     time::{Duration, Instant},
 };
 
-use ioswitch_terminal::webrtc;
+use ioswitch_terminal::{
+    process::{Suspended, spawn_detached},
+    webrtc,
+};
 use serde::Serialize;
 
 use super::{
-    Error, Kind, ManagedChild, RunningApp, Shared, Stage, Status, apply_proxy_env,
+    Error, Kind, ManagedChild, RunningApp, Shared, Stage, Status,
     instance::Ticket,
     ipcheck::IpCheck,
     lock, next_instance,
     process::{self, Job},
-    record_probe,
+    profile_env, record_probe,
 };
 use crate::browser::{
     self, Browser,
@@ -181,10 +184,16 @@ impl Shared {
                 Reserved::Busy => thread::sleep(Duration::from_millis(100)),
             }
         };
+        self.check_fence()?;
         let options = &self.settings.browser;
         if launch.webrtc && launch.browser == Browser::Chrome {
+            let before = options.policy.state().ok();
             match options.policy.enable() {
-                Ok(webrtc::State::Guarded) => {}
+                Ok(webrtc::State::Guarded) => {
+                    if before == Some(webrtc::State::Missing) {
+                        self.chrome_policy.store(true, Ordering::Relaxed);
+                    }
+                }
                 Ok(_) => return Err(problem("Chrome 的 WebRTC 设置被其他策略占用")),
                 Err(_) => return Err(problem(UNGUARDED)),
             }
@@ -243,16 +252,11 @@ impl Shared {
         let data = UserData::new(&launch.dir, launch.browser);
         let extension =
             (launch.webrtc && launch.browser == Browser::Edge).then(|| data.extension());
-        let args = browser::args(launch.browser, data.dir(), proxy_port, extension.as_deref());
-        let mut command = Command::new(&launch.program);
-        command
-            .args(args)
-            .args(&self.settings.browser.args)
-            .arg(&launch.url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        job.spawn(&mut command, 0)
+        let mut args = browser::args(launch.browser, data.dir(), proxy_port, extension.as_deref());
+        args.extend(self.settings.browser.args.iter().cloned());
+        args.push(launch.url.clone().into());
+        let env: Vec<_> = std::env::vars_os().collect();
+        job.start(|| spawn_detached(&launch.program, &args, &env))
             .map_err(|_| self.broken(launch))?;
         window::focus(&browser_pids(job, &launch.program));
         Ok(())
@@ -282,6 +286,7 @@ impl Shared {
         }
         let job = session.apps.reserve().map_err(|_| self.broken(launch))?;
         let id = next_instance();
+        session.fenced = true;
         session.children.push(RunningApp {
             id,
             name: format!("{} 网页版", launch.label),
@@ -375,20 +380,24 @@ impl Shared {
         Err(problem(UNKNOWN_EXIT))
     }
 
-    fn command(&self, ticket: &Ticket<'_>, launch: &Launch, args: &[OsString]) -> Option<Command> {
-        let mut command = Command::new(&launch.program);
-        command.args(args).args(&self.settings.browser.args);
+    /// 用档案的环境启动浏览器，带上断网标记
+    fn command(
+        &self,
+        ticket: &Ticket<'_>,
+        launch: &Launch,
+        args: &[OsString],
+        last: impl IntoIterator<Item = OsString>,
+    ) -> Option<impl FnOnce() -> io::Result<Suspended>> {
         let endpoint = lock(&self.inner)
             .session
             .as_ref()
             .filter(|session| session.run_id == ticket.run)?
             .endpoint;
-        apply_proxy_env(&mut command, endpoint, self.settings.cli.as_deref());
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        Some(command)
+        let env = profile_env(endpoint, self.settings.cli.as_deref());
+        let own = self.settings.browser.args.iter();
+        let args: Vec<_> = args.iter().chain(own).cloned().chain(last).collect();
+        let program = launch.program.clone();
+        Some(move || spawn_detached(&program, &args, &env))
     }
 
     /// 后台核对一次。返回核对页交回的结果、是不是全新的目录，以及菜单用的语言
@@ -447,13 +456,17 @@ impl Shared {
         plan: &Plan<'_>,
     ) -> Result<Report, Error> {
         let page = Page::open(plan).map_err(|_| self.broken(launch))?;
-        let mut command = self
-            .command(ticket, launch, args)
+        let command = self
+            .command(
+                ticket,
+                launch,
+                args,
+                ["--headless=new".into(), page.url().into()],
+            )
             .ok_or_else(|| problem(CHANGED))?;
-        command.arg("--headless=new").arg(page.url());
         // 在锁里启动：停档已经结束作业时，不会再往里放进程
-        let mut child = ticket
-            .with(|_| ticket.job().spawn(&mut command, 0))
+        let child = ticket
+            .with(|_| ticket.job().start(command))
             .ok_or_else(|| problem(CHANGED))?
             .map_err(|_| self.broken(launch))?;
         let end = Instant::now() + self.settings.browser.check;
@@ -464,7 +477,7 @@ impl Shared {
             if !ticket.current() {
                 return Err(problem(CHANGED));
             }
-            let running = alive(&mut child);
+            let running = child.alive();
             if Instant::now() >= end || !running {
                 // 退出前可能刚好交回了结果
                 if let Some(report) = page.wait(Duration::from_millis(200)) {
@@ -480,7 +493,7 @@ impl Shared {
             }
         };
         let end = Instant::now() + EXIT_WAIT;
-        while Instant::now() < end && alive(&mut child) && ticket.current() {
+        while Instant::now() < end && child.alive() && ticket.current() {
             thread::sleep(Duration::from_millis(20));
         }
         Ok(report)
@@ -495,13 +508,12 @@ impl Shared {
         exit: Ipv4Addr,
         checked: Checked,
     ) -> Result<bool, Error> {
-        let mut command = self
-            .command(ticket, launch, args)
+        let name = (launch.browser == Browser::Chrome)
+            .then(|| format!("--window-name={}", launch.label).into());
+        let last = name.into_iter().chain([launch.url.clone().into()]);
+        let command = self
+            .command(ticket, launch, args, last)
             .ok_or_else(|| problem(CHANGED))?;
-        if launch.browser == Browser::Chrome {
-            command.arg(format!("--window-name={}", launch.label));
-        }
-        command.arg(&launch.url);
         let mut inner = lock(&self.inner);
         let known = inner.state.exit_ip;
         let app = inner
@@ -515,9 +527,9 @@ impl Shared {
         }
         let child = ticket
             .job()
-            .spawn(&mut command, 0)
+            .start(command)
             .map_err(|_| self.broken(launch))?;
-        app.child = Some(ManagedChild::Standard(child));
+        app.child = Some(ManagedChild::Handle(child));
         app.stage = Stage::Running;
         if let Some(web) = &mut app.web {
             web.check = Some(checked);
@@ -609,8 +621,4 @@ impl Shared {
         }
         self.forget_browser(&run, id);
     }
-}
-
-fn alive(child: &mut Child) -> bool {
-    matches!(child.try_wait(), Ok(None))
 }

@@ -25,6 +25,7 @@ use super::{
 };
 use ioswitch_terminal::{
     check::{self, EXPIRED},
+    fence,
     pipe::{self, Listener, Pipe, Wait},
     process::{self as terminal_process, Process},
     protocol::{self, Launch, LaunchReply, Shell, Stage, StartPlan},
@@ -86,6 +87,7 @@ impl Shared {
             .clone()
             .filter(|cli| cli.is_file())
             .ok_or_else(|| failed("缺少 ioswitch.exe，请重新安装 IOSwitch"))?;
+        self.check_fence()?;
         let token = protocol::ticket();
         if token.is_empty() {
             return Err(failed("无法生成随机数"));
@@ -105,6 +107,7 @@ impl Shared {
                 .reserve()
                 .map_err(|error| failed(&error.to_string()))?;
             let id = next_instance();
+            session.fenced = true;
             session.children.push(RunningApp {
                 id,
                 name: app.name.clone(),
@@ -255,7 +258,7 @@ impl Shared {
             .send(&LaunchReply::Start(plan))
             .map_err(|error| failed(&error.to_string()))?;
 
-        // 核实挂起的 Shell：助手创建的、就是选的程序、在本实例的作业里
+        // 核实挂起的 Shell：助手创建的、就是选的程序、在本实例的作业里、带着断网标记
         let shell_process =
             match helper_pipe.receive::<Launch>(Wait::up_to(REPLY).or_cancel(&cancelled)) {
                 Ok(Launch::Spawned {
@@ -281,7 +284,8 @@ impl Shared {
                 .flatten()
                 == Some(helper_pid)
             && shell_process.created().unwrap_or(0) >= helper_created
-            && ticket.job().contains(&shell_process).unwrap_or(false);
+            && ticket.job().contains(&shell_process).unwrap_or(false)
+            && fence::marked(&shell_process).unwrap_or(false);
         if !genuine {
             return Err(deny(&format!(
                 "{}：无法确认终端在 IOSwitch 管理下",
