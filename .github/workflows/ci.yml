@@ -2,7 +2,7 @@ name: CI
 
 on:
     push:
-        branches: [main]
+        branches: [main, claude/ci-faster]
     pull_request:
 
 permissions: { contents: read }
@@ -75,7 +75,7 @@ jobs:
         # 用例把一台机器占满了，分到两台上跑。再多分也快不了多少，有一个用例自己就要两分钟
         strategy:
             fail-fast: false
-            matrix: { part: [1, 2] }
+            matrix: { part: [1, 2], again: [1, 2, 3] }
         steps:
             - uses: actions/checkout@v7
               with: { persist-credentials: false }
