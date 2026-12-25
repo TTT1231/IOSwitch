@@ -75,6 +75,8 @@ pub struct Snapshot {
     pub shells: Vec<ShellSettings>,
     /// 从托盘退出前先确认
     pub confirm_quit: bool,
+    /// 断网保护装好了、规则都在。查的是 Windows 里的规则，真拦不拦得住要打开应用时才试
+    pub fence: bool,
     /// 拦没拦本机程序直连 Claude 的，还没装过是 None，界面会请用户授权。
     /// 查的是 Windows 里的规则，不另外保存
     pub block_claude: Option<bool>,
@@ -678,6 +680,7 @@ impl Core {
             resuming: inner.resuming,
             shells: inner.shells.clone(),
             confirm_quit: !inner.saved.quiet_quit,
+            fence: fence::installed().unwrap_or(false),
             block_claude,
             ipapi_key_tail: inner.saved.ipapi_key.as_deref().map(|key| {
                 let chars: Vec<char> = key.chars().collect();
@@ -717,7 +720,8 @@ impl Core {
     /// Windows 和终端的时区跟不跟随出口。没改成就保持原样
     pub fn set_follow_timezone(&self, on: bool) -> Result<(), String> {
         if self.manager.follow_timezone(on).is_err() {
-            if on {
+            // 本来就开着的是重试，仍然开着，界面继续提示没改成
+            if on && lock(&self.inner).saved.timezone_off {
                 let _ = self.manager.follow_timezone(false);
             }
             return Err("没能改 Windows 的时区，请重试".into());

@@ -109,6 +109,12 @@ impl Manager {
             if !on {
                 return self.0.restore_zone(&mut zone);
             }
+            // 上次没改成的，从头再来一次
+            if zone.failed {
+                zone.found = None;
+                zone.failed =
+                    (self.0.settings.zone.as_ref()).is_some_and(|keeper| keeper.restore().is_err());
+            }
         }
         self.0.follow_zone();
         match self.timezone_failed() {

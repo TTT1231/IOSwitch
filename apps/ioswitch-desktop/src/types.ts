@@ -262,6 +262,8 @@ export interface Snapshot {
     resuming: boolean;
     shells: ShellSettings[];
     confirm_quit: boolean;
+    /** 断网保护装好了、规则都在 */
+    fence: boolean;
     /** 拦没拦本机程序直连 Claude 的，还没装过是 null */
     block_claude: boolean | null;
     /** 填过 ipapi.is 密钥时是它的后四位，太短时为空字符串；没填是 null */

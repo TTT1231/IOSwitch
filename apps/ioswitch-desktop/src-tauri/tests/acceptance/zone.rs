@@ -3,7 +3,10 @@
 use std::{
     io,
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use ioswitch_desktop_lib::{app::Core, network::Shell};
@@ -21,14 +24,15 @@ const TAIPEI: &str = "Taipei Standard Time";
 
 /// 依次设过的时区，最后一个是现在的
 #[derive(Clone)]
-struct Fake(Arc<Mutex<Vec<Setting>>>);
+struct Fake(Arc<Mutex<Vec<Setting>>>, Arc<AtomicBool>);
 
 impl Fake {
     fn install(world: &mut World) -> Self {
-        let fake = Self(Arc::new(Mutex::new(vec![Setting {
+        let home = Setting {
             key: HOME.into(),
             no_dst: false,
-        }])));
+        };
+        let fake = Self(Arc::new(Mutex::new(vec![home])), Arc::default());
         world.settings.ip_check = Some(check_plan());
         world.settings.node_rules = false;
         world.settings.zone = Some(Arc::new(Keeper::new(
@@ -44,6 +48,11 @@ impl Fake {
         all.iter().map(|setting| setting.key.clone()).collect()
     }
 
+    /// 之后改时区都失败，或恢复正常
+    fn refuse(&self, on: bool) {
+        self.1.store(on, Ordering::Relaxed);
+    }
+
     fn is(&self, key: &str) -> bool {
         self.all().last().is_some_and(|now| now == key)
     }
@@ -55,6 +64,9 @@ impl Clock for Fake {
     }
 
     fn set(&self, setting: &Setting) -> io::Result<()> {
+        if self.1.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         self.0.lock().unwrap().push(setting.clone());
         Ok(())
     }
@@ -94,6 +106,26 @@ fn timezone_follows_the_exit_and_is_restored() {
     thread::sleep(Duration::from_secs(2));
     assert!(clock.is(HOME), "停止后又改了：{:?}", clock.all());
     assert!(!world.dir.join("timezone.json").exists());
+}
+
+/// 没改成的，界面一直提示，再开一次能改成
+#[test]
+fn timezone_failure_can_be_retried() {
+    let mut world = World::new();
+    let clock = Fake::install(&mut world);
+    clock.refuse(true);
+    let (desktop, _, _) = desktop(&mut world);
+    let core = &desktop.core;
+    assert!(wait(|| core.snapshot().timezone_failed));
+    assert!(core.set_follow_timezone(true).is_err());
+    let shown = core.snapshot();
+    assert!(shown.follow_timezone && shown.timezone_failed);
+    clock.refuse(false);
+    core.set_follow_timezone(true).unwrap();
+    assert!(clock.is(TOKYO), "{:?}", clock.all());
+    assert!(!core.snapshot().timezone_failed);
+    core.stop().unwrap();
+    assert!(clock.is(HOME));
 }
 
 /// 三种受管终端和 `ioswitch -c` 里的 `TZ` 都是节点的，用户自己设过的也换掉；

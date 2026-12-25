@@ -28,6 +28,7 @@ import {
     testOnce,
     timeoutTag,
 } from "./proxies";
+import { bindProtection, launchShield, miniShield, protectionPage } from "./protection";
 import { ipVersion, registrationRows } from "./registration";
 import {
     bindSettings,
@@ -56,7 +57,7 @@ import {
     toast,
 } from "./ui";
 
-const PAGES = ["profiles", "proxies", "settings"] as const;
+const PAGES = ["profiles", "proxies", "protection", "settings"] as const;
 
 type Page = (typeof PAGES)[number];
 
@@ -148,7 +149,7 @@ function chipsRow(snapshot: Snapshot, profile: Profile): string {
     } else if (lost && !sub) {
         chips.push(`<span class="chip enter warn" data-key="lost">${icon("fail")}代理里没有这个节点了</span>`);
     }
-    if (staysListed(snapshot, profile)) {
+    if (staysListed(snapshot)) {
         const moving = isMoving(snapshot);
         if (moving)
             chips.push(
@@ -194,15 +195,22 @@ function isMoving(snapshot: Snapshot): boolean {
     return snapshot.resuming || snapshot.manager.status === "starting" || ["activate", "node"].includes(S.action ?? "");
 }
 
-/** 切换前显示的是不是账号列表，刚打开软件时还不知道 */
-let listed: boolean | null = null;
+/** 切换前显示的是不是账号列表，刚打开软件时还没有 */
+let listed = false;
 
-/** 切换档案和节点时账号列表留在原位。第一次激活和失败后重试仍显示启动卡片 */
-function staysListed(snapshot: Snapshot, profile: Profile): boolean {
-    if (isMoving(snapshot)) return listed ?? profile.activated;
+/** 切换档案和节点时账号列表留在原位。刚打开软件、第一次激活和失败后重试时显示盾牌 */
+function staysListed(snapshot: Snapshot): boolean {
+    if (isMoving(snapshot)) return listed;
     listed = snapshot.manager.status === "running";
     return listed;
 }
+
+/** 刚启动完，盾牌打上勾，把各项收回来，再缩到标题旁边 */
+let settling: "" | "done" | "gather" = "";
+
+/** 正在启动，还没有账号列表可看 */
+const isLaunching = (snapshot: Snapshot) =>
+    settling !== "" || (!staysListed(snapshot) && isMoving(snapshot) && snapshot.manager.status !== "running");
 
 function readySection(snapshot: Snapshot, profile: Profile): string {
     const { manager } = snapshot;
@@ -243,8 +251,8 @@ function profilesPage(snapshot: Snapshot): string {
         ${iconButton("plus", "新建档案", "new-profile", "", busy)}
         ${iconButton("sliders", "管理档案", "manage", "", busy)}`;
     const head = `<div class="row title">
-        <h1 class="grow">档案</h1>
-        ${snapshot.profiles.length ? tools : ""}
+        <div class="row grow"><h1>档案</h1>${profile && !isLaunching(snapshot) ? miniShield(snapshot, isMoving(snapshot)) : ""}</div>
+        ${snapshot.profiles.length && !(profile && isLaunching(snapshot)) ? tools : ""}
     </div>`;
     const problems = snapshot.core_available
         ? ""
@@ -253,7 +261,10 @@ function profilesPage(snapshot: Snapshot): string {
         const any = snapshot.profiles.length > 0;
         return `<div class="wrap enter" data-key="profiles">${head}${problems}<div class="empty blank" data-key="blank"><div class="logo">${icon("layers")}</div><h2>${any ? "没有使用中的档案" : "还没有档案"}</h2><button class="btn primary" data-action="${any ? "pick-profile" : "new-profile"}">${any ? "选择档案" : `${icon("plus")}新建档案`}</button></div></div>`;
     }
-    const body = staysListed(snapshot, profile)
+    // 代理、节点这些启动时点不了，先不显示
+    if (isLaunching(snapshot))
+        return `<div class="wrap enter" data-key="profiles">${head}${problems}${launchShield(snapshot, settling)}</div>`;
+    const body = staysListed(snapshot)
         ? offlineCard(snapshot) +
           accountsSection(profile, snapshot.manager.web, {
               menu: S.menu?.kind === "account" ? S.menu.owner : undefined,
@@ -802,13 +813,42 @@ async function recheck(command: "recheck" | "recheck_security") {
     await refresh(true);
 }
 
+const calm = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+/** 大盾牌还在页面上 */
+const launchShown = () => S.page === "profiles" && main.querySelector(".launch") !== null;
+
 function draw(top = false) {
+    const { snapshot } = S;
+    if (!settling && snapshot && launchShown() && !isMoving(snapshot) && snapshot.manager.status === "running") {
+        settling = "done";
+        setTimeout(gather, 850);
+    }
+    paint(top);
+}
+
+function gather() {
+    settling = "gather";
+    paint(false);
+    setTimeout(land, 260);
+}
+
+/** 大盾牌缩到标题旁边 */
+function land() {
+    const shown = launchShown();
+    settling = "";
+    if (shown && !calm.matches && !document.hidden) document.startViewTransition(() => paint(false));
+    else paint(false);
+}
+
+function paint(top: boolean) {
     const { snapshot } = S;
     if (!snapshot) return morph(main, `<div class="loading" data-key="loading">${icon("run", "spin")}</div>`);
     drawRail();
     const pages = {
         profiles: profilesPage,
         proxies: proxiesPage,
+        protection: protectionPage,
         settings: (shot: Snapshot) => settingsPage(shot, S.menu?.kind === "window" ? S.menu.owner : null),
     };
     morph(main, pages[S.page](snapshot));
@@ -1024,11 +1064,17 @@ function bindEvents() {
     document.addEventListener("pointerdown", () => (document.documentElement.dataset.pointer = ""), true);
     document.addEventListener("keydown", () => delete document.documentElement.dataset.pointer, true);
     bindTips(tipEl);
-    const icons: Record<Page, string> = { profiles: "layers", proxies: "plane", settings: "gear" };
+    const icons: Record<Page, string> = {
+        profiles: "layers",
+        proxies: "plane",
+        protection: "shield",
+        settings: "gear",
+    };
     PAGES.forEach((page, index) => (navs[index]!.innerHTML = icon(icons[page])));
     bindAccounts({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
     bindEnvironment(() => S.snapshot && drawChecks(S.snapshot));
     bindProxies({ snapshot: () => S.snapshot, refresh: () => refresh(true) });
+    bindProtection({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
     bindSettings({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
 
     document.addEventListener("click", event => {
