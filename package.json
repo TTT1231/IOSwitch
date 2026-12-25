@@ -20,6 +20,7 @@
         "test:e2e:tools": "node scripts/run-tests.ts e2e:tools",
         "test:e2e:ssh": "node scripts/run-tests.ts e2e:ssh",
         "test:e2e:web": "node scripts/run-tests.ts e2e:web",
+        "test:e2e:rules": "node scripts/run-tests.ts e2e:rules",
         "test:e2e:switch": "node scripts/run-tests.ts e2e:switch",
         "test:e2e:desktop": "node scripts/run-tests.ts e2e:desktop",
         "test:e2e:doh": "node scripts/run-tests.ts e2e:doh",

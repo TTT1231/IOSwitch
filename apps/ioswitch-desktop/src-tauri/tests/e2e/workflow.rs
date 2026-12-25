@@ -6,6 +6,8 @@ pub mod desktop;
 mod direct;
 #[path = "line.rs"]
 mod line;
+#[path = "rules.rs"]
+mod rules;
 #[path = "simulate.rs"]
 mod simulate;
 #[path = "ssh.rs"]
@@ -47,6 +49,9 @@ struct Input {
 
 /// 完整验收里能单独跑的几段。改了哪块就跑哪段，见 scripts/test-plan.ts
 pub const PARTS: [&str; 4] = ["--tools", "--ssh", "--web", "--switch"];
+
+/// 打开前的节点条件。要用户的 ipapi.is 密钥，不并进完整验收
+pub const RULES: &str = "--rules";
 
 type Var<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
@@ -416,7 +421,8 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
     std::fs::create_dir(&dir).map_err(|_| (Unexecuted, "无法创建临时档案目录"))?;
     let mut settings = Settings::new(exe, dir.join("mihomo"), dir.join("mihomo.log"));
     settings.hide_console = true;
-    settings.node_rules = false;
+    // 别的验收不带密钥，开着条件会全被拦下
+    settings.node_rules = mode == RULES;
     settings.browser.args = vec!["--window-position=-32000,-32000".into()];
     // 受管终端的窗口助手：验收命令先把 ioswitch.exe 构建到 target/debug/cli
     settings.cli = env::current_exe()
@@ -426,7 +432,7 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
     settings.timeout = Duration::from_secs(15);
     // 桌面端激活后的检查只在真实线路的冒烟、完整验收和 --ip 里跑，结果和上面的检测一起记下。
     // 模拟节点没有自己的出口，订阅和故障专项也用不上它的请求。
-    if report.simulated || !matches!(mode, "--smoke" | "--full" | "--ip") {
+    if report.simulated || !matches!(mode, "--smoke" | "--full" | "--ip" | RULES) {
         settings.ip_check = None;
     }
     if matches!(mode, "--subscription" | "--failure") {
@@ -447,6 +453,12 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
         .into_iter()
         .next()
         .ok_or((Unexecuted, "配置里没有可用代理"))?;
+    if mode == RULES {
+        let result =
+            rules::key(data).and_then(|key| rules::run(&core, &input, &proxy, &key, report));
+        stop(&core)?;
+        return result;
+    }
     let result = workflow(&core, &input, &proxy, mode, simulation.as_mut(), report);
     stop(&core)?;
     drop(core);

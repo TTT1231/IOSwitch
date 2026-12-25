@@ -22,6 +22,7 @@ const steps = [
     "pnpm test:e2e:switch",
     "pnpm test:e2e:tools",
     "pnpm test:e2e:web",
+    "pnpm test:e2e:rules",
     "pnpm test:e2e:smoke",
     "pnpm test:e2e:subscription",
     "pnpm test:e2e:failure",
@@ -98,6 +99,8 @@ const rules: [RegExp, Step[]][] = [
         new RegExp(`^${net}browser\\.rs$|^${tauri}src/browser/(?:mod\\.rs|check\\.)|^${e2e}web\\.rs$`),
         ["pnpm test:e2e:web"],
     ],
+    // 打开前的节点条件
+    [new RegExp(`^${net}rules\\.rs$|^${e2e}rules\\.rs$`), ["pnpm test:e2e:rules"]],
     // 配置生成、线路规则、DNS
     [
         new RegExp(`^${net}(?:config|clash|base\\.yaml|observe)|^${tauri}examples/doh-check\\.rs$`),
@@ -106,7 +109,7 @@ const rules: [RegExp, Step[]][] = [
     // 激活、出口和 DNS 地区，终端里的 curl，验收程序自己
     [
         new RegExp(
-            `^${net}(?:config\\.rs|clash\\.rs|base\\.yaml|observe\\.rs|ipcheck\\.rs|rules\\.rs|download\\.rs|subscription\\.rs)$|^apps/ioswitch-cli/src/curl\\.rs$|^${tauri}examples/terminal\\.rs$|^${e2e}(?:evidence\\.rs|verdict\\.rs|simulate\\.)`,
+            `^${net}(?:config\\.rs|clash\\.rs|base\\.yaml|observe\\.rs|ipcheck\\.rs|download\\.rs|subscription\\.rs)$|^apps/ioswitch-cli/src/curl\\.rs$|^${tauri}examples/terminal\\.rs$|^${e2e}(?:evidence\\.rs|verdict\\.rs|simulate\\.)`,
         ),
         ["pnpm test:e2e:smoke"],
     ],

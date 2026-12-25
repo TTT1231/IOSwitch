@@ -13,6 +13,7 @@
 | `pnpm test:e2e:web` | 网页版有没有直连 | 一个可用节点 |
 | `pnpm test:e2e:switch` | 多终端、测速、切档、换节点、重新打开后端 | 同一 YAML 的两个不同节点 |
 | `pnpm test:e2e:desktop` | 真实界面从导入到退出 | 一个可用节点 |
+| `pnpm test:e2e:rules` | 打开前的[节点条件](behavior-core.md#节点要符合的条件) | 一个可用节点，指定了第二个就都测。要先在 IOSwitch 的设置里填 ipapi 密钥，每个节点只查一次 |
 | `pnpm test:e2e:doh` | 内核自己查 DNS 时走档案线路 | 只认环境变量指定的 |
 | `pnpm test:e2e:subscription` | 内核刷新订阅前后请求都正常 | 依赖有更新周期的 HTTP provider |
 | `pnpm test:e2e:failure` | 断开中转后只失败、不直连，恢复后接着用 | 走 TCP 的中转，用 TLS 时写明 SNI |
@@ -44,7 +45,6 @@ YAML 里的订阅缓存不在它旁边时，用 `IOSWITCH_E2E_PROVIDER_DIR` 指�
 
 ## 覆盖不到的地方
 
-- 打开前[节点要符合的条件](behavior-core.md#节点要符合的条件)：真实验收没有 ipapi.is 密钥，不看这些条件，由本机自动化测试用模拟数据覆盖。
 - 点托盘的「退出」后弹出确认框、点「取消」不退出，以及窗口能不能抢到前面，没有自动测试。退出和清理本身测了。
 - Edge 直连微软取账号资料，只在 Windows 登录了微软账号的电脑上测得到，CI 测不到。
 - Chrome 的 WebRTC 防护要改系统策略并经管理员确认，自动化测试只读写测试用的注册表键。

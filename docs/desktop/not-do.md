@@ -32,5 +32,5 @@
 - ChatGPT、Codex、Claude 桌面应用，接上时用同一套断网保护。
 - IP 和 DNS 检测：
     - 真实验收里 curl 和 Node 的第二个 DNS 来源。桌面端检查已经加了 browserleaks 和 surfshark。
-    - 真实验收里的 IP 信誉、住宅和机房属性、ipapi.is 风险标记。桌面端检查每次激活只问 IPPure 和 ipapi.is 各一次；ipapi.is 要用户的密钥，Agent 反复运行会撞上限流、耗光额度。
+    - 真实验收里的 IP 信誉、住宅和机房属性、ipapi.is 风险标记。桌面端检查每次激活只问 IPPure 和 ipapi.is 各一次；ipapi.is 要用户的密钥，Agent 反复运行会撞上限流、耗光额度，所以只有 `pnpm test:e2e:rules` 用它。
     - 单独的 pnpm 命令。现在只能直接运行 `terminal.exe --ip`。

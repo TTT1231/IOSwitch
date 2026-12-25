@@ -35,6 +35,7 @@ const suites: Record<string, string[]> = {
         `cargo run ${e2e} --example terminal -- --desktop`,
     ],
     "e2e:doh": [`cargo build ${manifest} --example doh-check`, `cargo run ${manifest} --example doh-check -- --env`],
+    "e2e:rules": [buildCli, buildTerminal, `${terminal} --rules`],
     "e2e:subscription": [buildCli, buildTerminal, `${terminal} --subscription`],
     "e2e:failure": [buildCli, buildTerminal, `${terminal} --failure`],
 };
