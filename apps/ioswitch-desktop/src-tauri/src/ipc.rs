@@ -297,6 +297,9 @@ fn prepare(
     let (Some(run), Some(profile)) = (core.manager.run(), status.profile.as_ref()) else {
         return Err(not_running(&status).into());
     };
+    core.manager
+        .confirm_exit()
+        .map_err(|error| failed(Code::Launch, &error.to_string()))?;
     Ok((
         Prepared {
             profile: profile.name.clone(),

@@ -174,6 +174,18 @@ impl Web {
     }
 }
 
+/// 打开终端和命令行连接前的出口核对：线路通才放行
+fn opening(manager: &Manager, phase: &str, online: bool, report: &mut Report) {
+    let result = manager.confirm_exit();
+    let (verdict, reason) = match (&result, online) {
+        (Ok(()), true) => (Passed, "出口没变，可以打开终端"),
+        (Err(_), false) => (Passed, "查不到出口，不打开终端"),
+        (Ok(()), false) => (Failed, "查不到出口却放行了"),
+        (Err(_), true) => (Failed, "线路正常却不让打开终端"),
+    };
+    report.step(&format!("{phase}/打开前核对"), verdict, reason);
+}
+
 const INTERVAL: u32 = 20;
 
 fn refresh(manager: &Manager, session: &Shell<'_>, report: &mut Report) -> Check {
@@ -291,13 +303,16 @@ pub(super) fn run(
                 }
             };
             expect("断开前", true, report);
+            opening(&manager, "断开前", true, report);
             relay.send("pause")?;
             report.check(&session, "中转断开", "offline");
+            opening(&manager, "中转断开", false, report);
             expect("中转断开", false, report);
             if relay.send("resume")? == 0 {
                 return Err((Unexecuted, "未捕获到中转断开期间的连接尝试"));
             }
             report.check(&session, "恢复后", "curl");
+            opening(&manager, "恢复后", true, report);
             expect("恢复后", true, report);
             let open = manager.state().web.iter().filter(|web| web.open).count();
             if open != webs.len() {

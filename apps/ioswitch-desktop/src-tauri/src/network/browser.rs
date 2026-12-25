@@ -230,8 +230,16 @@ impl Shared {
                 problem(UNKNOWN_EXIT)
             })?;
             if measured != exit {
+                if rechecked {
+                    return Err(problem(OTHER_EXIT));
+                }
                 // 订阅刚更新时，档案可能还没确认新的出口，先让它立即重查一次
-                if rechecked || self.recheck_exit(&ticket)? != measured {
+                match self.recheck_exit(&|| ticket.current()) {
+                    Some(true) => {}
+                    Some(false) => return Err(problem(UNKNOWN_EXIT)),
+                    None => return Err(problem(CHANGED)),
+                }
+                if self.exit(&ticket)? != measured {
                     return Err(problem(OTHER_EXIT));
                 }
                 rechecked = true;
@@ -364,31 +372,6 @@ impl Shared {
             }
             thread::sleep(Duration::from_millis(50));
         }
-    }
-
-    /// 让运行监视立即重查一次出口，沿用它的判断，返回档案现在确认的出口
-    fn recheck_exit(&self, ticket: &Ticket<'_>) -> Result<Ipv4Addr, Error> {
-        let asked = {
-            let mut inner = lock(&self.inner);
-            inner.probe.asked += 1;
-            inner.probe.asked
-        };
-        // 单次请求失败会重试一次，再加上监视自己的间隔
-        let end = Instant::now() + self.settings.timeout * 2 + Duration::from_secs(10);
-        while Instant::now() < end {
-            thread::sleep(Duration::from_millis(50));
-            if !ticket.current() {
-                return Err(problem(CHANGED));
-            }
-            let probe = lock(&self.inner).probe;
-            if probe.done >= asked {
-                return match probe.ok {
-                    true => self.exit(ticket),
-                    false => Err(problem(UNKNOWN_EXIT)),
-                };
-            }
-        }
-        Err(problem(UNKNOWN_EXIT))
     }
 
     /// 用档案的环境启动浏览器，带上断网标记

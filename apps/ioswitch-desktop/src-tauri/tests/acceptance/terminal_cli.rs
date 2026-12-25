@@ -2251,6 +2251,88 @@ fn terminal_cli_opening_finds_a_fence_that_lets_through() {
     assert!(error.contains("断网保护失效"), "{error}");
 }
 
+/// 打开前真的查一次出口。查不到就不打开，已经开着的不受影响；出口变了，开着的也一起关掉
+#[test]
+fn terminal_cli_opens_only_when_the_exit_is_unchanged() {
+    let mut world = World::new();
+    let (desktop, a, _) = desktop(&mut world);
+    let network = desktop.core.network();
+    let app = shell_app("Cmd", cmd(), &world.dir);
+    let open = || network.launch_terminal(&app, Shell::Cmd, None, None);
+    let connect = |args: &[&str]| {
+        let output = run_cli(&desktop.cli, args, &world.dir);
+        (output.status.code(), text(&output.stderr))
+    };
+    let first = open().unwrap();
+
+    world.control("exit=none");
+    let error = open().unwrap_err().to_string();
+    assert!(error.contains("连不上这个节点，没有打开"), "{error}");
+    let error = network.launch(&world.app("app")).unwrap_err().to_string();
+    assert!(error.contains("连不上这个节点，没有打开"), "{error}");
+    for args in [&["-c"][..], &["-c", "--managed"]] {
+        let (code, shown) = connect(args);
+        assert_eq!(code, Some(1), "{args:?}：{shown}");
+        assert!(
+            shown.contains("连不上这个节点，没有打开"),
+            "{args:?}：{shown}"
+        );
+    }
+    assert_eq!(desktop.core.snapshot().manager.status, Status::Running);
+    assert!(alive(first), "查不到出口不该关掉已经开着的终端");
+
+    // 只失败一次会重试，不挡住打开
+    world.control(&format!("exit={EXIT}&exit_failures=1"));
+    let second = open().unwrap();
+    let (code, shown) = connect(&["-c"]);
+    assert_eq!(code, Some(0), "{shown}");
+
+    for args in [None, Some(&["-c"][..])] {
+        world.control("exit=198.51.100.7");
+        let error = match args {
+            None => open().unwrap_err().to_string(),
+            Some(args) => connect(args).1,
+        };
+        assert!(error.contains("节点的 IP 变了，没有打开"), "{error}");
+        assert!(wait(
+            || desktop.core.snapshot().manager.status == Status::Failed
+        ));
+        world.control(&format!("exit={EXIT}"));
+        desktop.core.activate(&a).unwrap();
+    }
+    assert!(
+        wait(|| !alive(first) && !alive(second)),
+        "出口变了终端还开着"
+    );
+}
+
+/// 订阅刚换了出口节点的参数，档案还没查到新出口时打开终端：接受新的出口，照常打开
+#[test]
+fn terminal_cli_opening_accepts_the_exit_of_an_updated_node() {
+    let mut world = World::new();
+    let (desktop, a, _) = desktop(&mut world);
+    let exit = |kind: &str, port: &str| proxies(&[node("出口", kind, world.port(port))]);
+    world.airport(&exit("socks5", "socks"));
+    let proxy = desktop
+        .core
+        .import_proxies(&[], &world.airport_url())
+        .unwrap()
+        .remove(0);
+    desktop.core.set_line(&a, &proxy, "出口").unwrap();
+
+    world.airport(&exit("http", "http"));
+    desktop.core.update_proxy(&proxy).unwrap();
+    world.control("exit=198.51.100.7");
+    let shell = desktop
+        .core
+        .network()
+        .launch_terminal(&shell_app("Cmd", cmd(), &world.dir), Shell::Cmd, None, None)
+        .unwrap();
+    assert!(alive(shell));
+    let state = desktop.core.snapshot().manager;
+    assert_eq!(state.exit_ip, Some("198.51.100.7".parse().unwrap()));
+}
+
 /// 工具自己的配置里写了别的代理：能用变量盖过去的照样走档案，盖不过去的在进入时提醒
 #[test]
 fn terminal_cli_tool_configs_do_not_override_the_profile() {

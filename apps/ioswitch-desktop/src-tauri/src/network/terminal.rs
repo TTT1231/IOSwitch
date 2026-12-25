@@ -88,6 +88,7 @@ impl Shared {
             .filter(|cli| cli.is_file())
             .ok_or_else(|| failed("缺少 ioswitch.exe，请重新安装 IOSwitch"))?;
         self.check_fence()?;
+        self.confirm_exit()?;
         let token = protocol::ticket();
         if token.is_empty() {
             return Err(failed("无法生成随机数"));

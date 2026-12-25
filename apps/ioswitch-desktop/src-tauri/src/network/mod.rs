@@ -121,6 +121,8 @@ pub struct Settings {
     pub timeout: Duration,
     /// 运行期核对出口的间隔
     pub exit_interval: Duration,
+    /// 上次没查到出口时隔多久再查，不会比上面的间隔长
+    pub exit_retry: Duration,
     /// 出口探测诊断日志：保留首次失败和重试结果，不含密钥
     pub probe_log_file: PathBuf,
     /// 内核日志级别。默认 info，排查内部解析线路时用 debug
@@ -161,7 +163,8 @@ impl Settings {
             preferred_ports: None,
             make_secret: random_secret,
             timeout: Duration::from_secs(10),
-            exit_interval: Duration::from_secs(60),
+            exit_interval: Duration::from_secs(5 * 60),
+            exit_retry: Duration::from_secs(60),
             probe_log_file,
             log_level: "info".into(),
             download_timeout: Duration::from_secs(60),
@@ -311,6 +314,8 @@ const CONTROLLER_FAILURES: u32 = 3;
 /// 运行期查出口连续失败这么多次才算线路连不上
 const STALL_FAILURES: u32 = 2;
 const EXIT_CHECK: &str = "出口 IP";
+/// 打开前核对出口，单次请求最多等这么久，失败还会重试一次。实测一般 0.8 秒，最慢 1.2 秒
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Manager(Arc<Shared>);
 
@@ -347,7 +352,7 @@ struct Inner {
     probe: Probe,
 }
 
-/// 打开网页版时请运行监视立即重查一次出口。`done` 追上 `asked` 就是查完了
+/// 打开终端或网页版时请运行监视立即重查一次出口。`done` 追上 `asked` 就是查完了
 #[derive(Clone, Copy, Default)]
 struct Probe {
     asked: u64,
@@ -663,8 +668,14 @@ impl Manager {
 
     /// 在当前档案中启动一个应用
     pub fn launch(&self, app: &App) -> Result<u32, Error> {
+        self.confirm_exit()?;
         let _flow = lock(&self.0.flow);
         self.0.launch(app)
+    }
+
+    /// 打开应用前核对出口，和档案记下的一致才返回成功。网页版由浏览器自己核对，不用它
+    pub fn confirm_exit(&self) -> Result<(), Error> {
+        self.0.confirm_exit()
     }
 
     /// 打开受管终端，返回实际 Shell 的 PID。给了 `host` 就在用户选的终端程序里打开，
@@ -1339,6 +1350,66 @@ impl Shared {
             }
         }
         Err(Error::Command(problem.message()))
+    }
+
+    /// 真的经线路查一次出口。运行监视隔一阵才查，这期间出口可能已经变了。
+    /// 调用时不能拿着流程锁：对不上时要等运行监视重查
+    fn confirm_exit(&self) -> Result<(), Error> {
+        let refuse = |message: &str| Err(Error::Command(message.into()));
+        let (run, port) = {
+            let inner = lock(&self.inner);
+            match &inner.session {
+                Some(session) if inner.state.status == Status::Running => {
+                    (session.run_id.clone(), session.endpoint.proxy_port)
+                }
+                _ => return Err(not_active()),
+            }
+        };
+        let known = || {
+            let inner = lock(&self.inner);
+            let session = inner.session.as_ref();
+            session
+                .filter(|session| session.run_id == run)
+                .and(inner.state.exit_ip)
+        };
+        let mut settings = self.settings.clone();
+        settings.timeout = settings.timeout.min(OPEN_TIMEOUT);
+        let measured = probe_exit(&settings, port, "打开前");
+        let Some(expected) = known() else {
+            return refuse("档案已停止或切换，没有打开，请重试");
+        };
+        let Ok(measured) = measured else {
+            return refuse("连不上这个节点，没有打开。请稍后重试，或换一个节点");
+        };
+        // 订阅刚换了出口节点的参数时会接受新的出口，否则运行监视会关掉全部应用
+        if measured == expected
+            || (self.recheck_exit(&|| known().is_some()) == Some(true) && known() == Some(measured))
+        {
+            return Ok(());
+        }
+        refuse("节点的 IP 变了，没有打开")
+    }
+
+    /// 让运行监视立即重查一次出口，沿用它的判断。返回查没查到，会话换了时为空
+    fn recheck_exit(&self, current: &dyn Fn() -> bool) -> Option<bool> {
+        let asked = {
+            let mut inner = lock(&self.inner);
+            inner.probe.asked += 1;
+            inner.probe.asked
+        };
+        // 单次请求失败会重试一次，再加上监视自己的间隔
+        let end = Instant::now() + self.settings.timeout * 2 + Duration::from_secs(10);
+        while Instant::now() < end {
+            thread::sleep(Duration::from_millis(50));
+            if !current() {
+                return None;
+            }
+            let probe = lock(&self.inner).probe;
+            if probe.done >= asked {
+                return Some(probe.ok);
+            }
+        }
+        Some(false)
     }
 
     /// 运行中发现线路不可靠，立即停掉应用和内核。调用时要拿着流程锁
@@ -2024,7 +2095,10 @@ fn watch_fence(shared: Weak<Shared>, run: String) {
 /// 持续检查内核、端口归属、Controller 和出口，异常时停掉受管应用
 fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
     thread::spawn(move || {
-        let Some(interval) = shared.upgrade().map(|s| s.settings.exit_interval) else {
+        let Some((interval, retry)) = shared.upgrade().map(|shared| {
+            let interval = shared.settings.exit_interval;
+            (interval, shared.settings.exit_retry.min(interval))
+        }) else {
             return;
         };
         let mut next_exit = Instant::now() + interval;
@@ -2055,7 +2129,7 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
             let mut accepted = None;
             let mut recovered = false;
             let mut diagnosis = None;
-            // 打开网页版时出口对不上，会请这里提前查一次
+            // 打开终端或网页版时出口对不上，会请这里提前查一次
             let mut answer = None;
             if Instant::now() > next_exit || asked.asked != asked.done {
                 let known = lock(&shared.inner).state.exit_ip;
@@ -2105,7 +2179,7 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                     }
                     None => {}
                 }
-                next_exit = Instant::now() + interval;
+                next_exit = Instant::now() + if exit_failures > 0 { retry } else { interval };
             }
             // 内核退出和端口变化由下面的 healthy 立即处理，不受这里的次数影响
             let controller_error = match controller_healthy(&shared, at, &secret) {
