@@ -9,6 +9,7 @@ use crate::{
     verdict::Verdict::*,
 };
 use ioswitch_desktop_lib::{
+    accounts::Platform,
     app::powershell,
     browser::Browser,
     network::{
@@ -120,6 +121,7 @@ impl Web {
         let poll = Poll::start("https://api.ipify.org/", "cors");
         let opened = manager.open_browser(&BrowserLaunch {
             account: name.into(),
+            platform: Platform::Claude,
             label: "验收".into(),
             browser,
             program,

@@ -4,8 +4,10 @@
 //! 出口地区来自 Cloudflare 的 `/cdn-cgi/trace`。DNS 服务器来自 IPLeak、browserleaks 和 surfshark，
 //! 后两家自带位置，其余的在 IPLeak 查。出口的质量系数和住宅、广播属性来自 IPPure，
 //! VPN、代理、Tor、爬虫、滥用标记来自 ipapi.is（要用户的密钥），Google 认成的地区读它自己的页面，
-//! 地址的登记信息来自登记机构的 RDAP，ASN 注册地来自 RIPEstat，都只给人看。
+//! 地址的登记信息来自登记机构的 RDAP，ASN 注册地来自 RIPEstat，都不影响检查通不通过。
+//! 打开网页版和受管终端前，`rules` 再按平台看系数、标记和 ASN 注册地。
 
+use super::rules::{Region, region};
 use crate::browser::locale;
 use serde::Serialize;
 use std::{
@@ -16,107 +18,10 @@ use std::{
     time::Duration,
 };
 
-/// 照 Anthropic 支持地区（https://www.anthropic.com/legal/supported-regions）抄写，
-/// 官网更新后手动改。乌克兰只支持部分地区，`loc` 分不出来，单独处理。
-pub const REGIONS_EFFECTIVE: &str = "2026-11-12";
-const SUPPORTED: &[&str] = &[
-    "AL", "DZ", "AD", "AO", "AG", "AR", "AM", "AU", "AT", "AZ", "BS", "BH", "BD", "BB", "BE", "BZ",
-    "BJ", "BT", "BO", "BA", "BW", "BR", "BN", "BG", "BF", "BI", "CV", "KH", "CM", "CA", "CF", "TD",
-    "CL", "CO", "KM", "CG", "CD", "CR", "CI", "HR", "CY", "CZ", "DK", "DJ", "DM", "DO", "EC", "EG",
-    "SV", "GQ", "ER", "EE", "SZ", "ET", "FJ", "FI", "FR", "GA", "GM", "GE", "DE", "GH", "GR", "GD",
-    "GT", "GN", "GW", "GY", "HT", "HN", "HU", "IS", "IN", "ID", "IQ", "IE", "IL", "IT", "JM", "JP",
-    "JO", "KZ", "KE", "KI", "KW", "KG", "LA", "LV", "LB", "LS", "LR", "LY", "LI", "LT", "LU", "MG",
-    "MW", "MY", "MV", "ML", "MT", "MH", "MR", "MU", "MX", "FM", "MD", "MC", "MN", "ME", "MA", "MZ",
-    "NA", "NR", "NP", "NL", "NZ", "NI", "NE", "NG", "MK", "NO", "OM", "PK", "PW", "PS", "PA", "PG",
-    "PY", "PE", "PH", "PL", "PT", "QA", "RO", "RW", "KN", "LC", "VC", "WS", "SM", "ST", "SA", "SN",
-    "RS", "SC", "SL", "SG", "SK", "SI", "SO", "SB", "ZA", "KR", "SS", "ES", "LK", "SD", "SR", "SE",
-    "CH", "TW", "TJ", "TZ", "TH", "TL", "TG", "TO", "TT", "TN", "TR", "TM", "TV", "UG", "AE", "GB",
-    "US", "UY", "UZ", "VU", "VA", "VN", "ZM", "ZW",
-];
-/// 已列国家的属地和附属地也算支持，按所属国家算。
-const TERRITORIES: &[(&str, &str)] = &[
-    ("PR", "US"),
-    ("GU", "US"),
-    ("VI", "US"),
-    ("AS", "US"),
-    ("MP", "US"),
-    ("UM", "US"),
-    ("GI", "GB"),
-    ("BM", "GB"),
-    ("KY", "GB"),
-    ("VG", "GB"),
-    ("AI", "GB"),
-    ("MS", "GB"),
-    ("TC", "GB"),
-    ("FK", "GB"),
-    ("SH", "GB"),
-    ("IO", "GB"),
-    ("GS", "GB"),
-    ("PN", "GB"),
-    ("GG", "GB"),
-    ("JE", "GB"),
-    ("IM", "GB"),
-    ("GF", "FR"),
-    ("GP", "FR"),
-    ("MQ", "FR"),
-    ("RE", "FR"),
-    ("YT", "FR"),
-    ("PM", "FR"),
-    ("BL", "FR"),
-    ("MF", "FR"),
-    ("WF", "FR"),
-    ("PF", "FR"),
-    ("NC", "FR"),
-    ("TF", "FR"),
-    ("AW", "NL"),
-    ("CW", "NL"),
-    ("SX", "NL"),
-    ("BQ", "NL"),
-    ("GL", "DK"),
-    ("FO", "DK"),
-    ("SJ", "NO"),
-    ("BV", "NO"),
-    ("AX", "FI"),
-    ("CX", "AU"),
-    ("CC", "AU"),
-    ("NF", "AU"),
-    ("HM", "AU"),
-    ("CK", "NZ"),
-    ("NU", "NZ"),
-    ("TK", "NZ"),
-];
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Region {
-    /// 支持，值为所属国家。
-    Supported(String),
-    Unsupported(String),
-    /// 查不到，或分不出是否支持。
-    Unknown,
-}
-
-fn country_code(code: &str) -> Option<String> {
+pub(super) fn country_code(code: &str) -> Option<String> {
     let code = code.trim().to_ascii_uppercase();
     (code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase()) && code != "XX")
         .then_some(code)
-}
-
-pub fn region(code: &str) -> Region {
-    let Some(code) = country_code(code) else {
-        return Region::Unknown;
-    };
-    if code == "UA" {
-        return Region::Unknown;
-    }
-    let home = TERRITORIES
-        .iter()
-        .find(|(t, _)| *t == code)
-        .map_or(code.as_str(), |(_, home)| home);
-    if SUPPORTED.contains(&home) {
-        Region::Supported(home.into())
-    } else {
-        Region::Unsupported(code)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -290,7 +195,7 @@ pub fn parse_geo(status: u16, body: &str, ip: IpAddr) -> Option<Geo> {
     })
 }
 
-/// IPPure 对它看到的地址的评估。只给人看，不参与判定
+/// IPPure 对它看到的地址的评估。不影响检查通不通过，打开前由 `rules` 看
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Quality {
     /// IPPure 看到的地址
@@ -330,7 +235,7 @@ pub fn parse_quality(status: u16, body: &str) -> Option<(Quality, Option<Geo>)> 
     Some((quality, geo))
 }
 
-/// ipapi.is 对出口的安全检测。只给人看，不参与判定
+/// ipapi.is 对出口的安全检测。不影响检查通不通过，打开前由 `rules` 看
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Security {
     pub vpn: bool,
@@ -1518,11 +1423,11 @@ pub struct IpCheck {
     pub exit: Ipv4Addr,
     /// 出口、Claude、DNS 三项
     pub items: Vec<Item>,
-    /// IPPure 的评估，不参与判定
+    /// IPPure 的评估，不影响 `status`
     pub quality: Option<Quality>,
     /// IPPure 没查到的原因
     pub quality_problem: Option<String>,
-    /// ipapi.is 的安全检测，不参与判定
+    /// ipapi.is 的安全检测，不影响 `status`
     pub security: Option<Security>,
     /// ipapi.is 没查到的原因
     pub security_problem: Option<String>,
@@ -1530,7 +1435,7 @@ pub struct IpCheck {
     pub security_key: Option<&'static str>,
     /// Google 认成的地区，不参与判定，也不影响 `status` 什么时候查完
     pub google: Google,
-    /// 登记机构里的记录，和 Google 一样不参与判定
+    /// 登记机构里的记录，和 Google 一样不影响 `status`
     pub registration: Registration,
 }
 
@@ -2345,7 +2250,7 @@ pub fn run(
     };
     board.update(|_| {});
     let board = &board;
-    // Google 和登记信息只给人看，和其他检查一起开始，但不让它们等
+    // Google 和登记信息不影响 `status`，和其他检查一起开始，但不让它们等
     thread::scope(|scope| {
         let (asn, wait_asn) = mpsc::channel();
         scope.spawn(move || {
@@ -2476,34 +2381,6 @@ mod tests {
     const EXIT: &str = "203.0.113.7";
     const JP: &str = "198.51.100.53";
     const HK: &str = "198.51.100.99";
-
-    #[test]
-    fn regions_follow_the_published_list() {
-        assert_eq!(SUPPORTED.len(), 184, "官网 185 项，乌克兰单独处理");
-        let mut unique = SUPPORTED.to_vec();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), SUPPORTED.len());
-        assert_eq!(region("TW"), Region::Supported("TW".into()));
-        assert_eq!(region("jp"), Region::Supported("JP".into()));
-        assert_eq!(
-            region("PR"),
-            Region::Supported("US".into()),
-            "属地按所属国家算"
-        );
-        assert_eq!(region("GL"), Region::Supported("DK".into()));
-        assert_eq!(region("HK"), Region::Unsupported("HK".into()));
-        assert_eq!(region("CN"), Region::Unsupported("CN".into()));
-        assert_eq!(region("UA"), Region::Unknown, "分不出克里米亚等地区");
-        for bad in ["XX", "", "T", "TWN", "1A"] {
-            assert_eq!(region(bad), Region::Unknown, "{bad}");
-        }
-        assert!(
-            TERRITORIES
-                .iter()
-                .all(|(t, home)| !SUPPORTED.contains(t) && SUPPORTED.contains(home))
-        );
-    }
 
     #[test]
     fn trace_needs_status_ip_and_loc() {
@@ -3916,17 +3793,6 @@ mod tests {
         });
         assert_eq!(named(&result, "DNS").problem.as_deref(), Some(NO_REGION));
         assert_eq!(result.status, Status::Unexecuted);
-
-        // 乌克兰分不出是否支持
-        let (result, _) = check(|url, n| match url {
-            u if u.starts_with("trace/") => trace(EXIT, "UA"),
-            _ => normal(url, n),
-        });
-        assert_eq!(named(&result, "出口").status, Status::Unexecuted);
-        assert_eq!(
-            named(&result, "出口").problem.as_deref(),
-            Some("分不出是否支持")
-        );
 
         // 检测网站都打不开
         let (result, _) = check(|_, _| Reply::default());

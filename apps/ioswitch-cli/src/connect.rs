@@ -38,7 +38,7 @@ const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 核对出口这么久还没完，就说明在等什么
 const PREPARE_HINT: Duration = Duration::from_secs(2);
 /// 受管终端从打开窗口到最终确认的等待上限
-const MANAGED_TIMEOUT: Duration = Duration::from_secs(180);
+const MANAGED_TIMEOUT: Duration = Duration::from_secs(240);
 
 fn fail(message: &str) -> ExitCode {
     eprintln!("{message}");

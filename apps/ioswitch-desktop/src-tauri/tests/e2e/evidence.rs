@@ -2,9 +2,9 @@
 
 use crate::verdict::Verdict::{self, *};
 pub use ioswitch_desktop_lib::network::ipcheck::{
-    DnsReply, Geo, REGIONS_EFFECTIVE, Region, Trace, parse_dns_reply, parse_geo, parse_trace,
-    region,
+    DnsReply, Geo, Trace, parse_dns_reply, parse_geo, parse_trace,
 };
+pub use ioswitch_desktop_lib::network::rules::{REGIONS_EFFECTIVE, Region, region};
 use ioswitch_desktop_lib::network::{Connection, Endpoint, UdpEndpoint, ipcheck};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr};
@@ -627,7 +627,7 @@ mod ip_dns {
 
         assert_eq!(judge_profile(Some("TW"), "IPLeak").0, Passed);
         assert_eq!(judge_profile(Some("HK"), "IPLeak").0, Failed);
-        assert_eq!(judge_profile(Some("UA"), "IPLeak").0, Unexecuted);
+        assert_eq!(judge_profile(Some("UA"), "IPLeak").0, Failed);
         assert_eq!(judge_profile(None, "IPLeak").0, Unexecuted);
     }
 
@@ -810,7 +810,7 @@ mod ip_dns {
             loc: "HK".into(),
         });
         assert_eq!(judge_sites(&failed).0, Failed, "失败优先");
-        assert_eq!(judge_sites(&all("UA")).0, Unexecuted);
+        assert_eq!(judge_sites(&all("UA")).0, Failed);
         assert_eq!(judge_sites(&[]).0, Unexecuted);
     }
 

@@ -1071,6 +1071,41 @@ fn terminal_cli_managed_connection_opens_a_terminal_in_the_callers_directory() {
     assert!(text(&refused.stderr).contains("请先在 IOSwitch 里激活档案"));
 }
 
+/// 受管终端按 Claude 的条件看节点，菜单和命令行一样；ioswitch -c 不看
+#[test]
+fn terminal_cli_managed_terminal_needs_a_node_that_suits_claude() {
+    let mut world = World::new();
+    world.settings.ip_check = Some(check_plan());
+    let (desktop, _, _) = desktop(&mut world);
+    let core = &desktop.core;
+    let refused = |message: &str| {
+        let output = run_cli(&desktop.cli, &["-c", "--managed"], &world.dir);
+        let shown = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{shown}");
+        assert!(shown.contains(message), "{shown}");
+        let error = core.launch("cmd").unwrap_err();
+        assert!(error.contains(message), "{error}");
+        assert!(core.network().state().apps.is_empty());
+    };
+    refused("请先在设置里填 ipapi 密钥");
+    core.set_ipapi_key("k1").unwrap();
+    world.control("check_risk=vpn,proxy");
+    core.recheck().unwrap();
+    refused("节点有很大风险");
+
+    let plain = without_proxies(Command::new(&desktop.cli).arg("-c").current_dir(&world.dir))
+        .env("ComSpec", cmd())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+
+    world.control("check_risk=");
+    core.recheck().unwrap();
+    let output = run_cli(&desktop.cli, &["-c", "--managed"], &world.dir);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+}
+
 /// 状态查询：普通窗口里手动配置相同代理也不算受管；没有运行的档案、桌面端未开分别能辨认
 #[test]
 fn terminal_cli_status_tells_profile_config_and_identity_apart() {

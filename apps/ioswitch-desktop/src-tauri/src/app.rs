@@ -489,6 +489,7 @@ impl Core {
         settings.cli = find_cli();
         settings.timeout = Duration::from_secs(15);
         settings.hide_console = cfg!(feature = "desktop-e2e");
+        settings.node_rules = !cfg!(feature = "desktop-e2e");
         let core = Self::build(data_dir, default, clash_dir, settings);
         #[cfg(feature = "desktop-e2e")]
         let core = {
