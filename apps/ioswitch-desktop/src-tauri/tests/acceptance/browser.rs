@@ -16,6 +16,8 @@ use ioswitch_terminal::{
 
 use super::{direct::Direct, poll::Poll, *};
 
+/// Edge 的新标签页从这里加载，域名后缀随地区变
+const NEW_TAB: &str = "ntp.msn.";
 const LINES: [(&str, &str, &str); 2] = [("出口", "socks5", "socks"), ("备用", "http", "http")];
 
 struct Web {
@@ -154,7 +156,7 @@ impl Web {
         let error = self.core.open_web(account).unwrap_err();
         assert!(error.contains(message), "{error}");
         assert!(self.states().is_empty());
-        assert!(!self.visited("chatgpt.com"), "没通过却访问了账号网站");
+        assert!(!self.visited(NEW_TAB), "没通过却打开了窗口");
         assert_eq!(self.roots(account), NONE);
     }
 }
@@ -242,9 +244,7 @@ fn web_opens_each_account_in_its_own_browser() {
         }
     });
     assert!(web.is_open(&gpt) && web.is_open(&claude));
-    assert!(wait(
-        || web.visited("chatgpt.com:443") && web.visited("claude.ai:443")
-    ));
+    assert!(wait_long(|| web.visited(NEW_TAB)), "没有打开新标签页");
     let mut apps = web.core.running_apps();
     apps.sort();
     assert_eq!(apps, ["Claude · 工作 网页版", "GPT · 主账号 网页版"]);
@@ -265,6 +265,9 @@ fn web_opens_each_account_in_its_own_browser() {
 
     // 等窗口出来再关，和用户的操作一样
     thread::sleep(Duration::from_secs(2));
+    for site in ["chatgpt.com", "claude.ai"] {
+        assert!(!web.visited(site), "自己打开了 {site}");
+    }
     web.core.stop().unwrap();
     assert_eq!(web.roots(&gpt), NONE);
     assert_eq!(web.roots(&claude), NONE);
@@ -294,6 +297,11 @@ fn web_opens_each_account_in_its_own_browser() {
         preferences(&web.user(&gpt, Browser::Edge))["profile"]["name"],
         "GPT · 主账号"
     );
+    // Edge 认得关掉推广的设置，运行过也没有改回去
+    let page = preferences(&web.user(&gpt, Browser::Edge))["ntp"].clone();
+    assert_eq!(page["hide_default_top_sites"], true);
+    assert_eq!(page["topsites_open_in_new_tab"], false);
+    assert_eq!(page["news_feed_display"], "off");
 }
 
 /// 出口对不上、一直查不到时不打开，不访问账号网站，也不留进程。第一次超时会重试
@@ -336,7 +344,7 @@ fn web_stays_closed_unless_the_exit_matches() {
     // 浏览器自己的网络日志里没有直接发往 DNS 服务器的 UDP，也没有 QUIC
     web.core.network().close_browser(&id);
     let log = fs::read_to_string(web.world.dir.join("net.json")).unwrap();
-    assert!(log.contains("chatgpt.com"), "没有记下网络日志");
+    assert!(log.contains(NEW_TAB), "没有记下网络日志");
     // 日志里还会列出系统的 DNS 设置，只看真正发出去的
     let sent = log
         .lines()
@@ -568,7 +576,7 @@ fn web_opening_is_cancelled_when_the_profile_stops() {
         assert!(error.contains("档案已停止或切换"), "{error}");
     });
     assert_eq!(web.roots(&id), NONE);
-    assert!(!web.visited("chatgpt.com"));
+    assert!(!web.visited(NEW_TAB));
 }
 
 /// 核对过程中内核退出，这次启动取消，不访问账号网站
@@ -584,7 +592,7 @@ fn web_opening_is_cancelled_when_the_core_exits() {
         assert!(opening.join().unwrap().is_err());
     });
     assert_eq!(web.roots(&id), NONE);
-    assert!(!web.visited("chatgpt.com"));
+    assert!(!web.visited(NEW_TAB));
 }
 
 /// 线路断开时窗口留着，网页的请求只会失败，不直连；恢复后不用重开。断线时新开的打不开
@@ -782,10 +790,7 @@ fn web_reopens_after_changing_the_line() {
     web.core.activate(&web.profile).unwrap();
     assert!(wait_long(|| web.is_open(&open)), "没有重新打开");
     assert_ne!(web.roots(&open), old);
-    assert!(
-        wait(|| web.world.saw("http", "chatgpt.com:443")),
-        "没有走新线路"
-    );
+    assert!(wait_long(|| web.world.saw("http", NEW_TAB)), "没有走新线路");
     assert!(!web.is_open(&closed));
 
     // 没通过的写明是哪个账号

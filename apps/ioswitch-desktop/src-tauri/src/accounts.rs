@@ -33,14 +33,6 @@ impl Platform {
             Self::Gemini => "Gemini",
         }
     }
-
-    fn url(self) -> &'static str {
-        match self {
-            Self::Gpt => "https://chatgpt.com/",
-            Self::Claude => "https://claude.ai/",
-            Self::Gemini => "https://gemini.google.com/",
-        }
-    }
 }
 
 /// 只存这几项。网站的登录状态都在浏览器自己的目录里，IOSwitch 不读
@@ -391,7 +383,7 @@ impl Core {
         self.open_account(id, None)
     }
 
-    /// 给了 `link` 就打开这个网页，不打开账号的官网。已经开着时在原窗口里新开标签页
+    /// 给了 `link` 就打开这个网页，不打开新标签页。已经开着时在原窗口里新开标签页
     pub(crate) fn open_account(&self, id: &str, link: Option<&str>) -> Result<bool, String> {
         let (account, program, follow_language, webrtc) = {
             let inner = lock(&self.inner);
@@ -423,8 +415,7 @@ impl Core {
         self.manager
             .open_browser(&BrowserLaunch {
                 label: format!("{} · {}", account.kind.name(), account.name),
-                url: link.unwrap_or(account.kind.url()).into(),
-                link: link.is_some(),
+                link: link.map(Into::into),
                 dir: root.join(&account.id),
                 account: account.id,
                 platform: account.kind,
