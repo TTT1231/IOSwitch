@@ -48,9 +48,10 @@ use windows_sys::Win32::{
         Threading::{
             CREATE_NEW_CONSOLE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_INFORMATION,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE,
-            PROCESS_TERMINATE, QueryFullProcessImageNameW, STARTF_USESHOWWINDOW, STARTUPINFOW,
-            TerminateProcess, WaitForSingleObject,
+            PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+            STARTF_USESHOWWINDOW, STARTUPINFOW, THREAD_QUERY_INFORMATION, TerminateProcess,
+            WaitForSingleObject,
         },
         WindowsProgramming::SYSTEM_PROCESS_INFORMATION,
     },
@@ -60,6 +61,21 @@ use windows_sys::Win32::{
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtResumeProcess(process: HANDLE) -> i32;
+    fn NtGetNextThread(
+        process: HANDLE,
+        thread: HANDLE,
+        access: u32,
+        attributes: u32,
+        flags: u32,
+        next: *mut HANDLE,
+    ) -> i32;
+    fn NtQueryInformationThread(
+        thread: HANDLE,
+        class: i32,
+        info: *mut c_void,
+        size: u32,
+        returned: *mut u32,
+    ) -> i32;
 }
 
 /// 关闭句柄（包括 ioswitch 异常退出）时，系统会结束作业内的全部进程。
@@ -588,21 +604,52 @@ impl Apps {
     }
 }
 
-/// 商店版程序创建到一半：进程已经有了，Windows 还没把它放进程序包自带的作业。
+/// 商店版程序创建到一半：进程已经有了，Windows 还在给它准备程序包的环境。
 /// 这时抢先放进别的作业，Windows 会报拒绝访问，程序就打不开。
-/// 通常几十毫秒就创建完，一直没有自带作业的不等
+/// 不能看它在不在作业里：放进程序包自带的作业以后，还有几步没做完。
+/// 全部做完才放行主线程，受管终端的 Shell 由助手放进作业后才放行。一直不放行的不等
 fn half_created(pid: u32, handle: &OwnedHandle) -> bool {
     const LIMIT: u64 = 10 * 10_000_000;
-    let mut inside = 0;
-    // SAFETY: 句柄有效，空作业表示查它在不在任意作业里
-    let known =
-        unsafe { IsProcessInJob(handle.as_raw_handle(), ptr::null_mut(), &mut inside) } != 0;
-    known
-        && inside == 0
-        && created(handle).is_ok_and(|at| super::terminal::now().saturating_sub(at) < LIMIT)
+    created(handle).is_ok_and(|at| super::terminal::now().saturating_sub(at) < LIMIT)
         && Peer::open_query(pid)
             .and_then(|process| process.image())
             .is_ok_and(|image| packaged(&image))
+        && open_process(pid, PROCESS_QUERY_INFORMATION).is_ok_and(|process| not_started(&process))
+}
+
+/// 主线程还没有，或者还挂起着
+fn not_started(process: &OwnedHandle) -> bool {
+    const STATUS_NO_MORE_ENTRIES: i32 = 0x8000_001A_u32 as i32;
+    const THREAD_SUSPEND_COUNT: i32 = 35;
+    let mut thread = ptr::null_mut();
+    // SAFETY: 进程句柄有效；从空线程开始取到的是第一个，也就是主线程
+    let status = unsafe {
+        NtGetNextThread(
+            process.as_raw_handle(),
+            ptr::null_mut(),
+            THREAD_QUERY_INFORMATION,
+            0,
+            0,
+            &mut thread,
+        )
+    };
+    if status != 0 {
+        return status == STATUS_NO_MORE_ENTRIES;
+    }
+    // SAFETY: 上面成功时返回的新句柄，只交给 OwnedHandle 一次
+    let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+    let mut count = 0u32;
+    // SAFETY: 句柄有效，缓冲区是一个 u32，长度如实传入
+    let status = unsafe {
+        NtQueryInformationThread(
+            thread.as_raw_handle(),
+            THREAD_SUSPEND_COUNT,
+            (&raw mut count).cast(),
+            size_of::<u32>() as u32,
+            ptr::null_mut(),
+        )
+    };
+    status == 0 && count > 0
 }
 
 /// 作业里的进程号
@@ -1192,6 +1239,24 @@ mod tests {
         assert!(known(ping.id()));
         assert!(job.stop().is_empty());
         assert!(!ping.alive());
+    }
+
+    #[test]
+    fn suspended_main_thread_means_not_started() {
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .creation_flags(CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        let handle = open_process(child.id(), PROCESS_QUERY_INFORMATION).unwrap();
+        let before = not_started(&handle);
+        // SAFETY: 句柄在调用期间有效
+        let status = unsafe { NtResumeProcess(child.as_raw_handle()) };
+        let after = not_started(&handle);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(before && status == 0 && !after);
     }
 
     #[test]
