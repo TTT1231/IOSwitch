@@ -14,6 +14,12 @@ function draw(waiting: boolean) {
     );
 }
 
+/** 问要不要装断网保护，装好后执行 `done` */
+export function askFence(done: () => void) {
+    next = done;
+    draw(false);
+}
+
 /** 没装断网保护时问要不要装，装好后执行 `again`。是别的问题时返回假 */
 export function offerFence(problem: string, again: () => void): boolean {
     if (!problem.includes("还没有安装断网保护")) return false;

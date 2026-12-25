@@ -2566,3 +2566,627 @@ dialog.file-view {
 .yaml-number {
     color: #087845;
 }
+
+/* 防护页。--u 随窗口大小缩放。一直在动的只用位移、旋转、缩放和透明度，不占主线程，不掉帧 */
+.sky {
+    height: 100%;
+    min-height: 440px;
+    padding: 20px 28px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+.guarded {
+    --tone: #07692c;
+    --mid: #14a04a;
+    --light: #3ccb78;
+    /* 弹簧曲线：小东西略微回弹，大东西平稳停下 */
+    --spring: linear(
+        0,
+        0.073,
+        0.241,
+        0.443,
+        0.638,
+        0.803,
+        0.927,
+        1.011,
+        1.06,
+        1.081,
+        1.082,
+        1.072,
+        1.057,
+        1.04,
+        1.024,
+        1.012,
+        1.003,
+        0.997,
+        0.994,
+        0.993,
+        0.993,
+        0.994,
+        0.996,
+        0.997,
+        1
+    );
+    --glide: linear(
+        0,
+        0.028,
+        0.096,
+        0.183,
+        0.277,
+        0.371,
+        0.46,
+        0.541,
+        0.613,
+        0.676,
+        0.731,
+        0.777,
+        0.816,
+        0.849,
+        0.877,
+        0.9,
+        0.918,
+        0.934,
+        0.946,
+        0.957,
+        0.965,
+        0.972,
+        0.978,
+        0.982,
+        1
+    );
+    --lap: 90s;
+}
+.guarded.part {
+    --tone: #a86400;
+    --mid: #e39a1b;
+    --light: #f7c04f;
+}
+.guarded.rest {
+    --tone: #5b6470;
+    --mid: #8d97a3;
+    --light: #b9c1ca;
+}
+.guarded.off {
+    --tone: #98190f;
+    --mid: #d9402f;
+    --light: #f2705f;
+}
+/* 这一页正好占满，进场时下移会闪出滚动条 */
+@starting-style {
+    .sky {
+        translate: none;
+    }
+}
+.sky h1 {
+    width: 100%;
+    max-width: 804px;
+    margin: 0 auto;
+}
+.orbit {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    container-type: size;
+}
+.orbit > * {
+    --u: min(100cqh / 590, 100cqw / 860);
+    /* 名字都在下面，整体往上让一点 */
+    --middle: calc(50% - var(--u) * 30);
+}
+/* 鼠标停在某一项上时停下来，方便看清和点击 */
+.orbit:has(.moon:hover, .moon:focus-visible) :is(.wheel, .turning, .upright, .depth) {
+    animation-play-state: paused;
+}
+/* 轨道所在的平面：先画成正圆再压扁。各项跟着正圆转，自己再反着转、拉回原样，就一直是正的 */
+.plane {
+    position: absolute;
+    left: 50%;
+    top: var(--middle);
+    width: calc(var(--u) * 740);
+    aspect-ratio: 1;
+    transform: translate(-50%, -50%) scaleY(0.57);
+}
+.plane i {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+}
+.plane .glow {
+    background: radial-gradient(
+        closest-side,
+        color-mix(in srgb, var(--mid) 20%, transparent),
+        color-mix(in srgb, var(--mid) 5%, transparent) 60%,
+        transparent
+    );
+}
+.plane .track {
+    border: calc(var(--u) * 2) solid color-mix(in srgb, var(--mid) 14%, #fff);
+}
+.wheel {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    animation: turn var(--lap) linear infinite;
+    transition:
+        scale 0.9s var(--glide),
+        opacity 0.3s;
+}
+/* 进来时从盾牌后面散开 */
+@starting-style {
+    .wheel {
+        scale: 0.35;
+        opacity: 0;
+    }
+}
+@keyframes turn {
+    to {
+        rotate: 1turn;
+    }
+}
+/* 外圈的卫星轨道，只作背景，在盾牌和各项后面。照 React 标志的做法：形状、速度都一样，角度均匀，光点错开半圈 */
+.lane {
+    --lap: 18s;
+    --from: 0;
+    position: absolute;
+    left: 50%;
+    top: var(--middle);
+    width: calc(var(--u) * 820);
+    aspect-ratio: 1;
+    border: calc(var(--u) * 2) solid color-mix(in srgb, var(--mid) 20%, transparent);
+    border-radius: 50%;
+    transform: translate(-50%, -50%) rotate(30deg) scaleY(0.38);
+    transition: opacity 0.5s;
+}
+.lane + .lane {
+    --from: 0.5;
+    transform: translate(-50%, -50%) rotate(-30deg) scaleY(0.38);
+}
+.turning {
+    position: absolute;
+    inset: 0;
+    animation: turn var(--lap) calc(var(--from) * var(--lap) * -1) linear infinite;
+}
+.lane .upright {
+    animation-delay: calc(var(--from) * var(--lap) * -1);
+    position: absolute;
+    left: 100%;
+    top: 50%;
+    width: 0;
+    height: 0;
+}
+.satellite {
+    position: absolute;
+    width: calc(var(--u) * 10);
+    height: calc(var(--u) * 10);
+    margin: calc(var(--u) * -5);
+    border-radius: 50%;
+    background: var(--mid);
+    box-shadow: 0 0 calc(var(--u) * 12) var(--light);
+    transform: scaleY(calc(1 / 0.38));
+}
+/* 启动时先不出现，开好了才展开 */
+.launch:not(.done) .lane,
+.launch.gather .lane {
+    opacity: 0;
+}
+/* 启动完从盾牌推开一圈波，只有一次 */
+.plane .wave {
+    border: calc(var(--u) * 3) solid var(--mid);
+    opacity: 0;
+}
+@keyframes wave {
+    from {
+        opacity: 0.4;
+        transform: scale(0.28);
+    }
+    to {
+        opacity: 0;
+        transform: scale(1);
+    }
+}
+.shield {
+    position: absolute;
+    z-index: 10;
+    left: 50%;
+    top: var(--middle);
+    width: calc(var(--u) * 232);
+    translate: -50% -52%;
+}
+.shield svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    overflow: visible;
+    filter: drop-shadow(0 calc(var(--u) * 4) calc(var(--u) * 5) color-mix(in srgb, var(--tone) 28%, transparent))
+        drop-shadow(0 calc(var(--u) * 22) calc(var(--u) * 26) color-mix(in srgb, var(--tone) 34%, transparent));
+}
+.shield stop {
+    transition: stop-color 0.3s;
+}
+.shield :is(.rim-from, .face-from) {
+    stop-color: var(--light);
+}
+.shield .rim-to {
+    stop-color: var(--tone);
+}
+.shield .face-to {
+    stop-color: var(--mid);
+}
+.shield .shade {
+    fill: var(--tone);
+    opacity: 0.6;
+}
+.shield .sign {
+    fill: none;
+    stroke: #fff;
+    stroke-width: 16;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    filter: drop-shadow(0 3px 3px color-mix(in srgb, var(--tone) 60%, transparent));
+    animation: pop 0.6s 0.6s var(--spring) backwards;
+    transform-origin: 50% 50%;
+}
+/* 打开页面时各项先后打上勾，最后是盾牌 */
+@keyframes pop {
+    from {
+        opacity: 0;
+        scale: 0.4;
+    }
+}
+.guard {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 0;
+    height: 0;
+    transform: rotate(calc(var(--from) * 1turn)) translateX(calc(var(--u) * 370)) rotate(calc(var(--from) * -1turn));
+}
+.upright {
+    display: block;
+    animation: turn var(--lap) linear infinite reverse;
+}
+.moon {
+    position: absolute;
+    width: calc(var(--u) * 88);
+    height: calc(var(--u) * 88);
+    margin: calc(var(--u) * -44);
+    padding: 0;
+    border: 0;
+    background: none;
+    transform: scaleY(calc(1 / 0.57));
+}
+/* 远小近大：转到最上面时最小，最下面时最大 */
+.depth {
+    display: block;
+    width: 100%;
+    height: 100%;
+    animation: depth calc(var(--lap) / 2) calc((var(--from) + 0.25) * var(--lap) * -1) cubic-bezier(0.37, 0, 0.63, 1)
+        infinite alternate;
+}
+@keyframes depth {
+    from {
+        scale: 0.78;
+    }
+    to {
+        scale: 1.12;
+    }
+}
+.moon:disabled {
+    opacity: 1;
+}
+.moon .disc {
+    width: 100%;
+    height: 100%;
+    display: grid;
+    place-items: center;
+    border: 1px solid var(--line);
+    border-radius: 50%;
+    background: var(--bg);
+    box-shadow: 0 calc(var(--u) * 6) calc(var(--u) * 18) #00000014;
+}
+.moon .disc svg {
+    width: calc(var(--u) * 42);
+    height: calc(var(--u) * 42);
+}
+.guard-mark {
+    position: absolute;
+    right: calc(var(--u) * -5);
+    bottom: calc(var(--u) * -3);
+    display: grid;
+    border-radius: 50%;
+    background: var(--bg);
+    padding: 2px;
+    color: var(--ok);
+    animation: pop 0.5s calc(var(--order) * 0.08s + 0.3s) var(--spring) backwards;
+}
+.guard-mark svg {
+    width: calc(var(--u) * 25);
+    height: calc(var(--u) * 25);
+}
+.guard-name,
+.guard-fix {
+    position: absolute;
+    left: 50%;
+    translate: -50% 0;
+    white-space: nowrap;
+    line-height: 1.3;
+    /* 光从名字后面经过时，字也看得清 */
+    text-shadow:
+        0 0 3px #fff,
+        0 0 3px #fff,
+        0 0 5px #fff,
+        0 0 8px #fff;
+}
+.guard-name {
+    top: calc(100% + var(--u) * 11);
+    font-size: max(13px, var(--u) * 17);
+    font-weight: 600;
+}
+.guard-fix {
+    top: calc(100% + var(--u) * 14 + max(13px, var(--u) * 17) * 1.3);
+    color: var(--bad);
+    font-size: max(12px, var(--u) * 14);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+}
+/* 没开的、没在运行的图标变灰 */
+.guard:not(.on) .disc > svg {
+    filter: grayscale(1) opacity(0.6);
+}
+.guard.off .disc {
+    border: 1.5px solid var(--bad);
+    background: var(--bad-soft);
+    box-shadow: none;
+}
+.guard.off button:hover .disc {
+    background: #ffe0dd;
+}
+.guard.off :is(.guard-mark, .guard-name) {
+    color: var(--bad);
+}
+.guard.idle .disc {
+    border-color: var(--line-strong);
+    background: var(--bg);
+    color: var(--muted);
+    box-shadow: none;
+}
+.guard.idle :is(.guard-mark, .guard-name) {
+    color: var(--muted);
+}
+/* 档案启动时的大盾牌 */
+.launch {
+    /* 每项停留多久 */
+    --beat: 0.42s;
+    height: calc(100vh - 140px);
+    min-height: 320px;
+    display: flex;
+    flex-direction: column;
+    text-align: center;
+    /* 转动的外框比页面宽，不让它撑出滚动条 */
+    overflow-x: clip;
+}
+.launch p {
+    font-size: 22px;
+    line-height: 32px;
+    font-weight: 600;
+    color: var(--tone);
+}
+/* 启动时逐个点亮。还没轮到的不带标记，也不能点 */
+.launch .moon {
+    pointer-events: none;
+}
+.launch .guard-fix,
+.launch .guard.idle .guard-mark {
+    display: none;
+}
+.launch .guard-mark {
+    animation-delay: calc((var(--order) + 0.8) * var(--beat));
+}
+.launch .guard.on .disc {
+    animation: lit 0.4s calc((var(--order) + 0.8) * var(--beat)) ease-out backwards;
+}
+.launch .guard.on .disc > * {
+    animation: tint 0.4s calc((var(--order) + 0.8) * var(--beat)) ease-out backwards;
+}
+@keyframes tint {
+    from {
+        filter: grayscale(1) opacity(0.6);
+    }
+}
+@keyframes lit {
+    from {
+        border-color: var(--line-strong);
+        color: var(--muted);
+        box-shadow: none;
+    }
+}
+.launch.done .guard.on :is(.disc, .disc > *, .guard-mark) {
+    animation-delay: 0s;
+}
+.launch .sign {
+    animation-delay: 0.25s;
+}
+/* 只有正在开的那项转圈，开好就消失。最后几项等启动完，一直转 */
+.launch:not(.done) .guard:not(.off) .disc::after {
+    content: "";
+    position: absolute;
+    inset: calc(var(--u) * -7);
+    border: calc(var(--u) * 4) solid transparent;
+    border-top-color: var(--mid);
+    border-radius: 50%;
+    animation:
+        spin 1s linear infinite,
+        appear 0.2s calc(var(--order) * var(--beat)) backwards;
+}
+.launch:not(.done) .guard.on .disc::after {
+    animation:
+        spin 1s linear infinite,
+        appear 0.2s calc(var(--order) * var(--beat)) backwards,
+        vanish 0.2s calc((var(--order) + 0.8) * var(--beat)) forwards;
+}
+@keyframes appear {
+    from {
+        opacity: 0;
+    }
+}
+@keyframes vanish {
+    to {
+        opacity: 0;
+    }
+}
+/* 盾牌从下往上充能。不知道要多久，越往后越慢，启动完一下充满 */
+.launch .shield .uncharged {
+    display: block;
+    fill: #e4ebe7;
+    clip-path: inset(0 0 100% 0);
+    transition: clip-path 0.4s cubic-bezier(0.2, 0, 0, 1);
+}
+.launch:not(.done) .shield .uncharged {
+    clip-path: inset(0 0 88% 0);
+    transition: clip-path 12s cubic-bezier(0.1, 0.7, 0.3, 1);
+}
+@starting-style {
+    .launch:not(.done) .shield .uncharged {
+        clip-path: inset(0 0 0 0);
+    }
+}
+.launch .settled {
+    animation: roll-in 0.5s var(--glide) backwards;
+}
+.rolling {
+    position: relative;
+    height: 32px;
+}
+.rolling span {
+    position: absolute;
+    inset: 0;
+    animation:
+        roll-in 0.5s calc(var(--order) * var(--beat)) var(--glide) backwards,
+        roll-out 0.18s calc((var(--order) + 1) * var(--beat) - 0.12s) ease-in forwards;
+}
+.rolling span:last-child {
+    animation: roll-in 0.5s calc(var(--order) * var(--beat)) var(--glide) backwards;
+}
+@keyframes roll-in {
+    from {
+        opacity: 0;
+        transform: translateY(14px);
+    }
+}
+@keyframes roll-out {
+    to {
+        opacity: 0;
+        transform: translateY(-14px);
+    }
+}
+.launch.done .wave {
+    animation: wave 1.2s 0.25s cubic-bezier(0.2, 0.5, 0.4, 1) both;
+}
+/* 收起前各项先退回盾牌后面 */
+.launch.gather .wheel {
+    scale: 0.35;
+    opacity: 0;
+    transition:
+        scale 0.26s cubic-bezier(0.4, 0, 1, 1),
+        opacity 0.22s 0.04s ease-in;
+}
+.launch.gather :is(.track, .glow, p) {
+    opacity: 0;
+    transition: opacity 0.22s ease-in;
+}
+.launch .shield,
+.mini-shield .shield {
+    view-transition-name: shield;
+}
+.mini-shield {
+    height: 36px;
+    padding: 0 10px 0 7px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--tone);
+    font-size: 13px;
+    font-weight: 600;
+    border: 0;
+    border-radius: var(--r);
+    background: none;
+}
+.mini-shield:hover {
+    background: var(--active);
+}
+.mini-shield .shield {
+    position: static;
+    width: 22px;
+    translate: none;
+}
+.shield .uncharged {
+    display: none;
+}
+.mini-shield .shield svg {
+    filter: none;
+}
+.mini-shield .sign {
+    stroke-width: 24;
+    animation: none;
+    filter: none;
+}
+::view-transition-group(shield) {
+    animation-duration: 0.6s;
+    /* 伪元素读不到上面的变量，同一条平稳曲线 */
+    animation-timing-function: linear(
+        0,
+        0.028,
+        0.096,
+        0.183,
+        0.277,
+        0.371,
+        0.46,
+        0.541,
+        0.613,
+        0.676,
+        0.731,
+        0.777,
+        0.816,
+        0.849,
+        0.877,
+        0.9,
+        0.918,
+        0.934,
+        0.946,
+        0.957,
+        0.965,
+        0.972,
+        0.978,
+        0.982,
+        1
+    );
+}
+@media (prefers-reduced-motion: reduce) {
+    .wheel,
+    .turning,
+    .upright,
+    .depth,
+    .launch .guard.on .disc,
+    .launch .guard.on .disc > *,
+    .guard-mark,
+    .shield .sign {
+        animation: none;
+    }
+    .launch .settled,
+    .launch:not(.done) .guard .disc::after {
+        animation: none;
+    }
+    .plane .wave {
+        display: none;
+    }
+    .rolling span,
+    .rolling span:last-child {
+        animation: none;
+    }
+    .rolling span:not(:last-child) {
+        display: none;
+    }
+}
