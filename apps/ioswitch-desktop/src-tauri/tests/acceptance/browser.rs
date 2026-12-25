@@ -82,6 +82,11 @@ impl Web {
         self.world.dir.join("browsers").join(account)
     }
 
+    /// 浏览器里的用户文件夹
+    fn user(&self, account: &str, browser: Browser) -> PathBuf {
+        self.dir(account).join(browser.folder()).join(&account[..8])
+    }
+
     /// 用这个账号目录的浏览器主进程
     fn roots(&self, account: &str) -> Vec<u32> {
         let mark = format!("--user-data-dir={}", self.dir(account).display());
@@ -134,6 +139,7 @@ impl Web {
         dir.push(self.dir(account).join(browser.folder()));
         let opened = Command::new(&entry.program)
             .arg(dir)
+            .arg(format!("--profile-directory={}", &account[..8]))
             // 万一没有转交，自己打开了，也连不出去
             .arg("--proxy-server=http://127.0.0.1:9")
             .arg(url)
@@ -209,8 +215,8 @@ fn kill(pid: u32) {
     assert!(out.status.success(), "没能结束进程 {pid}");
 }
 
-fn preferences(dir: &Path) -> Json {
-    serde_json::from_slice(&fs::read(dir.join("Default/Preferences")).unwrap()).unwrap()
+fn preferences(user: &Path) -> Json {
+    serde_json::from_slice(&fs::read(user.join("Preferences")).unwrap()).unwrap()
 }
 
 #[test]
@@ -262,8 +268,9 @@ fn web_opens_each_account_in_its_own_browser() {
     web.core.stop().unwrap();
     assert_eq!(web.roots(&gpt), NONE);
     assert_eq!(web.roots(&claude), NONE);
-    for (id, browser) in [(&gpt, "edge"), (&claude, "chrome")] {
-        let dir = web.dir(id).join(browser);
+    for (id, browser) in [(&gpt, Browser::Edge), (&claude, Browser::Chrome)] {
+        let dir = web.user(id, browser);
+        let browser = browser.name();
         assert_eq!(
             preferences(&dir)["profile"]["exit_type"],
             "Normal",
@@ -276,7 +283,7 @@ fn web_opens_each_account_in_its_own_browser() {
             "{browser}"
         );
         let saved: Json =
-            serde_json::from_slice(&fs::read(dir.join("Default/Bookmarks")).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(dir.join("Bookmarks")).unwrap()).unwrap();
         let sites = saved["roots"]["bookmark_bar"]["children"]
             .as_array()
             .unwrap();
@@ -284,7 +291,7 @@ fn web_opens_each_account_in_its_own_browser() {
         assert!(saved["checksum"].is_string(), "{browser} 没有读收藏");
     }
     assert_eq!(
-        preferences(&web.dir(&gpt).join("edge"))["profile"]["name"],
+        preferences(&web.user(&gpt, Browser::Edge))["profile"]["name"],
         "GPT · 主账号"
     );
 }
@@ -360,6 +367,83 @@ fn web_never_connects_around_the_proxy() {
     assert!(seen.peers.is_empty(), "浏览器直接连了 {:?}", seen.peers);
 }
 
+/// Edge 的扩展没加载、Chrome 的系统策略不在时，启动参数仍然挡住 WebRTC 直连，核对照样通过。
+/// 这里的策略写在测试用的键里，Chrome 读不到
+#[test]
+fn web_is_guarded_without_the_extension_or_policy() {
+    let web = Web::with(|settings| {
+        settings.browser.args.push("--disable-extensions".into());
+    });
+    let gpt = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    let claude = web.add(Platform::Claude, "工作", Browser::Chrome);
+    thread::scope(|scope| {
+        for id in [&gpt, &claude] {
+            scope.spawn(|| web.core.open_web(id).unwrap());
+        }
+    });
+    assert!(web.is_open(&gpt) && web.is_open(&claude));
+}
+
+/// IOSwitch 带着 Windows 的兼容性标记启动时，两个浏览器照样打得开
+#[test]
+fn web_opens_when_started_with_a_compat_layer() {
+    // SAFETY: 每个用例单独一个进程，这时还没有别的线程
+    unsafe { std::env::set_var("__COMPAT_LAYER", "Installer") };
+    let web = Web::new();
+    web.core.set_webrtc_guard(false).unwrap();
+    for browser in Browser::ALL {
+        let id = web.add(Platform::Gpt, browser.name(), browser);
+        web.core.open_web(&id).unwrap();
+        assert!(web.is_open(&id), "{browser:?}");
+    }
+}
+
+/// 自带的扩展被停用后，下次打开自动重新装上，不用用户再点一次
+#[test]
+fn web_brings_back_a_disabled_extension() {
+    let web = Web::new();
+    let id = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    let file = web.user(&id, Browser::Edge).join("Secure Preferences");
+    // Edge 现在记着的扩展：文件夹名，和有没有被停用
+    let extensions = || -> Vec<(String, bool)> {
+        let prefs: Json = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let all = prefs["extensions"]["settings"].as_object().unwrap();
+        all.values()
+            .filter_map(|one| {
+                let path = Path::new(one["path"].as_str()?);
+                let name = path.file_name()?.to_str()?.to_owned();
+                let off = one["disable_reasons"]
+                    .as_array()
+                    .is_some_and(|it| !it.is_empty());
+                name.starts_with("webrtc-extension").then_some((name, off))
+            })
+            .collect()
+    };
+    web.core.open_web(&id).unwrap();
+    web.core.network().close_browser(&id);
+    assert_eq!(extensions(), [("webrtc-extension-0".to_owned(), false)]);
+
+    let mut prefs: Json = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for one in prefs["extensions"]["settings"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        if one["path"]
+            .as_str()
+            .is_some_and(|path| path.contains("webrtc-extension"))
+        {
+            // 1 是用户自己关的
+            one["disable_reasons"] = serde_json::json!([1]);
+        }
+    }
+    fs::write(&file, prefs.to_string()).unwrap();
+    web.core.open_web(&id).unwrap();
+    assert!(web.is_open(&id));
+    web.core.network().close_browser(&id);
+    assert!(extensions().contains(&("webrtc-extension-1".to_owned(), false)));
+}
+
 /// 出口请求断开一次会重试，一直断开时把原因写进日志；浏览器设置坏了也能打开
 #[test]
 fn web_recovers_from_a_dropped_request_and_broken_settings() {
@@ -378,14 +462,15 @@ fn web_recovers_from_a_dropped_request_and_broken_settings() {
     assert!(web.is_open(&id));
     web.core.network().close_browser(&id);
 
-    let dir = web.dir(&id).join("edge");
-    for file in ["Default/Preferences", "Local State"] {
-        fs::write(dir.join(file), "").unwrap();
+    let user = web.user(&id, Browser::Edge);
+    let state = web.dir(&id).join("edge/Local State");
+    for file in [&user.join("Preferences"), &state] {
+        fs::write(file, "").unwrap();
     }
     web.core.open_web(&id).unwrap();
     assert!(web.is_open(&id));
-    for file in ["Default/Preferences.bad", "Local State.bad"] {
-        assert!(dir.join(file).exists(), "{file}");
+    for file in [&user.join("Preferences.bad"), &state.with_extension("bad")] {
+        assert!(file.exists(), "{}", file.display());
     }
 }
 
@@ -669,7 +754,8 @@ fn web_language_follows_the_exit_region() {
         assert_ne!(check.timezone.result, Match::Unknown);
     }
     // Edge 认得写好的地区，没有按 Windows 的改回去
-    let country = || preferences(&web.dir(&ids[0].1).join("edge"))["countryid_at_install"].clone();
+    let country =
+        || preferences(&web.user(&ids[0].1, Browser::Edge))["countryid_at_install"].clone();
     assert_eq!(country(), 0x5457);
     // 关掉跟随，下次打开换回浏览器自己的
     web.core.set_follow_language(false).unwrap();
@@ -706,7 +792,7 @@ fn accounts_are_kept_and_removed_with_their_data() {
         close_window(root);
         web.states().is_empty() && web.roots(&first).is_empty()
     }));
-    assert!(web.dir(&first).join("edge/Default").is_dir());
+    assert!(web.user(&first, Browser::Edge).is_dir());
 
     core.set_account_browser(profile, &second, Browser::Edge)
         .unwrap();
@@ -742,7 +828,7 @@ fn web_data_moves_to_the_chosen_place_and_back() {
     let core = &web.core;
     let id = web.add(Platform::Gpt, "主账号", Browser::Edge);
     core.open_web(&id).unwrap();
-    let keep = |root: &Path| root.join("edge/Default/keep.txt");
+    let keep = |root: &Path| root.join("edge").join(&id[..8]).join("keep.txt");
     fs::write(keep(&web.dir(&id)), "登录").unwrap();
     let running = web.roots(&id);
     let disk = web.world.dir.join("disk");

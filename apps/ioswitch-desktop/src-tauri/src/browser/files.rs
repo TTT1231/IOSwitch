@@ -2,6 +2,7 @@
 //! 只在这个目录没有浏览器运行时读写。
 
 use std::{
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
     thread,
@@ -90,12 +91,24 @@ impl UserData {
         }
     }
 
+    pub fn browser(&self) -> Browser {
+        self.browser
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
+    /// 浏览器里的用户文件夹，用账号编号的前 8 位。都叫 Default 时，几个账号的 Edge 会抢同一个管道。
+    /// 不用完整的编号：网页缓存的目录很深，路径会超过 Windows 的 260 个字符
+    pub fn user(&self) -> &str {
+        let account = self.dir.parent().and_then(Path::file_name);
+        let account = account.and_then(OsStr::to_str);
+        account.and_then(|id| id.get(..8)).unwrap_or("Default")
+    }
+
     fn profile(&self) -> PathBuf {
-        self.dir.join("Default")
+        self.dir.join(self.user())
     }
 
     fn record(&self) -> Record {
@@ -109,6 +122,24 @@ impl UserData {
     pub fn extension(&self) -> PathBuf {
         self.dir
             .with_file_name(format!("webrtc-extension-{}", self.record().extension))
+    }
+
+    /// Edge 记着自带的扩展被停用了，不管是用户关的还是 Edge 自己停的
+    pub fn extension_off(&self) -> bool {
+        let dir = self.extension();
+        ["Secure Preferences", "Preferences"].iter().any(|name| {
+            let Ok(prefs) = read(&self.profile().join(name)) else {
+                return false;
+            };
+            let all = prefs.pointer("/extensions/settings");
+            all.and_then(Value::as_object).is_some_and(|all| {
+                all.values().any(|one| {
+                    let path = one["path"].as_str().map(Path::new);
+                    let reasons = one["disable_reasons"].as_array();
+                    path == Some(&dir) && reasons.is_some_and(|reasons| !reasons.is_empty())
+                })
+            })
+        })
     }
 
     /// 用户可能在 Edge 里关掉了扩展，它会一直记着。Edge 按位置认扩展，下次换个位置就是新的
@@ -845,6 +876,42 @@ mod tests {
     }
 
     #[test]
+    fn each_account_has_its_own_short_user_folder() {
+        let user = |id: &str| {
+            let data = UserData::new(&Path::new("browsers").join(id), Browser::Edge);
+            data.user().to_owned()
+        };
+        assert_eq!(user("0123456789abcdef0123456789abcdef"), "01234567");
+        assert_eq!(user("fedcba9876543210fedcba9876543210"), "fedcba98");
+    }
+
+    #[test]
+    fn only_the_current_extension_counts_as_off() {
+        let temp = Temp::new("extension-off");
+        let data = UserData::new(&temp.0, Browser::Edge);
+        round(&data, Language::Unknown);
+        assert!(!data.extension_off());
+        let save = |path: &Path, reasons: Value| {
+            let one = json!({"path": path, "disable_reasons": reasons});
+            let prefs = json!({"extensions": {"settings": {"id": one}}});
+            write(
+                &data.profile().join("Secure Preferences"),
+                &prefs.to_string(),
+            )
+            .unwrap();
+        };
+        save(&data.extension(), json!([]));
+        assert!(!data.extension_off());
+        save(&temp.0.join("别的扩展"), json!([1]));
+        assert!(!data.extension_off());
+        save(&data.extension(), json!([1]));
+        assert!(data.extension_off());
+        // 换过位置，旧的记录还在也不算
+        data.renew_extension().unwrap();
+        assert!(!data.extension_off());
+    }
+
+    #[test]
     fn broken_settings_start_over_and_are_kept_aside() {
         let temp = Temp::new("broken");
         let data = UserData::new(&temp.0, Browser::Edge);
@@ -904,7 +971,7 @@ mod tests {
         for (name, across) in [("same", false), ("across", true)] {
             let temp = Temp::new(&format!("move-{name}"));
             let (from, to) = (temp.0.join("from"), temp.0.join("to"));
-            let cookies = |root: &Path, id: &str| root.join(id).join("edge/Default/Cookies");
+            let cookies = |root: &Path, id: &str| root.join(id).join("edge/用户/Cookies");
             for id in IDS {
                 fs::create_dir_all(cookies(&from, id).parent().unwrap()).unwrap();
                 fs::write(cookies(&from, id), id).unwrap();
