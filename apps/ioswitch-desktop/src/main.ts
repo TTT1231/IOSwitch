@@ -1,3 +1,4 @@
+// 档案页：激活、换节点、切档、终端菜单
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 

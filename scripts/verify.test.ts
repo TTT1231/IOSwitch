@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 
-import { covers, inCi, plan } from "./test-plan.ts";
+import { covers, inCi, plan, release } from "./test-plan.ts";
 import { describe, filled, table, valid } from "./verify.ts";
 
 const tauri = "apps/ioswitch-desktop/src-tauri/";
@@ -13,7 +13,10 @@ const net = `${tauri}src/network/`;
 
 test("CI 已经跑的改动，本机不用再跑", () => {
     assert.deepEqual(plan([]), []);
-    assert.deepEqual(plan(["docs/testing.md", "AGENTS.md", "scripts/check-pr.ts", ".github/workflows/ci.yml"]), []);
+    assert.deepEqual(
+        plan(["docs/desktop/not-do.md", "AGENTS.md", "scripts/check-pr.ts", ".github/workflows/ci.yml"]),
+        [],
+    );
     assert.deepEqual(plan([`${net}latency.rs`, "scripts/test-rust.ts", `${tauri}tests/acceptance.rs`]), []);
 });
 
@@ -47,6 +50,28 @@ test("没有哪个文件会选到完整验收，它包含的段都选得到", ()
     const picked = plan(files);
     assert.ok(!picked.includes("pnpm test:e2e"));
     for (const part of covers("pnpm test:e2e").slice(1)) assert.ok(picked.includes(part), part);
+});
+
+test("发布前跑到每个标了 #[ignore] 的用例，只能在 CI 上跑的除外", () => {
+    const [full, ...parts] = covers("pnpm test:e2e");
+    assert.ok(release.includes(full));
+    for (const part of parts) assert.ok(!release.includes(part), part);
+
+    const root = join(import.meta.dirname, "..");
+    const files = execFileSync("git", ["ls-files", "apps", "crates"], { cwd: root, encoding: "utf8" }).split("\n");
+    const ignored = files
+        .filter(file => file.endsWith(".rs") && existsSync(join(root, file)))
+        .flatMap(file =>
+            [...readFileSync(join(root, file), "utf8").matchAll(/#\[ignore[^\n]*\]\s*fn (\w+)/g)].map(m => m[1]),
+        );
+    assert.ok(ignored.length > 10);
+    const filters = release.flatMap(step => /(\w+) -- --ignored$/.exec(step)?.[1] ?? []);
+    // 会改注册表、删掉断网保护的只在 CI 跑；uac_child 由 elevation 的用例启动
+    const missed = ignored.filter(name => !/^(?:autorun|fence|uac_child)_/.test(name));
+    assert.deepEqual(
+        missed.filter(name => !filters.some(filter => name.includes(filter))),
+        [],
+    );
 });
 
 test("命令行和共享模块加上要真窗口、UAC 和本机服务的用例，以及打包", () => {
@@ -122,7 +147,7 @@ test("只重跑测完之后受影响的测试，沿用的结果写明是哪个�
     const tested = { commit: "aaaaaaa", tree: "aaaaaaa" };
     const results = Object.fromEntries(steps.map(step => [step, { ...old(step), tested }]));
     const after = (files: string[] | undefined) => [...valid(steps, results, () => files)];
-    assert.deepEqual(after(["docs/testing.md", "scripts/check-pr.ts"]), steps);
+    assert.deepEqual(after(["docs/desktop/not-do.md", "scripts/check-pr.ts"]), steps);
     assert.deepEqual(
         after([`${net}ipcheck.rs`]),
         steps.filter(step => step !== "pnpm test:e2e:smoke"),

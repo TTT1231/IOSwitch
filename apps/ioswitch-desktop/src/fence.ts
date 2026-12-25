@@ -1,3 +1,4 @@
+// 没装断网保护时请用户授权安装
 import { invoke } from "@tauri-apps/api/core";
 
 import { closeDialog, dialog, openDialog, toast } from "./ui";

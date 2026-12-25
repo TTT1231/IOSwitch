@@ -71,7 +71,7 @@ async function main([name = "", ...args]: string[]): Promise<number> {
     if (found.length && !(name === "verify" && args.includes("--list"))) {
         const command = ["pnpm", name === "verify" ? name : `test:${name}`, ...args].join(" ");
         console.error(
-            `未执行：当前终端不干净，测试结果不可信（${found.join("、")}）。\n改在干净的终端里跑：pnpm test:clean "${command}"，见 docs/testing.md`,
+            `未执行：当前终端不干净，测试结果不可信（${found.join("、")}）。\n改在干净的终端里跑：pnpm test:clean "${command}"`,
         );
         return 2;
     }

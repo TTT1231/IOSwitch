@@ -1,3 +1,4 @@
+// 检查结果里的登记信息和 Google 地图
 import type { Field, IpCheck } from "./types";
 import { dialog, englishName, esc, flag, icon, missing, regionName } from "./ui";
 

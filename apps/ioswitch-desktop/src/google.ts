@@ -1,3 +1,4 @@
+// Google 把出口认成哪里：标签和检查结果里的一栏
 import logo from "./assets/google.svg";
 import type { Field, GoogleVote, IpCheck } from "./types";
 import { checkMark, englishName, esc, flag, icon, missing, PASSED, regionName } from "./ui";

@@ -1,5 +1,6 @@
 //! 打开账号网站前的核对页。临时在本机开一个随机端口，只认带一次性编号的地址，
 //! 由浏览器自己查出口、语言、时区和 WebRTC，结果交回后就关掉。
+//! 不用浏览器的调试接口：网页会读到 `navigator.webdriver = true`，本机其他程序也可能控制已登录的浏览器。
 
 use std::{
     io::{BufRead, BufReader, Read, Write},

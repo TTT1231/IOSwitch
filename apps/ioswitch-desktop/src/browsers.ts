@@ -1,3 +1,4 @@
+// 浏览器单选和检查结果里的浏览器环境
 import chromeLogo from "./assets/chrome.svg";
 import edgeLogo from "./assets/edge.svg";
 import type { BrowserId, CheckedItem, Snapshot, WebState } from "./types";
