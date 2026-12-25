@@ -13,8 +13,8 @@ const example = [
     "",
     `| ${columns.join(" | ")} |`,
     "| --- | --- | --- |",
-    "| `pnpm test:e2e:switch`（真实线路） | 13 项通过、0 失败、0 未执行 | ✅ |",
-    "| `pnpm test:e2e:doh` | 通过 | ✅ |",
+    "| `pnpm test:e2e:smoke`（真实线路） | 13 项通过、0 失败、0 未执行 | ✅ |",
+    "| `pnpm test:e2e:desktop` | 通过 | ✅ |",
 ].join("\n");
 
 /** 按未转义的竖线拆分表格行，代码里的 \| 不算分隔。 */

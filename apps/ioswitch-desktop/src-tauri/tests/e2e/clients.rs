@@ -30,25 +30,11 @@ pub const BASIC: &[&str] = &[
     "powershell",
 ];
 pub const SMOKE: &[&str] = &["env", "explicit", "curl", "child", "clone", "npm"];
-pub const EXTRA: &[&str] = &[
-    "git-query",
-    "npm-query",
-    "python",
-    "fetch",
-    "https",
-    "powershell",
-    "cmd",
-    "job",
-    "pnpm",
-    "pip",
-];
-
 fn hosts(case: &str) -> &'static [&'static str] {
     match case {
         "env" => &[],
         "git-query" | "clone" => &["github.com"],
-        "npm-query" | "npm" | "pnpm" => &["registry.npmjs.org"],
-        "pip" => &["pypi.org", "files.pythonhosted.org"],
+        "npm-query" | "npm" => &["registry.npmjs.org"],
         _ => &[IP],
     }
 }
@@ -80,29 +66,27 @@ enum Part {
 
 pub struct Report {
     pub work: PathBuf,
-    /// 线路由本机模拟。终端和报告的每条结果都要标明。
-    pub simulated: bool,
     file: fs::File,
     passed: usize,
     failed: usize,
     missing: usize,
     runs: usize,
     parts: [Option<Verdict>; 3],
-    checked_phases: Vec<String>,
+    /// 走到了出口和 DNS 检测
+    checked: bool,
 }
 
 impl Report {
     pub fn new(work: PathBuf, file: fs::File) -> Self {
         Self {
             work,
-            simulated: false,
             file,
             passed: 0,
             failed: 0,
             missing: 0,
             runs: 0,
             parts: [None; 3],
-            checked_phases: vec![],
+            checked: false,
         }
     }
 
@@ -118,8 +102,7 @@ impl Report {
         reason: &str,
         details: serde_json::Value,
     ) {
-        let mark = if self.simulated { "（模拟）" } else { "" };
-        println!("{}{mark}  {name}  {reason}", verdict.label());
+        println!("{}  {name}  {reason}", verdict.label());
         match verdict {
             Passed => self.passed += 1,
             Failed => self.failed += 1,
@@ -128,7 +111,7 @@ impl Report {
         let slot = &mut self.parts[part as usize];
         *slot = Some(slot.map_or(verdict, |v| v.worse(verdict)));
         self.write(json!({
-            "case": name, "status": verdict, "simulated": self.simulated, "reason": reason, "details": details,
+            "case": name, "status": verdict, "reason": reason, "details": details,
             "timestamp_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()
         }));
     }
@@ -168,82 +151,48 @@ impl Report {
         }
     }
 
-    /// 分开写业务回归和真实网络验收，避免只看退出码就当成真实线路通过。
+    /// 业务请求、出口和 DNS 分开写，避免只看退出码就当成全部通过。
     /// 最后一行 JSON 供程序读取，不计入通过、失败、未执行。
     pub fn summary(&mut self, suite: &str) {
-        let expected: &[&str] = if suite == "--full" {
-            &["主节点", "换节点", "切回原节点"]
-        } else {
-            &["主节点"]
-        };
-        // 即使前一轮已失败，也要明确哪些节点根本没测。缺轮只影响对应的网络分项。
-        if !self.simulated {
-            for &phase in expected {
-                if self.checked_phases.iter().any(|p| p == phase) {
-                    continue;
-                }
-                for (part, label) in [(Part::Ip, "出口检测"), (Part::Dns, "DNS 检测")] {
-                    self.record_in(
-                        part,
-                        &format!("{phase}/{label}"),
-                        Unexecuted,
-                        "流程没有到达本轮检测",
-                        serde_json::Value::Null,
-                    );
-                }
+        // 前面已失败、没走到检测时也要明确写出来
+        if !self.checked {
+            for (part, label) in [(Part::Ip, "出口检测"), (Part::Dns, "DNS 检测")] {
+                self.record_in(
+                    part,
+                    &format!("主节点/{label}"),
+                    Unexecuted,
+                    "流程没有到达检测",
+                    serde_json::Value::Null,
+                );
             }
         }
-        let business = if suite != "--ip" {
-            self.parts[Part::Business as usize].unwrap_or(Unexecuted)
-        } else {
-            Unexecuted
-        };
-        let (ip, dns) = if self.simulated {
-            (Unexecuted, Unexecuted)
-        } else {
-            (
-                self.parts[Part::Ip as usize].unwrap_or(Unexecuted),
-                self.parts[Part::Dns as usize].unwrap_or(Unexecuted),
-            )
-        };
-        let network = if self.simulated {
+        let part = |part: Part| self.parts[part as usize].unwrap_or(Unexecuted);
+        let business = if suite == "--ip" {
             Unexecuted
         } else {
-            business.worse(ip).worse(dns)
+            part(Part::Business)
         };
+        let (ip, dns) = (part(Part::Ip), part(Part::Dns));
+        let network = business.worse(ip).worse(dns);
         println!(
-            "\n线路类型        {}\n业务回归        {}\n真实出口检测    {}\n真实 DNS 检测   {}\n真实网络验收    {}",
-            if self.simulated {
-                "模拟线路"
-            } else {
-                "真实线路"
-            },
+            "\n业务请求        {}\n出口检测        {}\nDNS 检测        {}\n真实网络验收    {}",
             business.label(),
             ip.label(),
             dns.label(),
             network.label()
         );
         self.write(json!({
-            "simulated": self.simulated,
-            "business_regression": business,
-            "checked_phases": self.checked_phases,
-            "real_ip_check": ip,
-            "real_dns_check": dns,
+            "business": business,
+            "ip_check": ip,
+            "dns_check": dns,
             "real_network_acceptance": network
         }));
     }
 
     pub fn result(&self) -> Verdict {
         println!(
-            "{}通过 {}，失败 {}，未执行 {}",
-            if self.simulated {
-                "模拟线路："
-            } else {
-                ""
-            },
-            self.passed,
-            self.failed,
-            self.missing
+            "通过 {}，失败 {}，未执行 {}",
+            self.passed, self.failed, self.missing
         );
         if self.failed > 0 {
             Failed
@@ -340,9 +289,7 @@ impl Shell<'_> {
         if out.code == Some(3) {
             return (Failed, "PowerShell 代理环境与受管入口不符".into());
         }
-        let expected = if case == "offline" {
-            "blocked".into()
-        } else if targets == [IP] {
+        let expected = if targets == [IP] {
             self.exit.to_string()
         } else {
             "ok".into()
@@ -393,7 +340,7 @@ impl Shell<'_> {
             let log = read_log(self.log, offset).unwrap_or_default();
             evidence.routes.clear();
             for host in targets {
-                match request_route(&log, host, &rows, case == "offline") {
+                match request_route(&log, host, &rows, false) {
                     Ok(Some(line)) => evidence.routes.push(line),
                     Ok(None) => (),
                     Err(reason) => return (Failed, reason.into()),
@@ -427,7 +374,7 @@ fn request_route(
     log: &str,
     host: &str,
     rows: &[Connection],
-    offline: bool,
+    failed: bool,
 ) -> Result<Option<String>, &'static str> {
     let mut rejected = None;
     for row in rows {
@@ -443,7 +390,7 @@ fn request_route(
             }
         }
     }
-    let (row, suffix) = if offline {
+    let (row, suffix) = if failed {
         (rejected, " 连接失败")
     } else {
         (profile_request(log, host, rows).map(|(row, _)| row), "")
@@ -685,12 +632,9 @@ impl Report {
         }
     }
 
-    /// Python 和 PowerShell 各访问一个随机域名，查本机有没有解析过它。模拟线路下不跑。
+    /// Python 和 PowerShell 各访问一个随机域名，查本机有没有解析过它。
     /// 只要请求经过档案线路就有证据，检测网站返回什么不影响结果。
     pub fn local_dns(&mut self, shell: &Shell<'_>, phase: &str) {
-        if self.simulated {
-            return;
-        }
         let mut caches = vec![];
         let mut problems = vec![];
         let mut requests = vec![];
@@ -723,11 +667,8 @@ impl Report {
         );
     }
 
-    /// 档案出口地区、网站出口地区、DNS 地区、本机 DNS 四项。模拟线路下不跑。
+    /// 档案出口地区、网站出口地区、DNS 地区、本机 DNS 四项。
     pub fn ip_checks(&mut self, shell: &Shell<'_>, phase: &str) {
-        if self.simulated {
-            return;
-        }
         let exit = IpAddr::V4(shell.exit);
         let mut requests = vec![];
 
@@ -920,7 +861,7 @@ impl Report {
             json!({ "requests": requests }),
         );
         self.desktop_check(shell, phase);
-        self.checked_phases.push(phase.to_owned());
+        self.checked = true;
     }
 }
 
@@ -1135,14 +1076,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn full_summary_does_not_credit_checks_to_unvisited_nodes() {
-        for (suite, phases, missing, dns) in [
-            ("--smoke", vec!["主节点"], 0, Passed),
-            ("--full", vec!["主节点"], 4, Passed),
-            ("--full", vec!["主节点"], 4, Failed),
-            ("--full", vec!["主节点", "换节点"], 2, Passed),
-            ("--full", vec!["主节点", "换节点", "切回原节点"], 0, Passed),
-        ] {
+    fn summary_never_passes_unvisited_checks() {
+        for (checked, dns, missing) in [(false, Passed, 2), (true, Passed, 0), (true, Failed, 0)] {
             let file = std::env::temp_dir().join(format!(
                 "ioswitch-summary-{:x}.jsonl",
                 getrandom::u64().unwrap()
@@ -1150,92 +1085,59 @@ mod tests {
             let mut report =
                 Report::new(std::env::temp_dir(), fs::File::create_new(&file).unwrap());
             report.step("激活", Passed, "");
-            for &phase in &phases {
-                report.checked_phases.push(phase.into());
-                report.record_in(Part::Ip, phase, Passed, "", serde_json::Value::Null);
-                report.record_in(Part::Dns, phase, dns, "", serde_json::Value::Null);
+            if checked {
+                report.checked = true;
+                report.record_in(Part::Ip, "出口", Passed, "", serde_json::Value::Null);
+                report.record_in(Part::Dns, "DNS", dns, "", serde_json::Value::Null);
             }
-            report.summary(suite);
+            report.summary("--full");
             assert_eq!(report.missing, missing);
-            let expected = if missing > 0 { Unexecuted } else { Passed };
-            assert_eq!(report.result(), expected.worse(dns));
+            let (ip, dns) = if checked {
+                (Passed, dns)
+            } else {
+                (Unexecuted, Unexecuted)
+            };
+            assert_eq!(report.result(), ip.worse(dns));
             drop(report);
             let rows = fs::read_to_string(&file).unwrap();
             fs::remove_file(file).unwrap();
-            let entries: Vec<serde_json::Value> = rows
-                .lines()
-                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-                .collect();
-            let summary = entries.last().unwrap();
-            assert_eq!(summary["checked_phases"], json!(phases));
-            assert_eq!(summary["business_regression"], "passed");
-            assert_eq!(summary["real_ip_check"], json!(expected));
-            assert_eq!(summary["real_dns_check"], json!(expected.worse(dns)));
-            assert_eq!(
-                summary["real_network_acceptance"],
-                json!(expected.worse(dns))
-            );
-            if missing > 0 {
-                assert!(entries.iter().any(
-                    |row| row["case"] == "切回原节点/DNS 检测" && row["status"] == "unexecuted"
-                ));
-            }
+            let summary: serde_json::Value =
+                serde_json::from_str(rows.lines().last().unwrap()).unwrap();
+            assert_eq!(summary["business"], "passed");
+            assert_eq!(summary["ip_check"], json!(ip));
+            assert_eq!(summary["dns_check"], json!(dns));
+            assert_eq!(summary["real_network_acceptance"], json!(ip.worse(dns)));
         }
     }
 
     #[test]
-    fn full_suite_adds_every_terminal_check_once() {
-        let all: HashSet<_> = SMOKE.iter().chain(EXTRA).copied().collect();
-        assert_eq!(all.len(), SMOKE.len() + EXTRA.len());
-        assert!(BASIC.iter().all(|name| all.contains(name)));
-        assert!(all.contains("explicit"));
-        for case in all {
+    fn every_case_is_in_the_script() {
+        for case in SMOKE.iter().chain(BASIC) {
             assert!(include_str!("client.ps1").contains(&format!("'{case}'")));
         }
     }
 
     #[test]
-    fn both_download_hosts_and_the_failed_relay_need_their_own_evidence() {
+    fn routes_need_evidence_from_the_same_connection() {
         let rows = [Connection {
             pid: 10,
             local_port: 45001,
             peer: "127.0.0.1:42000".parse().unwrap(),
         }];
+        let route = |log: &str, failed| request_route(log, "pypi.org", &rows, failed);
         let log = "[TCP] 127.0.0.1:45001 --> pypi.org:443 match Match using profile-proxy";
-        let targets = hosts("pip");
-        assert_eq!(targets.len(), 2);
+        assert!(route(log, false).unwrap().is_some());
+        assert!(route(log, true).unwrap().is_none());
         assert!(
-            request_route(log, targets[0], &rows, false)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            request_route(log, targets[1], &rows, false)
+            route(&log.replace("pypi.org", "other.org"), false)
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            request_route(
-                &log.replace("profile-proxy", "DIRECT"),
-                targets[0],
-                &rows,
-                false
-            )
-            .is_err()
-        );
-        assert!(
-            request_route(log, targets[0], &rows, true)
-                .unwrap()
-                .is_none()
-        );
+        assert!(route(&log.replace("profile-proxy", "DIRECT"), false).is_err());
         let failure = "[TCP] dial profile-proxy (match Match/) 127.0.0.1:45001 --> pypi.org:443 error: closed";
+        assert!(route(failure, true).unwrap().is_some());
         assert!(
-            request_route(failure, targets[0], &rows, true)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            request_route(&failure.replace("45001", "45002"), targets[0], &rows, true)
+            route(&failure.replace("45001", "45002"), true)
                 .unwrap()
                 .is_none()
         );

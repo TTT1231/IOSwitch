@@ -30,6 +30,7 @@ pnpm test:clean "pnpm verify --release"         # 发布前：CI 不跑的全部
 - 改了按钮和输入框的文字，同步改 `tests/e2e/` 的 `desktop.rs` 和 `ui.rs`，界面验收按文字找控件。
 - 看界面用 `pnpm -C apps/ioswitch-desktop dev`，给 `window.__TAURI_INTERNALS__` 塞一个返回模拟 `Snapshot` 的 `invoke`。
 - 确实模拟不了的，在对话里告诉用户试过什么、为什么不行，需要做的提 issue，不写进 PR。
+- 真实验收只留 CI 测不了的。CI 能用模拟线路测的，写成 CI 的用例。测过没问题、相关代码也没再改的，不重跑。
 - 真实线路怎么准备、结果怎么看，见[真实验收](docs/desktop/acceptance.md)。
 
 ## 写文档

@@ -49,7 +49,7 @@ function build(args: string[], cwd: string): Promise<boolean> {
 }
 
 /** 桌面端要编译的测试程序 */
-const targets = ["--lib", "--test", "acceptance", "--example", "terminal", "--example", "doh-check"];
+const targets = ["--lib", "--test", "acceptance", "--example", "terminal"];
 
 /** 指定的测试名，没有就是完整运行。`--profile` 后面的值不算测试名 */
 function filters(args: string[]): string[] {

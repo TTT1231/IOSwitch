@@ -4,36 +4,25 @@
 pub mod desktop;
 #[path = "../support/direct.rs"]
 mod direct;
-#[path = "line.rs"]
-mod line;
 #[path = "rules.rs"]
 mod rules;
-#[path = "simulate.rs"]
-mod simulate;
-#[path = "ssh.rs"]
-pub mod ssh;
 #[path = "web.rs"]
 mod web;
 use crate::{
     Check, Current,
-    clients::{EXTRA, Report, SMOKE, Shell},
+    clients::{Report, SMOKE, Shell},
     saved_profile,
     verdict::Verdict::{self, *},
 };
 use ioswitch_desktop_lib::{
-    app::{Core, Snapshot, powershell},
-    network::{Endpoint, Settings, Status, latency, listeners},
+    app::{Core, powershell},
+    network::{Endpoint, Settings, Status, listeners},
 };
-use simulate::Simulation;
 use std::{
     env,
     ffi::OsString,
     path::{Path, PathBuf},
-    process::Command,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::Arc,
     thread,
     time::Duration,
 };
@@ -43,12 +32,11 @@ struct Input {
     file: PathBuf,
     node: String,
     second: Option<String>,
-    providers: Option<PathBuf>,
     expected: Option<std::net::Ipv4Addr>,
 }
 
-/// 完整验收里能单独跑的几段。改了哪块就跑哪段，见 scripts/test-plan.ts
-pub const PARTS: [&str; 4] = ["--tools", "--ssh", "--web", "--switch"];
+/// 完整验收里能单独跑的一段，另一段是 `--smoke`。改了哪块就跑哪段，见 scripts/test-plan.ts
+pub const WEB: &str = "--web";
 
 /// 打开前的节点条件。要用户的 ipapi.is 密钥，不并进完整验收
 pub const RULES: &str = "--rules";
@@ -60,14 +48,12 @@ type Var<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 fn input(data: &Path, var: Var) -> Check<Option<Input>> {
     let text = |name| var(name).map(|v| v.to_string_lossy().into_owned());
     let second = text("IOSWITCH_E2E_NODE_2");
-    let providers = var("IOSWITCH_E2E_PROVIDER_DIR").map(PathBuf::from);
     match (var("IOSWITCH_E2E_CONFIG"), text("IOSWITCH_E2E_NODE")) {
         (Some(file), Some(node)) if !node.trim().is_empty() && Path::new(&file).is_file() => {
             Ok(Some(Input {
                 file: file.into(),
                 node,
                 second,
-                providers,
                 expected: None,
             }))
         }
@@ -76,10 +62,9 @@ fn input(data: &Path, var: Var) -> Check<Option<Input>> {
                 file,
                 node,
                 second,
-                providers,
                 expected: Some(exit),
             })),
-            None if second.is_none() && providers.is_none() => Ok(None),
+            None if second.is_none() => Ok(None),
             None => Err((
                 Unexecuted,
                 "无已激活档案，请补上 IOSWITCH_E2E_CONFIG 和 IOSWITCH_E2E_NODE",
@@ -135,79 +120,13 @@ fn cleaned(at: Endpoint, apps: &[u32]) -> Check {
     Ok(())
 }
 
-// 每次真正切换线路后执行一次，避免在同一状态重复请求。
-fn verify_switch(
-    session: &Shell<'_>,
-    report: &mut Report,
-    phase: &str,
-    mut simulation: Option<&mut Simulation>,
-    target: &str,
-) -> Check {
-    let at = session.at;
-    let ports = listeners().map_err(|_| (Unexecuted, "无法读取新内核监听"))?;
-    let owned: Vec<_> = ports.iter().filter(|r| r.pid == at.core_pid).collect();
-    // 终端和网页版的入口端口相同，本机地址不同
-    if owned.len() != 3
-        || ![at.proxy_port, at.controller_port]
-            .iter()
-            .all(|p| owned.iter().any(|r| r.port == *p && r.ip.is_loopback()))
-    {
-        return Err((Failed, "新内核监听与档案不符"));
-    }
-    let code = Command::new("curl.exe")
-        .args([
-            "--noproxy",
-            "*",
-            "--max-time",
-            "5",
-            "-s",
-            "-o",
-            "NUL",
-            "-w",
-            "%{http_code}",
-            &format!("http://127.0.0.1:{}/version", at.controller_port),
-        ])
-        .output()
-        .map_err(|_| (Unexecuted, "找不到 curl.exe"))?;
-    if !code.status.success() || code.stdout != b"401" {
-        return Err((Failed, "新内核未拒绝无密钥的请求"));
-    }
-    report.step(
-        phase,
-        Passed,
-        "旧进程和端口已清理，新内核监听和控制端口正常",
-    );
-    for case in ["explicit", "curl"] {
-        let before = simulation.as_mut().map(|s| s.counts()).transpose()?;
-        let result = report.check(session, phase, case);
-        if let Some((simulation, before)) = simulation.as_mut().zip(before) {
-            let after = simulation.counts()?;
-            let reached = [0, 1].map(|i| after[i] > before[i]);
-            let expected = simulate::NODES.map(|name| name == target);
-            if reached != expected && (result == Passed || reached.contains(&true)) {
-                return Err((Failed, "模拟请求未按所选节点转发"));
-            }
-            if result == Passed {
-                report.step(
-                    &format!("{phase}/{case}/节点"),
-                    Passed,
-                    &format!("请求只到达{target}"),
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-/// 只有走到切换这一段的末尾才返回重开后端要核对的快照。
 fn workflow(
     core: &Arc<Core>,
     input: &Input,
     proxy: &str,
     mode: &str,
-    mut simulation: Option<&mut Simulation>,
     report: &mut Report,
-) -> Check<Option<Snapshot>> {
+) -> Check {
     let id = core
         .create_profile("工作", proxy, &input.node)
         .map_err(|_| (Unexecuted, "未找到指定节点"))?;
@@ -220,147 +139,35 @@ fn workflow(
     report.step("激活", Passed, "内核已启动，出口核对完成");
     if mode == "--ip" {
         report.ip_checks(&session, "主节点");
-        return Ok(None);
+        return Ok(());
     }
     let full = mode == "--full";
-    let part = |name| full || mode == name;
-    // 单独跑的几段也先看一眼代理环境，不对就不用往下跑了
-    let first: &[&str] = if part("--smoke") { SMOKE } else { &SMOKE[..1] };
+    let smoke = full || mode == "--smoke";
+    // 单独跑网页版也先看一眼代理环境，不对就不用往下跑了
+    let first: &[&str] = if smoke { SMOKE } else { &SMOKE[..1] };
     for case in first {
         if report.check(&session, "冒烟", case) != Passed && *case == "env" {
-            return Ok(None);
-        }
-    }
-    if part("--tools") {
-        for case in EXTRA {
-            report.check(&session, "开发工具", case);
+            return Ok(());
         }
     }
     if full {
         report.local_dns(&session, "主节点");
-    } else if part("--smoke") {
-        report.ip_checks(&session, "主节点");
     }
-    if part("--smoke") {
+    if smoke {
         report.check(&session, "下载后", "curl");
     }
-
-    // 多终端用 Cmd 验，各机器都一样
-    let launch = || core.launch("cmd").map_err(|_| (Failed, "受管终端启动失败"));
-    let mut terminals = vec![];
-    if part("--switch") {
-        terminals = vec![launch()?, launch()?];
-        if terminals[0] == terminals[1] || !terminals.iter().copied().all(alive) {
-            return Err((Failed, "两个受管终端未同时存活"));
-        }
-        report.step("多终端", Passed, "同一档案的两个受管终端同时运行");
-    }
-    // 三项同时跑，互不影响：IP 检测只看自己启动的命令，SSH 只看 github.com:22，网页版只看浏览器进程
-    let work = report.work.clone();
-    let (ssh, web) = thread::scope(|scope| {
-        let ssh = part("--ssh").then(|| scope.spawn(|| ssh::check(core, &work, "主节点")));
-        let web = part("--web").then(|| scope.spawn(|| web::check(core, &id)));
-        if full {
+    // 两项同时跑，互不影响：IP 检测只看自己启动的命令，网页版只看浏览器进程
+    let web = thread::scope(|scope| {
+        let web = (full || mode == WEB).then(|| scope.spawn(|| web::check(core, &id)));
+        if smoke {
             report.ip_checks(&session, "主节点");
         }
-        (
-            ssh.map(|ssh| ssh.join().unwrap()),
-            web.map(|web| web.join().unwrap()),
-        )
+        web.map(|web| web.join().unwrap())
     });
-    ssh::record(report, ssh.unwrap_or_default());
     if let Some((verdict, reason)) = web {
         report.step("网页版", verdict, &reason);
     }
-    if !part("--switch") {
-        return Ok(None);
-    }
-    // 仅测主节点，不遍历用户配置中的其他线路。用激活后已下载的中转缓存。
-    let network = core.network();
-    let chain = network.line(&id, &input.node, None);
-    let delay = AtomicU32::new(0);
-    latency::run(
-        network.settings(),
-        "selected",
-        &[(input.node.clone(), chain)],
-        &latency::Run::default(),
-        |_, ms| delay.store(ms, Ordering::Relaxed),
-    );
-    if network.state().endpoint != Some(session.at) || !terminals.iter().copied().all(alive) {
-        return Err((Failed, "测速影响了正在使用的档案或终端"));
-    }
-    match delay.into_inner() {
-        0 => report.step("主节点测速", Failed, "测速超时或不可用"),
-        ms => report.step(
-            "主节点测速",
-            Passed,
-            &format!("{ms} ms，原档案和终端保持运行"),
-        ),
-    }
-    let second = core
-        .create_profile("切换", proxy, &input.node)
-        .map_err(|_| (Failed, "无法建立第二个档案"))?;
-    core.activate(&second)
-        .map_err(|_| (Failed, "切换档案失败"))?;
-    if core.snapshot().current.as_deref() != Some(&second) {
-        return Err((Failed, "当前档案没有切换"));
-    }
-    cleaned(session.at, &terminals)?;
-    let switched = shell(core)?;
-    if switched.exit != session.exit {
-        return Err((Failed, "切换档案后同一节点的出口变化"));
-    }
-    verify_switch(
-        &switched,
-        report,
-        "切换档案",
-        simulation.as_deref_mut(),
-        &input.node,
-    )?;
-
-    if let Some(node) = &input.second {
-        if node.trim().is_empty() || *node == input.node {
-            return Err((Unexecuted, "换节点需要不同的第二个节点"));
-        }
-        for (phase, target) in [("换节点", node), ("切回原节点", &input.node)] {
-            let at = shell(core)?.at;
-            let child = launch()?;
-            // 记下桌面端的报错原文，报错里不含订阅地址和节点凭据
-            if let Err(error) = core.set_line(&second, proxy, target) {
-                report.step(phase, Failed, &error);
-                // 已按阶段计入失败，只做清理。不要再报一次「验收失败」或重开未激活的档案。
-                return Ok(None);
-            }
-            let snapshot = core.snapshot();
-            if snapshot.current.as_deref() != Some(&second)
-                || !snapshot
-                    .profiles
-                    .iter()
-                    .any(|p| p.id == second && &p.node == target)
-            {
-                return Err((Failed, "切换节点后档案身份或节点不符"));
-            }
-            cleaned(at, &[child])?;
-            let current = shell(core)?;
-            if target == &input.node && current.exit != session.exit {
-                return Err((Failed, "切回原节点后出口与主节点不符"));
-            }
-            verify_switch(&current, report, phase, simulation.as_deref_mut(), target)?;
-            // 各节点的地区和 SSH 由完整验收看，这里只看切换本身
-            if !full {
-                continue;
-            }
-            let ssh = thread::scope(|scope| {
-                let ssh = (target == node).then(|| scope.spawn(|| ssh::check(core, &work, phase)));
-                report.ip_checks(&current, phase);
-                ssh.map(|ssh| ssh.join().unwrap())
-            });
-            ssh::record(report, ssh.unwrap_or_default());
-        }
-    } else {
-        report.step("换节点", Unexecuted, "未指定 IOSWITCH_E2E_NODE_2");
-    }
-    Ok(Some(core.snapshot()))
+    Ok(())
 }
 
 fn stop(core: &Core) -> Check {
@@ -377,7 +184,10 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
     if mode == "--desktop" {
         return Err((Unexecuted, "请使用 pnpm test:e2e:desktop"));
     }
-    let chosen = input(data, var)?;
+    let input = input(data, var)?.ok_or((
+        Unexecuted,
+        "无已激活档案，请设置 IOSWITCH_E2E_CONFIG 和 IOSWITCH_E2E_NODE",
+    ))?;
     let exe = env::var_os("IOSWITCH_MIHOMO")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -386,37 +196,6 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
     if !exe.is_file() || powershell().is_none() {
         return Err((Unexecuted, "需要 Mihomo 和 PowerShell 7"));
     }
-    let mut simulation = None;
-    let input = match chosen {
-        Some(input) => input,
-        None if matches!(mode, "--smoke" | "--full" | "--subscription")
-            || PARTS.contains(&mode) =>
-        {
-            println!(
-                "模拟线路  没有指定配置，也没有已激活档案。节点、中转和订阅由本机模拟，业务请求访问真实网站"
-            );
-            report.simulated = true;
-            let started = simulation.insert(Simulation::start(&report.work)?);
-            let [node, second] = simulate::NODES.map(String::from);
-            Input {
-                file: started.config(if mode == "--subscription" {
-                    "subscription.yaml"
-                } else {
-                    "nodes.yaml"
-                }),
-                node,
-                second: Some(second),
-                providers: None,
-                expected: None,
-            }
-        }
-        None => {
-            return Err((
-                Unexecuted,
-                "无已激活档案，请设置 IOSWITCH_E2E_CONFIG 和 IOSWITCH_E2E_NODE",
-            ));
-        }
-    };
     let dir = report.work.join("desktop");
     std::fs::create_dir(&dir).map_err(|_| (Unexecuted, "无法创建临时档案目录"))?;
     let mut settings = Settings::new(exe, dir.join("mihomo"), dir.join("mihomo.log"));
@@ -430,13 +209,9 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
         .and_then(|exe| Some(exe.parent()?.parent()?.join("cli").join("ioswitch.exe")))
         .filter(|cli| cli.is_file());
     settings.timeout = Duration::from_secs(15);
-    // 桌面端激活后的检查只在真实线路的冒烟、完整验收和 --ip 里跑，结果和上面的检测一起记下。
-    // 模拟节点没有自己的出口，订阅和故障专项也用不上它的请求。
-    if report.simulated || !matches!(mode, "--smoke" | "--full" | "--ip" | RULES) {
+    // 桌面端激活后的检查只在冒烟、完整验收和 --ip 里跑，结果和上面的检测一起记下
+    if !matches!(mode, "--smoke" | "--full" | "--ip" | RULES) {
         settings.ip_check = None;
-    }
-    if matches!(mode, "--subscription" | "--failure") {
-        return line::run(&input, settings, mode == "--failure", report);
     }
     #[cfg(feature = "desktop-e2e")]
     if mode == "--desktop" {
@@ -459,37 +234,9 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
         stop(&core)?;
         return result;
     }
-    let result = workflow(&core, &input, &proxy, mode, simulation.as_mut(), report);
+    let result = workflow(&core, &input, &proxy, mode, report);
     stop(&core)?;
-    drop(core);
-    if let Some(before) = result? {
-        let previous = before
-            .manager
-            .endpoint
-            .ok_or((Failed, "重新打开前内核已停止"))?;
-        let reopened = open(&dir, &settings)?;
-        reopened.resume();
-        let after = reopened.snapshot();
-        let restored = after.current == before.current
-            && after.manager.exit_ip == before.manager.exit_ip
-            && after.profiles.iter().any(|p| {
-                Some(&p.id) == after.current.as_ref() && p.node == input.node && p.proxy == proxy
-            })
-            && after.manager.endpoint.is_some_and(|at| {
-                at.proxy_port == previous.proxy_port
-                    && at.controller_port == previous.controller_port
-            });
-        let check = if restored {
-            shell(&reopened).map(|session| {
-                report.check(&session, "重新打开后端", "curl");
-            })
-        } else {
-            Err((Failed, "重新打开后未恢复档案、节点、出口或端口"))
-        };
-        stop(&reopened)?;
-        check?;
-    }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -525,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn simulation_is_only_used_without_config_and_profile() {
+    fn given_config_comes_before_the_activated_profile() {
         let data = temp();
         let data = data.0.as_path();
         let yaml = data.join("given.yaml");
@@ -559,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_input_is_reported_instead_of_simulated() {
+    fn incomplete_input_is_reported() {
         let data = temp();
         let data = data.0.as_path();
         let yaml = data.join("given.yaml");
@@ -568,7 +315,6 @@ mod tests {
             ("IOSWITCH_E2E_CONFIG", yaml.to_str().unwrap()),
             ("IOSWITCH_E2E_NODE", "指定"),
             ("IOSWITCH_E2E_NODE_2", "第二个"),
-            ("IOSWITCH_E2E_PROVIDER_DIR", "."),
         ] {
             let result = input(data, &vars(&[only]));
             assert!(matches!(result, Err((Unexecuted, _))), "{only:?}");
@@ -592,18 +338,17 @@ mod tests {
     }
 
     #[test]
-    fn other_commands_are_not_simulated() {
-        for mode in ["--failure", "--desktop", "--ip"] {
+    fn nothing_passes_without_a_real_line() {
+        for mode in ["--smoke", "--full", "--web", "--desktop", "--ip"] {
             let dir = temp();
             let mut report = report(&dir.0);
             let result = run(&dir.0, mode, &vars(&[]), &mut report);
             assert!(matches!(result, Err((Unexecuted, _))), "{mode}");
-            assert!(!report.simulated, "{mode}");
         }
     }
 
     #[test]
-    fn dead_node_fails_without_falling_back_to_simulation() {
+    fn dead_node_fails() {
         let closed = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -633,7 +378,6 @@ mod tests {
             let set = if saved { &[][..] } else { &given[..] };
             let result = run(&dir.0, "--smoke", &vars(set), &mut report);
             assert!(matches!(result, Err((Failed, _))), "{result:?}");
-            assert!(!report.simulated);
         }
     }
 }

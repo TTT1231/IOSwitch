@@ -26,19 +26,23 @@ test("界面改动在浏览器里看，只同步界面验收的文字不跑桌�
     assert.deepEqual(plan([`${tauri}tests/e2e/ui.rs`, `${tauri}tests/e2e/desktop.rs`]), []);
 });
 
-test("后端改动只跑完整验收里相关的一段，不跑整套", () => {
+test("只有真实线路才测得出的改动跑真实验收，其余交给 CI", () => {
     const smoke = "pnpm test:e2e:smoke";
-    const change = "pnpm test:e2e:switch";
-    assert.deepEqual(plan([`${tauri}src/app.rs`, `${net}process.rs`]).slice(-1), [change]);
-    assert.deepEqual(plan([`${net}mod.rs`]), [change, "pnpm test:e2e:failure"]);
-    assert.deepEqual(plan([`${net}config.rs`]), [change, smoke, "pnpm test:e2e:failure", "pnpm test:e2e:doh"]);
-    assert.deepEqual(plan([`${net}ipcheck.rs`]), [smoke]);
-    assert.deepEqual(plan([`${net}browser.rs`, `${tauri}src/browser/check.html`]), ["pnpm test:e2e:web"]);
-    assert.deepEqual(plan(["crates/ioswitch-terminal/src/env.rs"]), ["pnpm test:e2e:tools", smoke]);
-    assert.deepEqual(plan(["crates/ioswitch-terminal/src/ssh.rs", "apps/ioswitch-cli/shims/ssh"]), [
-        "pnpm test:e2e:ssh",
-    ]);
-    assert.deepEqual(plan([`${tauri}src/proxies.rs`]), ["pnpm test:e2e:subscription"]);
+    for (const file of ["config.rs", "clash.rs", "base.yaml", "ipcheck.rs"]) {
+        assert.deepEqual(plan([`${net}${file}`]), [smoke], file);
+    }
+    const ci = [
+        ...["mod.rs", "store.rs", "controller.rs", "browser.rs", "rules.rs", "download.rs", "subscription.rs"].map(
+            file => net + file,
+        ),
+        `${tauri}src/app.rs`,
+        `${tauri}src/proxies.rs`,
+        `${tauri}src/browser/check.html`,
+        "crates/ioswitch-terminal/src/env.rs",
+        "crates/ioswitch-terminal/src/ssh.rs",
+        "apps/ioswitch-cli/shims/ssh",
+    ];
+    assert.deepEqual(plan(ci), []);
     assert.deepEqual(plan([`${tauri}src/tray.rs`]), ["pnpm test:e2e:desktop"]);
     assert.deepEqual(plan([`${tauri}tests/e2e/taskbar.rs`]), ["pnpm test:e2e:desktop"]);
     assert.deepEqual(plan([`${tauri}tests\\e2e\\web.rs`]), ["pnpm test:e2e:web"]);
@@ -128,21 +132,15 @@ test("从各种测试的输出里读出用例数", () => {
     const failed = describe(ignored, 1, "     Summary [ 1.0s] 5 tests run: 4 passed, 1 failed, 2 skipped");
     assert.deepEqual([failed.result, failed.ok], ["退出码 1：4 项通过，1 项失败，2 项跳过或忽略", false]);
     assert.equal(describe("node --test x", 0, "ℹ tests 12\nℹ pass 12\nℹ fail 0\nℹ skipped 0\n").result, "12 项通过");
-    const e2e = describe(
-        "pnpm test:e2e",
-        0,
-        "通过  主节点/git\n线路类型        模拟线路\n模拟线路：通过 49，失败 0，未执行 0\n",
-    );
-    assert.deepEqual([e2e.name, e2e.result], ["`pnpm test:e2e`（模拟线路）", "49 项通过、0 失败、0 未执行"]);
-    const real = describe("pnpm test:e2e:smoke", 0, "通过 13，失败 0，未执行 0\n");
-    assert.equal(real.name, "`pnpm test:e2e:smoke`（真实线路）");
-    const missing = describe("pnpm test:e2e:doh", 2, "未执行  请指定 IOSWITCH_E2E_CONFIG 和 IOSWITCH_E2E_NODE");
+    const e2e = describe("pnpm test:e2e", 0, "通过  主节点/git\n真实网络验收    通过\n通过 49，失败 0，未执行 0\n");
+    assert.deepEqual([e2e.name, e2e.result], ["`pnpm test:e2e`（真实线路）", "49 项通过、0 失败、0 未执行"]);
+    const missing = describe("pnpm test:e2e:smoke", 2, "未执行  请指定 IOSWITCH_E2E_CONFIG 和 IOSWITCH_E2E_NODE");
     assert.deepEqual([missing.result, missing.ok], ["未执行", false]);
     assert.equal(describe("pnpm -C apps/ioswitch-desktop bundle", 0, "Finished 1 bundle").result, "通过");
 });
 
 test("只重跑测完之后受影响的测试，沿用的结果写明是哪个提交", () => {
-    const steps = plan([`${net}config.rs`]);
+    const steps = plan([`${net}config.rs`, `${tauri}src/tray.rs`]);
     const old = (step: string) => ({ name: `\`${step}\``, result: "通过", ok: true, commit: "aaaaaaa" });
     const tested = { commit: "aaaaaaa", tree: "aaaaaaa" };
     const results = Object.fromEntries(steps.map(step => [step, { ...old(step), tested }]));
@@ -152,7 +150,7 @@ test("只重跑测完之后受影响的测试，沿用的结果写明是哪个�
         after([`${net}ipcheck.rs`]),
         steps.filter(step => step !== "pnpm test:e2e:smoke"),
     );
-    assert.deepEqual(after([`${net}config.rs`]), []);
+    assert.deepEqual(after([`${net}config.rs`, `${tauri}src/tray.rs`]), []);
     assert.deepEqual(after(undefined), []);
     assert.deepEqual([...valid(steps, {}, () => [])], []);
 
@@ -160,7 +158,7 @@ test("只重跑测完之后受影响的测试，沿用的结果写明是哪个�
     assert.match(table([first, second], "bbbbbbb"), /^测试的提交：aaaaaaa(?![\s\S]*沿用)/);
     const mixed = table([{ ...first, commit: "bbbbbbb" }, second], "bbbbbbb");
     assert.match(mixed, /^测试的提交：bbbbbbb/);
-    assert.match(mixed, /smoke` \| 通过（沿用 aaaaaaa） \| ✅/);
+    assert.match(mixed, /desktop` \| 通过（沿用 aaaaaaa） \| ✅/);
 });
 
 test("重新生成测试表时，带上人填过的界面结果", () => {
@@ -203,7 +201,7 @@ console.log(failed ? "通过 1，失败 1，未执行 0" : "通过 2，失败 0�
 process.exitCode = failed ? 1 : 0;
 `,
     );
-    const scripts = { "test:e2e:switch": "node fake.mjs switch", "test:e2e:smoke": "node fake.mjs smoke" };
+    const scripts = { "test:e2e:smoke": "node fake.mjs smoke", "test:e2e:desktop": "node fake.mjs desktop" };
     write("package.json", JSON.stringify({ type: "module", scripts }));
     write(".gitignore", "target\n");
     for (const file of ["verify.ts", "test-plan.ts", "turn.ts"]) {
@@ -228,10 +226,10 @@ process.exitCode = failed ? 1 : 0;
     };
     const tested = () => /^测试的提交：(\w+)/m.exec(readFileSync(at("target/pr-tests.md"), "utf8"))?.[1];
 
-    write(`${tauri}src/app.rs`, "fn a() {}\n");
+    write(`${tauri}src/tray.rs`, "fn a() {}\n");
     write(`${net}ipcheck.rs`, "fn broken() {}\n");
     write("target/fail", "smoke");
-    verify(1, "switch smoke");
+    verify(1, "smoke desktop");
     write("target/fail", "");
     write(`${net}ipcheck.rs`, "fn fixed() {}\n");
     verify(0, "smoke");
@@ -243,6 +241,6 @@ process.exitCode = failed ? 1 : 0;
     commit("--amend", "--allow-empty", "--date=2020-01-01T00:00:00");
     verify(0, "");
     assert.equal(tested(), git("rev-parse", "--short", "HEAD"));
-    write(`${tauri}src/app.rs`, "fn b() {}\n");
-    verify(0, "switch");
+    write(`${tauri}src/tray.rs`, "fn b() {}\n");
+    verify(0, "desktop");
 });
