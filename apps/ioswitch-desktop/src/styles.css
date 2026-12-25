@@ -2029,10 +2029,10 @@ dialog.edit {
 .switch:checked::after {
     translate: 16px 0;
 }
-/* 一直开着，不能关 */
+/* 一直开着，不能关。比打开的淡一点，但要比关着的深，不然会看成没开 */
 .switch.locked {
-    background: var(--line-strong);
-    cursor: default;
+    background: #5c5c5c;
+    cursor: not-allowed;
 }
 /* 整个弹窗只有一条滚动条，节点标题滚到顶部后停住 */
 .node-list {

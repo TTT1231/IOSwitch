@@ -100,6 +100,13 @@ pub struct WebState {
     pub check: Option<Checked>,
 }
 
+/// 去掉 Windows 的兼容性标记，从安装程序里启动 IOSwitch 时会带上。
+/// Edge 看到它会马上退出，核对拿不到结果
+fn without_compat(mut env: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    env.retain(|(name, _)| !name.eq_ignore_ascii_case("__COMPAT_LAYER"));
+    env
+}
+
 /// 菜单语言只能用启动参数指定
 fn with_menu(args: &[OsString], menu: Option<&str>) -> Vec<OsString> {
     let menu = menu.map(|menu| format!("--lang={menu}").into());
@@ -199,12 +206,16 @@ impl Shared {
             }
         }
         let data = UserData::new(&launch.dir, launch.browser);
+        // 有启动参数兜底，扩展被停用时核对也会通过，所以在打开前查，停用了就重新装上
+        if launch.webrtc && launch.browser == Browser::Edge && data.extension_off() {
+            let _ = data.renew_extension();
+        }
         let extension =
             (launch.webrtc && launch.browser == Browser::Edge).then(|| data.extension());
         if let Some(dir) = &extension {
             browser::write_extension(dir).map_err(|_| problem(UNGUARDED))?;
         }
-        let args = browser::args(launch.browser, data.dir(), proxy_port, extension.as_deref());
+        let args = browser::args(&data, proxy_port, extension.as_deref(), launch.webrtc);
         let mut rechecked = false;
         let mut fresh = false;
         for _ in 0..ROUNDS {
@@ -252,10 +263,10 @@ impl Shared {
         let data = UserData::new(&launch.dir, launch.browser);
         let extension =
             (launch.webrtc && launch.browser == Browser::Edge).then(|| data.extension());
-        let mut args = browser::args(launch.browser, data.dir(), proxy_port, extension.as_deref());
+        let mut args = browser::args(&data, proxy_port, extension.as_deref(), launch.webrtc);
         args.extend(self.settings.browser.args.iter().cloned());
         args.push(launch.url.clone().into());
-        let env: Vec<_> = std::env::vars_os().collect();
+        let env = without_compat(std::env::vars_os().collect());
         job.start(|| spawn_detached(&launch.program, &args, &env))
             .map_err(|_| self.broken(launch))?;
         window::focus(&browser_pids(job, &launch.program));
@@ -393,7 +404,7 @@ impl Shared {
             .as_ref()
             .filter(|session| session.run_id == ticket.run)?
             .endpoint;
-        let env = profile_env(endpoint, self.settings.cli.as_deref());
+        let env = without_compat(profile_env(endpoint, self.settings.cli.as_deref()));
         let own = self.settings.browser.args.iter();
         let args: Vec<_> = args.iter().chain(own).cloned().chain(last).collect();
         let program = launch.program.clone();
