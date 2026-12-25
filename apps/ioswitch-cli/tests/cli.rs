@@ -1030,12 +1030,26 @@ fn fence_stops_every_program_from_reaching_claude_directly() {
             .err()
             .and_then(|error| error.raw_os_error())
     };
+    fence::remove().unwrap();
     // GitHub 的机器没有 IPv6，直接连报的是没有路由，看不出规则管不管用。加一条走不通的路由
-    for args in [
-        "interface ipv6 add address 1 2001:db8::2/64 store=active",
-        "interface ipv6 add route 2607:6bc0::/47 1 store=active",
-    ] {
-        let _ = quiet(Path::new("netsh")).args(args.split(' ')).output();
+    let made = quiet("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "$card = Get-NetAdapter | Where-Object Status -eq Up | Select-Object -First 1; \
+             Enable-NetAdapterBinding -Name $card.Name -ComponentID ms_tcpip6; \
+             $at = @{ InterfaceIndex = $card.ifIndex; PolicyStore = 'ActiveStore' }; \
+             New-NetIPAddress @at -IPAddress 2001:db8::2 -PrefixLength 64; \
+             New-NetRoute @at -DestinationPrefix 2607:6bc0::/47 -NextHop fe80::1",
+        ])
+        .output()
+        .unwrap();
+    // 新地址要过一两秒才能用
+    let end = Instant::now() + Duration::from_secs(15);
+    while tcp("2607:6bc0::10") == Some(10051) {
+        let shown = [text(&made.stdout), text(&made.stderr)].concat();
+        assert!(Instant::now() < end, "IPv6 路由没有加上：{shown}");
+        thread::sleep(Duration::from_millis(500));
     }
     let inside = [
         "160.79.104.0",
@@ -1053,7 +1067,6 @@ fn fence_stops_every_program_from_reaching_claude_directly() {
         "2607:6bc0:1::1",
     ];
 
-    fence::remove().unwrap();
     // 装之前不是别的原因连不上，后面的结果才算数
     for ip in inside {
         let (tcp, udp) = (tcp(ip), udp(ip));
