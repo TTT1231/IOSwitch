@@ -2177,12 +2177,13 @@ fn terminal_cli_needs_the_fence_all_the_time() {
     let mut world = World::new();
     let up = Arc::new(AtomicBool::new(false));
     let state = up.clone();
-    world.settings.fence = Some(Fence::testing(move || {
-        match state.load(Ordering::Relaxed) {
+    world.settings.fence = Some(Fence::testing(
+        move || match state.load(Ordering::Relaxed) {
             true => Ok(()),
             false => Err(Problem::Missing),
-        }
-    }));
+        },
+        || Ok(()),
+    ));
     let (desktop, _a, _b) = desktop(&mut world);
     let open = || {
         desktop.core.network().launch_terminal(
@@ -2207,6 +2208,47 @@ fn terminal_cli_needs_the_fence_all_the_time() {
         error.is_some()
     }));
     assert!(error.unwrap().contains("断网保护失效"));
+}
+
+/// 规则还在却拦不住，只有打开时的试连看得出来：碰巧一次不算，确定了就连开着的一起关掉
+#[test]
+fn terminal_cli_opening_finds_a_fence_that_lets_through() {
+    let mut world = World::new();
+    let leaks = Arc::new(AtomicUsize::new(0));
+    let left = leaks.clone();
+    world.settings.fence = Some(Fence::testing(
+        || Ok(()),
+        move || {
+            let leak = left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+            match leak {
+                Ok(_) => Err(Problem::Open),
+                Err(_) => Ok(()),
+            }
+        },
+    ));
+    let (desktop, _a, _b) = desktop(&mut world);
+    let open = || {
+        desktop.core.network().launch_terminal(
+            &shell_app("Cmd", cmd(), &world.dir),
+            Shell::Cmd,
+            None,
+            None,
+        )
+    };
+    let first = open().unwrap();
+    leaks.store(1, Ordering::Relaxed);
+    let second = open().unwrap();
+    assert!(alive(first) && alive(second));
+
+    leaks.store(2, Ordering::Relaxed);
+    let error = open().unwrap_err().to_string();
+    assert!(error.contains("断网保护没有生效"), "{error}");
+    assert!(
+        wait(|| !alive(first) && !alive(second)),
+        "拦不住了终端还开着"
+    );
+    let error = desktop.core.snapshot().manager.error.unwrap();
+    assert!(error.contains("断网保护失效"), "{error}");
 }
 
 /// 工具自己的配置里写了别的代理：能用变量盖过去的照样走档案，盖不过去的在进入时提醒

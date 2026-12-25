@@ -6,11 +6,12 @@
 use std::{
     io,
     mem::zeroed,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::Path,
     ptr,
     sync::{Arc, OnceLock},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -37,7 +38,8 @@ use windows_sys::{
             FwpmTransactionCommit0,
         },
         Networking::WinSock::{
-            WSAEACCES, WSAEADDRNOTAVAIL, WSAEHOSTUNREACH, WSAENETDOWN, WSAENETUNREACH,
+            WSAEACCES, WSAEADDRNOTAVAIL, WSAEAFNOSUPPORT, WSAEHOSTUNREACH, WSAENETDOWN,
+            WSAENETUNREACH,
         },
         Security::{
             Authorization::{
@@ -69,13 +71,15 @@ const SUBLAYER: GUID = GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a11);
 const ACCESS: &str = "O:BAG:BAD:(A;;0xf07ff;;;BA)(A;;0xf07ff;;;SY)(A;;0x20080;;;AU)";
 
 /// 试连的目标是文档专用的地址，不通向任何机器
-const OUTSIDE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443);
+const OUTSIDE: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+    IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+];
 /// 拦住时立即报错，等到这么久就是没拦住
 const ATTEMPT: Duration = Duration::from_millis(800);
 /// 试连的程序从启动到退出。机器忙时启动本身就要一两秒
 const PROBE: Duration = Duration::from_secs(5);
 const LOOK_EVERY: Duration = Duration::from_secs(1);
-const PROBE_EVERY: Duration = Duration::from_secs(10);
 
 /// 内部入口：`ioswitch __fence install|probe`
 pub const COMMAND: &str = "__fence";
@@ -620,18 +624,35 @@ impl Answer {
     }
 }
 
-/// 直连一次外网。由带标记的 `ioswitch __fence probe` 执行
+/// 用 IPv4 和 IPv6 同时直连外网。由带标记的 `ioswitch __fence probe` 执行
 pub fn attempt() -> Answer {
-    match TcpStream::connect_timeout(&OUTSIDE, ATTEMPT) {
-        Err(error) => match error.raw_os_error() {
-            Some(WSAEACCES) => Answer::Blocked,
-            Some(WSAENETUNREACH | WSAEHOSTUNREACH | WSAENETDOWN | WSAEADDRNOTAVAIL) => {
-                Answer::Offline
-            }
-            _ => Answer::Open,
-        },
-        Ok(_) => Answer::Open,
+    let tries = OUTSIDE.map(|ip| {
+        thread::spawn(move || {
+            let result = TcpStream::connect_timeout(&SocketAddr::new(ip, 443), ATTEMPT);
+            answer(result.err().and_then(|error| error.raw_os_error()))
+        })
+    });
+    together(tries.map(|it| it.join().unwrap_or(Answer::Open)))
+}
+
+/// 连接时 Windows 报的错误，连上了或等到超时为空
+fn answer(code: Option<i32>) -> Answer {
+    match code {
+        Some(WSAEACCES) => Answer::Blocked,
+        // 电脑没有 IPv6，或者把它整个关了，也算没有网络
+        Some(
+            WSAENETUNREACH | WSAEHOSTUNREACH | WSAENETDOWN | WSAEADDRNOTAVAIL | WSAEAFNOSUPPORT,
+        ) => Answer::Offline,
+        _ => Answer::Open,
     }
+}
+
+/// 有一个没拦住就是没拦住
+fn together(answers: [Answer; 2]) -> Answer {
+    [Answer::Open, Answer::Blocked]
+        .into_iter()
+        .find(|answer| answers.contains(answer))
+        .unwrap_or(Answer::Offline)
 }
 
 /// 真的启动一个带标记的程序去连，看拦不拦得住
@@ -682,11 +703,14 @@ impl Fence {
         }
     }
 
-    /// 测试用：模拟保护没装或失效
-    pub fn testing(check: impl Fn() -> Result<(), Problem> + Send + Sync + 'static) -> Self {
+    /// 测试用：模拟规则没装，或者规则在却拦不住
+    pub fn testing(
+        look: impl Fn() -> Result<(), Problem> + Send + Sync + 'static,
+        probe: impl Fn() -> Result<(), Problem> + Send + Sync + 'static,
+    ) -> Self {
         Self {
-            look: Arc::new(check),
-            probe: Arc::new(|| Ok(())),
+            look: Arc::new(look),
+            probe: Arc::new(probe),
         }
     }
 
@@ -697,19 +721,10 @@ impl Fence {
     }
 }
 
-/// 现在从哪个地址出去。只查路由，不发包
-fn route() -> Option<IpAddr> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    socket.connect(OUTSIDE).ok()?;
-    Some(socket.local_addr().ok()?.ip())
-}
-
-/// 开着的时候接着核对：每秒查规则在不在，每 10 秒和换了网络后试连一次
+/// 开着的时候每秒查规则在不在。真的试连只在打开时做
 pub struct Watch {
     fence: Fence,
     look: Instant,
-    probe: Instant,
-    route: Option<IpAddr>,
     failed: bool,
 }
 
@@ -718,31 +733,19 @@ impl Watch {
         Self {
             fence,
             look: Instant::now(),
-            probe: Instant::now() + PROBE_EVERY,
-            route: route(),
             failed: false,
         }
     }
 
-    /// 随时可以调用，没到时间什么也不做。连续两次都不对才返回原因。
-    /// 试连没跑完不算不对，下次再试：关掉终端会丢没保存的内容，要确定失效了才关
+    /// 随时可以调用，没到时间什么也不做。连续两次都不对才返回原因：
+    /// 关掉终端会丢没保存的内容，要确定失效了才关
     pub fn poll(&mut self) -> Option<Problem> {
         let now = Instant::now();
         if now < self.look {
             return None;
         }
         self.look = now + LOOK_EVERY;
-        let route = route();
-        let moved = std::mem::replace(&mut self.route, route) != route;
-        let result = if self.failed || moved || now >= self.probe {
-            self.probe = now + PROBE_EVERY;
-            self.fence.verify()
-        } else {
-            (self.fence.look)()
-        };
-        if matches!(result, Err(Problem::Unfinished)) {
-            return None;
-        }
+        let result = (self.fence.look)();
         let before = std::mem::replace(&mut self.failed, result.is_err());
         result.err().filter(|_| before)
     }
@@ -809,24 +812,40 @@ mod tests {
         child.process.kill(1);
     }
 
-    /// 失效一次可能是碰巧，连续两次才算，恢复后重新计。没跑完的不计
+    #[test]
+    fn either_address_getting_out_means_open() {
+        use Answer::{Blocked, Offline, Open};
+        let cases = [
+            (Some(WSAEACCES), Some(WSAEACCES), Blocked),
+            // 没有 IPv6 的电脑
+            (Some(WSAEACCES), Some(WSAENETUNREACH), Blocked),
+            (Some(WSAEACCES), Some(WSAEAFNOSUPPORT), Blocked),
+            (Some(WSAENETUNREACH), Some(WSAENETUNREACH), Offline),
+            // 只有 IPv6 没拦住，超时和连上都算
+            (Some(WSAEACCES), None, Open),
+            (None, Some(WSAEACCES), Open),
+            (Some(WSAENETUNREACH), None, Open),
+        ];
+        for (v4, v6, expected) in cases {
+            assert_eq!(
+                together([answer(v4), answer(v6)]),
+                expected,
+                "{v4:?} {v6:?}"
+            );
+        }
+    }
+
+    /// 失效一次可能是碰巧，连续两次才算，恢复后重新计。开着的时候不试连
     #[test]
     fn watch_needs_two_failures_in_a_row() {
         let missing = || Err(Problem::Missing);
-        let slow = || Err(Problem::Unfinished);
-        let answers = [
-            Ok(()),
-            missing(),
-            Ok(()),
-            slow(),
-            slow(),
-            missing(),
-            slow(),
-            missing(),
-        ];
-        let expected = [false, false, false, false, false, false, false, true];
+        let answers = [Ok(()), missing(), Ok(()), missing(), missing()];
+        let expected = [false, false, false, false, true];
         let left = Mutex::new(answers.into_iter());
-        let mut watch = Watch::new(Fence::testing(move || left.lock().unwrap().next().unwrap()));
+        let mut watch = Watch::new(Fence::testing(
+            move || left.lock().unwrap().next().unwrap(),
+            || panic!("开着的时候试连了"),
+        ));
         for (at, expected) in expected.into_iter().enumerate() {
             watch.look = Instant::now();
             assert_eq!(watch.poll().is_some(), expected, "第 {at} 次");

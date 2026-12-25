@@ -216,7 +216,7 @@ fn preferences(dir: &Path) -> Json {
 #[test]
 fn web_stays_closed_without_the_fence() {
     let web = Web::with(|settings| {
-        settings.fence = Some(Fence::testing(|| Err(Problem::Open)));
+        settings.fence = Some(Fence::testing(|| Ok(()), || Err(Problem::Open)));
     });
     let id = web.add(Platform::Gpt, "主账号", Browser::Edge);
     web.assert_blocked(&id, "断网保护没有生效");
@@ -360,6 +360,81 @@ fn web_never_connects_around_the_proxy() {
     assert!(seen.peers.is_empty(), "浏览器直接连了 {:?}", seen.peers);
 }
 
+/// 网页用 IPv6 也绕不过档案：域名交给节点解析，IPv6 地址被内核拒绝，
+/// 代理被扩展改掉时直连也会被断网保护拦下。地址是文档专用的，不通向任何机器
+#[test]
+fn web_never_leaks_over_ipv6() {
+    const REFUSED: &str = "[2001:db8::2]";
+    const BYPASS: &str = "[2001:db8::1]";
+    // 浏览器自己解析这个域名就会连到这里
+    let direct = TcpListener::bind("[::1]:0").unwrap();
+    direct.set_nonblocking(true).unwrap();
+    let port = direct.local_addr().unwrap().port();
+    let web = Web::with(|settings| {
+        let log = settings.log_file.with_file_name("net.json");
+        let args = [
+            format!("--log-net-log={}", log.display()),
+            format!("--host-resolver-rules=MAP v6.test [::1]:{port}"),
+            // 和扩展改掉代理一样，这个地址不走代理
+            format!("--proxy-bypass-list={BYPASS}"),
+        ];
+        settings.browser.args.extend(args.map(OsString::from));
+    });
+    for browser in [Browser::Edge, Browser::Chrome] {
+        let offset = web.core.network().log_offset();
+        let id = web.open(browser);
+        let [named, refused, bypass] = ["v6.test", REFUSED, BYPASS].map(|host| {
+            let poll = Poll::start(&format!("https://{host}/"), "no-cors");
+            web.visit(&id, browser, &poll.url);
+            poll
+        });
+        assert!(
+            wait_long(|| counts(&named).0 > 0 && counts(&refused).1 > 0 && counts(&bypass).1 > 0),
+            "{browser:?} 没有结果：{:?}",
+            [&named, &refused, &bypass].map(counts)
+        );
+        assert_eq!(counts(&refused).0 + counts(&bypass).0, 0, "{browser:?}");
+        let log = web.core.network().log_since(offset);
+        let hit = |host: &str, result: &str| {
+            log.lines()
+                .any(|line| line.contains(host) && line.contains(result))
+        };
+        assert!(hit("v6.test:443", "profile-proxy"), "{browser:?}：{log}");
+        assert!(hit("2001:db8::2", "REJECT"), "{browser:?}：{log}");
+        assert!(!log.contains("2001:db8::1"), "{browser:?} 没有直连：{log}");
+
+        web.core.network().close_browser(&id);
+        let codes = connect_errors(&web.world.dir.join("net.json"), BYPASS);
+        println!("{browser:?} 直连 IPv6 的结果：{codes:?}");
+        // 10013 是 Windows 说不允许连接。电脑没有 IPv6 时报的是没有路由
+        assert!(
+            !codes.is_empty() && codes.iter().all(|code| [10013, 10051].contains(code)),
+            "{browser:?} 直连 IPv6 没有被拦下：{codes:?}"
+        );
+    }
+    assert!(direct.accept().is_err(), "浏览器绕过了代理");
+}
+
+/// 浏览器的网络日志里，直接连这个地址时 Windows 报的错误
+fn connect_errors(log: &Path, host: &str) -> Vec<i64> {
+    let text = fs::read_to_string(log).unwrap();
+    // 一行一个事件
+    let events: Vec<Json> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line.trim_end_matches(',')).ok())
+        .collect();
+    let address = format!("{host}:443");
+    let tried: Vec<_> = events
+        .iter()
+        .filter(|event| event["params"]["address"] == address.as_str())
+        .map(|event| (&event["source"]["id"], &event["type"]))
+        .collect();
+    events
+        .iter()
+        .filter(|event| tried.contains(&(&event["source"]["id"], &event["type"])))
+        .filter_map(|event| event["params"]["os_error"].as_i64())
+        .collect()
+}
 /// 出口请求断开一次会重试，一直断开时把原因写进日志；浏览器设置坏了也能打开
 #[test]
 fn web_recovers_from_a_dropped_request_and_broken_settings() {

@@ -36,7 +36,7 @@ pub use browser::{Launch as BrowserLaunch, WebState};
 use clash::Download;
 pub(crate) use config::WEB_HOST;
 pub use config::render;
-use ioswitch_terminal::fence::{Fence, Watch};
+use ioswitch_terminal::fence::{Fence, Problem, Watch};
 pub use ioswitch_terminal::protocol::Shell;
 use process::{Apps, Job};
 pub use process::{Connection, UdpEndpoint, connections, listeners, stop_starting, udp_endpoints};
@@ -1313,14 +1313,32 @@ impl Shared {
         self.settings.fence.clone().or_else(own)
     }
 
-    /// 断网保护没装或拦不住，就不打开受管终端和网页版
+    /// 断网保护没装或拦不住，就不打开受管终端和网页版。拦不住时已经开着的也关掉：
+    /// 真的试连只在这里做，别处发现不了
     fn check_fence(&self) -> Result<(), Error> {
         let fence = self
             .fence()
             .ok_or_else(|| Error::Command("缺少 ioswitch.exe，请重新安装 IOSwitch".into()))?;
-        fence
-            .verify()
-            .map_err(|problem| Error::Command(problem.message()))
+        let mut result = fence.verify();
+        // 关掉应用会丢没保存的内容，再试一次才算数
+        if matches!(result, Err(Problem::Open)) {
+            result = fence.verify();
+        }
+        let Err(problem) = result else {
+            return Ok(());
+        };
+        if matches!(problem, Problem::Open) {
+            let _flow = lock(&self.flow);
+            let running = lock(&self.inner)
+                .session
+                .as_ref()
+                .is_some_and(|session| session.fenced && session.apps.active());
+            if running {
+                record_probe(&self.settings, "断网保护", "失效", &problem.message());
+                self.stop_apps("断网保护失效");
+            }
+        }
+        Err(Error::Command(problem.message()))
     }
 
     /// 运行中发现线路不可靠，立即停掉应用和内核。调用时要拿着流程锁

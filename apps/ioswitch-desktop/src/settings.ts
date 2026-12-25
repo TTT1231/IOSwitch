@@ -127,6 +127,10 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
             <div class="row group-head" data-key="head">${icon("search")}<h2>出口检查</h2></div>
             ${ipapiRow(snapshot)}
         </section>
+        <section class="card group" data-key="network">
+            <div class="row group-head" data-key="head">${icon("network")}<h2>网络</h2></div>
+            <label class="row pref" data-key="ipv6">IPv6<input type="checkbox" role="switch" class="switch locked" data-tip="为防止泄露，IPv6 已关闭" aria-description="为防止泄露，IPv6 已关闭" disabled /></label>
+        </section>
         <section class="card group" data-key="browser">
             <div class="row group-head" data-key="head">${icon("globe")}<h2>浏览器</h2></div>
             ${snapshot.browsers.map(browserRow).join("")}
