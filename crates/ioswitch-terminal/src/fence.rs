@@ -2,6 +2,8 @@
 //! 按标记拦下直连外网的。规则装一次长期有效，要管理员；打标记、查规则和试连都不用。
 //!
 //! 标记是把令牌里的一个组设成「只用于拒绝」，子进程自动继承，自己去不掉。
+//!
+//! 另有一组不看标记的规则，拦下整台电脑直连 Claude 的，防止忘了从 IOSwitch 打开。
 
 use std::{
     io,
@@ -65,8 +67,22 @@ use crate::process::{self, Process, Refused};
 const MARK: &str = "S-1-5-15";
 /// 日常浏览器的沙箱进程把所有组都设成只用于拒绝。这个组还启用着的，才是我们标记的
 const LOCAL: &str = "S-1-2-0";
-const PROVIDER: GUID = GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a10);
-const SUBLAYER: GUID = GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a11);
+const FENCE: Group = Group {
+    name: "IOSwitch",
+    provider: GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a10),
+    sublayer: GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a11),
+};
+const CLAUDE: Group = Group {
+    name: "IOSwitch 拦截直连 Claude",
+    provider: GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a20),
+    sublayer: GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a21),
+};
+/// 空的一组，只表示用户关掉了 [`CLAUDE`]。更新时看到它就不再装上
+const CLAUDE_OFF: Group = Group {
+    name: "IOSwitch 不拦截直连 Claude",
+    provider: GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a30),
+    sublayer: GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a31),
+};
 /// 管理员和系统可以改，登录的用户只能读，用来查规则还在不在
 const ACCESS: &str = "O:BAG:BAD:(A;;0xf07ff;;;BA)(A;;0xf07ff;;;SY)(A;;0x20080;;;AU)";
 
@@ -81,7 +97,7 @@ const ATTEMPT: Duration = Duration::from_millis(800);
 const PROBE: Duration = Duration::from_secs(5);
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 
-/// 内部入口：`ioswitch __fence install|probe`
+/// 内部入口：`ioswitch __fence install|probe|claude`
 pub const COMMAND: &str = "__fence";
 
 #[derive(Debug)]
@@ -114,6 +130,13 @@ impl From<io::Error> for Problem {
 }
 
 // ---- 规则 ----
+
+/// 一起装、一起删的规则
+struct Group {
+    name: &'static str,
+    provider: GUID,
+    sublayer: GUID,
+}
 
 #[derive(Debug)]
 enum When {
@@ -199,6 +222,35 @@ fn rules() -> Vec<Rule> {
             ]
         })
         .collect()
+}
+
+/// Claude 的服务器地址，不管哪个程序、什么协议。来自官方公布的 Inbound IP addresses：
+/// <https://platform.claude.com/docs/en/api/ip-addresses>。
+/// 下载和静态文件用的是 Google 的公用地址，拦了会误伤别的网站
+fn claude_rules() -> [Rule; 2] {
+    let rule = |v6, when| Rule {
+        name: CLAUDE.name,
+        v6,
+        weight: 1,
+        block: true,
+        when,
+    };
+    [
+        rule(
+            false,
+            vec![
+                When::V4(Ipv4Addr::new(160, 79, 104, 0), 23),
+                When::V4(Ipv4Addr::new(153, 61, 224, 0), 22),
+            ],
+        ),
+        rule(
+            true,
+            vec![When::V6(
+                Ipv6Addr::new(0x2607, 0x6bc0, 0, 0, 0, 0, 0, 0),
+                48,
+            )],
+        ),
+    ]
 }
 
 // ---- WFP ----
@@ -288,8 +340,8 @@ impl Engine {
         result
     }
 
-    /// 删掉自己的全部规则，包括别的版本装的
-    fn clear(&self) -> io::Result<()> {
+    /// 删掉这一组的全部规则，包括别的版本装的
+    fn clear(&self, group: &Group) -> io::Result<()> {
         let mut keys = vec![];
         let mut list = ptr::null_mut();
         // SAFETY: 枚举得到的数组由 FwpmFreeMemory0 释放，枚举句柄用完关闭
@@ -302,7 +354,7 @@ impl Engine {
                     break check(code);
                 }
                 for filter in std::slice::from_raw_parts(found, count as usize) {
-                    if same(&(**filter).subLayerKey, &SUBLAYER) {
+                    if same(&(**filter).subLayerKey, &group.sublayer) {
                         keys.push((**filter).filterKey);
                     }
                 }
@@ -318,17 +370,44 @@ impl Engine {
                 code => check(code),
             };
             gone(
-                FwpmSubLayerDeleteByKey0(self.0, &SUBLAYER),
+                FwpmSubLayerDeleteByKey0(self.0, &group.sublayer),
                 FWP_E_SUBLAYER_NOT_FOUND,
             )?;
             gone(
-                FwpmProviderDeleteByKey0(self.0, &PROVIDER),
+                FwpmProviderDeleteByKey0(self.0, &group.provider),
                 FWP_E_PROVIDER_NOT_FOUND,
             )
         }
     }
 
-    fn add(&self, rule: &Rule, access: PSECURITY_DESCRIPTOR) -> io::Result<()> {
+    /// 换成这些规则，已有的先删掉
+    fn put(&self, group: &Group, rules: &[Rule]) -> io::Result<()> {
+        self.clear(group)?;
+        let (access, _) = descriptor(ACCESS)?;
+        let mut name = wide(group.name);
+        // SAFETY: 全 0 是有效的空结构体
+        let (mut provider, mut layer): (FWPM_PROVIDER0, FWPM_SUBLAYER0) = unsafe { zeroed() };
+        let mut owner = group.provider;
+        provider.providerKey = group.provider;
+        provider.displayData.name = name.as_mut_ptr();
+        provider.flags = FWPM_PROVIDER_FLAG_PERSISTENT;
+        layer.subLayerKey = group.sublayer;
+        layer.displayData.name = name.as_mut_ptr();
+        layer.flags = FWPM_SUBLAYER_FLAG_PERSISTENT;
+        layer.providerKey = &mut owner;
+        // 比其他软件的先判断
+        layer.weight = u16::MAX;
+        // SAFETY: 结构体里的指针都活到调用结束
+        unsafe {
+            check(FwpmProviderAdd0(self.0, &provider, access.0))?;
+            check(FwpmSubLayerAdd0(self.0, &layer, access.0))?;
+        }
+        rules
+            .iter()
+            .try_for_each(|rule| self.add(group, rule, access.0))
+    }
+
+    fn add(&self, group: &Group, rule: &Rule, access: PSECURITY_DESCRIPTOR) -> io::Result<()> {
         // 条件里的指针指向这几个列表，要活到添加完
         let mut descriptors = vec![];
         let mut blobs = vec![];
@@ -390,13 +469,13 @@ impl Engine {
             conditions.push(condition);
         }
         let mut name = wide(rule.name);
-        let mut provider = PROVIDER;
+        let mut provider = group.provider;
         // SAFETY: 全 0 是有效的空规则
         let mut filter: FWPM_FILTER0 = unsafe { zeroed() };
         filter.filterKey = rule.key();
         filter.displayData.name = name.as_mut_ptr();
         filter.providerKey = &mut provider;
-        filter.subLayerKey = SUBLAYER;
+        filter.subLayerKey = group.sublayer;
         filter.layerKey = match rule.v6 {
             false => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             true => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
@@ -417,57 +496,70 @@ impl Engine {
     }
 }
 
-/// 装上规则，已有的先删掉。长期有效，要管理员
+/// 装上断网保护，已有的先删掉。长期有效，要管理员
 pub fn install() -> io::Result<()> {
     let engine = Engine::open()?;
-    let (access, _) = descriptor(ACCESS)?;
-    let mut name = wide("IOSwitch");
-    // SAFETY: 全 0 是有效的空结构体
-    let (mut provider, mut layer): (FWPM_PROVIDER0, FWPM_SUBLAYER0) = unsafe { zeroed() };
-    let mut owner = PROVIDER;
-    provider.providerKey = PROVIDER;
-    provider.displayData.name = name.as_mut_ptr();
-    provider.flags = FWPM_PROVIDER_FLAG_PERSISTENT;
-    layer.subLayerKey = SUBLAYER;
-    layer.displayData.name = name.as_mut_ptr();
-    layer.flags = FWPM_SUBLAYER_FLAG_PERSISTENT;
-    layer.providerKey = &mut owner;
-    // 比其他软件的先判断
-    layer.weight = u16::MAX;
-    engine.change(|| {
-        engine.clear()?;
-        // SAFETY: 结构体里的指针都活到调用结束
-        unsafe {
-            check(FwpmProviderAdd0(engine.0, &provider, access.0))?;
-            check(FwpmSubLayerAdd0(engine.0, &layer, access.0))?;
+    engine.change(|| engine.put(&FENCE, &rules()))
+}
+
+/// 拦不拦直连 Claude 的。长期有效，要管理员
+pub fn block_claude(on: bool) -> io::Result<()> {
+    let engine = Engine::open()?;
+    engine.change(|| match on {
+        true => {
+            engine.clear(&CLAUDE_OFF)?;
+            engine.put(&CLAUDE, &claude_rules())
         }
-        rules()
-            .iter()
-            .try_for_each(|rule| engine.add(rule, access.0))
+        false => {
+            engine.clear(&CLAUDE)?;
+            engine.put(&CLAUDE_OFF, &[])
+        }
     })
 }
 
-/// 删掉规则，要管理员
+/// 全部删掉，要管理员
 pub fn remove() -> io::Result<()> {
     let engine = Engine::open()?;
-    engine.change(|| engine.clear())
+    engine.change(|| {
+        [&FENCE, &CLAUDE, &CLAUDE_OFF]
+            .into_iter()
+            .try_for_each(|group| engine.clear(group))
+    })
 }
 
-/// 装过规则，不管是哪个版本的
-pub fn present() -> bool {
+fn has(group: &Group) -> bool {
     let mut found = ptr::null_mut();
     // SAFETY: 查到的子层由 FwpmFreeMemory0 释放
     Engine::open().is_ok_and(|engine| unsafe {
-        let code = FwpmSubLayerGetByKey0(engine.0, &SUBLAYER, &mut found);
+        let code = FwpmSubLayerGetByKey0(engine.0, &group.sublayer, &mut found);
         FwpmFreeMemory0((&raw mut found).cast());
         code != FWP_E_SUBLAYER_NOT_FOUND as u32
     })
 }
 
-/// 这一版的规则都在。普通权限就能查，不产生拦截记录
+/// 装过任何一组，不管是哪个版本的
+pub fn present() -> bool {
+    [&FENCE, &CLAUDE, &CLAUDE_OFF].into_iter().any(has)
+}
+
+/// 这一版的断网保护都在。普通权限就能查，不产生拦截记录
 pub fn installed() -> io::Result<bool> {
+    all_in_place(&rules())
+}
+
+/// 正在拦直连 Claude 的。普通权限就能查
+pub fn claude_blocked() -> bool {
+    all_in_place(&claude_rules()).unwrap_or(false)
+}
+
+/// 还没装过，或者是别的版本装的。用户关掉的不算
+fn claude_missing() -> bool {
+    !claude_blocked() && !has(&CLAUDE_OFF)
+}
+
+fn all_in_place(rules: &[Rule]) -> io::Result<bool> {
     let engine = Engine::open()?;
-    for rule in rules() {
+    for rule in rules {
         let mut found: *mut FWPM_FILTER0 = ptr::null_mut();
         // SAFETY: 查到的规则由 FwpmFreeMemory0 释放
         let disabled = unsafe {
@@ -751,13 +843,38 @@ impl Watch {
     }
 }
 
-/// 请求管理员确认后装上。用户取消时返回 [`Refused::Cancelled`]
-pub fn request_install(cli: &Path) -> Result<(), Refused> {
-    if process::current_elevated() {
-        return Ok(install()?);
+/// 请求管理员确认后装上断网保护，`claude` 是连直连 Claude 的也拦。都装好了的不再确认。
+/// 用户取消时返回 [`Refused::Cancelled`]
+pub fn request_install(cli: &Path, claude: bool) -> Result<(), Refused> {
+    let ready = || io::Result::Ok(installed()? && !(claude && claude_missing()));
+    if ready().unwrap_or(false) {
+        return Ok(());
     }
-    let code = process::run_elevated(cli, &format!("{COMMAND} install"))?;
-    if code != 0 || !installed()? {
+    if process::current_elevated() {
+        if !installed()? {
+            install()?;
+        }
+        if claude && claude_missing() {
+            block_claude(true)?;
+        }
+        return Ok(());
+    }
+    let also = if claude { " claude" } else { "" };
+    elevate(cli, &format!("install{also}"), ready)
+}
+
+/// 请求管理员确认后打开或关掉对直连 Claude 的拦截
+pub fn request_block_claude(cli: &Path, on: bool) -> Result<(), Refused> {
+    if process::current_elevated() {
+        return Ok(block_claude(on)?);
+    }
+    let args = if on { "claude on" } else { "claude off" };
+    elevate(cli, args, || Ok(claude_blocked() == on))
+}
+
+fn elevate(cli: &Path, args: &str, done: impl Fn() -> io::Result<bool>) -> Result<(), Refused> {
+    let code = process::run_elevated(cli, &format!("{COMMAND} {args}"))?;
+    if code != 0 || !done()? {
         return Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32).into());
     }
     Ok(())
@@ -773,6 +890,7 @@ mod tests {
     fn every_rule_has_its_own_key() {
         let mut keys: Vec<_> = rules()
             .iter()
+            .chain(&claude_rules())
             .map(|rule| {
                 let key = rule.key();
                 (key.data1, key.data2, key.data3, key.data4)
@@ -781,7 +899,7 @@ mod tests {
         let count = keys.len();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!((keys.len(), count), (12, 12));
+        assert_eq!((keys.len(), count), (14, 14));
     }
 
     /// 不要管理员就能打标记，子进程再启动的程序也带着

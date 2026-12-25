@@ -65,6 +65,7 @@ pub fn run() {
             app::launch_app,
             app::find_windows,
             app::install_fence,
+            app::set_block_claude,
             app::set_shell,
             app::pick_program,
             app::pick_folder,

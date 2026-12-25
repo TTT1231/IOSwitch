@@ -992,6 +992,99 @@ fn fence_is_only_removed_after_everything_is_closed() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// 没有标记的普通程序也连不上 Claude 的官方地址，TCP、UDP 和 IPv6 都一样，别的地址照常。
+/// 关掉后更新 IOSwitch 不会又打开。只建立连接，不发送内容
+#[test]
+#[ignore = "会真的去连 Claude、改这台电脑的断网保护和路由，要管理员，只在用完就销毁的机器上跑"]
+fn fence_stops_every_program_from_reaching_claude_directly() {
+    use ioswitch_terminal::fence;
+    use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+    const REFUSED: Option<i32> = Some(10013);
+    let _alone = FENCE.lock().unwrap_or_else(|error| error.into_inner());
+    let run = |args: &[&str]| {
+        let mut command = quiet(cli());
+        assert!(
+            command
+                .arg("__fence")
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let at = |ip: &str| SocketAddr::new(ip.parse::<IpAddr>().unwrap(), 443);
+    let tcp = |ip: &str| {
+        TcpStream::connect_timeout(&at(ip), Duration::from_millis(800))
+            .err()
+            .and_then(|error| error.raw_os_error())
+    };
+    let udp = |ip: &str| {
+        let own = if ip.contains(':') {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let socket = UdpSocket::bind(own).unwrap();
+        socket
+            .send_to(b"x", at(ip))
+            .err()
+            .and_then(|error| error.raw_os_error())
+    };
+    // GitHub 的机器没有 IPv6，直接连报的是没有路由，看不出规则管不管用。加一条走不通的路由
+    for args in [
+        "interface ipv6 add address 1 2001:db8::2/64 store=active",
+        "interface ipv6 add route 2607:6bc0::/47 1 store=active",
+    ] {
+        let _ = quiet(Path::new("netsh")).args(args.split(' ')).output();
+    }
+    let inside = [
+        "160.79.104.0",
+        "160.79.104.10",
+        "160.79.105.255",
+        "153.61.224.1",
+        "153.61.227.255",
+        "2607:6bc0::10",
+        "2607:6bc0:0:ffff::1",
+    ];
+    let outside = [
+        "192.0.2.1",
+        "160.79.106.1",
+        "153.61.228.1",
+        "2607:6bc0:1::1",
+    ];
+
+    fence::remove().unwrap();
+    // 装之前不是别的原因连不上，后面的结果才算数
+    for ip in inside {
+        let (tcp, udp) = (tcp(ip), udp(ip));
+        assert!(tcp != REFUSED && tcp != Some(10051), "{ip}：{tcp:?}");
+        assert!(udp.is_none(), "{ip}：{udp:?}");
+    }
+    run(&["install"]);
+    assert!(!fence::claude_blocked(), "没说要拦也拦了");
+
+    run(&["install", "claude"]);
+    assert!(fence::claude_blocked() && fence::installed().unwrap());
+    for ip in inside {
+        assert_eq!((tcp(ip), udp(ip)), (REFUSED, REFUSED), "{ip}");
+    }
+    for ip in outside {
+        assert!(tcp(ip) != REFUSED && udp(ip) != REFUSED, "误伤了 {ip}");
+    }
+
+    run(&["claude", "off"]);
+    run(&["install", "claude"]);
+    assert!(!fence::claude_blocked(), "用户关掉了又被打开");
+    assert_ne!(tcp("160.79.104.10"), REFUSED);
+    assert!(fence::installed().unwrap(), "断网保护也被关掉了");
+
+    run(&["claude", "on"]);
+    assert_eq!(tcp("160.79.104.10"), REFUSED);
+    fence::remove().unwrap();
+    assert!(!fence::present() && !fence::claude_blocked());
+    fence::install().unwrap();
+}
+
 /// 扮演等待方：收检查程序的两次报告，按共用规则回复。返回收到的阶段和提醒
 fn serve_checks(
     listener: Listener,
