@@ -268,6 +268,9 @@ export interface Snapshot {
     webrtc_guard: boolean;
     /** 网页版的语言跟随出口地区 */
     follow_language: boolean;
+    /** Windows 和终端的时区跟随出口，`timezone_failed` 是没能改 */
+    follow_timezone: boolean;
+    timezone_failed: boolean;
     /** 浏览器数据的存放位置，`browsers_moved` 是用户自己选的 */
     browsers_dir: string;
     browsers_moved: boolean;

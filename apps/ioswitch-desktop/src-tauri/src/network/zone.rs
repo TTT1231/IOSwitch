@@ -1,0 +1,127 @@
+//! Windows 和终端的时区跟随出口。出口的时区由激活后的检查查到，查不到就不改。
+
+use std::{
+    io,
+    net::Ipv4Addr,
+    thread,
+    time::{Duration, Instant},
+};
+
+use super::{Manager, Shared, browser::Environment, ipcheck, lock};
+
+#[derive(Default)]
+pub(super) struct Zone {
+    /// 用户开着「时区跟随出口」
+    on: bool,
+    /// 哪个出口在哪个时区。重新检查没查到时沿用
+    found: Option<(Ipv4Addr, String)>,
+    /// 最近一次没能改 Windows 的时区
+    failed: bool,
+}
+
+impl Shared {
+    /// 按最新的检查结果换时区，返回出口的时区
+    pub(super) fn follow_zone(&self) -> Option<String> {
+        let mut zone = lock(&self.zone);
+        if !zone.on {
+            return None;
+        }
+        // 拿着时区的锁再看档案还在不在，停止之后才查到的结果不会再改时区
+        let (exit, name, done) = {
+            let inner = lock(&self.inner);
+            inner.session.as_ref()?;
+            let exit = inner.state.exit_ip?;
+            let check = inner.state.ip_check.as_ref()?;
+            (
+                exit,
+                Environment::of(check, exit).and_then(|found| found.timezone),
+                check.exit == exit && check.status != ipcheck::Status::Checking,
+            )
+        };
+        let same_exit = zone.found.as_ref().is_some_and(|(ip, _)| *ip == exit);
+        match name {
+            Some(name) => {
+                let next = Some((exit, name));
+                if zone.found != next {
+                    let applied = self.settings.zone.as_ref().zip(next.as_ref());
+                    zone.failed =
+                        applied.is_some_and(|(keeper, (_, name))| keeper.apply(name).is_err());
+                    zone.found = next;
+                }
+            }
+            // 换了出口又查不到，不能留着上一个节点的时区
+            None if done && !same_exit => {
+                let _ = self.restore_zone(&mut zone);
+            }
+            None => {}
+        }
+        zone.found
+            .as_ref()
+            .filter(|(ip, _)| *ip == exit)
+            .map(|(_, name)| name.clone())
+    }
+
+    /// 换回原来的时区
+    fn restore_zone(&self, zone: &mut Zone) -> io::Result<()> {
+        if zone.found.take().is_none() {
+            return Ok(());
+        }
+        let restored = match &self.settings.zone {
+            Some(keeper) => keeper.restore(),
+            None => Ok(()),
+        };
+        zone.failed = restored.is_err();
+        restored
+    }
+
+    /// 档案停了
+    pub(super) fn release_zone(&self) {
+        let _ = self.restore_zone(&mut lock(&self.zone));
+    }
+
+    /// 出口的时区，用来设终端的 `TZ`。激活后几秒内还在查，等一会儿；没开跟随或查不到时为空
+    pub(super) fn timezone(&self) -> Option<String> {
+        let run = self.run_id();
+        let end = Instant::now() + self.settings.browser.region;
+        loop {
+            let found = self.follow_zone();
+            let waiting = lock(&self.zone).on
+                && self.run_id() == run
+                && lock(&self.inner)
+                    .state
+                    .ip_check
+                    .as_ref()
+                    .is_some_and(|check| check.status == ipcheck::Status::Checking);
+            if found.is_some() || !waiting || Instant::now() >= end {
+                return found;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Manager {
+    /// 时区跟不跟随出口。档案正在运行时马上改或复原
+    pub fn follow_timezone(&self, on: bool) -> io::Result<()> {
+        {
+            let mut zone = lock(&self.0.zone);
+            zone.on = on;
+            if !on {
+                return self.0.restore_zone(&mut zone);
+            }
+        }
+        self.0.follow_zone();
+        match self.timezone_failed() {
+            true => Err(io::ErrorKind::PermissionDenied.into()),
+            false => Ok(()),
+        }
+    }
+
+    pub fn timezone_failed(&self) -> bool {
+        lock(&self.0.zone).failed
+    }
+
+    pub fn timezone(&self) -> Option<String> {
+        self.0.timezone()
+    }
+}

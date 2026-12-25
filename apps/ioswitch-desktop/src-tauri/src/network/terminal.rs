@@ -93,6 +93,7 @@ impl Shared {
         // 受管终端是给 Claude Code 用的，和 Claude 网页版条件相同
         let run = self.run_id();
         self.check_node(Platform::Claude, &|| self.run_id() == run)?;
+        let zone = self.timezone();
         let token = protocol::ticket();
         if token.is_empty() {
             return Err(failed("无法生成随机数"));
@@ -224,7 +225,7 @@ impl Shared {
                 raw: None,
                 cwd: app.cwd.clone(),
                 proxy_port: port,
-                extra: vec![],
+                extra: zone.map(|zone| ("TZ".into(), zone)).into_iter().collect(),
                 job,
             }
         } else {
@@ -242,6 +243,7 @@ impl Shared {
                     ticket: &token,
                     badge: badge.unwrap_or_default(),
                     cwd: app.cwd.as_deref(),
+                    zone: zone.as_deref(),
                     temp: &temp,
                 },
             );

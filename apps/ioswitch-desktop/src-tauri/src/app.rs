@@ -82,6 +82,9 @@ pub struct Snapshot {
     pub webrtc_guard: bool,
     /// 网页版的语言跟随出口地区
     pub follow_language: bool,
+    /// Windows 的时区跟随出口，`timezone_failed` 是没能改
+    pub follow_timezone: bool,
+    pub timezone_failed: bool,
     /// 浏览器数据的存放位置，`browsers_moved` 是用户自己选的
     pub browsers_dir: String,
     pub browsers_moved: bool,
@@ -235,6 +238,9 @@ pub(crate) struct Saved {
     /// 网页版的语言不跟随出口地区
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub language_off: bool,
+    /// Windows 的时区不跟随出口
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timezone_off: bool,
     /// 用户选的浏览器数据位置，没选过时放在 IOSwitch 自己的目录里
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browsers_dir: Option<PathBuf>,
@@ -490,6 +496,14 @@ impl Core {
         settings.timeout = Duration::from_secs(15);
         settings.hide_console = cfg!(feature = "desktop-e2e");
         settings.node_rules = !cfg!(feature = "desktop-e2e");
+        #[cfg(not(feature = "desktop-e2e"))]
+        {
+            settings.zone = Some(Arc::new(ioswitch_terminal::zone::Keeper::new(
+                data_dir.join("timezone.json"),
+                Box::new(ioswitch_terminal::zone::System),
+                std::env::current_exe().ok(),
+            )));
+        }
         let core = Self::build(data_dir, default, clash_dir, settings);
         #[cfg(feature = "desktop-e2e")]
         let core = {
@@ -566,6 +580,11 @@ impl Core {
         let powershells = powershells();
         // 上次被强制结束时留下的临时文件，可能含有凭据
         network::clear_temp(&settings);
+        // 上次没来得及复原的时区
+        if let Some(zone) = &settings.zone {
+            let _ = zone.restore();
+        }
+        let follow_timezone = !saved.timezone_off;
         let core = Arc::new(Self {
             clash_dir,
             download_timeout: settings.download_timeout,
@@ -597,6 +616,7 @@ impl Core {
             manager: Manager::new(settings),
         });
         core.manager.set_ipapi_key(ipapi_key);
+        let _ = core.manager.follow_timezone(follow_timezone);
         core.sweep_accounts();
         {
             let mut inner = lock(&core.inner);
@@ -663,6 +683,8 @@ impl Core {
             browsers: Self::browser_entries(&inner.saved),
             webrtc_guard: !inner.saved.webrtc_off,
             follow_language: !inner.saved.language_off,
+            follow_timezone: !inner.saved.timezone_off,
+            timezone_failed: self.manager.timezone_failed(),
             browsers_dir: self.browsers_root(&inner.saved).display().to_string(),
             browsers_moved: inner.saved.browsers_dir.is_some(),
             web_failures: inner.web_failures.clone(),
@@ -681,6 +703,20 @@ impl Core {
         }
         inner.edit(&self.profiles_file, |saved| {
             saved.quiet_quit = !on;
+            Ok(())
+        })
+    }
+
+    /// Windows 和终端的时区跟不跟随出口。没改成就保持原样
+    pub fn set_follow_timezone(&self, on: bool) -> Result<(), String> {
+        if self.manager.follow_timezone(on).is_err() {
+            if on {
+                let _ = self.manager.follow_timezone(false);
+            }
+            return Err("没能改 Windows 的时区，请重试".into());
+        }
+        lock(&self.inner).edit(&self.profiles_file, |saved| {
+            saved.timezone_off = !on;
             Ok(())
         })
     }
@@ -1565,6 +1601,11 @@ pub fn quit(app: tauri::AppHandle, core: State<'_, Arc<Core>>, remember: bool) {
         let _ = core.set_confirm_quit(false);
     }
     app.exit(0);
+}
+
+#[tauri::command]
+pub async fn set_follow_timezone(core: State<'_, Arc<Core>>, on: bool) -> Result<(), String> {
+    blocking(core, move |core| core.set_follow_timezone(on)).await
 }
 
 #[tauri::command]

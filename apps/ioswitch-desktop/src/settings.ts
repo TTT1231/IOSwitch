@@ -129,6 +129,7 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
         </section>
         <section class="card group" data-key="network">
             <div class="row group-head" data-key="head">${icon("network")}<h2>网络</h2></div>
+            <label class="row pref" data-key="timezone"><span>时区跟随出口${snapshot.timezone_failed ? '<span class="pref-bad" role="status">没能改 Windows 的时区</span>' : ""}</span><input type="checkbox" role="switch" class="switch" id="follow-timezone" ${snapshot.follow_timezone ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
             <label class="row pref" data-key="ipv6">IPv6<input type="checkbox" role="switch" class="switch locked" data-tip="为防止泄露，IPv6 已关闭" aria-description="为防止泄露，IPv6 已关闭" disabled /></label>
         </section>
         <section class="card group" data-key="browser">
@@ -348,6 +349,12 @@ export function bindSettings(next: Host) {
         const on = input.checked;
         if (input.id === "confirm-quit")
             return setSwitch(input, "set_confirm_quit", on ? "退出前会先确认" : "退出时不再确认");
+        if (input.id === "follow-timezone")
+            return setSwitch(
+                input,
+                "set_follow_timezone",
+                on ? "电脑和终端的时区会跟随出口" : "已换回原来的时区，开着的终端重新打开后生效",
+            );
         if (input.id === "follow-language")
             return setSwitch(
                 input,

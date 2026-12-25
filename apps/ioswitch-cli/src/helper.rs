@@ -146,7 +146,7 @@ fn spawn(plan: &StartPlan, ssh: &Path) -> std::io::Result<process::Suspended> {
     attach(&mut environment, ssh);
     match shell {
         Some(shell) => shell::finish_env(shell, &mut environment, &plan.extra),
-        None => environment.extend(plan.extra.iter().map(|(k, v)| (k.into(), v.into()))),
+        None => env::overlay(&mut environment, &plan.extra),
     }
     links::set_browser(&mut environment, &std::env::current_exe()?);
     // SAFETY: 桌面端复制给本进程的句柄，计划只收一次

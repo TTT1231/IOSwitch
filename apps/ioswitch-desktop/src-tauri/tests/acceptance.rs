@@ -5905,3 +5905,6 @@ mod terminal_ssh;
 
 #[path = "acceptance/windows.rs"]
 mod windows;
+
+#[path = "acceptance/zone.rs"]
+mod zone;
