@@ -992,6 +992,136 @@ fn fence_is_only_removed_after_everything_is_closed() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// 没有标记的普通程序也连不上 Claude 的官方地址，TCP、UDP 和 IPv6 都一样，别的地址照常。
+/// 关掉后更新 IOSwitch 不会又打开。只建立连接，不发送内容
+#[test]
+#[ignore = "会真的去连 Claude、改这台电脑的断网保护和路由，要管理员，只在用完就销毁的机器上跑"]
+fn fence_stops_every_program_from_reaching_claude_directly() {
+    use ioswitch_terminal::fence;
+    use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+    const REFUSED: Option<i32> = Some(10013);
+    let _alone = FENCE.lock().unwrap_or_else(|error| error.into_inner());
+    let run = |args: &[&str]| {
+        let mut command = quiet(cli());
+        assert!(
+            command
+                .arg("__fence")
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let at = |ip: &str| SocketAddr::new(ip.parse::<IpAddr>().unwrap(), 443);
+    let tcp = |ip: &str| {
+        TcpStream::connect_timeout(&at(ip), Duration::from_millis(800))
+            .err()
+            .and_then(|error| error.raw_os_error())
+    };
+    // UDP 被拦时 Windows 不一定报错，要看对方收没收到
+    let udp = |ip: &str| {
+        let Ok(other) = UdpSocket::bind(SocketAddr::new(ip.parse().unwrap(), 0)) else {
+            return false;
+        };
+        other
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let own = if ip.contains(':') {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let socket = UdpSocket::bind(own).unwrap();
+        let _ = socket.send_to(b"x", other.local_addr().unwrap());
+        other.recv(&mut [0; 8]).is_ok()
+    };
+    // 收 UDP 的地址，临时配在这台机器上，不会发给 Claude。最后两个在 Claude 的地址段外面
+    let here = [
+        "160.79.104.10",
+        "153.61.224.1",
+        "2607:6bc0::10",
+        "160.79.106.1",
+        "2607:6bc0:1::1",
+    ];
+    let (claude, others) = here.split_at(3);
+    // 连 TCP 的地址，都不在这台机器上
+    let inside = [
+        "160.79.104.0",
+        "160.79.105.255",
+        "153.61.224.2",
+        "153.61.227.255",
+        "2607:6bc0:0:ffff::1",
+    ];
+    let outside = [
+        "192.0.2.1",
+        "160.79.106.2",
+        "153.61.228.1",
+        "2607:6bc0:1::2",
+    ];
+
+    fence::remove().unwrap();
+    // GitHub 的机器没有 IPv6，直接连报的是没有路由，看不出规则管不管用。加一条走不通的路由
+    let script = format!(
+        "$card = Get-NetAdapter | Where-Object Status -eq Up | Select-Object -First 1; \
+         Enable-NetAdapterBinding -Name $card.Name -ComponentID ms_tcpip6; \
+         $at = @{{ InterfaceIndex = $card.ifIndex; PolicyStore = 'ActiveStore' }}; \
+         New-NetIPAddress @at -IPAddress 2001:db8::2 -PrefixLength 64; \
+         New-NetRoute @at -DestinationPrefix 2607:6bc0::/47 -NextHop fe80::1; \
+         foreach ($ip in '{}') {{ New-NetIPAddress -InterfaceIndex 1 -PolicyStore ActiveStore \
+         -IPAddress $ip -PrefixLength $(if ($ip -match ':') {{ 128 }} else {{ 32 }}) }}",
+        here.join("','")
+    );
+    let made = quiet("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .unwrap();
+    // 装之前都通，后面连不上才算是拦下的。新地址要过一两秒才能用
+    let ready = || {
+        inside
+            .iter()
+            .all(|ip| ![REFUSED, Some(10051)].contains(&tcp(ip)))
+            && here.iter().all(|ip| udp(ip))
+    };
+    let end = Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        let shown = [text(&made.stdout), text(&made.stderr)].concat();
+        assert!(Instant::now() < end, "地址和路由没有加上：{shown}");
+        thread::sleep(Duration::from_millis(500));
+    }
+    run(&["install"]);
+    assert_eq!(fence::claude_blocked(), None, "没说要拦也拦了");
+
+    run(&["install", "claude"]);
+    assert_eq!(fence::claude_blocked(), Some(true));
+    assert!(fence::installed().unwrap());
+    for ip in inside {
+        assert_eq!(tcp(ip), REFUSED, "{ip}");
+    }
+    for ip in claude {
+        assert!(!udp(ip), "UDP 没有拦住 {ip}");
+    }
+    for ip in outside {
+        assert_ne!(tcp(ip), REFUSED, "误伤了 {ip}");
+    }
+    for ip in others {
+        assert!(udp(ip), "UDP 误伤了 {ip}");
+    }
+
+    run(&["claude", "off"]);
+    run(&["install", "claude"]);
+    assert_eq!(fence::claude_blocked(), Some(false), "用户关掉了又被打开");
+    assert_ne!(tcp("160.79.104.0"), REFUSED);
+    assert!(udp("160.79.104.10"));
+    assert!(fence::installed().unwrap(), "断网保护也被关掉了");
+
+    run(&["claude", "on"]);
+    assert_eq!(tcp("160.79.104.0"), REFUSED);
+    assert!(!udp("160.79.104.10"));
+    fence::remove().unwrap();
+    assert!(!fence::present() && fence::claude_blocked().is_none());
+    fence::install().unwrap();
+}
+
 /// 扮演等待方：收检查程序的两次报告，按共用规则回复。返回收到的阶段和提醒
 fn serve_checks(
     listener: Listener,

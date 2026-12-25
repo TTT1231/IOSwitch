@@ -75,6 +75,9 @@ pub struct Snapshot {
     pub shells: Vec<ShellSettings>,
     /// 从托盘退出前先确认
     pub confirm_quit: bool,
+    /// 拦没拦本机程序直连 Claude 的，还没装过是 None，界面会请用户授权。
+    /// 查的是 Windows 里的规则，不另外保存
+    pub block_claude: Option<bool>,
     /// 填过 ipapi.is 密钥时是它的后四位，供核对；短于 8 位时为空字符串。没填是 None
     pub ipapi_key_tail: Option<String>,
     /// 网页版可以用的浏览器
@@ -627,6 +630,9 @@ impl Core {
         self.sync_proxies();
         self.record_exit();
         let mut manager = self.manager.state();
+        // 界面验收不能给开发的电脑装上，当成用户关掉的，免得弹窗挡住
+        let own = cfg!(feature = "desktop-e2e").then_some(false);
+        let block_claude = fence::claude_blocked().or(own);
         let inner = lock(&self.inner);
         let current = inner.active.as_ref().map(|line| line.proxy.clone());
         if let Some(proxy) = current.and_then(|id| inner.saved.proxy(&id).ok()) {
@@ -652,6 +658,7 @@ impl Core {
             resuming: inner.resuming,
             shells: inner.shells.clone(),
             confirm_quit: !inner.saved.quiet_quit,
+            block_claude,
             ipapi_key_tail: inner.saved.ipapi_key.as_deref().map(|key| {
                 let chars: Vec<char> = key.chars().collect();
                 if chars.len() >= 8 {
@@ -843,12 +850,23 @@ impl Core {
 
     /// 请求管理员确认，装上断网保护
     pub fn install_fence(&self) -> Result<(), String> {
-        let cli = self.manager.settings().cli.as_deref();
-        let cli = cli.ok_or("缺少 ioswitch.exe，请重新安装 IOSwitch")?;
-        fence::request_install(cli).map_err(|refused| match refused {
+        fence::request_install(self.cli()?, true).map_err(|refused| match refused {
             Refused::Cancelled => "没有管理员确认，断网保护没有安装".into(),
             Refused::Failed(_) => "断网保护没有装上，请重试".into(),
         })
+    }
+
+    /// 请求管理员确认，打开或关掉对直连 Claude 的拦截
+    pub fn set_block_claude(&self, on: bool) -> Result<(), String> {
+        fence::request_block_claude(self.cli()?, on).map_err(|refused| match refused {
+            Refused::Cancelled => "没有管理员确认，没有更改".into(),
+            Refused::Failed(_) => "没有改成，请重试".into(),
+        })
+    }
+
+    fn cli(&self) -> Result<&Path, String> {
+        let cli = self.manager.settings().cli.as_deref();
+        cli.ok_or_else(|| "缺少 ioswitch.exe，请重新安装 IOSwitch".into())
     }
 
     /// 按设置打开受管终端。`cwd` 是 CLI 发起命令时的目录，桌面菜单打开时用用户目录
@@ -1638,6 +1656,11 @@ pub async fn launch_app(core: State<'_, Arc<Core>>, id: String) -> Result<u32, S
 #[tauri::command]
 pub async fn install_fence(core: State<'_, Arc<Core>>) -> Result<(), String> {
     blocking(core, |core| core.install_fence()).await
+}
+
+#[tauri::command]
+pub async fn set_block_claude(core: State<'_, Arc<Core>>, on: bool) -> Result<(), String> {
+    blocking(core, move |core| core.set_block_claude(on)).await
 }
 
 /// 进入设置页和切回来时找一次终端窗口，不用一直查
