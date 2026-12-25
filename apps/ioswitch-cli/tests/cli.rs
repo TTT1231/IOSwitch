@@ -1018,60 +1018,75 @@ fn fence_stops_every_program_from_reaching_claude_directly() {
             .err()
             .and_then(|error| error.raw_os_error())
     };
+    // UDP 被拦时 Windows 不一定报错，要看对方收没收到
     let udp = |ip: &str| {
+        let Ok(other) = UdpSocket::bind(SocketAddr::new(ip.parse().unwrap(), 0)) else {
+            return false;
+        };
+        other
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
         let own = if ip.contains(':') {
             "[::]:0"
         } else {
             "0.0.0.0:0"
         };
         let socket = UdpSocket::bind(own).unwrap();
-        socket
-            .send_to(b"x", at(ip))
-            .err()
-            .and_then(|error| error.raw_os_error())
+        let _ = socket.send_to(b"x", other.local_addr().unwrap());
+        other.recv(&mut [0; 8]).is_ok()
     };
-    fence::remove().unwrap();
-    // GitHub 的机器没有 IPv6，直接连报的是没有路由，看不出规则管不管用。加一条走不通的路由
-    let made = quiet("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "$card = Get-NetAdapter | Where-Object Status -eq Up | Select-Object -First 1; \
-             Enable-NetAdapterBinding -Name $card.Name -ComponentID ms_tcpip6; \
-             $at = @{ InterfaceIndex = $card.ifIndex; PolicyStore = 'ActiveStore' }; \
-             New-NetIPAddress @at -IPAddress 2001:db8::2 -PrefixLength 64; \
-             New-NetRoute @at -DestinationPrefix 2607:6bc0::/47 -NextHop fe80::1",
-        ])
-        .output()
-        .unwrap();
-    // 新地址要过一两秒才能用
-    let end = Instant::now() + Duration::from_secs(15);
-    while tcp("2607:6bc0::10") == Some(10051) {
-        let shown = [text(&made.stdout), text(&made.stderr)].concat();
-        assert!(Instant::now() < end, "IPv6 路由没有加上：{shown}");
-        thread::sleep(Duration::from_millis(500));
-    }
+    // 收 UDP 的地址，临时配在这台机器上，不会发给 Claude。最后两个在 Claude 的地址段外面
+    let here = [
+        "160.79.104.10",
+        "153.61.224.1",
+        "2607:6bc0::10",
+        "160.79.106.1",
+        "2607:6bc0:1::1",
+    ];
+    let (claude, others) = here.split_at(3);
+    // 连 TCP 的地址，都不在这台机器上
     let inside = [
         "160.79.104.0",
-        "160.79.104.10",
         "160.79.105.255",
-        "153.61.224.1",
+        "153.61.224.2",
         "153.61.227.255",
-        "2607:6bc0::10",
         "2607:6bc0:0:ffff::1",
     ];
     let outside = [
         "192.0.2.1",
-        "160.79.106.1",
+        "160.79.106.2",
         "153.61.228.1",
-        "2607:6bc0:1::1",
+        "2607:6bc0:1::2",
     ];
 
-    // 装之前不是别的原因连不上，后面的结果才算数
-    for ip in inside {
-        let (tcp, udp) = (tcp(ip), udp(ip));
-        assert!(tcp != REFUSED && tcp != Some(10051), "{ip}：{tcp:?}");
-        assert!(udp.is_none(), "{ip}：{udp:?}");
+    fence::remove().unwrap();
+    // GitHub 的机器没有 IPv6，直接连报的是没有路由，看不出规则管不管用。加一条走不通的路由
+    let script = format!(
+        "$card = Get-NetAdapter | Where-Object Status -eq Up | Select-Object -First 1; \
+         Enable-NetAdapterBinding -Name $card.Name -ComponentID ms_tcpip6; \
+         $at = @{{ InterfaceIndex = $card.ifIndex; PolicyStore = 'ActiveStore' }}; \
+         New-NetIPAddress @at -IPAddress 2001:db8::2 -PrefixLength 64; \
+         New-NetRoute @at -DestinationPrefix 2607:6bc0::/47 -NextHop fe80::1; \
+         foreach ($ip in '{}') {{ New-NetIPAddress -InterfaceIndex 1 -PolicyStore ActiveStore \
+         -IPAddress $ip -PrefixLength $(if ($ip -match ':') {{ 128 }} else {{ 32 }}) }}",
+        here.join("','")
+    );
+    let made = quiet("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .unwrap();
+    // 装之前都通，后面连不上才算是拦下的。新地址要过一两秒才能用
+    let ready = || {
+        inside
+            .iter()
+            .all(|ip| ![REFUSED, Some(10051)].contains(&tcp(ip)))
+            && here.iter().all(|ip| udp(ip))
+    };
+    let end = Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        let shown = [text(&made.stdout), text(&made.stderr)].concat();
+        assert!(Instant::now() < end, "地址和路由没有加上：{shown}");
+        thread::sleep(Duration::from_millis(500));
     }
     run(&["install"]);
     assert!(!fence::claude_blocked(), "没说要拦也拦了");
@@ -1079,20 +1094,28 @@ fn fence_stops_every_program_from_reaching_claude_directly() {
     run(&["install", "claude"]);
     assert!(fence::claude_blocked() && fence::installed().unwrap());
     for ip in inside {
-        assert_eq!((tcp(ip), udp(ip)), (REFUSED, REFUSED), "{ip}");
+        assert_eq!(tcp(ip), REFUSED, "{ip}");
+    }
+    for ip in claude {
+        assert!(!udp(ip), "UDP 没有拦住 {ip}");
     }
     for ip in outside {
-        assert!(tcp(ip) != REFUSED && udp(ip) != REFUSED, "误伤了 {ip}");
+        assert_ne!(tcp(ip), REFUSED, "误伤了 {ip}");
+    }
+    for ip in others {
+        assert!(udp(ip), "UDP 误伤了 {ip}");
     }
 
     run(&["claude", "off"]);
     run(&["install", "claude"]);
     assert!(!fence::claude_blocked(), "用户关掉了又被打开");
-    assert_ne!(tcp("160.79.104.10"), REFUSED);
+    assert_ne!(tcp("160.79.104.0"), REFUSED);
+    assert!(udp("160.79.104.10"));
     assert!(fence::installed().unwrap(), "断网保护也被关掉了");
 
     run(&["claude", "on"]);
-    assert_eq!(tcp("160.79.104.10"), REFUSED);
+    assert_eq!(tcp("160.79.104.0"), REFUSED);
+    assert!(!udp("160.79.104.10"));
     fence::remove().unwrap();
     assert!(!fence::present() && !fence::claude_blocked());
     fence::install().unwrap();
