@@ -49,6 +49,9 @@ struct Record {
     /// 自带扩展换过几次位置
     #[serde(default)]
     extension: u32,
+    /// Edge 新标签页的推广关过一次了
+    #[serde(default)]
+    new_tab: bool,
 }
 
 /// 网站语言和浏览器菜单怎么处理
@@ -276,6 +279,10 @@ impl UserData {
             self.set_defaults(&mut prefs)?;
         }
         if self.browser == Browser::Edge {
+            if fresh || !record.new_tab {
+                clean_new_tab(&mut prefs);
+                record.new_tab = true;
+            }
             object(&mut prefs, "profile").insert("name".into(), label.into());
             let edge = object(&mut prefs, "edge");
             // Edge 会把 Windows 的地区告诉网站，菜单是繁体时网站仍读到 zh-CN。2 是从不
@@ -403,6 +410,34 @@ fn browser_time(time: SystemTime) -> u64 {
     const TO_UNIX: Duration = Duration::from_secs(11_644_473_600);
     let since = time.duration_since(UNIX_EPOCH).unwrap_or_default() + TO_UNIX;
     since.as_micros() as u64
+}
+
+/// 关掉 Edge 新标签页里的推广和资讯，和用户在它的「页面设置」里关掉一样
+fn clean_new_tab(prefs: &mut Value) {
+    const NAVIGATION: &str = "recommended_sites";
+    let page = object(prefs, "ntp");
+    // 显示推广链接
+    page.insert("hide_default_top_sites".into(), true.into());
+    // 在新选项卡中打开
+    page.insert("topsites_open_in_new_tab".into(), false.into());
+    // 显示内容，连同小工具和信息流。布局是 3（自定义）时才按这一项来
+    page.insert("news_feed_display".into(), "off".into());
+    page.insert("layout_mode".into(), 3.into());
+    // 网站导航没有单独的设置，只记在用户做过的选择里
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let choice = json!({
+        "setting": NAVIGATION,
+        "source": "ntp",
+        "timestamp": now.unwrap_or_default().as_millis() as u64,
+        "value": 0,
+    });
+    let mut choices = match page.remove("record_user_choices") {
+        Some(Value::Array(choices)) => choices,
+        _ => vec![],
+    };
+    choices.retain(|choice| choice["setting"] != NAVIGATION);
+    choices.push(choice);
+    page.insert("record_user_choices".into(), choices.into());
 }
 
 fn set_language(prefs: &mut Value, list: Option<&str>) {
@@ -713,6 +748,49 @@ mod tests {
             round(&data, Language::Unknown);
             assert_eq!(shown(), Some(false));
             assert!(!file.exists());
+        }
+    }
+
+    /// 以前就有的账号也关一次，别的选择留着。用户自己再打开的不动
+    #[test]
+    fn edge_new_tab_is_cleaned_only_once() {
+        for browser in Browser::ALL {
+            let temp = Temp::new(&format!("new-tab-{}", browser.folder()));
+            let data = UserData::new(&temp.0, browser);
+            fs::create_dir_all(data.profile()).unwrap();
+            let old = json!({"ntp": {
+                "news_feed_display": "always",
+                "record_user_choices": [
+                    {"setting": "recommended_sites", "value": 2},
+                    {"setting": "other", "value": 1},
+                ],
+            }});
+            data.save(&old).unwrap();
+            round(&data, Language::Unknown);
+            let page = data.preferences().unwrap()["ntp"].clone();
+            if browser == Browser::Chrome {
+                assert_eq!(page, old["ntp"]);
+                continue;
+            }
+            assert_eq!(page["hide_default_top_sites"], true);
+            assert_eq!(page["topsites_open_in_new_tab"], false);
+            assert_eq!(page["news_feed_display"], "off");
+            assert_eq!(page["layout_mode"], 3);
+            let choices = page["record_user_choices"].as_array().unwrap();
+            let choices: Vec<_> = choices
+                .iter()
+                .map(|choice| (choice["setting"].as_str().unwrap(), &choice["value"]))
+                .collect();
+            assert_eq!(
+                choices,
+                [("other", &json!(1)), ("recommended_sites", &json!(0))]
+            );
+            change(&data, |prefs| {
+                prefs["ntp"]["news_feed_display"] = "always".into();
+            });
+            round(&data, Language::Unknown);
+            let page = data.preferences().unwrap()["ntp"].clone();
+            assert_eq!(page["news_feed_display"], "always");
         }
     }
 

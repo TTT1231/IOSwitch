@@ -69,9 +69,8 @@ pub struct Launch {
     pub program: PathBuf,
     /// 账号自己的目录
     pub dir: PathBuf,
-    pub url: String,
-    /// `url` 是终端里来的网页，已经打开时也要在原窗口里打开它
-    pub link: bool,
+    /// 终端里来的网页，已经打开时也要在原窗口里打开它。没有就打开新标签页
+    pub link: Option<String>,
     pub follow_language: bool,
     pub webrtc: bool,
 }
@@ -181,7 +180,7 @@ impl Shared {
         let (ticket, proxy_port) = loop {
             match self.reserve_browser(launch)? {
                 Reserved::New(ticket, port) => break (ticket, port),
-                Reserved::Open(job, port) if launch.link => {
+                Reserved::Open(job, port) if launch.link.is_some() => {
                     return self.add_page(&job, launch, port);
                 }
                 Reserved::Open(job, _) => {
@@ -189,7 +188,7 @@ impl Shared {
                     return Ok(());
                 }
                 // 正在打开的不重复启动。终端里来的网页等它打开，不能丢
-                Reserved::Busy if !launch.link => return Ok(()),
+                Reserved::Busy if launch.link.is_none() => return Ok(()),
                 Reserved::Busy if Instant::now() >= end => return Err(self.broken(launch)),
                 Reserved::Busy => thread::sleep(Duration::from_millis(100)),
             }
@@ -282,7 +281,7 @@ impl Shared {
             (launch.webrtc && launch.browser == Browser::Edge).then(|| data.extension());
         let mut args = browser::args(&data, proxy_port, extension.as_deref(), launch.webrtc);
         args.extend(self.settings.browser.args.iter().cloned());
-        args.push(launch.url.clone().into());
+        args.extend(launch.link.iter().map(OsString::from));
         let env = without_compat(std::env::vars_os().collect());
         job.start(|| spawn_detached(&launch.program, &args, &env))
             .map_err(|_| self.broken(launch))?;
@@ -502,7 +501,7 @@ impl Shared {
         Ok(report)
     }
 
-    /// 正常打开账号网站。在同一把锁里核对运行编号和出口，出口变了返回假，要重新核对
+    /// 正常打开窗口。不给网址，浏览器自己打开新标签页。在同一把锁里核对运行编号和出口，出口变了返回假，要重新核对
     fn show_browser(
         &self,
         ticket: &Ticket<'_>,
@@ -513,7 +512,9 @@ impl Shared {
     ) -> Result<bool, Error> {
         let name = (launch.browser == Browser::Chrome)
             .then(|| format!("--window-name={}", launch.label).into());
-        let last = name.into_iter().chain([launch.url.clone().into()]);
+        let last = name
+            .into_iter()
+            .chain(launch.link.iter().map(OsString::from));
         let command = self
             .command(ticket, launch, args, last)
             .ok_or_else(|| problem(CHANGED))?;
