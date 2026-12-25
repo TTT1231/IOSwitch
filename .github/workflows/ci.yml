@@ -59,6 +59,9 @@ jobs:
               run: cargo run --manifest-path apps/ioswitch-cli/Cargo.toml -- __fence install
             - name: Shared terminal tests
               run: cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml
+            # 会改整台机器的时区，只在这里跑
+            - name: Time zone test
+              run: cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml system_zone -- --ignored
             - name: CLI tests
               run: cargo test --manifest-path apps/ioswitch-cli/Cargo.toml
             # 会删掉整台机器的断网保护，放在最后

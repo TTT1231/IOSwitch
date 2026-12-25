@@ -197,6 +197,8 @@ pub struct Prepared {
     pub proxy_port: u16,
     /// 写进子 Shell 的来源标记
     pub marker: String,
+    /// 节点所在的时区，写进子 Shell 的 `TZ`
+    pub timezone: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

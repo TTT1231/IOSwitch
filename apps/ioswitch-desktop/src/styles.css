@@ -1148,6 +1148,11 @@ button.chip:is(.warn, .bad):hover:enabled {
 .pref {
     justify-content: space-between;
 }
+.pref-bad {
+    margin-left: 12px;
+    color: var(--bad);
+    font-size: 13px;
+}
 /* 没有标题的一栏，上下留白一样 */
 .pref:first-child {
     padding-top: 4px;

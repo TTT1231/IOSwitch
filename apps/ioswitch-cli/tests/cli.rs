@@ -202,6 +202,7 @@ fn prepared() -> Reply {
         node: "US01".into(),
         proxy_port: PORT,
         marker: protocol::marker("p1", "r1"),
+        timezone: Some("Asia/Tokyo".into()),
     })
 }
 

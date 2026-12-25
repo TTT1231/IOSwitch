@@ -31,6 +31,10 @@ fn serve(core: &Arc<app::Core>) -> Option<ipc::Server> {
 }
 
 pub fn run() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if ioswitch_terminal::zone::invoked(&args) {
+        return;
+    }
     if !tray::single_instance() {
         return;
     }
@@ -78,6 +82,7 @@ pub fn run() {
             app::test_proxy,
             app::quit,
             app::set_confirm_quit,
+            app::set_follow_timezone,
             app::set_ipapi_key,
             app::clear_ipapi_key,
             app::open_ipapi_signup,

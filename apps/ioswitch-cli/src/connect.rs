@@ -170,6 +170,7 @@ fn start(
             ticket: &ticket,
             badge: PLAIN_BADGE,
             cwd: Some(cwd),
+            zone: prepared.timezone.as_deref(),
             temp: &temp,
         },
     );

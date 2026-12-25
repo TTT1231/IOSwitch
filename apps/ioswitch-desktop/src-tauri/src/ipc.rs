@@ -306,6 +306,7 @@ fn prepare(
             node: profile.node.clone(),
             proxy_port: run.proxy_port,
             marker: protocol::marker(&run.profile, &run.run),
+            timezone: core.manager.timezone(),
         },
         run,
     ))

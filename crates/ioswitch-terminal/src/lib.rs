@@ -21,3 +21,5 @@ pub mod ssh;
 pub mod tools;
 #[cfg(windows)]
 pub mod webrtc;
+#[cfg(windows)]
+pub mod zone;

@@ -1607,7 +1607,7 @@ pub struct Host {
     pub place: Option<String>,
     pub isp: Option<String>,
     pub asn: Option<u32>,
-    /// 只在后端用来核对网页版的时区
+    /// 只在后端用：Windows 和终端的时区跟着它，也用来核对网页版的
     #[serde(skip)]
     pub timezone: Option<String>,
     /// 看到它的网站，例如 claude.ai、browserleaks

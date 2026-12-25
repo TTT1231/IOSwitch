@@ -227,6 +227,8 @@ impl Shared {
             let exit = self.exit(&ticket)?;
             let Environment { language, timezone } =
                 self.environment(&ticket, exit).unwrap_or_default();
+            // 浏览器启动时读 Windows 的时区，要先改好
+            self.follow_zone();
             let (report, first, menu) =
                 self.check_browser(&ticket, launch, &data, &args, language, timezone.as_deref())?;
             fresh |= first;

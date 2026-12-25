@@ -56,6 +56,7 @@ pub fn powershell_script(port: u16, profiles: &[&str]) -> String {
     fix.push_str("    ");
     fix.push_str(&web);
     // 用户配置可能又把别的 ssh 排到前面
+    fix.push_str("    if ($env:IOSWITCH_TZ) { $env:TZ = $env:IOSWITCH_TZ }\n");
     fix.push_str("    if ($env:IOSWITCH_SSH -and -not $env:PATH.StartsWith(\"$env:IOSWITCH_SSH;\")) { $env:PATH = \"$env:IOSWITCH_SSH;$env:PATH\" }\n");
     format!(
         r#"{web}Write-Host "$(if ($PSVersionTable.PSEdition -eq 'Core') {{ 'PowerShell' }} else {{ 'Windows PowerShell' }}) $($PSVersionTable.PSVersion)"
@@ -114,6 +115,7 @@ pub fn cmd_line(port: u16, badge: bool) -> String {
             .into_iter()
             .map(|(key, value)| format!("set \"{key}={value}\"")),
     );
+    parts.push(r#"(if defined IOSWITCH_TZ set "TZ=%IOSWITCH_TZ%")"#.into());
     parts.push(r#"(if defined IOSWITCH_CWD cd /d "%IOSWITCH_CWD%")"#.into());
     if badge {
         // 用带引号的 set：prompt 命令会把 & 前的空格也算进提示符
@@ -150,6 +152,7 @@ fi
 "$IOSWITCH_CHECK" __check profile || exit 1
 unset {names}
 export {exports}
+[ -n "$IOSWITCH_TZ" ] && export TZ="$IOSWITCH_TZ"
 __ioswitch_path
 unset -f __ioswitch_path
 [ -n "$IOSWITCH_CWD" ] && cd "$IOSWITCH_CWD"
@@ -236,6 +239,8 @@ pub struct Context<'a> {
     pub ticket: &'a str,
     pub badge: &'a str,
     pub cwd: Option<&'a Path>,
+    /// 节点所在的时区，例如 `Asia/Tokyo`。不知道时不改用户的 `TZ`
+    pub zone: Option<&'a str>,
     /// 放 Git Bash 启动文件的目录
     pub temp: &'a Path,
 }
@@ -247,7 +252,7 @@ pub fn launch(shell: Shell, context: &Context) -> Launch {
             bash_rc(context.port),
         )
     });
-    let extra = extra(
+    let mut extra = extra(
         shell,
         context.check,
         context.report,
@@ -256,6 +261,11 @@ pub fn launch(shell: Shell, context: &Context) -> Launch {
         context.cwd,
         rc.as_ref().map(|(path, _)| path.as_path()),
     );
+    if let Some(zone) = context.zone {
+        // 用户的启动脚本可能又改了 TZ，由启动脚本再设一次
+        extra.push(("TZ".into(), zone.into()));
+        extra.push(("IOSWITCH_TZ".into(), zone.into()));
+    }
     let (args, raw) = match shell {
         Shell::PowerShell => (powershell_args(context.port), None),
         Shell::Cmd => (
@@ -293,7 +303,7 @@ pub fn finish_env(
     {
         env.push(("PROMPT".into(), "$P$G".into()));
     }
-    env.extend(extra.iter().map(|(key, value)| (key.into(), value.into())));
+    env::overlay(env, extra);
     // 用户配置又改了 PATH 时，启动脚本把 cli/ssh 和 cli/claude 一起放回最前面
     let claude = env
         .iter()
@@ -378,6 +388,9 @@ mod tests {
         let bash = bash_rc(7890);
         assert!(bash.contains("export http_proxy='http://127.0.0.1:7890'"));
         assert!(bash.contains(" ALL_PROXY "));
+        for script in [cmd, ps, bash] {
+            assert!(script.contains("IOSWITCH_TZ"));
+        }
     }
 
     #[test]

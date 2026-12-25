@@ -16,6 +16,7 @@ pub mod subscription;
 pub mod system;
 mod terminal;
 mod window;
+mod zone;
 
 use std::{
     ffi::OsString,
@@ -39,6 +40,7 @@ pub(crate) use config::WEB_HOST;
 pub use config::render;
 use ioswitch_terminal::fence::{Fence, Problem, Watch};
 pub use ioswitch_terminal::protocol::Shell;
+use ioswitch_terminal::zone::Keeper;
 use process::{Apps, Job};
 pub use process::{Connection, UdpEndpoint, connections, listeners, stop_starting, udp_endpoints};
 use rules::Verdict;
@@ -148,6 +150,8 @@ pub struct Settings {
     pub fence: Option<Fence>,
     /// 账号网页版的浏览器
     pub browser: crate::browser::Options,
+    /// 改 Windows 的时区。为空时不改，测试不能动电脑的时区
+    pub zone: Option<Arc<Keeper>>,
 }
 
 impl Settings {
@@ -182,6 +186,7 @@ impl Settings {
             cli: None,
             fence: None,
             browser: crate::browser::Options::default(),
+            zone: None,
         }
     }
 }
@@ -344,6 +349,8 @@ struct Shared {
     linker: Mutex<Option<Linker>>,
     /// 给 Chrome 写了 WebRTC 策略，还没告诉用户
     chrome_policy: AtomicBool,
+    /// 要先锁它再锁 `inner`
+    zone: Mutex<zone::Zone>,
 }
 
 struct Inner {
@@ -541,6 +548,7 @@ impl Manager {
             updater: Mutex::new(None),
             linker: Mutex::new(None),
             chrome_policy: AtomicBool::new(false),
+            zone: Mutex::new(zone::Zone::default()),
         }))
     }
 
@@ -748,6 +756,7 @@ impl Manager {
         match self.0.clean(true) {
             Ok(()) => {
                 lock(&self.0.inner).state = State::empty(Status::Stopped);
+                self.0.release_zone();
                 Ok(())
             }
             Err(error) => {
@@ -762,13 +771,14 @@ impl Manager {
         loop {
             if let Ok(_flow) = self.0.flow.try_lock() {
                 let _ = self.0.clean(true);
-                return;
+                break;
             }
             if lock(&self.0.inner).state.status == Status::Starting {
-                return;
+                break;
             }
             thread::sleep(Duration::from_millis(50));
         }
+        let _ = self.follow_timezone(false);
     }
 
     pub fn state(&self) -> State {
@@ -1472,6 +1482,8 @@ impl Shared {
             error: Some(message),
             ..State::empty(Status::Failed)
         };
+        drop(inner);
+        self.release_zone();
     }
 
     /// 在后台检查出口和 DNS 的地区，不挡激活和应用。上一次还没查完就作废，
@@ -1528,6 +1540,8 @@ impl Shared {
                         };
                         inner.state.ip_check = Some(check);
                     }
+                    drop(inner);
+                    shared.follow_zone();
                 }
             };
             ipcheck::run(&plan, exit, &get, &stop, &report);
