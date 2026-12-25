@@ -135,7 +135,6 @@ impl Desktop {
             .env_remove("IOSWITCH_E2E_CONFIG")
             .env_remove("IOSWITCH_E2E_NODE")
             .env_remove("IOSWITCH_E2E_NODE_2")
-            .env_remove("IOSWITCH_E2E_PROVIDER_DIR")
             .current_dir(dir)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())

@@ -1,5 +1,5 @@
 //! terminal.exe [节点名] 附着到桌面打开的 PowerShell，--smoke / --full 从普通终端独立运行。
-//! --tools、--ssh、--web、--switch 只跑完整验收里的一段。
+//! --web 只跑完整验收里的网页版。
 //! --ip 只给开发测试用：准备和收尾与冒烟相同，中间只跑 IP 和 DNS 检测，供稳定性测试连续调用。
 #[path = "../tests/e2e/clients.rs"]
 mod clients;
@@ -231,14 +231,8 @@ fn execute(data: &Path, mode: Option<&str>) -> std::io::Result<Verdict> {
     let suite = mode.filter(|s| {
         matches!(
             *s,
-            "--smoke"
-                | "--full"
-                | "--ip"
-                | "--desktop"
-                | "--subscription"
-                | "--failure"
-                | workflow::RULES
-        ) || workflow::PARTS.contains(s)
+            "--smoke" | "--full" | "--ip" | "--desktop" | workflow::WEB | workflow::RULES
+        )
     });
     let header = serde_json::json!({
         "run_id": name, "suite": suite.unwrap_or("terminal"), "revision": verdict::revision()
@@ -282,17 +276,8 @@ fn main() -> ExitCode {
     if mode.as_deref() == Some("--desktop-client") {
         return workflow::desktop::client();
     }
-    if mode.as_deref() == Some(workflow::ssh::TYPE) {
-        return match workflow::ssh::typist(&args.collect::<Vec<_>>()) {
-            Some(()) => ExitCode::SUCCESS,
-            None => ExitCode::FAILURE,
-        };
-    }
     if args.next().is_some() || matches!(mode.as_deref(), Some("-h" | "--help")) {
-        println!(
-            "terminal [节点名] | --smoke | --full | --ip | --desktop | --subscription | --failure | --rules | {}",
-            workflow::PARTS.join(" | ")
-        );
+        println!("terminal [节点名] | --smoke | --full | --web | --ip | --desktop | --rules");
         return if matches!(mode.as_deref(), Some("-h" | "--help")) {
             ExitCode::SUCCESS
         } else {

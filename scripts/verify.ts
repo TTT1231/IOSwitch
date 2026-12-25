@@ -76,10 +76,10 @@ export function describe(command: string, code: number, output: string): Row {
     let name = `\`${command}\``;
     let result: string | undefined;
 
-    const e2e = [...text.matchAll(/^(模拟线路：)?通过 (\d+)，失败 (\d+)，未执行 (\d+)$/gm)].at(-1);
+    const e2e = [...text.matchAll(/^通过 (\d+)，失败 (\d+)，未执行 (\d+)$/gm)].at(-1);
     if (e2e) {
-        name += e2e[1] ? "（模拟线路）" : "（真实线路）";
-        result = `${e2e[2]} 项通过、${e2e[3]} 失败、${e2e[4]} 未执行`;
+        name += "（真实线路）";
+        result = `${e2e[1]} 项通过、${e2e[2]} 失败、${e2e[3]} 未执行`;
     } else if (/^ℹ pass \d+/m.test(text)) {
         const [pass, fail, skipped] = ["pass", "fail", "skipped"].map(k =>
             sum(text, new RegExp(`^ℹ ${k} (\\d+)`, "gm")),

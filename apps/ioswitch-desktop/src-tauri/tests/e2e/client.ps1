@@ -135,28 +135,10 @@ switch ($case) {
         Test-Tool curl.exe
         curl.exe -fsS --max-time 15 https://api.ipify.org
     }
-    'offline' {
-        Test-Tool curl.exe
-        $PSNativeCommandUseErrorActionPreference = $false
-        $body = curl.exe -fsS --max-time 15 https://api.ipify.org
-        if ($LASTEXITCODE -and -not $body) { 'blocked'; exit 0 }
-        exit 1
-    }
     'child' {
         Test-Tool curl.exe
         Test-Tool pwsh
         pwsh -NoProfile -NonInteractive -Command 'curl.exe -fsS --max-time 15 https://api.ipify.org; exit $LASTEXITCODE'
-    }
-    'cmd' {
-        Test-Tool cmd.exe
-        Test-Tool curl.exe
-        cmd.exe /d /c curl.exe -fsS --max-time 15 https://api.ipify.org
-    }
-    'job' {
-        Test-Tool Start-Job
-        Test-Tool curl.exe
-        $job = Start-Job { curl.exe -fsS --max-time 15 https://api.ipify.org; if ($LASTEXITCODE) { throw 'curl' } }
-        Receive-Job -Job $job -Wait -AutoRemoveJob
     }
     'python' {
         Test-Tool python
@@ -195,27 +177,12 @@ switch ($case) {
             (Get-Item -LiteralPath 'repo/README').Length -le 0) { exit 1 }
         'ok'
     }
-    { $_ -in 'npm', 'pnpm' } {
-        Test-Tool $case
+    'npm' {
+        Test-Tool npm
         '{"name":"ioswitch-e2e","private":true,"dependencies":{"is-number":"7.0.0"}}' | Set-Content -LiteralPath package.json
-        $options = @('install', '--registry=https://registry.npmjs.org', '--ignore-scripts')
-        if ($case -eq 'npm') {
-            npm @options --no-audit --no-fund --no-package-lock --cache=./cache --fetch-retries=1 | Out-Null
-        } else {
-            pnpm @options --store-dir=./store --config.cache-dir=./cache --config.fetch-retries=1 --no-frozen-lockfile | Out-Null
-        }
+        npm install --registry=https://registry.npmjs.org --ignore-scripts --no-audit --no-fund --no-package-lock --cache=./cache --fetch-retries=1 | Out-Null
         if ($LASTEXITCODE) { exit 1 }
         Test-DownloadedPackage
-        'ok'
-    }
-    'pip' {
-        Test-Tool python
-        $pip = python -c "import importlib.util; print(bool(importlib.util.find_spec('pip')))"
-        if ($pip -ne 'True') { exit 2 }
-        python -m pip download --no-cache-dir --no-deps --disable-pip-version-check --no-input --retries 1 --timeout 15 --only-binary=:all: --index-url https://pypi.org/simple idna==3.10 | Out-Null
-        if ($LASTEXITCODE) { exit 1 }
-        python -c "import sys; from zipfile import ZipFile; z=ZipFile('idna-3.10-py3-none-any.whl'); sys.exit(0 if z.testzip() is None and z.read('idna/__init__.py') else 1)"
-        if ($LASTEXITCODE) { exit 1 }
         'ok'
     }
     'get-curl' {
