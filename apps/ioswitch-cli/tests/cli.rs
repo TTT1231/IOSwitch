@@ -1061,9 +1061,12 @@ fn fence_stops_every_program_from_reaching_claude_directly() {
     ];
 
     fence::remove().unwrap();
-    // GitHub 的机器没有 IPv6，直接连报的是没有路由，看不出规则管不管用。加一条走不通的路由
+    // GitHub 的机器没有 IPv6，直接连报的是没有路由，看不出规则管不管用。加一条走不通的路由。
+    // 机器可能有几块网卡，有的没有绑定 TCP/IP，加不了地址，所以取默认路由用的那块
     let script = format!(
-        "$card = Get-NetAdapter | Where-Object Status -eq Up | Select-Object -First 1; \
+        "$way = Get-NetRoute -DestinationPrefix 0.0.0.0/0 | \
+         Sort-Object {{ $_.RouteMetric + $_.InterfaceMetric }} | Select-Object -First 1; \
+         $card = Get-NetAdapter -InterfaceIndex $way.InterfaceIndex; \
          Enable-NetAdapterBinding -Name $card.Name -ComponentID ms_tcpip6; \
          $at = @{{ InterfaceIndex = $card.ifIndex; PolicyStore = 'ActiveStore' }}; \
          New-NetIPAddress @at -IPAddress 2001:db8::2 -PrefixLength 64; \
