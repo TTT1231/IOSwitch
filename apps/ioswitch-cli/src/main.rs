@@ -124,15 +124,17 @@ fn cleanup(sid: Option<&str>) -> Result<(), Refused> {
     }
 }
 
-/// 断网保护：`install` 自己请求管理员确认，已经装好的不再确认；
-/// `probe` 由带标记的本程序执行，结果看退出码
+/// 断网保护：`install` 自己请求管理员确认，已经装好的不再确认，加上 `claude` 连直连 Claude 的也拦；
+/// `claude on|off` 单独开关这一项；`probe` 由带标记的本程序执行，结果看退出码
 fn fence_run(args: &[OsString]) -> ExitCode {
-    let done = match args.first().and_then(|arg| arg.to_str()) {
-        Some("install") => {
-            fence::installed().unwrap_or(false)
-                || std::env::current_exe().is_ok_and(|exe| fence::request_install(&exe).is_ok())
-        }
-        Some("probe") => return ExitCode::from(fence::attempt().code()),
+    let exe = std::env::current_exe().unwrap_or_default();
+    let args: Vec<_> = args.iter().filter_map(|arg| arg.to_str()).collect();
+    let done = match args[..] {
+        ["install"] => fence::request_install(&exe, false).is_ok(),
+        ["install", "claude"] => fence::request_install(&exe, true).is_ok(),
+        ["claude", "on"] => fence::request_block_claude(&exe, true).is_ok(),
+        ["claude", "off"] => fence::request_block_claude(&exe, false).is_ok(),
+        ["probe"] => return ExitCode::from(fence::attempt().code()),
         _ => false,
     };
     ExitCode::from(u8::from(!done))

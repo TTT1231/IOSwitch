@@ -67,9 +67,10 @@
 !macro NSIS_HOOK_POSTINSTALL
   nsExec::ExecToLog '"$INSTDIR\cli\ioswitch.exe" __path add "$INSTDIR\cli"'
   Pop $0
-  ; 装断网保护，要管理员确认。装过的不再问；没确认的，打开终端时 IOSwitch 会再问
+  ; 装断网保护，连直连 Claude 的也拦，要管理员确认。装过的、用户关掉的不再问；
+  ; 没确认的，打开终端时 IOSwitch 会再问
   ${IfNot} ${Silent}
-    nsExec::ExecToLog '"$INSTDIR\cli\ioswitch.exe" __fence install'
+    nsExec::ExecToLog '"$INSTDIR\cli\ioswitch.exe" __fence install claude'
     Pop $0
   ${EndIf}
 !macroend

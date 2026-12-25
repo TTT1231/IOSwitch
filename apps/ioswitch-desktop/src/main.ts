@@ -14,7 +14,7 @@ import {
 import { bindEnvironment, environmentSection } from "./browsers";
 import { bindTips, morph, placeMenu } from "./dom";
 import { needsNode, plainError } from "./errors";
-import { offerFence } from "./fence";
+import { offerAtStart, offerFence } from "./fence";
 import { googleChip, googleDownChip, googleSection } from "./google";
 import {
     bindProxies,
@@ -843,6 +843,7 @@ function applySnapshot(next: Snapshot, force: boolean) {
     drawChecks(next);
     reportFailures(next);
     askLink(next);
+    offerAtStart(next.block_claude === null, () => void refresh(true).then(() => toast("已安装断网保护")));
 }
 
 async function refresh(force = false) {
