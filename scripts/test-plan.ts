@@ -1,6 +1,7 @@
 // 按改动的文件选 CI 不跑的测试。pnpm verify 照着跑，PR 正文检查照着核对。
 // 静态检查、脚本测试和全部 Rust 用例由 CI 跑，结果看 PR 的检查，不在本机重跑，也不写进 PR。
-// 完整验收只在发布前跑。平时按改动跑其中的一段，不要因为省事把整套挂到某个文件上。
+// 真实验收只测 CI 没法测的：真实节点、检测网站和界面。CI 用模拟线路测得到的，在 CI 加用例，不加进真实验收。
+// 真实验收在发布前跑一遍，平时只有改到生成线路、检测出口和窗口的代码才跑其中一段。
 import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdtempSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,15 +19,9 @@ const steps = [
     "pnpm test:rust windows_terminal -- --ignored",
     "cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored",
     "pnpm test:rust line_ -- --ignored",
-    "pnpm test:e2e:ssh",
-    "pnpm test:e2e:switch",
-    "pnpm test:e2e:tools",
     "pnpm test:e2e:web",
     "pnpm test:e2e:rules",
     "pnpm test:e2e:smoke",
-    "pnpm test:e2e:subscription",
-    "pnpm test:e2e:failure",
-    "pnpm test:e2e:doh",
     "pnpm test:e2e:desktop",
     "pnpm test:rust elevation -- --ignored",
     "pnpm -C apps/ioswitch-desktop bundle",
@@ -38,13 +33,7 @@ export type Step = (typeof steps)[number];
 
 /** 完整验收和它包含的几段。按改动只会选到段；整套跑过的，段也算跑过。 */
 const full: Step = "pnpm test:e2e";
-const parts: Step[] = [
-    "pnpm test:e2e:smoke",
-    "pnpm test:e2e:tools",
-    "pnpm test:e2e:ssh",
-    "pnpm test:e2e:web",
-    "pnpm test:e2e:switch",
-];
+const parts: Step[] = ["pnpm test:e2e:smoke", "pnpm test:e2e:web"];
 
 /** 发布前全部跑一遍：CI 不跑的都在这里。界面在平时的 PR 里看过，不用再填。 */
 export const release = steps.filter(step => step !== browser && !parts.includes(step));
@@ -75,51 +64,16 @@ const rules: [RegExp, Step[]][] = [
         /^crates\/ioswitch-terminal\/src\/pipe\.rs$/,
         ["cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored"],
     ],
-    // 内核启停、进程管理、档案、换节点、重新打开后端
+    // 真实节点的协议和线路，出口和 DNS 检测，验收程序自己
     [
         new RegExp(
-            `^${net}(?:mod|process|controller|store|config|clash)\\.rs$|^${tauri}src/app\\.rs$|^${e2e}workflow\\.rs$`,
-        ),
-        ["pnpm test:e2e:switch"],
-    ],
-    // 代理环境：每种开发工具都要认
-    [
-        new RegExp(`^crates/ioswitch-terminal/src/env\\.rs$|^${e2e}(?:clients\\.rs|client\\.ps1)$`),
-        ["pnpm test:e2e:smoke", "pnpm test:e2e:tools"],
-    ],
-    // 终端里的 ssh 和 git@ 地址
-    [
-        new RegExp(
-            `^crates/ioswitch-terminal/src/ssh\\.rs$|^apps/ioswitch-cli/(?:src/ssh\\.rs$|shims/)|^${e2e}ssh\\.rs$`,
-        ),
-        ["pnpm test:e2e:ssh"],
-    ],
-    // 网页版的启动参数、核对和有没有直连
-    [
-        new RegExp(`^${net}browser\\.rs$|^${tauri}src/browser/(?:mod\\.rs|check\\.)|^${e2e}web\\.rs$`),
-        ["pnpm test:e2e:web"],
-    ],
-    // 打开前的节点条件
-    [new RegExp(`^${net}rules\\.rs$|^${e2e}rules\\.rs$`), ["pnpm test:e2e:rules"]],
-    // 配置生成、线路规则、DNS
-    [
-        new RegExp(`^${net}(?:config|clash|base\\.yaml|observe)|^${tauri}examples/doh-check\\.rs$`),
-        ["pnpm test:e2e:doh"],
-    ],
-    // 激活、出口和 DNS 地区，终端里的 curl，验收程序自己
-    [
-        new RegExp(
-            `^${net}(?:config\\.rs|clash\\.rs|base\\.yaml|observe\\.rs|ipcheck\\.rs|download\\.rs|subscription\\.rs)$|^apps/ioswitch-cli/src/curl\\.rs$|^${tauri}examples/terminal\\.rs$|^${e2e}(?:evidence\\.rs|verdict\\.rs|simulate\\.)`,
+            `^${net}(?:config\\.rs|clash\\.rs|base\\.yaml|observe\\.rs|ipcheck\\.rs)$|^${tauri}examples/terminal\\.rs$|^${e2e}(?:clients\\.rs|client\\.ps1|evidence\\.rs|verdict\\.rs|workflow\\.rs)$`,
         ),
         ["pnpm test:e2e:smoke"],
     ],
-    // 订阅下载和更新
-    [
-        new RegExp(`^${net}(?:download|subscription)\\.rs$|^${tauri}src/proxies\\.rs$|^${e2e}line\\.rs$`),
-        ["pnpm test:e2e:subscription"],
-    ],
-    // 中转、断线和恢复
-    [new RegExp(`^${net}(?:mod|config|clash)\\.rs$|^${e2e}(?:line\\.rs|relay\\.mjs)$`), ["pnpm test:e2e:failure"]],
+    // 网页版和节点条件的代码由 CI 测，改了验收自己才跑
+    [new RegExp(`^${e2e}web\\.rs$`), ["pnpm test:e2e:web"]],
+    [new RegExp(`^${e2e}rules\\.rs$`), ["pnpm test:e2e:rules"]],
     // 窗口、托盘、退出、单实例，界面验收代替的任务栏。只同步界面验收里的按钮文字不跑
     [
         new RegExp(

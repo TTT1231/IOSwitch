@@ -8,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import { changedFiles, changedSince, current, essence, plan } from "./test-plan.ts";
 
 const net = "apps/ioswitch-desktop/src-tauri/src/network/";
-const cli = "apps/ioswitch-cli/src/ssh.rs";
+const cli = "apps/ioswitch-cli/src/helper.rs";
 
 /** 一个临时仓库，当前目录换过去：main 上有一份代码，再从它分出 work 分支 */
 function repo(t: TestContext) {
@@ -32,7 +32,7 @@ function repo(t: TestContext) {
     };
     git("init", "-q", "-b", "main");
     git("config", "core.autocrlf", "false");
-    for (const file of [`${net}process.rs`, `${net}config.rs`, cli]) write(file, "fn a() {}\n");
+    for (const file of [`${net}process.rs`, `${net}config.rs`, `${net}ipcheck.rs`, cli]) write(file, "fn a() {}\n");
     commit();
     git("checkout", "-q", "-b", "work");
     return { git, write, commit };
@@ -93,10 +93,10 @@ test("合并 main 带进来的改动不让测过的作废，自己改的和两�
 test("只改单元测试和注释，不用跑本机的测试", t => {
     const { write } = repo(t);
     const tests = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert!(true);\n    }\n}\n";
-    write(`${net}process.rs`, `//! 说明\nfn a() {}\n\n${tests}`);
+    write(`${net}ipcheck.rs`, `//! 说明\nfn a() {}\n\n${tests}`);
     assert.deepEqual(plan(changedFiles()), []);
-    write(`${net}process.rs`, `fn a() { b() }\n\n${tests}`);
-    assert.ok(plan(changedFiles()).includes("pnpm test:e2e:switch"));
+    write(`${net}ipcheck.rs`, `fn a() { b() }\n\n${tests}`);
+    assert.ok(plan(changedFiles()).includes("pnpm test:e2e:smoke"));
 });
 
 test("去掉单元测试时，不误删它后面的代码", () => {
