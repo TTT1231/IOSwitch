@@ -231,7 +231,13 @@ fn execute(data: &Path, mode: Option<&str>) -> std::io::Result<Verdict> {
     let suite = mode.filter(|s| {
         matches!(
             *s,
-            "--smoke" | "--full" | "--ip" | "--desktop" | "--subscription" | "--failure"
+            "--smoke"
+                | "--full"
+                | "--ip"
+                | "--desktop"
+                | "--subscription"
+                | "--failure"
+                | workflow::RULES
         ) || workflow::PARTS.contains(s)
     });
     let header = serde_json::json!({
@@ -284,7 +290,7 @@ fn main() -> ExitCode {
     }
     if args.next().is_some() || matches!(mode.as_deref(), Some("-h" | "--help")) {
         println!(
-            "terminal [节点名] | --smoke | --full | --ip | --desktop | --subscription | --failure | {}",
+            "terminal [节点名] | --smoke | --full | --ip | --desktop | --subscription | --failure | --rules | {}",
             workflow::PARTS.join(" | ")
         );
         return if matches!(mode.as_deref(), Some("-h" | "--help")) {
