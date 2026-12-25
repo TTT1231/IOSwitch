@@ -31,6 +31,7 @@ use super::{
     process::{self, Job},
     profile_env, record_probe,
 };
+use crate::accounts::Platform;
 use crate::browser::{
     self, Browser,
     check::{Checked, Page, Plan, Report},
@@ -60,6 +61,8 @@ const GONE: Duration = Duration::from_secs(1);
 pub struct Launch {
     /// 账号编号，同一个账号只开一个实例
     pub account: String,
+    /// 按哪个平台的条件看节点
+    pub platform: Platform,
     /// 窗口上显示的名称，例如「GPT · 主账号」
     pub label: String,
     pub browser: Browser,
@@ -192,6 +195,8 @@ impl Shared {
             }
         };
         self.check_fence()?;
+        // 放在写 Chrome 的策略之前，节点不能用时不弹管理员确认
+        self.check_node(launch.platform, &|| ticket.current())?;
         let options = &self.settings.browser;
         if launch.webrtc && launch.browser == Browser::Chrome {
             let before = options.policy.state().ok();
@@ -243,6 +248,8 @@ impl Shared {
                     return Err(problem(OTHER_EXIT));
                 }
                 rechecked = true;
+                // 换了出口，节点的条件要重新看
+                self.check_node(launch.platform, &|| ticket.current())?;
                 continue;
             }
             if launch.webrtc && report.guarded != Some(true) {

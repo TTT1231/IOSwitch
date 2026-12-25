@@ -812,6 +812,8 @@ fn web_reopens_after_changing_the_line() {
 fn web_language_follows_the_exit_region() {
     let web = Web::with(|settings| settings.ip_check = Some(check_plan()));
     web.core.set_webrtc_guard(false).unwrap();
+    // 没有密钥查不到风险标记，Gemini 不能打开
+    web.core.set_ipapi_key("k1").unwrap();
     web.world.control("check_loc=TW");
     web.core.recheck().unwrap();
     let ids = [Browser::Edge, Browser::Chrome]
@@ -848,6 +850,46 @@ fn web_language_follows_the_exit_region() {
     assert_eq!(check.language.result, Match::Own);
     assert_ne!(check.language.actual.as_deref(), Some("zh-TW"));
     assert_ne!(country(), 0x5457);
+}
+
+/// 节点不符合账号所属平台的条件就不打开，查不到的也算。GPT 只看出口地区，没有密钥也能打开
+#[test]
+fn web_opens_only_when_the_node_suits_the_platform() {
+    let web = Web::with(|settings| settings.ip_check = Some(check_plan()));
+    web.core.set_webrtc_guard(false).unwrap();
+    let [gpt, claude, gemini] = [Platform::Gpt, Platform::Claude, Platform::Gemini]
+        .map(|kind| web.add(kind, "主账号", Browser::Edge));
+    for id in [&claude, &gemini] {
+        web.assert_blocked(id, "请先在设置里填 ipapi 密钥");
+    }
+    web.core.set_ipapi_key("bad").unwrap();
+    web.assert_blocked(&claude, "ipapi 密钥无效");
+    web.core.set_ipapi_key("k1").unwrap();
+
+    let check = |mode: &str| {
+        web.world.control(mode);
+        web.core.recheck().unwrap();
+    };
+    check("check_risk=tor");
+    web.assert_blocked(&claude, "节点有很大风险");
+    web.assert_blocked(&gemini, "节点有很大风险");
+    check("check_risk=&check_asn=CN");
+    web.assert_blocked(&gemini, "节点有很大风险");
+    check("check_asn=JP&check_dns=198.51.100.99&check_geo=198.51.100.99=HK");
+    web.assert_blocked(&claude, "节点有很大风险");
+    check("check_dns=198.51.100.53&check_geo=&check_loc=CN");
+    web.assert_blocked(&gpt, "GPT 地区不支持");
+
+    // 只有 Claude 看系数。查得慢时等它查完再打开
+    check("check_loc=JP&check_score=70");
+    web.assert_blocked(&claude, "节点有很大风险");
+    check("check_score=69&check_delay=1500");
+    web.core.open_web(&claude).unwrap();
+    assert!(web.is_open(&claude));
+
+    web.core.clear_ipapi_key().unwrap();
+    web.core.open_web(&gpt).unwrap();
+    assert!(web.is_open(&gpt) && web.is_open(&claude), "已经开着的不关");
 }
 
 /// 关掉最后一个窗口后清理；账号、浏览器选择重开后还在；删除连数据一起删

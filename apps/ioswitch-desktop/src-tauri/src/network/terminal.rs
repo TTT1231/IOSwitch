@@ -23,6 +23,7 @@ use super::{
     App, Error, Host, Kind, RunningApp, Shared, Stage as AppStage, instance::Ticket, lock,
     next_instance, protect, window,
 };
+use crate::accounts::Platform;
 use ioswitch_terminal::{
     check::{self, EXPIRED},
     fence,
@@ -89,6 +90,9 @@ impl Shared {
             .ok_or_else(|| failed("缺少 ioswitch.exe，请重新安装 IOSwitch"))?;
         self.check_fence()?;
         self.confirm_exit()?;
+        // 受管终端是给 Claude Code 用的，和 Claude 网页版条件相同
+        let run = self.run_id();
+        self.check_node(Platform::Claude, &|| self.run_id() == run)?;
         let token = protocol::ticket();
         if token.is_empty() {
             return Err(failed("无法生成随机数"));

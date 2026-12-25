@@ -10,6 +10,7 @@ pub mod ipcheck;
 pub mod latency;
 pub mod observe;
 mod process;
+pub mod rules;
 pub(crate) mod store;
 pub mod subscription;
 pub mod system;
@@ -40,10 +41,13 @@ use ioswitch_terminal::fence::{Fence, Problem, Watch};
 pub use ioswitch_terminal::protocol::Shell;
 use process::{Apps, Job};
 pub use process::{Connection, UdpEndpoint, connections, listeners, stop_starting, udp_endpoints};
+use rules::Verdict;
 use serde::Serialize;
 use serde_yaml_ng::Value;
 pub use subscription::{Failure, SubscriptionStatus};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+use crate::accounts::Platform;
 
 /// 一个档案绑定一条线路。`chain` 第一项是出口节点，其余是它依赖的中转节点。
 #[derive(Clone)]
@@ -136,6 +140,8 @@ pub struct Settings {
     pub latency_timeout: Duration,
     /// 激活后检查出口和 DNS 地区访问的地址。为空时不检查
     pub ip_check: Option<ipcheck::Plan>,
+    /// 打开网页版和受管终端前看节点符不符合条件。真实验收没有 ipapi.is 密钥，只在那里关掉
+    pub node_rules: bool,
     /// 同版的 ioswitch.exe：受管终端的窗口助手和启动脚本里的检查程序
     pub cli: Option<PathBuf>,
     /// 测试用：替换断网保护的核对
@@ -172,6 +178,7 @@ impl Settings {
             latency_url: "http://cp.cloudflare.com/generate_204".into(),
             latency_timeout: Duration::from_secs(5),
             ip_check: Some(ipcheck::Plan::default()),
+            node_rules: true,
             cli: None,
             fence: None,
             browser: crate::browser::Options::default(),
@@ -316,6 +323,8 @@ const STALL_FAILURES: u32 = 2;
 const EXIT_CHECK: &str = "出口 IP";
 /// 打开前核对出口，单次请求最多等这么久，失败还会重试一次。实测一般 0.8 秒，最慢 1.2 秒
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// 打开时激活后的检查还没查完，最多等这么久
+const RULES_WAIT: Duration = Duration::from_secs(60);
 
 pub struct Manager(Arc<Shared>);
 
@@ -1388,6 +1397,41 @@ impl Shared {
             return Ok(());
         }
         refuse("节点的 IP 变了，没有打开")
+    }
+
+    fn run_id(&self) -> Option<String> {
+        let inner = lock(&self.inner);
+        inner.session.as_ref().map(|session| session.run_id.clone())
+    }
+
+    /// 看节点符不符合平台的条件，没查完时等它查完。`current` 返回假时不再等
+    fn check_node(&self, platform: Platform, current: &dyn Fn() -> bool) -> Result<(), Error> {
+        if !self.settings.node_rules || self.settings.ip_check.is_none() {
+            return Ok(());
+        }
+        let refuse = |message: String| Err(Error::Command(message));
+        let end = Instant::now() + RULES_WAIT;
+        loop {
+            if !current() {
+                return refuse("档案已停止或切换，请重试".into());
+            }
+            let verdict = {
+                let inner = lock(&self.inner);
+                let check = inner.state.ip_check.as_ref();
+                // 刚接受新出口时，结果还是旧出口的
+                check
+                    .filter(|check| Some(check.exit) == inner.state.exit_ip)
+                    .map_or(Verdict::Checking, |check| rules::judge(platform, check))
+            };
+            match verdict {
+                Verdict::Passed => return Ok(()),
+                Verdict::Refused(message) => return refuse(message),
+                Verdict::Checking if Instant::now() >= end => {
+                    return refuse("节点还在检查，请稍后再试".into());
+                }
+                Verdict::Checking => thread::sleep(Duration::from_millis(50)),
+            }
+        }
     }
 
     /// 让运行监视立即重查一次出口，沿用它的判断。返回查没查到，会话换了时为空

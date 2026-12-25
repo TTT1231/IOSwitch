@@ -8,6 +8,7 @@
 //   check_dns=<逗号分开的 DNS 服务器>、check_geo=<IP>=<地区>,…（没列的按 check_loc）、
 //   check_more=on|off（browserleaks 和 surfshark 打不开）、
 //   check_google=<登录页、服务条款、YouTube 认成的地区，逗号分开，- 是打不开>（没写的按 check_loc）。ipapi.is 的密钥是 bad 时按无效处理。
+//   check_asn=<ASN 注册地>、check_score=<IPPure 系数>、check_risk=<逗号分开的风险标记，例如 vpn,tor>。
 // 网页版的核对页用 JSONP 问出口：web_exit=<IP> 只改它看到的出口，web_hang=<次数> 不回应，web_drop=<次数> 断开连接。
 //   ipapi=hold 暂扣下一次补查，ipapi=release 放行。只有暂扣的那次返回 VPN 标记。
 import dgram from "node:dgram";
@@ -51,6 +52,9 @@ const mode = {
     check_geo: "",
     check_more: "on",
     check_google: "",
+    check_asn: "JP",
+    check_score: "6",
+    check_risk: "",
     relay_key: "k1",
 };
 const sockets = new Set();
@@ -137,6 +141,7 @@ async function ipCheck(url, res) {
             res.statusCode = 403;
             return res.end(JSON.stringify({ error_code: "ERR_FORBIDDEN_INVALID_API_KEY" }));
         }
+        const risks = mode.check_risk.split(",");
         const held = mode.ipapi === "hold";
         if (held) {
             mode.ipapi = "";
@@ -152,11 +157,11 @@ async function ipCheck(url, res) {
         return res.end(
             JSON.stringify({
                 ip: name,
-                is_vpn: held,
-                is_proxy: false,
-                is_tor: false,
-                is_crawler: false,
-                is_abuser: false,
+                is_vpn: held || risks.includes("vpn"),
+                is_proxy: risks.includes("proxy"),
+                is_tor: risks.includes("tor"),
+                is_crawler: risks.includes("crawler"),
+                is_abuser: risks.includes("abuser"),
                 company: { abuser_score: "0.0098 (Elevated)" },
             }),
         );
@@ -169,7 +174,7 @@ async function ipCheck(url, res) {
                 asOrganization: "Mock ISP",
                 countryCode: mode.check_loc,
                 city: "Tokyo",
-                fraudScore: 6,
+                fraudScore: Number(mode.check_score),
                 isResidential: false,
                 isBroadcast: false,
             }),
@@ -189,7 +194,7 @@ async function ipCheck(url, res) {
         );
     }
     if (kind === "asn") {
-        const data = { located_resources: [{ location: "JP" }], parameters: { resource: name } };
+        const data = { located_resources: [{ location: mode.check_asn }], parameters: { resource: name } };
         return res.end(JSON.stringify({ data }));
     }
     if (kind === "map") return res.end('["spotlit"]');

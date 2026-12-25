@@ -26,7 +26,7 @@ pub enum Platform {
 }
 
 impl Platform {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Gpt => "GPT",
             Self::Claude => "Claude",
@@ -427,6 +427,7 @@ impl Core {
                 link: link.is_some(),
                 dir: root.join(&account.id),
                 account: account.id,
+                platform: account.kind,
                 browser,
                 program,
                 follow_language,

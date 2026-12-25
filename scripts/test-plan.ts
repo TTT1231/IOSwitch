@@ -106,7 +106,7 @@ const rules: [RegExp, Step[]][] = [
     // 激活、出口和 DNS 地区，终端里的 curl，验收程序自己
     [
         new RegExp(
-            `^${net}(?:config\\.rs|clash\\.rs|base\\.yaml|observe\\.rs|ipcheck\\.rs|download\\.rs|subscription\\.rs)$|^apps/ioswitch-cli/src/curl\\.rs$|^${tauri}examples/terminal\\.rs$|^${e2e}(?:evidence\\.rs|verdict\\.rs|simulate\\.)`,
+            `^${net}(?:config\\.rs|clash\\.rs|base\\.yaml|observe\\.rs|ipcheck\\.rs|rules\\.rs|download\\.rs|subscription\\.rs)$|^apps/ioswitch-cli/src/curl\\.rs$|^${tauri}examples/terminal\\.rs$|^${e2e}(?:evidence\\.rs|verdict\\.rs|simulate\\.)`,
         ),
         ["pnpm test:e2e:smoke"],
     ],

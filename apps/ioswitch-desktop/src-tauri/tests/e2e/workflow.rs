@@ -416,6 +416,7 @@ pub fn run(data: &Path, mode: &str, var: Var, report: &mut Report) -> Check {
     std::fs::create_dir(&dir).map_err(|_| (Unexecuted, "无法创建临时档案目录"))?;
     let mut settings = Settings::new(exe, dir.join("mihomo"), dir.join("mihomo.log"));
     settings.hide_console = true;
+    settings.node_rules = false;
     settings.browser.args = vec!["--window-position=-32000,-32000".into()];
     // 受管终端的窗口助手：验收命令先把 ioswitch.exe 构建到 target/debug/cli
     settings.cli = env::current_exe()
