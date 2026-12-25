@@ -5673,6 +5673,32 @@ fn runtime_exit_change_stops_profile() {
     assert_eq!(cores(), NONE);
 }
 
+/// 平时隔很久才查一次出口，查不到之后很快再查，才能及时提示节点连不上
+#[test]
+fn runtime_exit_is_checked_again_soon_after_a_failure() {
+    let mut world = World::new();
+    world.settings.exit_interval = Duration::from_secs(5);
+    world.settings.exit_retry = Duration::from_millis(100);
+    let manager = Manager::new(world.settings.clone());
+    activate(&manager, &world.profile("A"), &[]);
+    let started = Instant::now();
+    world.control("exit=none");
+    let failed = |count: usize| {
+        wait(|| {
+            fs::read_to_string(&world.settings.probe_log_file)
+                .is_ok_and(|log| log.matches("stage=运行期 attempt=重试 失败").count() >= count)
+        })
+    };
+    assert!(failed(1), "没有定时查出口");
+    assert!(started.elapsed() >= Duration::from_secs(5), "查得太早");
+    let first = Instant::now();
+    assert!(failed(3), "失败后没有再查");
+    assert!(
+        first.elapsed() < Duration::from_secs(5),
+        "失败后还按平时的间隔查"
+    );
+}
+
 /// 内核仍在运行，但它的监听端口和本次记录不再一致
 #[test]
 fn runtime_port_change_stops_profile() {

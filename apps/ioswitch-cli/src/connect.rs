@@ -10,6 +10,7 @@ use std::{
     os::windows::io::AsHandle,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::mpsc::{self, RecvTimeoutError},
     time::{Duration, Instant},
 };
 
@@ -32,6 +33,10 @@ use crate::{
 
 /// 用户启动脚本的最长执行时间。只回收卡住的启动，不靠它挡住提前出现的提示符
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(120);
+/// 桌面端核对出口的等待上限。节点不通时要等请求超时，再重试一次
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
+/// 核对出口这么久还没完，就说明在等什么
+const PREPARE_HINT: Duration = Duration::from_secs(2);
 /// 受管终端从打开窗口到最终确认的等待上限
 const MANAGED_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -93,7 +98,15 @@ pub fn plain() -> ExitCode {
         cwd: cwd.clone(),
         connection: std::env::var(env::CONNECTION).ok(),
     };
-    let prepared = match desktop.ask(&request, Wait::up_to(Duration::from_secs(15))) {
+    let (answered, waiting) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if waiting.recv_timeout(PREPARE_HINT) == Err(RecvTimeoutError::Timeout) {
+            eprintln!("正在确认节点的 IP，请稍候");
+        }
+    });
+    let reply = desktop.ask(&request, Wait::up_to(PREPARE_TIMEOUT));
+    drop(answered);
+    let prepared = match reply {
         Ok(Reply::Prepared(prepared)) => prepared,
         Ok(Reply::Already(status)) => return already(&status),
         Ok(Reply::Failed(failure)) => return fail(&failure.message),
