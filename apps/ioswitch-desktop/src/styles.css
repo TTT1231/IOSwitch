@@ -2034,6 +2034,10 @@ dialog.edit {
     background: var(--line-strong);
     cursor: not-allowed;
 }
+/* 比打开的淡一点，但要比关着的深，不然会看成没开 */
+.switch.locked:checked {
+    background: #5c5c5c;
+}
 /* 开关周围一圈也算停在开关上 */
 .switch.locked::before {
     content: "";

@@ -203,8 +203,9 @@ IOSwitch 和 `ioswitch` 命令现在的表现，界面上的文字写在「」�
 
 一直开着，不能关。WebRTC 会绕过代理直接联网，有了防护它只能走代理。ChatGPT 的语音照常能用，只支持直连的网站语音用不了。
 
-- Edge 里会多一个「IOSwitch WebRTC 防护」扩展，Edge 提示关闭它时 IOSwitch 自动关掉提示。自己关了扩展的，再点一次地球就恢复。
+- Edge 里会多一个「IOSwitch WebRTC 防护」扩展，Edge 提示关闭它时 IOSwitch 自动关掉提示。自己关了扩展的，下次打开会自动恢复。
 - Chrome 要写一条系统设置，第一次打开会弹一次管理员确认。**日常用的 Chrome 也会一起生效**，并显示「由贵单位管理」。
+- 用到一半关掉了 Edge 的扩展，或者 Chrome 的系统设置被删掉，防护仍然有效。
 - 从 IOSwitch 打开的 Edge 不会像平时那样直接连微软取 Windows 登录的账号资料。
 
 ## 断网保护

@@ -6,12 +6,18 @@ pub mod files;
 pub mod locale;
 pub mod window;
 
-use std::{ffi::OsString, fs, io, path::Path, path::PathBuf, time::Duration};
+use std::{
+    ffi::{OsStr, OsString},
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use ioswitch_terminal::webrtc::{Policy, Root, read_text};
+use ioswitch_terminal::webrtc::{Policy, Root, VALUE, read_text};
 use serde::{Deserialize, Serialize};
 
 use crate::network::WEB_HOST;
+use files::UserData;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -141,29 +147,32 @@ impl Default for Options {
 }
 
 /// Edge 要关掉的功能。同一个参数写两次只认最后一个，所以放在一起
-const EDGE_OFF: [&str; 3] = [
+const EDGE_OFF: [&str; 4] = [
     // Windows 登录了微软账号时，新目录一打开就会自动登录它
     "msImplicitSignin",
     // Windows 登录了微软账号时，Edge 每次启动都用微软的登录库 OneAuth 取它的资料。
     // OneAuth 自己联网，不认代理参数，会把本机的真实 IP 告诉微软。两个都关才不加载它
     "msOneAuthWAM",
     "msForceOneAuthWAM",
+    // 微软在线逐步打开它，各个目录先后不一。打开后没开开发者模式就停用自带的 WebRTC 扩展，换位置也没用
+    "msTieUnpackedExtensionsToDevMode",
 ];
 
 /// 核对和正式打开共用的参数，两次除了页面和窗口模式都一样
 pub fn args(
-    browser: Browser,
-    dir: &Path,
+    data: &UserData,
     proxy_port: u16,
     extension: Option<&Path>,
+    webrtc: bool,
 ) -> Vec<OsString> {
-    let with = |name: &str, path: &Path| {
+    let with = |name: &str, value: &OsStr| {
         let mut arg = OsString::from(name);
-        arg.push(path);
+        arg.push(value);
         arg
     };
     let mut args = vec![
-        with("--user-data-dir=", dir),
+        with("--user-data-dir=", data.dir().as_os_str()),
+        format!("--profile-directory={}", data.user()).into(),
         format!("--proxy-server=http://{WEB_HOST}:{proxy_port}").into(),
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
@@ -172,11 +181,15 @@ pub fn args(
         // 有代理时本来就不用 QUIC，禁用是防止扩展改掉代理后直接发 UDP
         "--disable-quic".into(),
     ];
-    if browser == Browser::Edge {
+    if data.browser() == Browser::Edge {
         args.push(format!("--disable-features={}", EDGE_OFF.join(",")).into());
     }
+    if webrtc {
+        // Edge 的扩展会被用户或 Edge 停用，Chrome 的系统策略会被删掉，这个参数在它们失效时兜底
+        args.push(format!("--webrtc-ip-handling-policy={VALUE}").into());
+    }
     if let Some(extension) = extension {
-        args.push(with("--load-extension=", extension));
+        args.push(with("--load-extension=", extension.as_os_str()));
     }
     args
 }
@@ -204,18 +217,37 @@ mod tests {
 
     /// 同一个参数写两次时浏览器只认最后一个，所以只能有一个
     #[test]
-    fn edge_turns_off_windows_account_features_in_one_switch() {
+    fn edge_turns_off_features_in_one_switch() {
         let off = |browser| {
-            let args = args(browser, Path::new("data"), 7890, None);
+            let args = args(&UserData::new(Path::new("data"), browser), 7890, None, true);
             let args = args.iter().map(|arg| arg.to_string_lossy().into_owned());
             args.filter(|arg| arg.starts_with("--disable-features"))
                 .collect::<Vec<_>>()
         };
         assert_eq!(
             off(Browser::Edge),
-            ["--disable-features=msImplicitSignin,msOneAuthWAM,msForceOneAuthWAM"]
+            [
+                "--disable-features=msImplicitSignin,msOneAuthWAM,msForceOneAuthWAM,\
+                 msTieUnpackedExtensionsToDevMode"
+            ]
         );
         assert!(off(Browser::Chrome).is_empty());
+    }
+
+    #[test]
+    fn webrtc_switch_backs_up_both_browsers() {
+        let guarded = |browser, webrtc| {
+            args(
+                &UserData::new(Path::new("data"), browser),
+                7890,
+                None,
+                webrtc,
+            )
+            .contains(&"--webrtc-ip-handling-policy=disable_non_proxied_udp".into())
+        };
+        for browser in Browser::ALL {
+            assert!(guarded(browser, true) && !guarded(browser, false));
+        }
     }
 
     #[test]

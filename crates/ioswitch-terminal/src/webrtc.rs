@@ -25,7 +25,8 @@ pub use crate::process::Refused as Problem;
 use crate::process::{run_elevated, user_sid};
 
 const NAME: &str = "WebRtcIPHandling";
-const VALUE: &str = "disable_non_proxied_udp";
+/// 只能走代理，不直接发 UDP
+pub const VALUE: &str = "disable_non_proxied_udp";
 const CHROME: &str = r"SOFTWARE\Policies\Google\Chrome";
 const OWNER: &str = r"Software\IOSwitch";
 const OWNER_NAME: &str = "ChromeWebRtcPolicy";

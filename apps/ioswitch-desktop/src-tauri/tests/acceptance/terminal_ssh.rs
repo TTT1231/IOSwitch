@@ -26,8 +26,9 @@ fn terminal_cli_ssh_uses_the_profile_in_every_shell() {
     let home = bash_home(
         &world,
         &format!(
-            "ssh {QUIET} startup.bash.test\nPATH=\"$(cygpath -u '{}'):$PATH\"\n",
-            unix(&git_ssh)
+            "ssh {QUIET} startup.bash.test\nPATH=\"$(cygpath -u '{}'):$PATH\"\necho DONE > '{}'\n",
+            unix(&git_ssh),
+            unix(&world.dir.join("bash-start.txt"))
         ),
     );
     // SAFETY: nextest 每个用例一个进程，终端还没有打开
@@ -45,31 +46,22 @@ fn terminal_cli_ssh_uses_the_profile_in_every_shell() {
     };
 
     let network = desktop.core.network();
-    let mut waiting = vec![];
-    for (who, program, shell) in [
+    let shells = [
         ("cmd", cmd(), Shell::Cmd),
         ("ps", windows_powershell(), Shell::PowerShell),
         ("bash", bash.clone(), Shell::Bash),
-    ] {
-        let pid = network
-            .launch_terminal(&shell_app(who, program, &world.dir), shell, None, None)
-            .unwrap();
-        for line in lines(who) {
-            type_into(pid, &line);
-        }
-        let agent = format!("ssh {QUIET} agent.{who}.test");
-        type_into(
-            pid,
-            &match shell {
-                Shell::PowerShell => format!("& '{}' -c '{agent}'", bash.display()),
-                Shell::Bash => format!("'{}' -c '{agent}'", unix(&bash)),
-                Shell::Cmd => format!("\"{}\" -c \"{agent}\"", bash.display()),
-            },
-        );
-        let done = world.dir.join(format!("{who}.txt"));
-        type_into(pid, &format!("echo DONE > {who}.txt"));
-        waiting.push(done);
-    }
+    ]
+    .map(|(who, program, shell)| {
+        let app = shell_app(who, program, &world.dir);
+        let pid = network.launch_terminal(&app, shell, None, None).unwrap();
+        (who, shell, pid)
+    });
+    // PowerShell 5.1 重定向写的是 UTF-16
+    let wait = |name: String| {
+        let done = world.dir.join(name);
+        read_when_ready(&done, |_| fs::metadata(&done).is_ok_and(|x| x.len() > 0));
+    };
+    wait("bash-start.txt".into());
 
     let mut plain = without_proxies(Command::new(cmd()).current_dir(&world.dir))
         .arg("/c")
@@ -89,9 +81,23 @@ fn terminal_cli_ssh_uses_the_profile_in_every_shell() {
         }
         write!(input, "exit\r\n").unwrap();
     }
-    for done in waiting {
-        // PowerShell 5.1 重定向写的是 UTF-16
-        read_when_ready(&done, |_| fs::metadata(&done).is_ok_and(|x| x.len() > 0));
+    // ssh 和 git 运行时会读走键盘输入，等上一条跑完再敲下一条
+    for step in 0..3 {
+        for (who, shell, pid) in shells {
+            let agent = format!("ssh {QUIET} agent.{who}.test");
+            let [typed, git] = lines(who);
+            let agent = match shell {
+                Shell::PowerShell => format!("& '{}' -c '{agent}'", bash.display()),
+                Shell::Bash => format!("'{}' -c '{agent}'", unix(&bash)),
+                Shell::Cmd => format!("\"{}\" -c \"{agent}\"", bash.display()),
+            };
+            let next = if shell == Shell::Cmd { "&" } else { ";" };
+            let line = [typed, git, agent][step].clone();
+            type_into(pid, &format!("{line} {next} echo DONE > {who}-{step}.txt"));
+        }
+        for (who, ..) in shells {
+            wait(format!("{who}-{step}.txt"));
+        }
     }
     plain.wait().unwrap();
 
