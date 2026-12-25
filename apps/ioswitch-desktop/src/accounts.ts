@@ -1,3 +1,4 @@
+// 账号列表：添加、换浏览器、打开网页版。启动应用的后端还没接
 import { invoke } from "@tauri-apps/api/core";
 
 import { browserLogo, browserName, browserPicker, defaultBrowser } from "./browsers";

@@ -21,7 +21,7 @@ extern "C" fn check() {
     }
     found.sort();
     eprintln!(
-        "未执行：当前终端不干净，测试结果不可信（{}）。\n改在干净的终端里跑：pnpm test:clean \"<测试命令>\"，见 docs/testing.md",
+        "未执行：当前终端不干净，测试结果不可信（{}）。\n改在干净的终端里跑：pnpm test:clean \"<测试命令>\"",
         found.join("、")
     );
     std::process::exit(2);

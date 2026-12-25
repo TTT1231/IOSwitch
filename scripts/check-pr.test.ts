@@ -37,7 +37,7 @@ const pr = (...section: string[]) =>
     `## 改动\n\n- 修复下载超时\n\n## 测试\n\n测试的提交：${sha.slice(0, 7)}，Windows 10。\n\n${section.join("\n")}\n`;
 
 test("只需要 CI 测试的改动不用写测试小节", () => {
-    check(0, "## 改动\n\n- 补充文档\n", undefined, "docs/testing.md\nscripts/check-pr.ts");
+    check(0, "## 改动\n\n- 补充文档\n", undefined, "docs/desktop/not-do.md\nscripts/check-pr.ts");
     check(0, "## 改动\n\n- 调整测速\n", undefined, "apps/ioswitch-desktop/src-tauri/src/network/latency.rs");
 });
 
@@ -109,7 +109,7 @@ test("测完只改文档，结果继续有效；改了相关代码要重跑", t 
     };
 
     const tested = commit(config);
-    const docs = commit("docs/testing.md");
+    const docs = commit("docs/desktop/not-do.md");
     checkAt(0, tested, docs, rows);
     // 只影响冒烟的改动，也让包含冒烟的完整验收作废，不影响 DoH
     const smoke = commit("apps/ioswitch-desktop/src-tauri/src/network/ipcheck.rs");
@@ -120,7 +120,7 @@ test("测完只改文档，结果继续有效；改了相关代码要重跑", t 
     const changed = commit(config);
     checkAt(1, changed, changed, [e2e, ...reused], "`pnpm test:e2e:failure`.*config\\.rs");
     // 改写过的提交 CI 拿不到，本机还留着也不算
-    const amended = commit("docs/testing.md", "--amend");
+    const amended = commit("docs/desktop/not-do.md", "--amend");
     checkAt(1, changed, amended, rows, "不在这个分支里");
 });
 

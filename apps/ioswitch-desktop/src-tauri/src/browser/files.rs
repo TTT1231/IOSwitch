@@ -256,7 +256,8 @@ impl UserData {
                 record.region = false;
             }
             // Edge 按地区选默认搜索。记成中国时用 cn.bing.com，搜出来的是简体网页。
-            // 用户自己选的搜索引擎不受影响
+            // 用户自己选的搜索引擎不受影响。不能替用户改成 Google：直接写设置有校验，Edge 不认；
+            // 用扩展改只有第一次打开有效
             match language {
                 Language::Follow(language) => {
                     if let Some(id) = locale::country_id(language) {

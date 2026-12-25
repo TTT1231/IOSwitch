@@ -346,7 +346,7 @@ fn set_up(ui: &Ui, name: &str, input: &Input, report: &mut Report) -> Check {
 /// 托盘左键和菜单、重复启动、退出、重新启动。
 /// 关闭窗口后，内核、端口和终端都不能变，请求仍走档案线路；退出后全部清理干净。
 /// 重新启动时不点激活，要自动恢复原来的档案、出口、端口和密钥。最后按更新前的方式关掉。
-/// 托盘的「退出」和确认框不在这里点，发布前手动看。
+/// 托盘的「退出」和确认框不在这里点。
 pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
     let name = "工作";
     fs::write(dir.join("profiles.json"), "{}").map_err(|_| (Unexecuted, "无法创建临时档案目录"))?;

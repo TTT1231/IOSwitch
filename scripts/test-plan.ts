@@ -17,6 +17,7 @@ const steps = [
     "pnpm test:rust store_powershell -- --ignored",
     "pnpm test:rust windows_terminal -- --ignored",
     "cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored",
+    "pnpm test:rust line_ -- --ignored",
     "pnpm test:e2e:ssh",
     "pnpm test:e2e:switch",
     "pnpm test:e2e:tools",
@@ -43,6 +44,9 @@ const parts: Step[] = [
     "pnpm test:e2e:web",
     "pnpm test:e2e:switch",
 ];
+
+/** 发布前全部跑一遍：CI 不跑的都在这里。界面在平时的 PR 里看过，不用再填。 */
+export const release = steps.filter(step => step !== browser && !parts.includes(step));
 
 const rules: [RegExp, Step[]][] = [
     [/^apps\/ioswitch-desktop\/src\//, [browser]],

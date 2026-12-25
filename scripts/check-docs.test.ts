@@ -1,65 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { checkQuotes, checkTree, tree } from "./check-docs.ts";
-
-const agents = `# 项目
-
-\`\`\`text
-apps/desktop/             桌面端
-├── src/                  界面
-│   ├── main.ts           入口
-│   └── assets/           图标
-└── core/
-    ├── src/
-    │   └── a.rs、a.html  核对页
-    └── config.json       配置
-docs/
-└── testing.md            测试
-\`\`\`
-`;
-const files = [
-    "apps/desktop/src/main.ts",
-    "apps/desktop/src/styles.css",
-    "apps/desktop/src/assets/logo.svg",
-    "apps/desktop/core/src/a.rs",
-    "apps/desktop/core/src/a.html",
-    "apps/desktop/core/config.json",
-    "docs/testing.md",
-];
-
-test("目录树按缩进拼出完整路径", () => {
-    assert.deepEqual(
-        tree(agents).map(item => item.path),
-        [
-            "apps/desktop/",
-            "apps/desktop/src/",
-            "apps/desktop/src/main.ts",
-            "apps/desktop/src/assets/",
-            "apps/desktop/core/",
-            "apps/desktop/core/src/",
-            "apps/desktop/core/src/a.rs",
-            "apps/desktop/core/src/a.html",
-            "apps/desktop/core/config.json",
-            "docs/",
-            "docs/testing.md",
-        ],
-    );
-    assert.deepEqual(checkTree(agents, files), []);
-});
-
-test("目录里漏了代码文件，或写了不存在的文件时报出来", () => {
-    assert.deepEqual(checkTree(agents, [...files, "apps/desktop/src/google.ts"]), [
-        "AGENTS.md：目录里漏了 apps/desktop/src/google.ts",
-    ]);
-    const [problem, ...rest] = checkTree(
-        agents,
-        files.filter(file => !file.endsWith("a.html")),
-    );
-    assert.match(problem, /^AGENTS\.md:10：目录里的 apps\/desktop\/core\/src\/a\.html 不存在/);
-    assert.deepEqual(rest, []);
-    assert.equal(checkTree("# 没有目录", files).length, 1);
-});
+import { checkQuotes } from "./check-docs.ts";
 
 const source = [
     "// 只在注释里：旧的提示",

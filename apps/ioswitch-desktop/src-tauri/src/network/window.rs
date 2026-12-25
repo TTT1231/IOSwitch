@@ -29,7 +29,7 @@ use windows_sys::Win32::{
 
 use super::{Linker, lock, process};
 
-/// 多久看一次按键。浏览器从启动到联网要 110 毫秒以上，见设计文档
+/// 多久看一次按键。浏览器从启动到联网实测要 110 毫秒以上
 const GLANCE: Duration = Duration::from_millis(30);
 /// 点击之后多久找一次浏览器
 const CHASE: Duration = Duration::from_millis(8);

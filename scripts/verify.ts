@@ -3,6 +3,7 @@
 // 结果按测的代码内容记，跑完一项存一项。内容没变就不重跑：没提交时测过的，提交后接着算；
 // 只改注释、单元测试或不相关的文件，合并 main，中途被打断，都不用从头再来。
 // pnpm verify --list 只列出要跑的测试；后面跟文件路径时按这些文件选，不看 Git，也不沿用。
+// pnpm verify --release 发布前用，CI 不跑的全部跑一遍，只沿用同一份代码上通过的，不生成测试表。
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { version } from "node:os";
@@ -16,6 +17,7 @@ import {
     current,
     inBranch,
     plan,
+    release,
     stale,
     type Code,
     type Step,
@@ -157,8 +159,12 @@ function save(results: Results) {
 }
 
 export async function verify(args: string[]): Promise<number> {
-    const { values, positionals } = parseArgs({ args, options: { list: { type: "boolean" } }, allowPositionals: true });
-    const steps = plan(positionals.length ? positionals : changedFiles());
+    const { values, positionals } = parseArgs({
+        args,
+        options: { list: { type: "boolean" }, release: { type: "boolean" } },
+        allowPositionals: true,
+    });
+    const steps = values.release ? release : plan(positionals.length ? positionals : changedFiles());
     if (!steps.length) {
         if (values.list) return 0;
         rmSync(output, { force: true });
@@ -167,14 +173,18 @@ export async function verify(args: string[]): Promise<number> {
     }
     const start = current();
     const results = JSON.parse(read(record) || "{}") as Results;
-    const kept = positionals.length ? new Set<Step>() : valid(steps, results, tested => changedSince(tested, start));
+    const kept = values.release
+        ? new Set(steps.filter(step => results[step]?.tested?.tree === start.tree))
+        : positionals.length
+          ? new Set<Step>()
+          : valid(steps, results, tested => changedSince(tested, start));
     if (values.list) {
         console.log(steps.map(step => (kept.has(step) ? `${step}（上次的结果还有效）` : step)).join("\n"));
         return 0;
     }
     const old = read(output);
     if (kept.has(browser)) Object.assign(results[browser]!, filled(old));
-    rmSync(output, { force: true });
+    if (!values.release) rmSync(output, { force: true });
 
     const rows: Results = {};
     /** 跑的时候又改了相关代码的，测的不是任何一份完整的代码 */
@@ -217,7 +227,7 @@ export async function verify(args: string[]): Promise<number> {
     const failed = all.some(row => row.ok === false);
 
     console.log("\n== 测试结果\n");
-    if (all.every(row => row.commit)) {
+    if (!values.release && all.every(row => row.commit)) {
         const markdown = table(all as (Row & { commit: string })[], short);
         writeFileSync(output, `## 测试\n\n${markdown}\n`);
         const again = kept.size === steps.length ? "测完之后的改动不影响这些测试，没有重跑。" : "";
@@ -229,7 +239,9 @@ export async function verify(args: string[]): Promise<number> {
                 `${mark(row.ok)}  ${row.name}  ${row.result}${moved.has(step) ? "（跑的时候又改了，要重跑）" : ""}`,
             );
         }
-        console.log("\n有影响这些测试的改动还没提交，先不生成 PR 测试表。提交后再跑 pnpm verify，通过的不会重测。");
+        if (!values.release) {
+            console.log("\n有影响这些测试的改动还没提交，先不生成 PR 测试表。提交后再跑 pnpm verify，通过的不会重测。");
+        }
     }
     return failed || moved.size ? 1 : 0;
 }
