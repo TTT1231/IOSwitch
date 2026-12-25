@@ -547,14 +547,12 @@ pub fn installed() -> io::Result<bool> {
     all_in_place(&rules())
 }
 
-/// 正在拦直连 Claude 的。普通权限就能查
-pub fn claude_blocked() -> bool {
-    all_in_place(&claude_rules()).unwrap_or(false)
-}
-
-/// 还没装过，或者是别的版本装的。用户关掉的不算
-fn claude_missing() -> bool {
-    !claude_blocked() && !has(&CLAUDE_OFF)
+/// 拦没拦直连 Claude 的，用户关掉的是假。还没装过，或者是别的版本装的，是空。普通权限就能查
+pub fn claude_blocked() -> Option<bool> {
+    if all_in_place(&claude_rules()).unwrap_or(false) {
+        return Some(true);
+    }
+    has(&CLAUDE_OFF).then_some(false)
 }
 
 fn all_in_place(rules: &[Rule]) -> io::Result<bool> {
@@ -846,7 +844,7 @@ impl Watch {
 /// 请求管理员确认后装上断网保护，`claude` 是连直连 Claude 的也拦。都装好了的不再确认。
 /// 用户取消时返回 [`Refused::Cancelled`]
 pub fn request_install(cli: &Path, claude: bool) -> Result<(), Refused> {
-    let ready = || io::Result::Ok(installed()? && !(claude && claude_missing()));
+    let ready = || io::Result::Ok(installed()? && !(claude && claude_blocked().is_none()));
     if ready().unwrap_or(false) {
         return Ok(());
     }
@@ -854,7 +852,7 @@ pub fn request_install(cli: &Path, claude: bool) -> Result<(), Refused> {
         if !installed()? {
             install()?;
         }
-        if claude && claude_missing() {
+        if claude && claude_blocked().is_none() {
             block_claude(true)?;
         }
         return Ok(());
@@ -869,7 +867,7 @@ pub fn request_block_claude(cli: &Path, on: bool) -> Result<(), Refused> {
         return Ok(block_claude(on)?);
     }
     let args = if on { "claude on" } else { "claude off" };
-    elevate(cli, args, || Ok(claude_blocked() == on))
+    elevate(cli, args, || Ok(claude_blocked() == Some(on)))
 }
 
 fn elevate(cli: &Path, args: &str, done: impl Fn() -> io::Result<bool>) -> Result<(), Refused> {

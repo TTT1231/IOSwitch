@@ -1089,10 +1089,11 @@ fn fence_stops_every_program_from_reaching_claude_directly() {
         thread::sleep(Duration::from_millis(500));
     }
     run(&["install"]);
-    assert!(!fence::claude_blocked(), "没说要拦也拦了");
+    assert_eq!(fence::claude_blocked(), None, "没说要拦也拦了");
 
     run(&["install", "claude"]);
-    assert!(fence::claude_blocked() && fence::installed().unwrap());
+    assert_eq!(fence::claude_blocked(), Some(true));
+    assert!(fence::installed().unwrap());
     for ip in inside {
         assert_eq!(tcp(ip), REFUSED, "{ip}");
     }
@@ -1108,7 +1109,7 @@ fn fence_stops_every_program_from_reaching_claude_directly() {
 
     run(&["claude", "off"]);
     run(&["install", "claude"]);
-    assert!(!fence::claude_blocked(), "用户关掉了又被打开");
+    assert_eq!(fence::claude_blocked(), Some(false), "用户关掉了又被打开");
     assert_ne!(tcp("160.79.104.0"), REFUSED);
     assert!(udp("160.79.104.10"));
     assert!(fence::installed().unwrap(), "断网保护也被关掉了");
@@ -1117,7 +1118,7 @@ fn fence_stops_every_program_from_reaching_claude_directly() {
     assert_eq!(tcp("160.79.104.0"), REFUSED);
     assert!(!udp("160.79.104.10"));
     fence::remove().unwrap();
-    assert!(!fence::present() && !fence::claude_blocked());
+    assert!(!fence::present() && fence::claude_blocked().is_none());
     fence::install().unwrap();
 }
 

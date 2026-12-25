@@ -75,8 +75,9 @@ pub struct Snapshot {
     pub shells: Vec<ShellSettings>,
     /// 从托盘退出前先确认
     pub confirm_quit: bool,
-    /// 正在拦本机程序直连 Claude 的。查的是 Windows 里的规则，不另外保存
-    pub block_claude: bool,
+    /// 拦没拦本机程序直连 Claude 的，还没装过是 None，界面会请用户授权。
+    /// 查的是 Windows 里的规则，不另外保存
+    pub block_claude: Option<bool>,
     /// 填过 ipapi.is 密钥时是它的后四位，供核对；短于 8 位时为空字符串。没填是 None
     pub ipapi_key_tail: Option<String>,
     /// 网页版可以用的浏览器
@@ -629,7 +630,9 @@ impl Core {
         self.sync_proxies();
         self.record_exit();
         let mut manager = self.manager.state();
-        let block_claude = fence::claude_blocked();
+        // 界面验收不能给开发的电脑装上，当成用户关掉的，免得弹窗挡住
+        let own = cfg!(feature = "desktop-e2e").then_some(false);
+        let block_claude = fence::claude_blocked().or(own);
         let inner = lock(&self.inner);
         let current = inner.active.as_ref().map(|line| line.proxy.clone());
         if let Some(proxy) = current.and_then(|id| inner.saved.proxy(&id).ok()) {

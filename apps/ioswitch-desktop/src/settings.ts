@@ -7,7 +7,7 @@ import { closeDialog, esc, icon, openDialog, toast } from "./ui";
 /** 刚选下、后端还没保存完的窗口，先显示出来 */
 let pending: { shell: ShellId; window: Window } | null = null;
 let saving = false;
-/** 改了“拦截直连 Claude”，正在等管理员确认 */
+/** 改了“直连Claude防护”，正在等管理员确认 */
 let confirming = false;
 /** 设置页里正在更换 ipapi.is 密钥 */
 let editingKey = false;
@@ -131,7 +131,7 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
         </section>
         <section class="card group" data-key="network">
             <div class="row group-head" data-key="head">${icon("network")}<h2>网络</h2></div>
-            <label class="row pref" data-key="claude">拦截直连 Claude<span class="key-actions">${confirming ? `<span class="place" role="status">${icon("run", "spin")}等待管理员确认</span>` : ""}<input type="checkbox" role="switch" class="switch" id="block-claude" ${snapshot.block_claude ? "checked" : ""} ${saving ? "disabled" : ""} /></span></label>
+            <label class="row pref" data-key="claude">直连Claude防护<span class="key-actions">${confirming ? `<span class="place" role="status">${icon("run", "spin")}等待管理员确认</span>` : ""}<input type="checkbox" role="switch" class="switch" id="block-claude" ${snapshot.block_claude ? "checked" : ""} ${saving ? "disabled" : ""} /></span></label>
             <label class="row pref" data-key="ipv6">IPv6<input type="checkbox" role="switch" class="switch locked" data-tip="为防止泄露，IPv6 已关闭" aria-description="为防止泄露，IPv6 已关闭" disabled /></label>
         </section>
         <section class="card group" data-key="browser">
@@ -360,7 +360,7 @@ export function bindSettings(next: Host) {
             );
         if (input.id === "block-claude") {
             confirming = true;
-            return setSwitch(input, "set_block_claude", on ? "已拦截直连 Claude" : "不再拦截直连 Claude");
+            return setSwitch(input, "set_block_claude", on ? "已打开直连Claude防护" : "已关闭直连Claude防护");
         }
         if (input.name !== "terminal-args") return;
         const shell = findShell(input.dataset.shell);
