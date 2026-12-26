@@ -537,7 +537,7 @@ fn terminal_cli_failed_startup_leaves_nothing_behind() {
     let (desktop, _, _) = desktop(&mut world);
     let core = &desktop.core;
     let marker = world.dir.join("ran.txt");
-    bash_home(&world, "exit 0\n");
+    bash_home(&world, "exit 7\n");
     let error = core
         .network()
         .launch_terminal(
@@ -548,7 +548,9 @@ fn terminal_cli_failed_startup_leaves_nothing_behind() {
         )
         .expect_err("启动脚本提前退出时不能算打开");
     assert!(
-        error.to_string().contains("启动脚本执行完之前退出"),
+        error
+            .to_string()
+            .contains("启动脚本执行完之前退出了（退出码 7）"),
         "{error}"
     );
     assert!(core.network().state().apps.is_empty());
