@@ -643,6 +643,50 @@ fn web_brings_back_a_disabled_extension() {
     assert!(extensions().contains(&("webrtc-extension-1".to_owned(), false)));
 }
 
+/// Edge 每次打开都提示关闭自带的扩展，点了防护就失效。提示要真的弹出过，再由 IOSwitch 关掉，
+/// 窗口和扩展都还在。标题跟着菜单语言变，从右往左写的也认得
+#[test]
+fn web_closes_the_notice_about_its_extension() {
+    let web = Web::with(|settings| settings.ip_check = Some(check_plan()));
+    let id = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    for (country, notice) in [
+        ("US", "Turn off extensions in developer mode"),
+        ("TW", "在開發人員模式中關閉擴充功能"),
+        ("AE", "إيقاف تشغيل الملحقات في وضع المطور"),
+    ] {
+        web.world.control(&format!("check_loc={country}"));
+        web.core.recheck().unwrap();
+        // 提示弹出后最多几十毫秒就被关掉，偶尔正好在两次查看之间，没看到就重新打开再看
+        let seen = (0..3).any(|_| {
+            web.core.network().close_browser(&id);
+            web.core.open_web(&id).unwrap();
+            let root = web.roots(&id)[0];
+            let shown = || titles(root).iter().any(|title| title.contains(notice));
+            let end = Instant::now() + Duration::from_secs(15);
+            while !shown() {
+                if Instant::now() >= end {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(wait(|| !shown()), "{country} 的提示没有关掉");
+            true
+        });
+        assert!(seen, "{country} 没有弹出提示");
+        assert!(web.is_open(&id), "{country} 的窗口也关了");
+        web.core.network().close_browser(&id);
+        let file = web.user(&id, Browser::Edge).join("Secure Preferences");
+        let prefs: Json = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        let all = prefs["extensions"]["settings"].as_object().unwrap();
+        let own = all.values().find(|one| {
+            let path = one["path"].as_str();
+            path.is_some_and(|path| path.contains("webrtc-extension"))
+        });
+        let off = &own.expect("没有自带的扩展")["disable_reasons"];
+        assert!(off.as_array().is_none_or(Vec::is_empty), "{country} {off}");
+    }
+}
+
 /// 出口请求断开一次会重试，一直断开时把原因写进日志；浏览器设置坏了也能打开
 #[test]
 fn web_recovers_from_a_dropped_request_and_broken_settings() {
