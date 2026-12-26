@@ -39,7 +39,7 @@ pub use browser::{Launch as BrowserLaunch, WebState};
 use clash::Download;
 pub(crate) use config::WEB_HOST;
 pub use config::render;
-pub use desktop::{DesktopState, Launch as DesktopLaunch, Options as DesktopOptions};
+pub use desktop::{DesktopState, Guard, Launch as DesktopLaunch, Options as DesktopOptions};
 use ioswitch_terminal::fence::{Fence, Problem, Watch};
 pub use ioswitch_terminal::protocol::Shell;
 use ioswitch_terminal::zone::Keeper;

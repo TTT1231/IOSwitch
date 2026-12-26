@@ -190,6 +190,15 @@ function drawLink() {
     );
 }
 
+/** 从外面打开的 ChatGPT 已经拦下，说一声 */
+let outsideSeen = 0;
+
+export function reportOutside({ outside }: Snapshot) {
+    if (outside === null || outside <= outsideSeen) return;
+    outsideSeen = outside;
+    toast("已拦下外面打开的 ChatGPT，请从这里打开", true);
+}
+
 async function openLink(link: NonNullable<Snapshot["link"]>, id: string) {
     asking = null;
     closeDialog();

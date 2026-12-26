@@ -55,9 +55,11 @@ const rules: [RegExp, Step[]][] = [
         ),
         ["pnpm test:rust store_powershell -- --ignored"],
     ],
-    // 真的 ChatGPT：登录页和停止。CI 没有装，那里用 Edge 代替测流程
+    // 真的 ChatGPT：登录页、停止和外面打开的。CI 没有装，那里用 Edge 代替测流程
     [
-        new RegExp(`^${net}desktop\\.rs$|^${tauri}src/chatgpt\\.rs$|^${tauri}tests/acceptance/chatgpt\\.rs$`),
+        new RegExp(
+            `^${net}desktop\\.rs$|^${tauri}src/(?:chatgpt|outside)\\.rs$|^${tauri}tests/acceptance/chatgpt\\.rs$`,
+        ),
         ["pnpm test:rust chatgpt_real -- --ignored"],
     ],
     // 核对对方权限

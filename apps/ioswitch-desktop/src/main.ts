@@ -10,6 +10,7 @@ import {
     isMasked,
     pickAccountMenu,
     reportFailures,
+    reportOutside,
 } from "./accounts";
 import { bindEnvironment, environmentSection } from "./browsers";
 import { bindTips, morph, placeMenu } from "./dom";
@@ -883,6 +884,7 @@ function applySnapshot(next: Snapshot, force: boolean) {
     drawChecks(next);
     reportFailures(next);
     askLink(next);
+    reportOutside(next);
     offerAtStart(next.block_claude === null, () => void refresh(true).then(() => toast("已安装断网保护")));
 }
 

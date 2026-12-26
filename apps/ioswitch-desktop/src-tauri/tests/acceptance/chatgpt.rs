@@ -1,9 +1,16 @@
 //! 账号的 ChatGPT 桌面应用。CI 没有装，用同样内核的 Edge 代替，测打开、同时开、停止和换线路。
 //! 装了 ChatGPT 的电脑上另跑 `chatgpt_real_`，用没登录的窗口，不碰已登录的。
 
-use std::ffi::OsString;
+use std::{
+    ffi::OsString,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
-use ioswitch_desktop_lib::{accounts::Platform, browser::Browser, network::DesktopOptions};
+use ioswitch_desktop_lib::{
+    accounts::Platform,
+    browser::Browser,
+    network::{DesktopOptions, Guard},
+};
 use ioswitch_terminal::{fence, process::Process};
 
 use super::*;
@@ -38,6 +45,8 @@ impl Apps {
         if real {
             let args = ["--force-renderer-accessibility"].map(OsString::from);
             world.settings.desktop.args = args.into();
+            // 看着真的，确认不会误关自己打开的
+            world.settings.desktop.guard = Guard::Store;
         } else {
             world.settings.desktop = DesktopOptions {
                 program: Some(Browser::Edge.find().unwrap()),
@@ -54,6 +63,7 @@ impl Apps {
         let proxy = import_file(&core, &file);
         let profile = core.create_profile("工作", &proxy, "出口").unwrap();
         core.activate(&profile).unwrap();
+        core.watch_outside();
         Self {
             core,
             profile,
@@ -165,6 +175,82 @@ fn chatgpt_reopens_only_after_changing_the_line() {
     assert!(error.contains("没有激活的档案"), "{error}");
 }
 
+/// 从外面打开的拦下并说一声。没有 GPT 账号、关掉开关、开始看着之前就开着的都不拦
+#[test]
+fn chatgpt_opened_outside_is_stopped() {
+    let mut world = World::new();
+    // 换个名字的系统程序当成外面的 ChatGPT
+    let fake = world.dir.join("ChatGPT.exe");
+    fs::copy(
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\PING.EXE"),
+        &fake,
+    )
+    .unwrap();
+    world.settings.desktop.guard = Guard::Program(fake.clone());
+    let shown = Arc::new(AtomicUsize::new(0));
+    let core = world.open();
+    let count = shown.clone();
+    core.set_show(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    core.watch_outside();
+    let start = || {
+        Command::new(&fake)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let told = || core.snapshot().outside;
+    let file = world.dir.join("airport.yaml");
+    fs::write(
+        &file,
+        proxies(&[node("出口", "socks5", world.port("socks"))]),
+    )
+    .unwrap();
+    let proxy = import_file(&core, &file);
+    let profile = core.create_profile("工作", &proxy, "出口").unwrap();
+    core.add_account(&profile, Platform::Claude, "别家", Browser::Edge)
+        .unwrap();
+    let mut first = start();
+    thread::sleep(Duration::from_millis(600));
+    assert!(
+        told().is_none() && first.try_wait().unwrap().is_none(),
+        "没有 GPT 账号也拦了"
+    );
+
+    // 有了 GPT 账号才开始看着，已经开着的不动，再点一次也只是回到它
+    core.add_account(&profile, Platform::Gpt, "主账号", Browser::Edge)
+        .unwrap();
+    thread::sleep(Duration::from_millis(600));
+    let mut second = start();
+    thread::sleep(Duration::from_millis(600));
+    assert!(told().is_none() && first.try_wait().unwrap().is_none());
+    assert!(second.try_wait().unwrap().is_none(), "先开的还在时也拦了");
+    for child in [&mut first, &mut second] {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    for time in 1..=2 {
+        let mut again = start();
+        assert!(wait(|| again.try_wait().unwrap().is_some()), "没有拦下");
+        assert!(wait(|| shown.load(Ordering::Relaxed) == time), "没有说一声");
+    }
+    assert!(told().is_some());
+
+    core.set_guard_chatgpt(false).unwrap();
+    let mut free = start();
+    thread::sleep(Duration::from_millis(600));
+    assert!(free.try_wait().unwrap().is_none(), "关掉开关还在拦");
+    core.set_guard_chatgpt(true).unwrap();
+    thread::sleep(Duration::from_millis(600));
+    assert!(free.try_wait().unwrap().is_none(), "打开开关时关了正在用的");
+    free.kill().unwrap();
+    free.wait().unwrap();
+    assert_eq!(shown.load(Ordering::Relaxed), 2);
+}
+
 /// 点没登录的窗口里的登录按钮
 const SIGN_IN: &str = r#"
 param([int]$Id)
@@ -221,6 +307,29 @@ fn chatgpt_real_signs_in_through_the_account_browser() {
     );
     let web = core.snapshot().manager.web;
     assert!(web.len() == 1 && web[0].account == a && web[0].open);
+
+    // 像从开始菜单打开一样，没有登录过的新目录，也不联网
+    let dir = apps.world.dir.join("outside");
+    let program = DesktopOptions::default().find().unwrap();
+    let begin = Instant::now();
+    let mut outside = Command::new(program)
+        .arg(format!("--user-data-dir={}", dir.display()))
+        .arg("--proxy-server=http://127.0.0.1:9")
+        .env("CODEX_HOME", apps.dir(&a).join("codex-home"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(
+        wait(|| outside.try_wait().unwrap().is_some()),
+        "外面打开的没有关掉"
+    );
+    println!("外面打开的 {:?} 后关掉", begin.elapsed());
+    assert!(core.snapshot().outside.is_some());
+    assert!(
+        roots.iter().flatten().all(|pid| alive(*pid)),
+        "误关了自己打开的"
+    );
 
     core.open_desktop(&a).unwrap();
     assert_eq!(apps.roots(&a), roots[0]);

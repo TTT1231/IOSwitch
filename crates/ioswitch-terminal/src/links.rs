@@ -152,7 +152,7 @@ fn file_name(path: &Path) -> String {
 }
 
 /// 进程的启动参数，不含程序自己。刚创建时可能还没写好，返回空
-fn arguments(process: &Process) -> Option<Vec<String>> {
+pub fn arguments(process: &Process) -> Option<Vec<String>> {
     const COMMAND_LINE: i32 = 60;
     let mut buffer = vec![0usize; 8192];
     // SAFETY: 缓冲区按指针对齐，长度如实传入。开头是 UNICODE_STRING，指向同一个缓冲区里的正文
@@ -193,7 +193,7 @@ fn arguments(process: &Process) -> Option<Vec<String>> {
 
 /// 新进程是要打开外部网页的浏览器时，结束它并返回网址
 pub fn intercept(pid: u32, default: Option<&str>) -> Option<String> {
-    let process = Process::open_with(pid, Process::CONTROL | PROCESS_SUSPEND_RESUME).ok()?;
+    let process = open_new(pid).ok()?;
     let name = file_name(&process.image().ok()?);
     if !BROWSERS.contains(&name.as_str()) && default != Some(name.as_str()) {
         return None;
@@ -205,6 +205,17 @@ pub fn intercept(pid: u32, default: Option<&str>) -> Option<String> {
         })
     })?;
     let url = external(&args)?.to_string();
+    stop_new(process);
+    Some(url)
+}
+
+/// 打开刚启动的程序，之后交给 [`stop_new`]
+pub fn open_new(pid: u32) -> io::Result<Process> {
+    Process::open_with(pid, Process::CONTROL | PROCESS_SUSPEND_RESUME)
+}
+
+/// 结束刚启动的程序。先停住它，启动它的程序走完创建步骤后才结束，不然对方会报错
+pub fn stop_new(process: Process) {
     // 第一次可能早于主线程创建，隔一会儿再停一次
     for _ in 0..3 {
         // SAFETY: 句柄具有挂起权限
@@ -215,7 +226,6 @@ pub fn intercept(pid: u32, default: Option<&str>) -> Option<String> {
         thread::sleep(SETTLE);
         process.kill(0);
     });
-    Some(url)
 }
 
 struct Port(OwnedHandle);

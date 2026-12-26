@@ -286,4 +286,8 @@ export interface Snapshot {
     web_failures: { seq: number; what: "web" | "desktop" | "link"; account: string; message: string }[];
     /** 终端里打开的网页，等用户选账号。认不出平台时 `kind` 为空 */
     link: { seq: number; host: string; path: string; kind: Platform | null } | null;
+    /** 最近一次拦下从外面打开的 ChatGPT，递增的编号 */
+    outside: number | null;
+    /** 拦不拦从外面打开的 ChatGPT */
+    guard_chatgpt: boolean;
 }
