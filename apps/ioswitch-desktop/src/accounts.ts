@@ -14,7 +14,6 @@ import {
     formatReset,
     icon,
     iconButton,
-    liveTag,
     openDialog,
     toast,
     usageLevel,
@@ -82,6 +81,8 @@ const SIGN_IN = "需要重新登录";
 
 /** 刚点了启动或停止 ChatGPT，还没做完 */
 const switching = new Set<string>();
+/** 刚点了回到 ChatGPT 的窗口，还没出来 */
+const returning = new Set<string>();
 /** 刚点了打开网页版，快照里还没有 */
 const opening = new Set<string>();
 let tab: Kind = "GPT";
@@ -151,8 +152,9 @@ const sameKind = (profile: Profile, account: Account) =>
 /** 启动 ChatGPT，已经打开时回到原来的窗口。停止时等它自己退出 */
 async function runDesktop(account: Account, stop: boolean) {
     if (account.kind !== "GPT") return toast("暂未支持");
-    if (switching.has(account.id)) return;
-    switching.add(account.id);
+    if (switching.has(account.id) || (!stop && returning.has(account.id))) return;
+    const pending = !stop && isRunning(account.id) ? returning : switching;
+    pending.add(account.id);
     host?.draw();
     let problem = "";
     try {
@@ -161,7 +163,7 @@ async function runDesktop(account: Account, stop: boolean) {
         problem = String(error);
     }
     await host?.refresh();
-    switching.delete(account.id);
+    pending.delete(account.id);
     host?.draw();
     if (problem && !offerFence(problem, () => void runDesktop(account, stop))) toast(problem, true);
 }
@@ -280,6 +282,12 @@ async function openLink(link: NonNullable<Snapshot["link"]>, id: string) {
     opened(problem, wrote);
 }
 
+/** 点 × 只是收到托盘，点它回到窗口 */
+function runningTag(id: string, name: string): string {
+    const busy = returning.has(id);
+    return `<button class="tag on enter" data-key="on" data-action="account-show" data-id="${id}" data-tip="查看 ChatGPT" aria-label="运行中，查看 ${esc(name)} 的 ChatGPT" ${busy ? 'aria-busy="true" disabled' : ""}>${busy ? icon("run", "spin") : '<i class="dot"></i>'}运行中</button>`;
+}
+
 /** `desktop` 是它的 ChatGPT，没打开时为空。断网时不能启动，只能停止或回到原来的窗口 */
 function card(
     account: Account,
@@ -315,7 +323,7 @@ function card(
     return `<article class="card account ${running && !offline ? "live" : ""}" data-key="${id}">
         <div class="logo">${LOGO[account.kind]}</div>
         <div class="who">
-            <div class="row"><h2 class="cut" data-tip="${esc(name)}" data-tip-cut>${esc(name)}</h2>${account.plan ? planBadge(account.kind, account.plan) : ""}${cli ? '<span class="tag" data-key="cli" data-tip="终端里的 codex 用这个账号">CLI</span>' : ""}${account.ticket === undefined ? "" : `<span class="tag" data-key="ticket">${icon("ticket")}${account.ticket}</span>`}${running ? (offline ? '<span class="tag bad enter" data-key="lost">已断网</span>' : liveTag("运行中")) : ""}</div>
+            <div class="row"><h2 class="cut" data-tip="${esc(name)}" data-tip-cut>${esc(name)}</h2>${account.plan ? planBadge(account.kind, account.plan) : ""}${cli ? '<span class="tag" data-key="cli" data-tip="终端里的 codex 用这个账号">CLI</span>' : ""}${account.ticket === undefined ? "" : `<span class="tag" data-key="ticket">${icon("ticket")}${account.ticket}</span>`}${running ? (offline ? '<span class="tag bad enter" data-key="lost">已断网</span>' : runningTag(id, name)) : ""}</div>
             <div class="small muted cut">${expired ? `<span class="s-warn" data-key="expired">${SIGN_IN}</span>` : email}</div>
         </div>
         <div class="quota">
@@ -374,7 +382,6 @@ export function accountMenu(profile: Profile, id: string) {
     const account = findAccount(profile, id);
     if (!account) return [];
     return [
-        // 点 × 只是收到托盘，从这里回到窗口
         ...(isRunning(id) ? [{ value: "show", name: "查看 ChatGPT", icon: "window", used: false }] : []),
         { value: "browser", name: "浏览器设置", icon: "gear", note: browserName(account.browser), used: false },
         ...(account.kind === "GPT" && id !== profile.cli
@@ -572,6 +579,7 @@ export function bindAccounts(next: Host) {
         else if (action === "account-quota" && account) void refreshQuota(account);
         else if (action === "account-web" && account) void openWeb(account);
         else if (action === "account-run" && account) void runDesktop(account, isRunning(id));
+        else if (action === "account-show" && account) void runDesktop(account, false);
         else if (action === "account-remove" && account) void remove(profile, account, button);
         next.draw();
     });
