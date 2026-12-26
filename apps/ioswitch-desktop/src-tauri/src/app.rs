@@ -23,7 +23,7 @@ use tauri_plugin_dialog::DialogExt;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::{
-    accounts::{Account, BrowserEntry, Reopen, WebFailure},
+    accounts::{Account, BrowserEntry, Reopen, WebFailure, check_folder},
     badge,
     browser::Browser,
     browser::files,
@@ -1600,18 +1600,23 @@ pub async fn pick_file(window: WebviewWindow) -> Result<Option<String>, String> 
     .map_err(|error| error.to_string())
 }
 
+/// 选数据存放位置
 #[tauri::command]
 pub async fn pick_folder(window: WebviewWindow) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let folder = tauri::async_runtime::spawn_blocking(move || {
         let folder = window
             .dialog()
             .file()
             .set_parent(&window)
             .blocking_pick_folder()?;
-        Some(folder.into_path().ok()?.display().to_string())
+        folder.into_path().ok()
     })
     .await
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    if let Some(folder) = &folder {
+        check_folder(folder)?;
+    }
+    Ok(folder.map(|folder| folder.display().to_string()))
 }
 
 #[tauri::command]
