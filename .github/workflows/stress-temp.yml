@@ -7,7 +7,7 @@ jobs:
     rust:
         name: stress (${{ matrix.part }})
         runs-on: windows-latest
-        timeout-minutes: 30
+        timeout-minutes: 45
         # 用例把一台机器占满了，分到两台上跑。不再多分：每台都要先花一两分钟准备环境和编译
         strategy:
             fail-fast: false
@@ -42,4 +42,4 @@ jobs:
             # test-rust.ts 先构建本轮的 ioswitch.exe 并装上断网保护，这台机器本来就是管理员，不用确认
             - name: Desktop Rust tests
               env: { IOSWITCH_SKIP_CRATES: "1" }
-              run: node scripts/run-tests.ts rust --profile ci --stress-duration=12m web_opening_is_cancelled web_language_follows subscription_ second_terminal stopping_profile
+              run: node scripts/run-tests.ts rust --profile ci --partition=slice:1/2 --stress-duration=25m
