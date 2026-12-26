@@ -5335,7 +5335,11 @@ fn ordinary_children_fail_when_profile_upstream_closes() {
             let args = args.iter().map(|v| v.to_string()).collect::<Vec<_>>();
             let out = manager
                 .run_command(program, &args, Duration::from_secs(10))
-                .unwrap();
+                // CI 上偶尔有一个卡满 10 秒，写明是哪个、请求到没到内核
+                .unwrap_or_else(|error| {
+                    let log = manager.log_since(offset);
+                    panic!("{program} {args:?} 上游在线 {online}：{error:?}\n内核日志：{log}")
+                });
             if online {
                 assert_eq!(out.code, Some(0), "{program} {}", out.stderr);
                 assert_eq!(out.stdout.trim(), "via-upstream");
