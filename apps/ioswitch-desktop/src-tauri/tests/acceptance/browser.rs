@@ -478,9 +478,9 @@ fn web_is_guarded_without_the_extension_or_policy() {
 /// 防护都没生效时，核对页要测出 WebRTC 直连，不打开窗口。同一个参数写两次只认最后一个，用它盖掉兜底的
 #[test]
 fn web_stays_closed_when_webrtc_is_unguarded() {
-    let start = Instant::now();
-    let mark = |what: &str| println!("计时 {what} {:?}", start.elapsed());
     let web = Web::with(|settings| {
+        // 没防住时会一直重测到快到上限，测试平时用的上限太久
+        settings.browser.check = Duration::from_secs(30);
         settings.browser.args.extend(
             [
                 "--disable-extensions",
@@ -489,14 +489,12 @@ fn web_stays_closed_when_webrtc_is_unguarded() {
             .map(OsString::from),
         );
     });
-    mark("激活");
     let gpt = web.add(Platform::Gpt, "主账号", Browser::Edge);
     let claude = web.add(Platform::Claude, "工作", Browser::Chrome);
     thread::scope(|scope| {
         for id in [&gpt, &claude] {
             scope.spawn(|| {
                 let error = web.core.open_web(id).unwrap_err();
-                mark(&format!("打开 {}", &id[..8]));
                 assert!(error.contains("WebRTC 防护未开启"), "{error}");
             });
         }
@@ -507,11 +505,6 @@ fn web_stays_closed_when_webrtc_is_unguarded() {
     assert!(!web.visited(NEW_TAB), "没通过却打开了窗口");
     assert_eq!(web.roots(&gpt), NONE);
     assert_eq!(web.roots(&claude), NONE);
-    mark("核对完");
-    web.core.stop().unwrap();
-    mark("停档");
-    drop(web);
-    mark("清理");
 }
 
 /// 新目录自动登录了微软账号时不打开，并清掉这个目录。以前就有的目录里是用户自己登录的，不能清

@@ -34,7 +34,3 @@ fail-fast = false
 [[profile.ci.overrides]]
 filter = "binary(acceptance) & (test(browser::) | test(links::))"
 test-group = "browsers"
-
-[[profile.ci.overrides]]
-filter = "test(webrtc_is_unguarded)"
-success-output = "immediate"
