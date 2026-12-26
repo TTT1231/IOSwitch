@@ -115,6 +115,18 @@ fn own_folder(chosen: &Path) -> Result<PathBuf, String> {
     Ok(chosen.join(NAME))
 }
 
+/// 选好就查，不等到关掉正在用的程序以后才报错
+pub(crate) fn check_folder(chosen: &Path) -> Result<(), String> {
+    let folder = own_folder(chosen)?;
+    if !folder.to_string_lossy().is_ascii() {
+        return Err("文件夹的路径里不能有中文，换一个".into());
+    }
+    if !codex::fits(&folder) {
+        return Err("文件夹的路径太长，换一个短一点的".into());
+    }
+    Ok(())
+}
+
 const BUSY: &str = "账号的数据正在使用，关掉用着它的终端和程序后重试";
 
 impl Core {
@@ -641,4 +653,29 @@ pub async fn set_webrtc_guard(core: State<'_, Arc<Core>>, on: bool) -> Result<()
 #[tauri::command]
 pub fn used_browsers(core: State<'_, Arc<Core>>, id: String) -> Vec<Browser> {
     core.used_browsers(&id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_codex_cannot_use_are_refused() {
+        let check = |text: &str| check_folder(Path::new(text));
+        // 整条路径刚好放得下的，和多一个字的
+        let longest = format!(r"D:\{}", "x".repeat(35));
+        for good in [
+            r"D:\",
+            r"E:\My Data",
+            &longest,
+            &format!(r"{longest}\.ioswitch"),
+        ] {
+            assert_eq!(check(good), Ok(()), "{good}");
+        }
+        assert!(check(&format!("{longest}x")).unwrap_err().contains("太长"));
+        for bad in [r"D:\我的数据", r"D:\我的数据\.ioswitch"] {
+            assert!(check(bad).unwrap_err().contains("中文"), "{bad}");
+        }
+        assert!(check(r"\\server\share").unwrap_err().contains("本机"));
+    }
 }

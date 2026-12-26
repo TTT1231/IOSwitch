@@ -40,6 +40,13 @@ pub(crate) fn home(root: &Path, id: &str) -> PathBuf {
     root.join(id).join(FOLDER)
 }
 
+/// 账号的数据放在这里，`codex` 打不打得开。它的后台服务要在里面建套接字，整条路径最多 107 个
+/// 字节，用 0.180.0 试过，多一个就报 `path must be shorter than SUN_LEN`
+pub(crate) fn fits(root: &Path) -> bool {
+    const SOCKET: &str = r"app-server-control\app-server-control.sock";
+    home(root, "01234567").join(SOCKET).to_string_lossy().len() <= 107
+}
+
 /// 新账号的配置。`user` 是用户目录
 fn config(user: Option<&Path>) -> String {
     // MCP 的登录默认存在 Windows 凭据管理器里，不分目录，几个账号会共用
