@@ -1,7 +1,7 @@
 //! 终端里打开的网页。日常浏览器不认代理变量，会用真实 IP 直连，所以拦下来，
 //! 把网址交给 IOSwitch 用账号网页版打开。
 //!
-//! 本机网页也拦，由 IOSwitch 用日常浏览器打开。日常浏览器没开着时，从终端里启动的会带上断网标记，
+//! `localhost` 和本机上的网页文件也一样，不能落到日常浏览器：它没开着时，从终端里启动的会带上断网标记，
 //! 之后用户自己用它也上不了外网，还会跟着终端一起关掉。
 //!
 //! 认 `BROWSER` 的程序直接把网址交给 `ioswitch.exe`。不认的会启动系统默认浏览器：
@@ -14,7 +14,7 @@ use std::{
         ffi::OsStringExt,
         io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     },
-    path::{Path, PathBuf},
+    path::Path,
     ptr,
     sync::Arc,
     thread,
@@ -96,36 +96,14 @@ pub fn host(url: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
-/// 本机上的网页不出这台电脑，照常用日常浏览器打开
-pub fn is_local(url: &str) -> bool {
-    host(url).is_some_and(|host| {
-        let host = host.trim_end_matches('.');
-        host.eq_ignore_ascii_case("localhost")
-            || host.to_ascii_lowercase().ends_with(".localhost")
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    })
-}
-
-/// 本机硬盘上的路径。网络上的不算，打开它要联网
-fn on_disk(path: &str) -> bool {
-    matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
-}
-
-/// 本机硬盘上的网页文件，写成 `file:///C:/…`
+/// 写成 `file://` 的网页文件
 pub fn is_file(target: &str) -> bool {
     target
-        .split_at_checked(8)
-        .is_some_and(|(scheme, path)| scheme.eq_ignore_ascii_case("file:///") && on_disk(path))
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
 }
 
-/// 不出这台电脑的，用日常浏览器打开
-pub fn stays_here(target: &str) -> bool {
-    is_local(target) || is_file(target) || on_disk(target)
-}
-
-/// 浏览器的启动参数里要打开的网页，外部的优先。自动化用的浏览器返回空
+/// 浏览器的启动参数里要打开的网址或网页文件。自动化用的浏览器返回空
 fn page<'a>(args: &'a [String], browser: &str) -> Option<&'a str> {
     let own = args.iter().any(|arg| {
         let name = arg.trim_start_matches('-');
@@ -140,21 +118,15 @@ fn page<'a>(args: &'a [String], browser: &str) -> Option<&'a str> {
         return None;
     }
     let find = |wanted: fn(&str) -> bool| args.iter().map(String::as_str).find(|arg| wanted(arg));
-    let external = find(|arg| host(arg).is_some() && !is_local(arg));
-    // explorer 也用来打开文件夹，它打开的网页由桌面启动，本来就不带断网标记
-    if external.is_some() || browser == "explorer.exe" {
-        return external;
-    }
-    find(is_local).or_else(|| find(stays_here))
+    // explorer 也用来打开文件夹和别的文件，只管它打开的网址
+    find(|arg| host(arg).is_some()).or_else(|| {
+        find(|arg| is_file(arg) || Path::new(arg).is_absolute())
+            .filter(|_| browser != "explorer.exe")
+    })
 }
 
 /// 系统打开 http 网址用的程序的文件名，小写
 pub fn default_browser() -> Option<String> {
-    default_program().map(|path| file_name(&path))
-}
-
-/// 系统打开 http 网址用的程序
-pub fn default_program() -> Option<PathBuf> {
     let scheme: Vec<u16> = "http\0".encode_utf16().collect();
     let mut buffer = [0u16; 1024];
     let mut size = buffer.len() as u32;
@@ -170,7 +142,7 @@ pub fn default_program() -> Option<PathBuf> {
         )
     };
     let text = &buffer[..(size as usize).saturating_sub(1).min(buffer.len())];
-    (status == 0 && !text.is_empty()).then(|| OsString::from_wide(text).into())
+    (status == 0 && !text.is_empty()).then(|| file_name(Path::new(&OsString::from_wide(text))))
 }
 
 fn file_name(path: &Path) -> String {
@@ -344,24 +316,23 @@ mod tests {
         ] {
             assert_eq!(page(&args(list), "chrome.exe"), Some(login));
         }
-        for here in [
+        for url in [
             "http://localhost:5173/",
             "http://127.0.0.1:1455/auth/callback",
             "http://[::1]:3000",
-            "file:///C:/report.html",
-            r"C:\做好的 网页\report.html",
         ] {
-            let list = args(&["--single-argument", here]);
-            assert_eq!(page(&list, "chrome.exe"), Some(here));
-            assert_eq!(page(&list, "explorer.exe"), None, "{here}");
-            assert!(stays_here(here));
-            assert_eq!(page(&args(&[here, login]), "chrome.exe"), Some(login));
+            for browser in ["chrome.exe", "explorer.exe"] {
+                assert_eq!(page(&args(&[url]), browser), Some(url));
+            }
+        }
+        for file in ["file:///C:/report.html", r"C:\做好的 网页\report.html"] {
+            let list = args(&["--single-argument", file]);
+            assert_eq!(page(&list, "chrome.exe"), Some(file));
+            assert_eq!(page(&list, "explorer.exe"), None);
         }
         for list in [
             &[][..],
-            &["file://server/share/report.html"],
-            &["file://///server/share/report.html"],
-            &[r"\\server\share\report.html"],
+            &["--version"],
             &["report.html"],
             &["--type=renderer", login],
             &["--user-data-dir=C:\\Temp\\x", login],
@@ -385,7 +356,6 @@ mod tests {
         assert_eq!(host("http://[::1]:80/"), Some("::1"));
         assert_eq!(host("https://"), None);
         assert_eq!(host("ftp://a.test/"), None);
-        assert!(!is_local("https://localhost.evil.test/"));
     }
 
     #[test]
