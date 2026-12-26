@@ -1101,6 +1101,7 @@ button.chip:is(.warn, .bad):hover:enabled {
 .tabs {
     position: relative;
     display: grid;
+    --tab: 100px;
     grid-template-columns: repeat(3, 100px);
     gap: 4px;
 }
@@ -1109,7 +1110,7 @@ button.chip:is(.warn, .bad):hover:enabled {
     content: "";
     position: absolute;
     inset: 0 auto 0 0;
-    width: 100px;
+    width: var(--tab);
     border: 1px solid var(--line-strong);
     border-radius: var(--r-pill);
     background: var(--bg);
@@ -1143,6 +1144,200 @@ button.chip:is(.warn, .bad):hover:enabled {
 }
 .tabs [aria-pressed="false"]:not(:hover) svg {
     opacity: 0.8;
+}
+/* 用量页 */
+.tabs.ranges {
+    --tab: 72px;
+    grid-template-columns: repeat(4, 72px);
+}
+.stats {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin: 16px 0 12px;
+}
+.card.stat {
+    display: block;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+}
+.stat-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 14px 16px 0;
+    color: var(--muted);
+    font-size: 13px;
+    white-space: nowrap;
+}
+.stat-value {
+    padding: 2px 16px 8px;
+    font-size: 24px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.stat-line {
+    position: relative;
+    height: 44px;
+}
+.stat-line svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+    fill: none;
+    stroke: var(--muted);
+    stroke-width: 1.5;
+    stroke-linejoin: round;
+}
+.stat-line polyline {
+    vector-effect: non-scaling-stroke;
+}
+.stat-line polygon {
+    fill: var(--soft);
+    stroke: none;
+}
+/* 感应区伸到整张卡片，竖线标出正在看的点 */
+.stat-line i {
+    position: absolute;
+    inset: -90px auto 0 0;
+}
+.stat-line i::after {
+    content: "";
+    position: absolute;
+    inset: 90px auto 0 var(--x);
+    width: 1px;
+    background: var(--text);
+    opacity: 0;
+}
+.stat-line i:hover::after {
+    opacity: 0.5;
+}
+.m0 {
+    background: #a3a3a3;
+}
+.m1 {
+    background: #257de0;
+}
+.m2 {
+    background: #e8641f;
+}
+.m3 {
+    background: #009e7f;
+}
+.m4 {
+    background: #8e5bd0;
+}
+.m5 {
+    background: #c48500;
+}
+.card:is(.share, .heat) {
+    display: block;
+    margin: 0 0 12px;
+    padding: 14px 16px;
+}
+.card:is(.share, .heat) h2 {
+    font-size: 14px;
+}
+.share-bar {
+    display: flex;
+    gap: 2px;
+    height: 10px;
+    margin: 12px 0 6px;
+}
+.share-bar b {
+    flex: 1 1 0;
+    min-width: 3px;
+    border-radius: 3px;
+}
+.share ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+.share li {
+    display: grid;
+    grid-template-columns: 10px minmax(0, 1fr) auto 56px;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 0;
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+}
+.share li > b {
+    height: 10px;
+    border-radius: 3px;
+}
+.share li > :last-child {
+    text-align: right;
+}
+.l0 {
+    background: var(--active);
+}
+.l1 {
+    background: #c9c9c9;
+}
+.l2 {
+    background: #969696;
+}
+.l3 {
+    background: #5c5c5c;
+}
+.l4 {
+    background: var(--text);
+}
+.heat .row {
+    gap: 12px;
+    font-size: 13px;
+}
+.heat-key {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    color: var(--muted);
+    font-size: 11px;
+}
+.heat-key b {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+}
+.heat-grid {
+    display: grid;
+    grid-template-columns: 30px repeat(53, minmax(0, 1fr));
+    margin-top: 12px;
+    gap: 2px;
+    color: var(--muted);
+    font-size: 11px;
+}
+.heat-grid span {
+    align-self: center;
+    line-height: 1;
+    white-space: nowrap;
+}
+.heat-grid i {
+    aspect-ratio: 1;
+    border-radius: 2px;
+    cursor: pointer;
+}
+.heat-grid i[data-on] {
+    outline: 1.5px solid var(--text);
+    outline-offset: 1px;
+}
+/* 账号卡片上今天用了多少，点了去用量页 */
+.usage .today {
+    grid-column: 1 / -1;
+    justify-self: start;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--muted);
+    font-size: 13px;
+}
+.usage .today:hover {
+    color: var(--text);
+    text-decoration: underline;
 }
 /* 设置：白底卡片里一种终端一行，行之间一条细线 */
 .card.group {

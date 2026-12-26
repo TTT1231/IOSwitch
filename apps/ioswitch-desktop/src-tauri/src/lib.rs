@@ -14,6 +14,7 @@ pub mod quota;
 mod sqlite;
 pub mod terminals;
 mod tray;
+pub mod usage;
 
 #[cfg(feature = "desktop-e2e")]
 #[path = "../tests/e2e/fixture.rs"]
@@ -57,6 +58,7 @@ pub fn run() {
             core.set_show(move || tray::show(&handle));
             core.watch_outside();
             core.watch_quotas();
+            core.watch_usage();
             // 启动内核和核对出口要几秒，不能挡住窗口
             let scheduler = core.clone();
             std::thread::spawn(move || core.resume());
@@ -108,6 +110,7 @@ pub fn run() {
             outside::set_guard_chatgpt,
             quota::check_quotas,
             quota::refresh_quota,
+            usage::usage,
             links::choose_link,
             links::dismiss_link,
         ])

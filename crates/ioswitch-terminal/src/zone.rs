@@ -7,6 +7,7 @@
 //! 中途用户自己改过时区的，不再动它。
 
 use std::{
+    cell::Cell,
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Read},
@@ -21,7 +22,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, HANDLE, SYSTEMTIME,
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE,
+        SYSTEMTIME,
     },
     Globalization::ucal_getWindowsTimeZoneID,
     Security::{
@@ -32,8 +34,9 @@ use windows_sys::Win32::{
         Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW},
         Threading::{CREATE_NO_WINDOW, GetCurrentProcess, OpenProcessToken},
         Time::{
-            DYNAMIC_TIME_ZONE_INFORMATION, EnumDynamicTimeZoneInformation,
-            GetDynamicTimeZoneInformation, SetDynamicTimeZoneInformation, TIME_ZONE_ID_INVALID,
+            DYNAMIC_TIME_ZONE_INFORMATION, EnumDynamicTimeZoneInformation, FileTimeToSystemTime,
+            GetDynamicTimeZoneInformation, SetDynamicTimeZoneInformation, SystemTimeToFileTime,
+            SystemTimeToTzSpecificLocalTimeEx, TIME_ZONE_ID_INVALID,
         },
     },
     UI::WindowsAndMessaging::{
@@ -81,21 +84,7 @@ impl Clock for System {
     }
 
     fn set(&self, setting: &Setting) -> io::Result<()> {
-        let mut info = (0..)
-            .map_while(|index| {
-                let mut info = DYNAMIC_TIME_ZONE_INFORMATION::default();
-                // SAFETY: 结构在调用期间有效
-                let code = unsafe { EnumDynamicTimeZoneInformation(index, &mut info) };
-                (code == ERROR_SUCCESS).then_some(info)
-            })
-            .find(|info| key(info) == setting.key)
-            .ok_or(io::ErrorKind::NotFound)?;
-        if setting.no_dst {
-            info.DynamicDaylightTimeDisabled = true;
-            info.StandardDate = SYSTEMTIME::default();
-            info.DaylightDate = SYSTEMTIME::default();
-            info.DaylightBias = 0;
-        }
+        let info = find(setting).ok_or(io::ErrorKind::NotFound)?;
         allow()?;
         // SAFETY: 结构在调用期间有效
         if unsafe { SetDynamicTimeZoneInformation(&info) } == 0 {
@@ -103,6 +92,94 @@ impl Clock for System {
         }
         announce();
         Ok(())
+    }
+}
+
+/// 时区的全部规则，Windows 里没有这个名字时为空
+fn find(setting: &Setting) -> Option<DYNAMIC_TIME_ZONE_INFORMATION> {
+    let mut info = (0..)
+        .map_while(|index| {
+            let mut info = DYNAMIC_TIME_ZONE_INFORMATION::default();
+            // SAFETY: 结构在调用期间有效
+            let code = unsafe { EnumDynamicTimeZoneInformation(index, &mut info) };
+            (code == ERROR_SUCCESS).then_some(info)
+        })
+        .find(|info| key(info) == setting.key)?;
+    if setting.no_dst {
+        info.DynamicDaylightTimeDisabled = true;
+        info.StandardDate = SYSTEMTIME::default();
+        info.DaylightDate = SYSTEMTIME::default();
+        info.DaylightBias = 0;
+    }
+    Some(info)
+}
+
+/// 换算成当地的日期和钟点
+pub struct Local {
+    info: Option<DYNAMIC_TIME_ZONE_INFORMATION>,
+    /// 上次算的是哪一刻钟、差多少。记录都是按时间排的，不用每条都问 Windows
+    last: Cell<(u64, i64)>,
+}
+
+const QUARTER: u64 = 15 * 60 * 1000;
+
+impl Local {
+    /// `original` 为空时用 Windows 现在的时区
+    pub fn new(original: Option<&Setting>) -> Self {
+        let now = || {
+            let mut info = DYNAMIC_TIME_ZONE_INFORMATION::default();
+            // SAFETY: 结构在调用期间有效
+            let code = unsafe { GetDynamicTimeZoneInformation(&mut info) };
+            (code != TIME_ZONE_ID_INVALID).then_some(info)
+        };
+        Self {
+            info: original.and_then(find).or_else(now),
+            last: Cell::new((u64::MAX, 0)),
+        }
+    }
+
+    pub fn utc() -> Self {
+        Self {
+            info: None,
+            last: Cell::new((u64::MAX, 0)),
+        }
+    }
+
+    /// 比 UTC 早多少毫秒
+    fn offset(&self, at: u64) -> i64 {
+        /// 从 1601 年到 1970 年的毫秒数
+        const TO_UNIX: u64 = 11_644_473_600_000;
+        let Some(info) = &self.info else {
+            return 0;
+        };
+        let ticks = (at + TO_UNIX) * 10_000;
+        let from = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+        let mut to = FILETIME::default();
+        // SAFETY: 结构在调用期间都有效
+        let done = unsafe {
+            FileTimeToSystemTime(&from, &mut utc) != 0
+                && SystemTimeToTzSpecificLocalTimeEx(info, &utc, &mut local) != 0
+                && SystemTimeToFileTime(&local, &mut to) != 0
+        };
+        if !done {
+            return 0;
+        }
+        let to = (u64::from(to.dwHighDateTime) << 32) | u64::from(to.dwLowDateTime);
+        to as i64 / 10_000 - ticks as i64 / 10_000
+    }
+
+    /// 从 1970 年 1 月 1 日起的第几天，和几点。`at` 是 UTC 的毫秒数
+    pub fn day_and_hour(&self, at: u64) -> (i64, u32) {
+        let quarter = at / QUARTER;
+        if self.last.get().0 != quarter {
+            self.last.set((quarter, self.offset(quarter * QUARTER)));
+        }
+        let hours = (at as i64 + self.last.get().1).div_euclid(60 * 60 * 1000);
+        (hours.div_euclid(24), hours.rem_euclid(24) as u32)
     }
 }
 
@@ -263,6 +340,14 @@ impl Keeper {
         self.save(&record)
     }
 
+    /// 用户自己的时区。没有改过时为空
+    pub fn original(&self) -> Option<Setting> {
+        let now = self.clock.get().ok()?;
+        self.load()
+            .filter(|record| record.applied.contains(&now.key))
+            .map(|record| record.original)
+    }
+
     /// 换回原来的。没改过时什么也不做；失败时留着文件，下次再试
     pub fn restore(&self) -> io::Result<()> {
         let _lock = self.lock()?;
@@ -394,6 +479,31 @@ pub fn invoked(args: &[OsString]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates_follow_the_given_zone() {
+        let local = |key: &str| {
+            let key = key.into();
+            Local::new(Some(&Setting { key, no_dst: false }))
+        };
+        // 2026-12-26T18:56:31.573Z
+        let winter = 1_798_311_391_573;
+        let day = (winter / 86_400_000) as i64;
+        assert_eq!(Local::utc().day_and_hour(winter), (day, 18));
+        assert_eq!(
+            local("China Standard Time").day_and_hour(winter),
+            (day + 1, 2)
+        );
+        assert_eq!(
+            local("India Standard Time").day_and_hour(winter),
+            (day + 1, 0)
+        );
+        let new_york = local("Eastern Standard Time");
+        assert_eq!(new_york.day_and_hour(winter), (day, 13));
+        // 夏令时差一个小时。2026-07-01T18:00:00Z
+        let summer = 1_782_928_800_000;
+        assert_eq!(new_york.day_and_hour(summer).1, 14);
+    }
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},

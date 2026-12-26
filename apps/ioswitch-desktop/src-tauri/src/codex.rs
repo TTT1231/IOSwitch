@@ -19,7 +19,7 @@ use crate::{
     sqlite,
 };
 
-const FOLDER: &str = ".codex";
+pub(crate) const FOLDER: &str = ".codex";
 /// ChatGPT 新建的项目和不选项目的对话放哪。它默认放在用户的「文档」里，不看 `CODEX_HOME`，
 /// 不设的话几个账号和从外面打开的会混在一起
 const WORK: [(&str, &str); 2] = [

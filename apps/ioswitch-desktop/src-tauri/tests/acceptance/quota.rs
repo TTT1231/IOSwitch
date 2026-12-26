@@ -143,3 +143,76 @@ fn quota_comes_from_local_records_then_codex() {
     core.look_quotas();
     assert_eq!(core.snapshot().quotas.remove(&id), Some(Default::default()));
 }
+
+/// 每个账号各算各的，今天的显示在卡片上。删了对话、换了数据的位置、重新打开软件，数字都还在；
+/// 删了账号就没了
+#[test]
+fn usage_is_counted_for_each_account() {
+    let world = World::new();
+    let core = world.open();
+    let file = world.dir.join("airport.yaml");
+    fs::write(&file, proxies(&[node("出口", "socks5", 1)])).unwrap();
+    let proxy = import_file(&core, &file);
+    let profile = core.create_profile("工作", &proxy, "出口").unwrap();
+    let add = |kind, name| {
+        core.add_account(&profile, kind, name, Browser::Edge)
+            .unwrap()
+    };
+    let (a, b) = (add(Platform::Gpt, "一号"), add(Platform::Gpt, "二号"));
+    let claude = add(Platform::Claude, "别家");
+    let write = |id: &str, name: &str, tokens: u32| {
+        let chats = world
+            .dir
+            .join("browsers")
+            .join(id)
+            .join(".codex/sessions/2026/12/26");
+        fs::create_dir_all(&chats).unwrap();
+        // 今天的，时间由 node 写，格式和 Codex 的一样
+        let time = Command::new("node")
+            .args(["-p", "new Date().toISOString()"])
+            .output()
+            .unwrap();
+        let time = String::from_utf8(time.stdout).unwrap();
+        let line = serde_json::json!({ "timestamp": time.trim(), "type": "token_usage_record", "payload": {
+            "response_id": name, "model": "gpt-x",
+            "usage": { "input_tokens": 5000 + tokens, "cached_input_tokens": 5000, "output_tokens": 7 } } });
+        fs::write(
+            chats.join(format!("rollout-{name}.jsonl")),
+            format!("{line}\n"),
+        )
+        .unwrap();
+    };
+    write(&a, "r1", 100);
+    write(&a, "r2", 20);
+    write(&b, "r3", 3);
+    write(&claude, "r4", 900);
+    core.look_usage();
+    let today = |core: &Core| {
+        let mut all: Vec<_> = core.snapshot().tokens_today.into_iter().collect();
+        all.sort_by_key(|item| item.1);
+        all
+    };
+    let wanted = [(b.clone(), 10), (a.clone(), 134)];
+    assert_eq!(today(&core), wanted);
+    let report = core.usage();
+    assert_eq!(report.accounts.len(), 2);
+    let [row] = &report.accounts[&a].rows[..] else {
+        panic!("{report:?}");
+    };
+    assert_eq!(row.day, report.today);
+    assert_eq!((row.fresh, row.cached, row.output), (120, 10_000, 14));
+
+    fs::remove_dir_all(world.dir.join("browsers").join(&a).join(".codex")).unwrap();
+    core.set_browsers_dir(Some(&world.dir.join("disk")))
+        .unwrap();
+    core.look_usage();
+    assert_eq!(today(&core), wanted);
+    drop(core);
+    let core = world.open();
+    core.look_usage();
+    assert_eq!(today(&core), wanted);
+    core.remove_account(&profile, &a, None).unwrap();
+    core.look_usage();
+    assert_eq!(today(&core), wanted[..1]);
+    assert!(!world.dir.join("disk").join(&a).exists(), "又建出来了");
+}

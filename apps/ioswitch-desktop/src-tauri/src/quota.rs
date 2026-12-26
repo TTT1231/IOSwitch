@@ -208,7 +208,7 @@ impl Quota {
 }
 
 impl Core {
-    fn gpt_accounts(&self) -> (PathBuf, Vec<String>) {
+    pub(crate) fn gpt_accounts(&self) -> (PathBuf, Vec<String>) {
         let inner = lock(&self.inner);
         let accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
         let ids = accounts.filter(|account| account.kind == Platform::Gpt);

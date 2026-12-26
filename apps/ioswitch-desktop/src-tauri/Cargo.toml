@@ -24,6 +24,7 @@ tauri-build = { version = "2", features = [] }
 getrandom = "0.3"
 ioswitch-terminal = { path = "../../../crates/ioswitch-terminal" }
 regex = "1"
+ruzstd = "0.9.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
