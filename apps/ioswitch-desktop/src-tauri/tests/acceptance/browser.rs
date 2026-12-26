@@ -673,6 +673,50 @@ fn web_recovers_from_a_dropped_request_and_broken_settings() {
     }
 }
 
+/// 用户让浏览器「继续浏览上次打开的网页」时，核对通过前不能打开上次的网站；没通过也不弄丢标签页
+#[test]
+fn web_restores_tabs_only_after_the_check() {
+    let web = Web::with(|settings| {
+        // 和在浏览器设置里选「继续浏览上次打开的网页」一样。直接写设置有校验，浏览器不认
+        settings.browser.args.push("--restore-last-session".into());
+    });
+    for browser in [Browser::Edge, Browser::Chrome] {
+        let host = format!("tabs-{}.test", browser.folder());
+        let visits = || {
+            let seen = web.world.control("")["socks"].clone();
+            let seen = seen.as_array().unwrap().iter();
+            seen.filter(|site| site.as_str().unwrap().contains(&host))
+                .count()
+        };
+        let id = web.open(browser);
+        web.visit(&id, browser, &format!("https://{host}/"));
+        // 收到连接时页面还没打开完，这时关掉，浏览器不会记下这个标签页。等窗口标题换成它
+        let root = web.roots(&id)[0];
+        let shown = || titles(root).iter().any(|title| title.contains(&host));
+        assert!(
+            wait_long(shown),
+            "{browser:?} 没有打开网站：{:?}",
+            titles(root)
+        );
+        web.core.network().close_browser(&id);
+        let before = visits();
+
+        // 第一次查出口不回应，核对至少要几秒，提前恢复的标签页来得及访问网站
+        web.world.control("web_exit=198.51.100.9&web_hang=1");
+        let error = web.core.open_web(&id).unwrap_err();
+        assert!(error.contains("出口 IP 与档案不一致"), "{error}");
+        assert_eq!(visits(), before, "{browser:?} 核对没通过就访问了网站");
+
+        web.world.control("web_exit=");
+        web.core.open_web(&id).unwrap();
+        assert!(
+            wait_long(|| visits() > before),
+            "{browser:?} 上次的标签页没有恢复"
+        );
+        web.core.network().close_browser(&id);
+    }
+}
+
 /// 核对过程中停档，这次启动取消，不留进程
 #[test]
 fn web_opening_is_cancelled_when_the_profile_stops() {
