@@ -22,7 +22,7 @@ fn codex_gets_a_powershell_its_sandbox_can_start() {
         "console.log(JSON.stringify([process.env.PATH.split(';')[0], ...process.argv.slice(2)])); process.exitCode = 3;",
     );
     write("WindowsApps/pwsh.exe", "");
-    write("files/PowerShell/7/pwsh.exe", "");
+    write("good/pwsh.exe", "");
     let made = Command::new(env!("CARGO_BIN_EXE_ioswitch"))
         .arg("__shims")
         .arg(root.join(r"cli\ssh"))
@@ -38,7 +38,8 @@ fn codex_gets_a_powershell_its_sandbox_can_start() {
         let output = Command::new(own.join("codex.exe"))
             .args(args)
             .env("PATH", path.unwrap())
-            .env("ProgramFiles", root.join("files"))
+            // 不去找电脑上 ChatGPT 自带的
+            .env("USERPROFILE", root.join("home"))
             .creation_flags(NO_WINDOW)
             .output()
             .unwrap();
@@ -49,10 +50,12 @@ fn codex_gets_a_powershell_its_sandbox_can_start() {
         vec![first]
     };
     let show = |dir: &str| vec![root.join(dir).to_string_lossy().into_owned()];
-    let good = show(r"files\PowerShell\7");
-    assert_eq!(run(&[r"cli\codex", "WindowsApps", "npm"]), good);
+    assert_eq!(
+        run(&[r"cli\codex", "WindowsApps", "npm", "good"]),
+        show("good")
+    );
     // 本来就能用的不改
-    let same = run(&[r"cli\codex", r"files\PowerShell\7", "WindowsApps", "npm"]);
+    let same = run(&[r"cli\codex", "good", "WindowsApps", "npm"]);
     assert_eq!(same, show(r"cli\codex"));
     let _ = std::fs::remove_dir_all(root);
 }
