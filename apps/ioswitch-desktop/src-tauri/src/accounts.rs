@@ -58,20 +58,32 @@ pub struct BrowserEntry {
     pub versions: Vec<Version>,
 }
 
-/// 换线路后重新打开时没通过的账号。没有点按钮的操作可以接住报错，放在快照里
+/// 没能打开的是什么
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Failed {
+    Web,
+    Desktop,
+    /// ChatGPT 里点开的网页
+    Link,
+}
+
+/// 自动打开时没通过的账号。没有点按钮的操作可以接住报错，放在快照里
 #[derive(Clone, Serialize)]
 pub struct WebFailure {
     /// 递增的编号，界面凭它判断提示过没有
     pub seq: u64,
+    pub what: Failed,
     pub account: String,
     pub message: String,
 }
 
-/// 换线路时关掉的网页版，新线路通过后重新打开。只记在内存里
+/// 换线路时关掉的网页版和 ChatGPT，新线路通过后重新打开。只记在内存里
 #[derive(Default)]
 pub(crate) struct Reopen {
     profile: String,
     accounts: Vec<String>,
+    desktop: Vec<String>,
 }
 
 fn new_id() -> Result<String, String> {
@@ -127,11 +139,15 @@ impl Core {
         self.web_data.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// 关掉全部网页版，等正在打开的停下来，之后不会再有浏览器用这些数据
+    /// 关掉全部网页版和 ChatGPT，等正在打开的停下来，之后不会再有程序用这些数据
     fn claim_web_data(&self) -> Result<RwLockWriteGuard<'_, ()>, String> {
         let close = || {
-            for web in self.manager.state().web {
+            let state = self.manager.state();
+            for web in state.web {
                 self.manager.close_browser(&web.account);
+            }
+            for desktop in state.desktop {
+                self.manager.close_desktop(&desktop.account);
             }
         };
         let end = Instant::now() + Duration::from_secs(30);
@@ -139,7 +155,7 @@ impl Core {
             close();
             match self.web_data.try_write() {
                 Err(TryLockError::WouldBlock) if Instant::now() >= end => {
-                    return Err("网页版还没关完，请稍后再试".into());
+                    return Err("网页版和 ChatGPT 还没关完，请稍后再试".into());
                 }
                 Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(50)),
                 Ok(guard) => {
@@ -274,7 +290,7 @@ impl Core {
         })
     }
 
-    /// 先关掉它的浏览器，再删掉账号和它的全部数据。数据还被占用时什么都不删。
+    /// 先关掉它的浏览器和 ChatGPT，再删掉账号和它的全部数据。数据还被占用时什么都不删。
     /// 删的是默认 CLI 账号时由 `heir` 接替，没给就不再有默认的
     pub fn remove_account(
         &self,
@@ -295,6 +311,7 @@ impl Core {
         let _codex = self.use_codex();
         let root = self.ready_browsers_dir()?;
         self.manager.close_browser(id);
+        self.manager.close_desktop(id);
         let gone = files::retire(&root, id).map_err(|_| BUSY.to_string())?;
         let result = self.update(|saved| {
             let profile = saved.find_mut(profile)?;
@@ -455,7 +472,7 @@ impl Core {
             .map_err(|error| error.to_string())
     }
 
-    /// 停掉旧线路之前调用。`change` 为真是用户换节点或换代理，记下开着的网页版；
+    /// 停掉旧线路之前调用。`change` 为真是用户换节点或换代理，记下开着的网页版和 ChatGPT；
     /// 重试沿用上次没来得及打开的名单；换到别的档案就清空
     pub(crate) fn note_open_web(&self, profile: &str, change: bool, same: bool) {
         let state = self.manager.state();
@@ -465,13 +482,18 @@ impl Core {
         if !same || inner.reopen.profile != profile {
             inner.reopen = Reopen {
                 profile: profile.into(),
-                accounts: vec![],
+                ..Reopen::default()
             };
         }
         if change && same {
             for web in state.web.into_iter().filter(|web| web.open) {
                 if !inner.reopen.accounts.contains(&web.account) {
                     inner.reopen.accounts.push(web.account);
+                }
+            }
+            for desktop in state.desktop.into_iter().filter(|desktop| desktop.open) {
+                if !inner.reopen.desktop.contains(&desktop.account) {
+                    inner.reopen.desktop.push(desktop.account);
                 }
             }
         }
@@ -485,23 +507,40 @@ impl Core {
 
     /// 新线路启动成功后，每个账号各走一遍核对。没通过的只提示这一个
     pub(crate) fn reopen_web(self: &Arc<Self>) {
-        let accounts = std::mem::take(&mut lock(&self.inner).reopen.accounts);
+        let (accounts, desktop) = {
+            let reopen = &mut lock(&self.inner).reopen;
+            let taken = std::mem::take(&mut reopen.accounts);
+            (taken, std::mem::take(&mut reopen.desktop))
+        };
         for account in accounts {
             let core = self.clone();
-            std::thread::spawn(move || {
-                let Err(message) = core.open_web(&account) else {
-                    return;
-                };
-                let mut inner = lock(&core.inner);
-                inner.web_seq += 1;
-                let seq = inner.web_seq;
-                inner.web_failures.push(WebFailure {
-                    seq,
-                    account,
-                    message,
-                });
+            thread::spawn(move || {
+                if let Err(message) = core.open_web(&account) {
+                    core.report_failure(Failed::Web, account, message);
+                }
             });
         }
+        for account in desktop {
+            let core = self.clone();
+            thread::spawn(move || {
+                if let Err(message) = core.open_desktop(&account) {
+                    core.report_failure(Failed::Desktop, account, message);
+                }
+            });
+        }
+    }
+
+    /// 不是用户点按钮打开的，出了问题由界面提示一次
+    pub(crate) fn report_failure(&self, what: Failed, account: String, message: String) {
+        let mut inner = lock(&self.inner);
+        inner.web_seq += 1;
+        let seq = inner.web_seq;
+        inner.web_failures.push(WebFailure {
+            seq,
+            what,
+            account,
+            message,
+        });
     }
 }
 

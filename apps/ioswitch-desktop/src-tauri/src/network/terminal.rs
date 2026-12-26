@@ -123,6 +123,7 @@ impl Shared {
                 job: job.clone(),
                 window: None,
                 web: None,
+                desktop: None,
             });
             let ticket = Ticket::new(self, session.run_id.clone(), id, job);
             (ticket, session.endpoint.proxy_port, session.profile.clone())

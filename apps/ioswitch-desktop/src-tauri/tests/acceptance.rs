@@ -3272,11 +3272,11 @@ fn profile_keeps_identity_when_node_changes() {
     assert_eq!(first.manager.profile.as_deref(), Some("工作"));
     let old = first.manager.endpoint.unwrap();
 
-    // 界面上的终端能启动。AI 客户端本期不提供
+    // 界面上的终端能启动。Claude 桌面应用本期不提供
     let shell = core.launch("cmd").unwrap();
     assert_eq!(core.running_apps(), ["Cmd"]);
     assert!(alive(old.core_pid) && alive(shell));
-    assert!(core.launch("chatgpt").unwrap_err().contains("下期"));
+    assert!(core.launch("claude").unwrap_err().contains("下期"));
 
     // 新节点解析失败时，正在运行的环境和已选节点都不变
     assert!(core.set_line(&work, &proxy, "不存在").is_err());
@@ -5889,6 +5889,9 @@ fn node_change_rebuilds_core() {
 
 #[path = "acceptance/browser.rs"]
 mod browser;
+
+#[path = "acceptance/chatgpt.rs"]
+mod chatgpt;
 
 #[path = "acceptance/codex.rs"]
 mod codex;

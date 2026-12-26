@@ -669,6 +669,79 @@ pub fn spawn_detached(
     }
 }
 
+/// 同上，用于微软商店里的窗口程序。它启动的程序默认会脱离作业，要一起留住，
+/// 不然它打开的日常浏览器拦不到
+pub fn spawn_app(
+    program: &Path,
+    args: &[OsString],
+    env: &[(OsString, OsString)],
+) -> io::Result<Suspended> {
+    let mut line = vec![];
+    push_arg(&mut line, program.as_os_str());
+    for arg in args {
+        line.push(b' ' as u16);
+        push_arg(&mut line, arg);
+    }
+    line.push(0);
+    let (application, block) = (wide(program.as_os_str()), environment_block(env));
+    // SAFETY: 启动信息里只有后代留在作业里的策略
+    unsafe {
+        keep_tree(STARTUPINFOW::default(), |startup, flags| {
+            create(
+                &application,
+                &mut line,
+                &block,
+                None,
+                startup,
+                flags | CREATE_NO_WINDOW,
+                false,
+            )
+        })
+    }
+}
+
+/// 创建时带上策略，让商店应用启动的程序也留在作业里
+///
+/// # Safety
+/// `startup` 里不能有属性表，`start` 只在调用期间用它
+unsafe fn keep_tree(
+    startup: STARTUPINFOW,
+    start: impl FnOnce(&STARTUPINFOW, u32) -> io::Result<Suspended>,
+) -> io::Result<Suspended> {
+    let policy = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE;
+    // SAFETY: 属性表按查询到的大小分配，用完删除；`policy` 活到创建完
+    unsafe {
+        let mut size = 0;
+        InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size);
+        let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let list: LPPROC_THREAD_ATTRIBUTE_LIST = buffer.as_mut_ptr().cast();
+        if InitializeProcThreadAttributeList(list, 1, 0, &mut size) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let done = UpdateProcThreadAttribute(
+            list,
+            0,
+            PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY as usize,
+            (&raw const policy).cast(),
+            size_of_val(&policy),
+            ptr::null_mut(),
+            ptr::null(),
+        );
+        let child = if done == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            let mut extended = STARTUPINFOEXW {
+                StartupInfo: startup,
+                lpAttributeList: list,
+            };
+            extended.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            start(&extended.StartupInfo, EXTENDED_STARTUPINFO_PRESENT)
+        };
+        DeleteProcThreadAttributeList(list);
+        child
+    }
+}
+
 /// 用给定的环境创建挂起的 Shell，沿用当前控制台和标准输入输出。`raw` 原样接在命令行后面，
 /// 用于 Cmd 的 `/k`，它不认反斜杠转义的引号。给了 `job` 就在恢复前放进去，后代进程也留在里面：
 /// 微软商店版 PowerShell 创建时自带作业，只能再进空作业，所以 `job` 里不能有别的进程；
@@ -696,58 +769,31 @@ pub fn spawn_suspended(
     let application = wide(program.as_os_str());
     let directory = cwd.map(|path| wide(path.as_os_str()));
     let block = environment_block(env);
-    let policy = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE;
-    let mut attributes = vec![];
-    // SAFETY: 只读取本进程的标准句柄；属性表按查询到的大小分配，用完删除
+    // SAFETY: 只读取本进程的标准句柄；启动信息里没有别的句柄和属性表
     unsafe {
-        let mut startup: STARTUPINFOEXW = zeroed();
-        startup.StartupInfo = STARTUPINFOW {
-            cb: size_of::<STARTUPINFOEXW>() as u32,
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
             dwFlags: STARTF_USESTDHANDLES,
             hStdInput: GetStdHandle(STD_INPUT_HANDLE),
             hStdOutput: GetStdHandle(STD_OUTPUT_HANDLE),
             hStdError: GetStdHandle(STD_ERROR_HANDLE),
             ..Default::default()
         };
-        let mut extended = 0;
-        if job.is_some() {
-            let mut size = 0;
-            InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size);
-            attributes = vec![0usize; size.div_ceil(size_of::<usize>())];
-            let list: LPPROC_THREAD_ATTRIBUTE_LIST = attributes.as_mut_ptr().cast();
-            if InitializeProcThreadAttributeList(list, 1, 0, &mut size) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            startup.lpAttributeList = list;
-            if UpdateProcThreadAttribute(
-                list,
-                0,
-                PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY as usize,
-                (&raw const policy).cast(),
-                size_of_val(&policy),
-                ptr::null_mut(),
-                ptr::null(),
-            ) == 0
-            {
-                let error = io::Error::last_os_error();
-                DeleteProcThreadAttributeList(list);
-                return Err(error);
-            }
-            extended = EXTENDED_STARTUPINFO_PRESENT;
-        }
-        let child = create(
-            &application,
-            &mut line,
-            &block,
-            directory.as_deref(),
-            &startup.StartupInfo,
-            extended,
-            true,
-        );
-        if !startup.lpAttributeList.is_null() {
-            DeleteProcThreadAttributeList(startup.lpAttributeList);
-        }
-        drop(attributes);
+        let mut start = |startup: &STARTUPINFOW, flags| {
+            create(
+                &application,
+                &mut line,
+                &block,
+                directory.as_deref(),
+                startup,
+                flags,
+                true,
+            )
+        };
+        let child = match job {
+            Some(_) => keep_tree(startup, start),
+            None => start(&startup, 0),
+        };
         let child = child?;
         // 放不进去时丢弃 child，挂起的进程随之结束
         if let Some(job) = job {

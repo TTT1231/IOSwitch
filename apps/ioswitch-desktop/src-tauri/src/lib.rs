@@ -2,6 +2,7 @@ pub mod accounts;
 pub mod app;
 mod badge;
 pub mod browser;
+mod chatgpt;
 mod codex;
 pub mod ipc;
 pub mod links;
@@ -98,6 +99,8 @@ pub fn run() {
             accounts::open_web,
             accounts::used_browsers,
             codex::set_cli_account,
+            chatgpt::open_desktop,
+            chatgpt::close_desktop,
             links::choose_link,
             links::dismiss_link,
         ])

@@ -104,7 +104,7 @@ pub struct WebState {
 
 /// 去掉 Windows 的兼容性标记，从安装程序里启动 IOSwitch 时会带上。
 /// Edge 看到它会马上退出，核对拿不到结果
-fn without_compat(mut env: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+pub(super) fn without_compat(mut env: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
     env.retain(|(name, _)| !name.eq_ignore_ascii_case("__COMPAT_LAYER"));
     env
 }
@@ -135,6 +135,11 @@ pub(super) fn close(jobs: &[Arc<Job>], limit: Duration) {
     for job in jobs {
         window::close(&job.pids());
     }
+    wait_empty(jobs, limit);
+}
+
+/// 等作业里的程序都退出，到时间还没退的直接结束
+pub(super) fn wait_empty(jobs: &[Arc<Job>], limit: Duration) {
     let end = Instant::now() + limit;
     while Instant::now() < end && jobs.iter().any(|job| !job.pids().is_empty()) {
         thread::sleep(Duration::from_millis(50));
@@ -327,6 +332,7 @@ impl Shared {
                 browser: launch.browser,
                 check: None,
             }),
+            desktop: None,
         });
         let port = session.endpoint.proxy_port;
         let ticket = Ticket::new(self, session.run_id.clone(), id, job);
@@ -583,13 +589,13 @@ impl Shared {
                     continue;
                 }
                 close(std::slice::from_ref(&job), shared.settings.browser.close);
-                shared.forget_browser(&run, id);
+                shared.forget_app(&run, id);
                 return;
             }
         });
     }
 
-    fn forget_browser(&self, run: &str, id: u64) {
+    pub(super) fn forget_app(&self, run: &str, id: u64) {
         let mut inner = lock(&self.inner);
         if let Some(session) = inner
             .session
@@ -623,6 +629,6 @@ impl Shared {
         if stage == Stage::Running {
             close(&[job], self.settings.browser.close);
         }
-        self.forget_browser(&run, id);
+        self.forget_app(&run, id);
     }
 }

@@ -9,6 +9,7 @@ use std::{
 };
 
 use tauri::State;
+use toml_edit::{DocumentMut, Item};
 
 use crate::{
     accounts::{Account, Platform},
@@ -17,10 +18,13 @@ use crate::{
 };
 
 const FOLDER: &str = "codex-home";
+/// Codex 执行命令用的沙箱。另一种（elevated）换成别的 Windows 用户运行，带不上断网标记，
+/// 会直连外网；那几个用户整台电脑共用，几个账号还会互相影响
+const SANDBOX: &str = "unelevated";
 /// 从来不建。指到这里时 `codex` 会报错退出，不会退回用户目录下的 `.codex`
 const NOWHERE: &str = "no-default-codex-account";
 
-fn home(root: &Path, id: &str) -> PathBuf {
+pub(crate) fn home(root: &Path, id: &str) -> PathBuf {
     root.join(id).join(FOLDER)
 }
 
@@ -38,11 +42,12 @@ fn config(user: Option<&Path>) -> String {
             "\n[projects.\"{user}\"]\ntrust_level = \"untrusted\"\n"
         ));
     }
+    text.push_str(&format!("\n[windows]\nsandbox = \"{SANDBOX}\"\n"));
     text
 }
 
-/// 目录不存在时 `codex` 不肯启动，要先建好。已经有的配置不动
-fn prepare(home: &Path) -> io::Result<()> {
+/// 目录不存在时 `codex` 不肯启动，要先建好。已经有的配置只管沙箱那一项
+pub(crate) fn prepare(home: &Path) -> io::Result<()> {
     fs::create_dir_all(home)?;
     let mut options = fs::File::options();
     match options
@@ -54,9 +59,31 @@ fn prepare(home: &Path) -> io::Result<()> {
             let user = std::env::var_os("USERPROFILE").map(PathBuf::from);
             file.write_all(config(user.as_deref()).as_bytes())
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            plain_sandbox(&home.join("config.toml"))
+        }
         Err(error) => Err(error),
     }
+}
+
+/// 已有的配置只管这一项。ChatGPT 和 `codex` 会劝用户换成要管理员的沙箱，换了就换回来，
+/// 不然命令能绕过断网保护。写坏了的配置不动，`codex` 自己会报错
+fn plain_sandbox(file: &Path) -> io::Result<()> {
+    let text = fs::read_to_string(file)?;
+    let Ok(mut config) = text.parse::<DocumentMut>() else {
+        return Ok(());
+    };
+    let windows = config["windows"].or_insert(toml_edit::table());
+    let Some(windows) = windows.as_table_like_mut() else {
+        return Ok(());
+    };
+    if windows.get("sandbox").and_then(Item::as_str) == Some(SANDBOX) {
+        return Ok(());
+    }
+    windows.insert("sandbox", toml_edit::value(SANDBOX));
+    let next = file.with_extension("toml.ioswitch");
+    fs::write(&next, config.to_string())?;
+    fs::rename(next, file)
 }
 
 /// 账号数据从 `from` 搬到 `to` 以后，改 Codex 记着的对话位置。它记的是完整路径，
@@ -169,6 +196,38 @@ pub async fn set_cli_account(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_sandbox_is_kept_in_existing_configs() {
+        let dir = std::env::temp_dir().join(format!("ioswitch-sandbox-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        let after = |text: &str| {
+            fs::write(&file, text).unwrap();
+            prepare(&dir).unwrap();
+            fs::read_to_string(&file).unwrap()
+        };
+        let kept = "# 我的\nmodel = \"x\"\n";
+        assert_eq!(
+            after(kept),
+            format!("{kept}\n[windows]\nsandbox = \"unelevated\"\n")
+        );
+        let other = "[windows]\nsandbox = \"elevated\" # 改过\nx = 1\n";
+        let fixed = after(other);
+        assert!(
+            fixed.contains("sandbox = \"unelevated\"") && fixed.contains("x = 1"),
+            "{fixed}"
+        );
+        assert_eq!(after(&fixed), fixed);
+        for broken in ["model = ", "windows = 1\n"] {
+            assert_eq!(after(broken), broken);
+        }
+        fs::remove_file(&file).unwrap();
+        prepare(&dir).unwrap();
+        let fresh = fs::read_to_string(&file).unwrap();
+        assert_eq!(after(&fresh), fresh, "新配置里已经有了");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn moving_the_data_keeps_old_chats_reachable() {

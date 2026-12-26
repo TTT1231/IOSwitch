@@ -99,12 +99,13 @@ function placeRow(snapshot: Snapshot): string {
 /** 还没确认的新位置，空着是默认位置 */
 let place: string | null = null;
 
-/** 开着的网页版要先关掉，问过再动 */
+/** 开着的网页版和 ChatGPT 要先关掉，问过再动 */
 function askMove(next: string | null) {
-    const web = host?.snapshot()?.manager.web ?? [];
+    const { web = [], desktop = [] } = host?.snapshot()?.manager ?? {};
     place = next;
-    if (!web.length) return movePlace();
-    const names = [...new Set(web.map(item => browserName(item.browser)))].join("、");
+    const open = [...web.map(item => browserName(item.browser)), ...desktop.map(() => "ChatGPT")];
+    if (!open.length) return movePlace();
+    const names = [...new Set(open)].join("、");
     openDialog(
         "更改数据存放位置",
         `<div class="dbody"><p>正在运行的 <strong>${names}</strong> 会关闭</p></div>`,

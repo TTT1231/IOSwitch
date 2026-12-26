@@ -4,8 +4,8 @@ use windows_sys::Win32::{
     Foundation::{HWND, LPARAM},
     UI::WindowsAndMessaging::{
         EnumWindows, GW_OWNER, GetClassNameW, GetWindow, GetWindowTextW, GetWindowThreadProcessId,
-        IsIconic, IsWindowVisible, PostMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow,
-        WM_CLOSE,
+        IsIconic, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW,
+        SetForegroundWindow, ShowWindow, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION,
     },
 };
 
@@ -22,6 +22,14 @@ fn windows(pids: &[u32]) -> Vec<HWND> {
 
 /// 这些进程的全部可见窗口，包括弹窗
 fn visible(pids: &[u32]) -> Vec<HWND> {
+    let mut found = all(pids);
+    // SAFETY: 只查询窗口的状态
+    found.retain(|hwnd| unsafe { IsWindowVisible(*hwnd) } != 0);
+    found
+}
+
+/// 这些进程的全部窗口，包括看不见的
+fn all(pids: &[u32]) -> Vec<HWND> {
     struct Search<'a> {
         pids: &'a [u32],
         found: Vec<HWND>,
@@ -33,7 +41,7 @@ fn visible(pids: &[u32]) -> Vec<HWND> {
         // SAFETY: 只查询窗口的归属和状态
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut pid);
-            if search.pids.contains(&pid) && IsWindowVisible(hwnd) != 0 {
+            if search.pids.contains(&pid) {
                 search.found.push(hwnd);
             }
         }
@@ -142,5 +150,27 @@ pub fn close(pids: &[u32]) {
     for hwnd in windows(pids) {
         // SAFETY: 只投递消息，不等对方处理
         unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+    }
+}
+
+/// 请程序自己退出，和注销 Windows 时一样。ChatGPT 点 × 只是收到托盘，不会退出
+pub fn quit(pids: &[u32]) {
+    /// ENDSESSION_CLOSEAPP：只是关这个程序，不是真的要注销
+    const CLOSE_APP: isize = 1;
+    for hwnd in all(pids) {
+        let mut answer = 0;
+        // SAFETY: 不带指针，窗口不响应时一秒后放弃
+        unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_QUERYENDSESSION,
+                0,
+                CLOSE_APP,
+                SMTO_ABORTIFHUNG,
+                1000,
+                &mut answer,
+            );
+            PostMessageW(hwnd, WM_ENDSESSION, 1, CLOSE_APP);
+        }
     }
 }

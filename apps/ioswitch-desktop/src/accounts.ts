@@ -1,9 +1,9 @@
-// 账号列表：添加、换浏览器、打开网页版。启动应用的后端还没接
+// 账号列表：添加、换浏览器、打开网页版和 ChatGPT
 import { invoke } from "@tauri-apps/api/core";
 
 import { browserLogo, browserName, browserPicker, defaultBrowser } from "./browsers";
 import { offerFence } from "./fence";
-import type { BrowserId, Platform, Profile, SavedAccount, Snapshot, WebState } from "./types";
+import type { BrowserId, ManagerState, Platform, Profile, SavedAccount, Snapshot, WebState } from "./types";
 import {
     closeDialog,
     dialog,
@@ -40,9 +40,6 @@ interface Account extends SavedAccount {
     /** 已用百分比和恢复时间，没用过时没有恢复时间 */
     hours: Usage;
     week: Usage;
-    running: boolean;
-    /** 正在启动或停止 */
-    moving: boolean;
 }
 
 const LOGO: Record<Kind, string> = {
@@ -64,20 +61,15 @@ function kindTabs(current: Kind, action: string): string {
 
 const UNUSED: Usage = [0, null];
 
-/** 启动和停止应用还没接上后端，只记在内存里 */
-const states = new Map<string, Pick<Account, "running" | "moving">>();
+/** 刚点了启动或停止 ChatGPT，还没做完 */
+const switching = new Set<string>();
+const stopping = new Set<string>();
 /** 刚点了打开网页版，快照里还没有 */
 const opening = new Set<string>();
 let tab: Kind = "GPT";
 /** 最近一次切换是不是往右，决定列表从哪边滑入 */
 let forward = false;
 let masked = false;
-
-function stateOf(id: string) {
-    let state = states.get(id);
-    if (!state) states.set(id, (state = { running: false, moving: false }));
-    return state;
-}
 
 /** 登录信息和用量还没接上，先按没登录显示 */
 const accountsOf = (profile: Profile | undefined): Account[] =>
@@ -87,48 +79,31 @@ const accountsOf = (profile: Profile | undefined): Account[] =>
         plan: "Free",
         hours: UNUSED,
         week: UNUSED,
-        ...stateOf(saved.id),
     }));
-
-/** 后端还没接上，先用固定时长代替真实的等待 */
-const wait = () => new Promise(resolve => window.setTimeout(resolve, 1800));
 
 const findAccount = (profile: Profile | undefined, id: string) => accountsOf(profile).find(item => item.id === id);
 
-/** 一个档案里，每一类账号只能运行一个 */
 const sameKind = (profile: Profile, account: Account) =>
     accountsOf(profile).filter(item => item.id !== account.id && item.kind === account.kind);
 
-async function toggle(profile: Profile, account: Account) {
-    const others = sameKind(profile, account);
-    if (account.moving || others.some(item => item.moving)) return;
-    const previous = account.running ? undefined : others.find(item => item.running);
-    const state = stateOf(account.id);
-    state.moving = true;
-    if (previous) {
-        stateOf(previous.id).moving = true;
-        host?.draw();
-        await wait();
-        states.delete(previous.id);
+/** 启动 ChatGPT，已经打开时回到原来的窗口。停止时等它自己退出 */
+async function runDesktop(account: Account, stop: boolean) {
+    if (account.kind !== "GPT") return toast("暂未支持");
+    if (switching.has(account.id)) return;
+    switching.add(account.id);
+    if (stop) stopping.add(account.id);
+    host?.draw();
+    let problem = "";
+    try {
+        await invoke(stop ? "close_desktop" : "open_desktop", { id: account.id });
+    } catch (error) {
+        problem = String(error);
     }
+    await host?.refresh();
+    switching.delete(account.id);
+    stopping.delete(account.id);
     host?.draw();
-    await wait();
-    state.moving = false;
-    // 正式版不能显示成已启动，实际上什么都没运行
-    if (import.meta.env.DEV) state.running = !state.running;
-    else toast("暂未支持");
-    host?.draw();
-}
-
-/** 同类账号已有一个在运行时，先说明它会被关闭 */
-function requestRun(profile: Profile, account: Account) {
-    const previous = account.running ? undefined : sameKind(profile, account).find(item => item.running);
-    if (!previous) return void toggle(profile, account);
-    openDialog(
-        `启动 ${account.name}`,
-        `<div class="dbody"><p>正在运行的 <strong>${esc(previous.name)}</strong> 会关闭</p></div>`,
-        `<button type="button" class="btn" data-action="close-dialog">取消</button><button class="btn primary" autofocus data-action="account-switch" data-id="${account.id}">启动</button>`,
-    );
+    if (problem && !offerFence(problem, () => void runDesktop(account, stop))) toast(problem, true);
 }
 
 /** 后台核对通过才会出现窗口。已经打开时只唤起原来的窗口 */
@@ -165,7 +140,8 @@ export function reportFailures(snapshot: Snapshot) {
     const accounts = snapshot.profiles.flatMap(profile => profile.accounts);
     const lines = fresh.map(item => {
         const account = accounts.find(found => found.id === item.account);
-        return `${account ? `${account.kind} · ${masked ? "****" : account.name}` : "网页版"} 没有重新打开，${item.message}`;
+        const what = { web: "没有重新打开", desktop: "的 ChatGPT 没有重新打开", link: "的网页没有打开" }[item.what];
+        return `${account ? `${account.kind} · ${masked ? "****" : account.name}` : "账号"} ${what}，${item.message}`;
     });
     toast(lines.join("；"), true);
 }
@@ -232,25 +208,28 @@ async function openLink(link: NonNullable<Snapshot["link"]>, id: string) {
     opened(problem, wrote);
 }
 
-/** `locked` 表示同类的另一个账号正在启动或停止。断网时不能启动，只能停止 */
+/** `desktop` 是它的 ChatGPT，没打开时为空。断网时不能启动，只能停止或回到原来的窗口 */
 function card(
     account: Account,
     web: WebState | undefined,
+    desktop: { open: boolean } | undefined,
     menuOpen: boolean,
     cli: boolean,
-    locked: boolean,
     offline: boolean,
 ): string {
-    const { id, name, running, moving } = account;
-    const browser = browserName(account.browser);
+    const { id, name } = account;
+    const running = desktop?.open === true;
     // 换线路后自动重新打开时，没有点按钮也在转
+    const moving = switching.has(id) || desktop?.open === false;
+    const browser = browserName(account.browser);
     const busy = opening.has(id) || web?.open === false;
     const shown = web?.open === true && !busy;
     const meter = (label: string, [used, reset]: Usage, format: (ms: number) => string) => {
         const [level, note] = usageLevel(used);
         return `<span class="muted">${label}</span><span class="meter ${level}" role="img" aria-label="${label} ${used}%${note}"><i style="width:${Math.min(used, 100)}%"></i></span><span class="used ${level}">${used}%</span><span class="muted">${reset === null ? "" : format(reset)}</span>`;
     };
-    const act = running ? "停止" : "启动";
+    const isGpt = account.kind === "GPT";
+    const moves = stopping.has(id) ? "正在停止" : "正在启动";
     const button = (action: string, label: string, tip: string, mark: string, busy: boolean, off = false, on = false) =>
         `<button class="btn open ${on ? "on" : ""}" data-key="${action}" data-action="${action}" data-id="${id}" data-tip="${tip}" aria-label="${esc(label)}" ${busy ? 'aria-busy="true"' : ""} ${busy || off ? "disabled" : ""}>${busy ? icon("run", "spin") : icon(mark)}</button>`;
     return `<article class="card account ${running && !offline ? "live" : ""}" data-key="${id}">
@@ -261,7 +240,7 @@ function card(
         </div>
         <div class="usage">${meter("5小时", account.hours, formatReset)}${meter("1周", account.week, formatDay)}</div>
         <div class="acts">
-            ${button("account-run", `${act} ${name}`, moving ? `正在${act}` : act, running ? "stop" : "play", moving, locked || (offline && !running))}
+            ${button("account-run", `${running ? "查看" : "启动"} ${name}${isGpt ? " 的 ChatGPT" : ""}`, moving ? moves : `${running ? "查看" : "启动"}${isGpt ? " ChatGPT" : ""}`, running && !moving ? "window" : "play", moving, offline && !running, running && !moving)}
             ${button("account-web", `${shown ? "查看" : "打开"} ${name} 网页版`, busy ? "正在打开" : `${shown ? "查看" : "打开"}网页版 · ${browser}`, "globe", busy, offline && !shown, shown)}
             <button class="icon" data-action="pick-account" data-id="${id}" data-tip="更多" aria-label="${esc(name)} 更多操作" aria-haspopup="listbox" aria-expanded="${menuOpen}">${icon("more")}</button>
         </div>
@@ -276,17 +255,20 @@ interface SectionState {
     waiting: boolean;
 }
 
-export function accountsSection(profile: Profile, web: WebState[], { menu, offline, waiting }: SectionState): string {
+export function accountsSection(
+    profile: Profile,
+    { web, desktop }: Pick<ManagerState, "web" | "desktop">,
+    { menu, offline, waiting }: SectionState,
+): string {
     const all = accountsOf(profile);
     const list = all.filter(item => item.kind === tab);
-    const busy = (item: Account) => list.some(other => other !== item && other.moving);
     const cards = list.map(item =>
         card(
             item,
             web.find(found => found.account === item.id),
+            desktop.find(found => found.account === item.id),
             item.id === menu,
             item.id === profile.cli,
-            busy(item),
             offline,
         ),
     );
@@ -301,11 +283,16 @@ export function accountsSection(profile: Profile, web: WebState[], { menu, offli
     </section>`;
 }
 
+const isRunning = (id: string) =>
+    host?.snapshot()?.manager.desktop.some(item => item.account === id && item.open) ?? false;
+
 /** “更多”里的操作 */
 export function accountMenu(profile: Profile, id: string) {
     const account = findAccount(profile, id);
     if (!account) return [];
     return [
+        // 关掉窗口只是收到托盘，要彻底关从这里停
+        ...(isRunning(id) ? [{ value: "stop", name: "停止 ChatGPT", icon: "stop", used: false }] : []),
         { value: "browser", name: "浏览器设置", icon: "gear", note: browserName(account.browser), used: false },
         ...(account.kind === "GPT" && id !== profile.cli
             ? [{ value: "cli", name: "设为默认 CLI 账号", icon: "term", used: false }]
@@ -317,6 +304,7 @@ export function accountMenu(profile: Profile, id: string) {
 export function pickAccountMenu(profile: Profile | undefined, id: string, value: string) {
     const account = findAccount(profile, id);
     if (!account || !profile) return;
+    if (value === "stop") return void runDesktop(account, true);
     if (value === "browser") return void openBrowser(account);
     if (value === "cli") return void setCli(profile, account);
     if (value !== "remove") return;
@@ -467,7 +455,6 @@ async function remove(profile: Profile, account: Account, button: HTMLElement) {
     document.querySelectorAll<HTMLButtonElement>("#dialog button").forEach(item => (item.disabled = true));
     const problem = await call("remove_account", { profile: profile.id, id: account.id, heir });
     closeDialog();
-    states.delete(account.id);
     toast(problem || `已删除 ${account.name}`, Boolean(problem));
 }
 
@@ -499,11 +486,8 @@ export function bindAccounts(next: Host) {
             openAdd();
         } else if (action === "account-link" && asking) void openLink(asking, id);
         else if (action === "account-web" && account) void openWeb(account);
-        else if (action === "account-run" && account) requestRun(profile, account);
-        else if (action === "account-switch" && account) {
-            closeDialog();
-            void toggle(profile, account);
-        } else if (action === "account-remove" && account) void remove(profile, account, button);
+        else if (action === "account-run" && account) void runDesktop(account, false);
+        else if (action === "account-remove" && account) void remove(profile, account, button);
         next.draw();
     });
     dialog.addEventListener("close", () => {

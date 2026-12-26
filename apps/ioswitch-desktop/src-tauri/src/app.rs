@@ -1405,13 +1405,7 @@ fn app_targets(powershells: &[ShellVersion]) -> Vec<AppTarget> {
         });
     }
     // 桌面客户端的界面请求通常不读代理变量，验证通过前不提供启动入口
-    for (id, name) in [
-        ("chatgpt", "ChatGPT"),
-        ("codex", "Codex"),
-        ("claude", "Claude"),
-    ] {
-        targets.push(AppTarget::missing(id, name, "下期支持"));
-    }
+    targets.push(AppTarget::missing("claude", "Claude", "下期支持"));
     targets
 }
 
