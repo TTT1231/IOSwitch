@@ -6,7 +6,6 @@ import {
     accountMenu,
     accountsSection,
     askLink,
-    askOutside,
     bindAccounts,
     isMasked,
     pickAccountMenu,
@@ -884,7 +883,6 @@ function applySnapshot(next: Snapshot, force: boolean) {
     drawChecks(next);
     reportFailures(next);
     askLink(next);
-    askOutside(next);
     offerAtStart(next.block_claude === null, () => void refresh(true).then(() => toast("已安装断网保护")));
 }
 

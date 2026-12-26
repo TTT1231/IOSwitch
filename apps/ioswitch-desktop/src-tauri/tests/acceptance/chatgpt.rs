@@ -3,11 +3,7 @@
 
 use std::ffi::OsString;
 
-use ioswitch_desktop_lib::{
-    accounts::Platform,
-    browser::Browser,
-    network::{DesktopOptions, Guard},
-};
+use ioswitch_desktop_lib::{accounts::Platform, browser::Browser, network::DesktopOptions};
 use ioswitch_terminal::{fence, process::Process};
 
 use super::*;
@@ -42,8 +38,6 @@ impl Apps {
         if real {
             let args = ["--force-renderer-accessibility"].map(OsString::from);
             world.settings.desktop.args = args.into();
-            // 看着真的，确认不会误关自己打开的
-            world.settings.desktop.guard = Guard::Store;
         } else {
             world.settings.desktop = DesktopOptions {
                 program: Some(Browser::Edge.find().unwrap()),
@@ -60,7 +54,6 @@ impl Apps {
         let proxy = import_file(&core, &file);
         let profile = core.create_profile("工作", &proxy, "出口").unwrap();
         core.activate(&profile).unwrap();
-        core.watch_outside();
         Self {
             core,
             profile,
@@ -172,88 +165,6 @@ fn chatgpt_reopens_only_after_changing_the_line() {
     assert!(error.contains("没有激活的档案"), "{error}");
 }
 
-/// 从外面打开的：刚打开的关掉并请用户选账号，带的链接不丢；没有 GPT 账号、关掉开关、从 IOSwitch 打开的都不拦；
-/// 开始看着之前就开着的先问，说先不关就不再管
-#[test]
-fn chatgpt_opened_outside_is_closed_and_offered_here() {
-    let mut world = World::new();
-    // 换个名字的系统程序当成外面的 ChatGPT
-    let fake = world.dir.join("ChatGPT.exe");
-    fs::copy(
-        PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\PING.EXE"),
-        &fake,
-    )
-    .unwrap();
-    world.settings.desktop.guard = Guard::Program(fake.clone());
-    let shown = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let core = world.open();
-    let count = shown.clone();
-    core.set_show(move || {
-        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    });
-    core.watch_outside();
-    let start = |args: &[&str]| {
-        Command::new(&fake)
-            .args(["-n", "60", "127.0.0.1"])
-            .args(args)
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap()
-    };
-    let asked = || core.snapshot().outside;
-    let file = world.dir.join("airport.yaml");
-    fs::write(
-        &file,
-        proxies(&[node("出口", "socks5", world.port("socks"))]),
-    )
-    .unwrap();
-    let proxy = import_file(&core, &file);
-    let profile = core.create_profile("工作", &proxy, "出口").unwrap();
-    core.add_account(&profile, Platform::Claude, "别家", Browser::Edge)
-        .unwrap();
-    let mut first = start(&[]);
-    thread::sleep(Duration::from_millis(600));
-    assert!(
-        asked().is_none() && first.try_wait().unwrap().is_none(),
-        "没有 GPT 账号也拦了"
-    );
-
-    // 有了 GPT 账号才开始看着，已经开着的先问
-    let id = core
-        .add_account(&profile, Platform::Gpt, "主账号", Browser::Edge)
-        .unwrap();
-    assert!(wait(|| asked().is_some_and(|item| item.running)));
-    core.dismiss_outside(asked().unwrap().seq);
-    let mut second = start(&[]);
-    thread::sleep(Duration::from_millis(600));
-    assert!(
-        asked().is_none() && second.try_wait().unwrap().is_none(),
-        "说了先不关"
-    );
-    for child in [&mut first, &mut second] {
-        child.kill().unwrap();
-        child.wait().unwrap();
-    }
-
-    let mut third = start(&[]);
-    assert!(wait(|| third.try_wait().unwrap().is_some()), "没有关掉");
-    assert!(wait(|| asked().is_some_and(|item| !item.running)));
-    let before = shown.load(std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(before, 2, "没有把主窗口带到前面");
-    // 档案没运行时说明原因，不会悄悄丢掉
-    let error = core.choose_outside(asked().unwrap().seq, &id).unwrap_err();
-    assert!(!error.is_empty() && asked().is_none());
-
-    core.set_guard_chatgpt(false).unwrap();
-    let mut fourth = start(&[]);
-    thread::sleep(Duration::from_millis(600));
-    assert!(fourth.try_wait().unwrap().is_none(), "关掉开关还在拦");
-    core.set_guard_chatgpt(true).unwrap();
-    assert!(wait(|| asked().is_some_and(|item| item.running)));
-    core.close_outside(asked().unwrap().seq);
-    assert!(wait(|| fourth.try_wait().unwrap().is_some()));
-}
-
 /// 点没登录的窗口里的登录按钮
 const SIGN_IN: &str = r#"
 param([int]$Id)
@@ -268,6 +179,9 @@ while((Get-Date) -lt $end){
       if($found.Current.Name -match 'sign in|log in|登录'){
         $found.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); exit 0 } } }
   Start-Sleep -Milliseconds 500 }
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+foreach($window in $A::RootElement.FindAll($T::Children,$mine)){
+  foreach($found in $window.FindAll($T::Descendants,[Windows.Automation.Condition]::TrueCondition)){ $found.Current.Name } }
 exit 1
 "#;
 
@@ -289,9 +203,13 @@ fn chatgpt_real_signs_in_through_the_account_browser() {
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
         .args(["-Id", &roots[0][0].to_string()])
-        .status()
+        .output()
         .unwrap();
-    assert!(clicked.success(), "没有找到登录按钮");
+    let names = String::from_utf8_lossy(&clicked.stdout);
+    assert!(
+        clicked.status.success(),
+        "没有找到登录按钮，窗口上是：{names}"
+    );
     assert!(
         wait_long(|| apps.world.saw("socks", "auth.openai.com")),
         "登录页没有经档案打开：{:?}",
@@ -303,32 +221,6 @@ fn chatgpt_real_signs_in_through_the_account_browser() {
     );
     let web = core.snapshot().manager.web;
     assert!(web.len() == 1 && web[0].account == a && web[0].open);
-
-    // 像从开始菜单打开一样，没有登录过的新目录，也不联网
-    let dir = apps.world.dir.join("outside");
-    let program = DesktopOptions::default().find().unwrap();
-    let begin = Instant::now();
-    let mut outside = Command::new(program)
-        .arg(format!("--user-data-dir={}", dir.display()))
-        .arg("--proxy-server=http://127.0.0.1:9")
-        .env("CODEX_HOME", apps.dir(&a).join("codex-home"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    assert!(
-        wait(|| outside.try_wait().unwrap().is_some()),
-        "外面打开的没有关掉"
-    );
-    println!("外面打开的 {:?} 后关掉", begin.elapsed());
-    assert!(wait(|| core
-        .snapshot()
-        .outside
-        .is_some_and(|item| !item.running)));
-    assert!(
-        roots.iter().flatten().all(|pid| alive(*pid)),
-        "误关了自己打开的"
-    );
 
     core.open_desktop(&a).unwrap();
     assert_eq!(apps.roots(&a), roots[0]);

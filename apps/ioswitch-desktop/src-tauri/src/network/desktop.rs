@@ -9,7 +9,7 @@ use std::{
     ffi::OsString,
     io,
     os::windows::io::AsHandle,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Weak},
     thread,
     time::{Duration, Instant},
@@ -17,7 +17,7 @@ use std::{
 
 use ioswitch_terminal::{
     env, links,
-    process::{Suspended, same_file, spawn_app},
+    process::{Suspended, spawn_app},
     webrtc,
 };
 use serde::Serialize;
@@ -47,31 +47,6 @@ pub struct Options {
     pub args: Vec<OsString>,
     /// 正常退出最多等多久，之后直接结束
     pub close: Duration,
-    /// 拦哪些不从 IOSwitch 打开的。测试默认不拦，免得关掉电脑上开着的
-    pub guard: Guard,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Guard {
-    Off,
-    /// 商店里的 ChatGPT
-    Store,
-    /// 测试用：只认这个程序
-    Program(PathBuf),
-}
-
-impl Guard {
-    /// 只认主程序。同一个包里还有沙箱服务、浏览器扩展程序和 `codex.exe`，不能动
-    pub fn matches(&self, image: &Path) -> bool {
-        match self {
-            Self::Off => false,
-            Self::Store => {
-                let path = image.to_string_lossy().to_lowercase();
-                path.contains(r"\windowsapps\openai.codex_") && path.ends_with(r"\app\chatgpt.exe")
-            }
-            Self::Program(own) => same_file(image, own),
-        }
-    }
 }
 
 impl Default for Options {
@@ -80,7 +55,6 @@ impl Default for Options {
             program: None,
             args: vec![],
             close: Duration::from_secs(5),
-            guard: Guard::Off,
         }
     }
 }
@@ -107,8 +81,6 @@ pub struct Launch {
     pub home: PathBuf,
     /// 窗口自己的数据目录
     pub data: PathBuf,
-    /// 从外面打开时带的链接或文件夹，转交给它
-    pub open: Vec<OsString>,
     /// 接住它点开的外部网页
     pub link: Linker,
 }
@@ -260,7 +232,6 @@ impl Shared {
         let program = launch.program.clone();
         let mut args = args(launch, at.proxy_port);
         args.extend(self.settings.desktop.args.iter().cloned());
-        args.extend(launch.open.iter().cloned());
         move || spawn_app(&program, &args, &vars)
     }
 
@@ -341,25 +312,4 @@ pub(super) fn quit(jobs: &[Arc<Job>], limit: Duration) {
         window::quit(&job.pids());
     }
     browser::wait_empty(jobs, limit);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_the_main_program_of_the_package_is_guarded() {
-        let base =
-            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0\app";
-        let guarded = |rest: &str| Guard::Store.matches(&Path::new(base).join(rest));
-        assert!(guarded("ChatGPT.exe"));
-        for other in [
-            r"resources\codex.exe",
-            r"resources\codex-windows-sandbox-service.exe",
-            r"resources\skydive\Skydive.exe",
-        ] {
-            assert!(!guarded(other), "{other}");
-        }
-        assert!(!Guard::Store.matches(Path::new(r"D:\tools\app\ChatGPT.exe")));
-    }
 }

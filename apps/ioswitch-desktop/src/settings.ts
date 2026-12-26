@@ -134,7 +134,6 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
             <div class="row group-head" data-key="head">${icon("network")}<h2>网络</h2></div>
             <label class="row pref" data-key="timezone"><span>时区跟随出口${snapshot.timezone_failed ? '<span class="pref-bad" role="status">没能改 Windows 的时区</span>' : ""}</span><input type="checkbox" role="switch" class="switch" id="follow-timezone" ${snapshot.follow_timezone ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
             <label class="row pref" data-key="claude">直连Claude防护<span class="key-actions">${confirming ? `<span class="place" role="status">${icon("run", "spin")}等待管理员确认</span>` : ""}<input type="checkbox" role="switch" class="switch" id="block-claude" ${snapshot.block_claude ? "checked" : ""} ${saving ? "disabled" : ""} /></span></label>
-            <label class="row pref" data-key="chatgpt">拦下外面打开的 ChatGPT<input type="checkbox" role="switch" class="switch" id="guard-chatgpt" ${snapshot.guard_chatgpt ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
             <label class="row pref" data-key="ipv6">IPv6<input type="checkbox" role="switch" class="switch locked" data-tip="为防止泄露，IPv6 已关闭" aria-description="为防止泄露，IPv6 已关闭" disabled /></label>
         </section>
         <section class="card group" data-key="browser">
@@ -366,12 +365,6 @@ export function bindSettings(next: Host) {
                 input,
                 "set_follow_language",
                 on ? "语言会跟随出口，下次打开网页版时生效" : "语言不再跟随出口，下次打开网页版时生效",
-            );
-        if (input.id === "guard-chatgpt")
-            return setSwitch(
-                input,
-                "set_guard_chatgpt",
-                on ? "外面打开的 ChatGPT 会拦下，改从这里打开" : "不再拦外面打开的 ChatGPT",
             );
         if (input.id === "block-claude") {
             confirming = true;
