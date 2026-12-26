@@ -154,6 +154,8 @@ pub struct Settings {
     pub browser: crate::browser::Options,
     /// ChatGPT 桌面应用
     pub desktop: DesktopOptions,
+    /// 测试用：代替日常浏览器的程序和参数，网址接在后面
+    pub everyday: Option<(PathBuf, Vec<OsString>)>,
     /// 改 Windows 的时区。为空时不改，测试不能动电脑的时区
     pub zone: Option<Arc<Keeper>>,
 }
@@ -191,6 +193,7 @@ impl Settings {
             fence: None,
             browser: crate::browser::Options::default(),
             desktop: DesktopOptions::default(),
+            everyday: None,
             zone: None,
         }
     }

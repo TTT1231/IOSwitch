@@ -5,6 +5,7 @@ use std::{
     thread,
 };
 
+use ioswitch_terminal::links;
 use tauri::State;
 
 use crate::{
@@ -57,7 +58,8 @@ impl Core {
         self.manager.close_desktop(id);
     }
 
-    /// 它点开的外部网页，包括登录页，直接用这个账号自己的浏览器打开，不用选
+    /// 它点开的外部网页，包括登录页，直接用这个账号自己的浏览器打开，不用选。
+    /// 本机网页和文件用日常浏览器
     fn own_browser(self: &Arc<Self>, id: &str) -> Linker {
         let core: Weak<Self> = Arc::downgrade(self);
         let id = id.to_owned();
@@ -68,7 +70,12 @@ impl Core {
             let (id, url) = (id.clone(), url.to_owned());
             // 打开浏览器要核对几秒，不能挡着后面的
             thread::spawn(move || {
-                if let Err(message) = core.open_account(&id, Some(&url)) {
+                let opened = if links::stays_here(&url) {
+                    core.open_link(&url)
+                } else {
+                    core.open_account(&id, Some(&url)).map(|_| ())
+                };
+                if let Err(message) = opened {
                     core.report_failure(Failed::Link, id, message);
                 }
             });

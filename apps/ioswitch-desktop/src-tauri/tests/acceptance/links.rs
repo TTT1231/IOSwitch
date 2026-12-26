@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 
 use ioswitch_desktop_lib::{accounts::Platform, browser::Browser};
-use ioswitch_terminal::webrtc::Policy;
+use ioswitch_terminal::{fence, process::Process, webrtc::Policy};
 
 use super::*;
 
@@ -27,12 +27,21 @@ impl Links {
         .into();
         browser.policy =
             Policy::testing(&format!(r"Software\IOSwitch-test-{}", std::process::id()));
+        // IOSwitch 自己打开本机网页时用的日常浏览器，留下 `opened.txt`
+        let everyday = ["/d", "/c"].map(OsString::from).into_iter();
+        let everyday = everyday.chain([world.dir.join("opened.cmd").into()]);
+        world.settings.everyday = Some((world.dir.join("chrome.exe"), everyday.collect()));
         let (desktop, profile, other) = desktop(&mut world);
         desktop.core.set_webrtc_guard(false).unwrap();
         fs::copy(cmd(), world.dir.join("chrome.exe")).unwrap();
         fs::write(
             world.dir.join("page.cmd"),
-            "@ping -n 2 127.0.0.1 > nul\r\n@echo %1 > \"%~dp0%~2.txt\"\r\n",
+            "@ping -n 4 127.0.0.1 > nul\r\n@echo %1 > \"%~dp0%~2.txt\"\r\n",
+        )
+        .unwrap();
+        fs::write(
+            world.dir.join("opened.cmd"),
+            "@ping -n 4 127.0.0.1 > nul\r\n@echo %1 > \"%~dp0opened.txt\"\r\n",
         )
         .unwrap();
         Self {
@@ -134,9 +143,37 @@ fn links_in_a_managed_terminal_open_in_the_account_page() {
         "直接启动浏览器的程序"
     );
     type_into(shell, &links.everyday("http://localhost:9/", "local"));
-    assert!(wait(|| links.ran("local")), "本机网页也被拦了");
+    assert!(wait(|| links.ran("opened")), "本机网页没有打开");
+    assert!(!links.ran("local"), "本机网页从终端里打开了");
     assert!(!links.ran("outside"), "日常浏览器运行了");
     assert!(links.core().snapshot().web_failures.is_empty());
+}
+
+/// 日常浏览器没开着时，本机网页也不能让它带着断网标记启动，不然之后用它上不了外网，
+/// 还会跟着终端一起关掉
+#[test]
+fn local_pages_open_outside_the_terminal() {
+    let links = Links::new();
+    let shell = links.managed_cmd();
+    type_into(shell, &links.everyday("http://localhost:9/", "local"));
+    let found = || {
+        let all = processes();
+        let mut pids = all.processes().values().filter(|process| {
+            let has = |text: &str| {
+                let mut args = process.cmd().iter();
+                args.any(|arg| arg.to_string_lossy().contains(text))
+            };
+            process.name().eq_ignore_ascii_case("chrome.exe") && has("localhost:9")
+        });
+        pids.next().map(|process| process.pid().as_u32())
+    };
+    assert!(wait(|| found().is_some()), "没有打开");
+    thread::sleep(Duration::from_millis(500));
+    let browser = Process::open_query(found().expect("打开后又没了")).unwrap();
+    assert!(!fence::marked(&browser).unwrap(), "带着断网标记");
+    links.core().stop().unwrap();
+    assert!(wait(|| links.ran("opened")), "跟着终端一起关掉了");
+    assert!(!links.ran("local"));
 }
 
 /// 普通连接也一样。档案停了以后不打开网页，也不放日常浏览器去直连
@@ -218,7 +255,7 @@ fn links_always_ask_and_any_account_can_open_them() {
     assert!(other.kind.is_none());
     core.dismiss_link(other.seq);
     assert!(core.snapshot().link.is_none());
-    for bad in ["javascript:alert(1)", "https://", "file:///C:/x"] {
+    for bad in ["javascript:alert(1)", "https://", "file://server/x"] {
         assert!(core.open_link(bad).is_err(), "{bad}");
     }
 }

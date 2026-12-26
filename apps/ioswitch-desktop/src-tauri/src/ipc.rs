@@ -14,6 +14,7 @@ use std::{
 };
 
 use ioswitch_terminal::{
+    links,
     pipe::{Listener, Pipe, Wait},
     process::{self, Process},
     protocol::{
@@ -343,12 +344,14 @@ fn managed(core: &Core, shell: protocol::Shell, cwd: PathBuf) -> Reply {
     }
 }
 
-/// 只替受管终端和仍有效的普通连接打开网页，不能让别的终端里的网页用上档案线路
+/// 只替受管终端和仍有效的普通连接打开网页，不能让别的终端里的网页用上档案线路。
+/// 本机网页不用线路，连接失效后也能打开
 fn open(core: &Arc<Core>, caller: &Process, url: &str, connection: Option<&str>) -> Reply {
     let status = status(core, Some(caller), connection);
     if !status.caller_managed {
         match status.connection.map(|connection| connection.validity) {
             Some(Validity::Current) => {}
+            Some(_) if links::stays_here(url) => {}
             Some(_) => {
                 return failed(
                     Code::Stale,

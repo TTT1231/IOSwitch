@@ -1,6 +1,10 @@
 //! 终端里打开的网页。每次都让用户在主窗口里选用哪个账号打开，不替用户决定。
+//! 本机网页不用选，直接用日常浏览器打开。
 
 use std::{
+    io,
+    os::windows::process::CommandExt,
+    process::{Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -8,6 +12,7 @@ use std::{
 use ioswitch_terminal::links;
 use serde::Serialize;
 use tauri::State;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::{
     accounts::Platform,
@@ -41,6 +46,19 @@ pub struct Pending {
 pub(crate) struct Links {
     pub pending: Option<Pending>,
     last: Option<(String, Instant)>,
+}
+
+impl Links {
+    /// 刚打开过同一个。不是的话记下来
+    fn repeated(&mut self, url: &str) -> bool {
+        let now = Instant::now();
+        let last = self.last.as_ref();
+        if last.is_some_and(|(last, at)| last == url && now.duration_since(*at) < REPEAT) {
+            return true;
+        }
+        self.last = Some((url.into(), now));
+        false
+    }
 }
 
 /// 网址里域名后面的开头一段，只有一个 `/` 时不显示
@@ -91,22 +109,24 @@ impl Core {
 
     /// 终端里来的网页，请用户在主窗口里选用哪个账号打开。返回时网页还没打开
     pub fn open_link(&self, url: &str) -> Result<(), String> {
-        let host = links::host(url)
-            .filter(|_| url.len() <= MAX_URL && !url.chars().any(char::is_control))
-            .ok_or("网址无效")?;
+        if url.len() > MAX_URL || url.chars().any(char::is_control) {
+            return Err("网址无效".into());
+        }
+        if links::stays_here(url) {
+            if lock(&self.inner).links.repeated(url) {
+                return Ok(());
+            }
+            return self
+                .open_everyday(url)
+                .map_err(|_| "没能打开浏览器，请自己打开这个网页".into());
+        }
+        let host = links::host(url).ok_or("网址无效")?;
         let run = self.manager.run().ok_or("请先在 IOSwitch 里激活档案")?;
         {
             let mut inner = lock(&self.inner);
-            let now = Instant::now();
-            let repeated = inner
-                .links
-                .last
-                .as_ref()
-                .is_some_and(|(last, at)| last == url && now.duration_since(*at) < REPEAT);
-            if repeated {
+            if inner.links.repeated(url) {
                 return Ok(());
             }
-            inner.links.last = Some((url.into(), now));
             inner.web_seq += 1;
             inner.links.pending = Some(Pending {
                 seq: inner.web_seq,
@@ -119,6 +139,28 @@ impl Core {
         }
         self.show();
         Ok(())
+    }
+
+    /// 从这里启动，不带断网标记，也不会跟着终端关掉。只启动系统设的浏览器，
+    /// 不能直接打开 `page`：它可能是个程序，运行起来就绕过断网保护了
+    fn open_everyday(&self, page: &str) -> io::Result<()> {
+        let (program, mut args) = match &self.manager.settings().everyday {
+            Some(own) => own.clone(),
+            None => (
+                links::default_program().ok_or(io::ErrorKind::NotFound)?,
+                vec![],
+            ),
+        };
+        args.push(page.into());
+        // `ioswitch_terminal::process` 里的启动函数都会加断网标记，这里不能用
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(drop)
     }
 
     /// 用户选好了账号
