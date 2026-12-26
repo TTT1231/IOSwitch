@@ -2058,11 +2058,12 @@ fn apply_proxy_env(command: &mut Command, at: Endpoint, cli: Option<&Path>) {
     command.env_clear().envs(profile_env(at, cli));
 }
 
-/// 以 ioswitch 自己的环境为底，只改代理相关的变量，再接上 SSH 和 Claude Code。规则和受管终端、普通连接共用
+/// 以 ioswitch 自己的环境为底，只改代理相关的变量，再接上 SSH、Claude Code 和 Codex。规则和受管终端、普通连接共用
 fn profile_env(at: Endpoint, cli: Option<&Path>) -> Vec<(OsString, OsString)> {
     let mut env = ioswitch_terminal::env::build(std::env::vars_os(), at.proxy_port);
     let ssh = cli.map(ioswitch_terminal::ssh::dir);
     if let Some(ssh) = ssh.filter(|dir| dir.join("ssh.exe").is_file()) {
+        ioswitch_terminal::codex::attach(&mut env, &ioswitch_terminal::codex::dir(&ssh));
         ioswitch_terminal::claude::attach(&mut env, &ioswitch_terminal::claude::dir(&ssh));
         ioswitch_terminal::ssh::attach(&mut env, &ssh);
     }

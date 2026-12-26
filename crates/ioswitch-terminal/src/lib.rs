@@ -6,6 +6,7 @@ use clean_env as _;
 
 pub mod check;
 pub mod claude;
+pub mod codex;
 pub mod env;
 #[cfg(windows)]
 pub mod fence;
