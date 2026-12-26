@@ -31,6 +31,7 @@ use crate::{
     network::{
         self, App, Manager, Profile, Settings, State as NetworkState, Status, clash, latency,
     },
+    outside,
     proxies::{Importable, Loaded, Proxy, ProxyInfo, Verge},
     terminals::{self, Finder, Found, Window},
 };
@@ -100,6 +101,9 @@ pub struct Snapshot {
     pub web_failures: Vec<WebFailure>,
     /// 终端里打开的网页，等用户选账号
     pub link: Option<links::Pending>,
+    /// 从外面打开的 ChatGPT，等用户处理
+    pub outside: Option<outside::Shown>,
+    pub guard_chatgpt: bool,
 }
 
 struct AppTarget {
@@ -180,6 +184,7 @@ pub(crate) struct Inner {
     pub web_failures: Vec<WebFailure>,
     pub web_seq: u64,
     pub links: links::Links,
+    pub outside: Option<outside::Pending>,
 }
 
 /// `all` 为假时只在测档案正在用的那个节点
@@ -251,6 +256,9 @@ pub(crate) struct Saved {
     /// Windows 的时区不跟随出口
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub timezone_off: bool,
+    /// 不拦从外面打开的 ChatGPT
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chatgpt_free: bool,
     /// 用户选的浏览器数据位置，没选过时放在 IOSwitch 自己的目录里
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browsers_dir: Option<PathBuf>,
@@ -513,6 +521,7 @@ impl Core {
                 Box::new(ioswitch_terminal::zone::System),
                 std::env::current_exe().ok(),
             )));
+            settings.desktop.guard = network::Guard::Store;
         }
         let core = Self::build(data_dir, default, clash_dir, settings);
         #[cfg(feature = "desktop-e2e")]
@@ -624,6 +633,7 @@ impl Core {
                 web_failures: vec![],
                 web_seq: 0,
                 links: links::Links::default(),
+                outside: None,
             }),
             show: OnceLock::new(),
             manager: Manager::new(settings),
@@ -707,6 +717,8 @@ impl Core {
             browsers_moved: inner.saved.browsers_dir.is_some(),
             web_failures: inner.web_failures.clone(),
             link: inner.links.pending.clone(),
+            outside: inner.outside.as_ref().map(outside::Pending::shown),
+            guard_chatgpt: !inner.saved.chatgpt_free,
         }
     }
 

@@ -35,6 +35,7 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject, TerminateJobObject,
         },
+        ProcessStatus::K32EnumProcesses,
         RemoteDesktop::ProcessIdToSessionId,
         SystemServices::JOB_OBJECT_ASSIGN_PROCESS,
         Threading::{
@@ -320,6 +321,24 @@ pub struct Entry {
     pub pid: u32,
     pub parent: u32,
     pub name: String,
+}
+
+/// 当前所有进程的编号。只用来发现新进程，比 [`snapshot`] 快得多，可以一直查
+pub fn pids() -> io::Result<Vec<u32>> {
+    let mut found = vec![0u32; 4096];
+    loop {
+        let size = size_of_val(&found[..]) as u32;
+        let mut filled = 0;
+        // SAFETY: 缓冲区长度按字节如实传入
+        if unsafe { K32EnumProcesses(found.as_mut_ptr(), size, &mut filled) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if filled < size {
+            found.truncate(filled as usize / size_of::<u32>());
+            return Ok(found);
+        }
+        found.resize(found.len() * 2, 0);
+    }
 }
 
 /// 当前所有进程的快照。不打开进程，很快，适合观察一闪而过的进程

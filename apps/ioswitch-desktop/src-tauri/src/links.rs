@@ -83,7 +83,7 @@ impl Core {
         let _ = self.show.set(Box::new(show));
     }
 
-    fn show(&self) {
+    pub(crate) fn show(&self) {
         if let Some(show) = self.show.get() {
             show();
         }

@@ -17,6 +17,7 @@ const e2e = `${tauri}tests/e2e/`;
 const steps = [
     "pnpm test:rust store_powershell -- --ignored",
     "pnpm test:rust windows_terminal -- --ignored",
+    "pnpm test:rust chatgpt_real -- --ignored",
     "cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored",
     "pnpm test:rust line_ -- --ignored",
     "pnpm test:e2e:web",
@@ -53,6 +54,13 @@ const rules: [RegExp, Step[]][] = [
             `^apps/ioswitch-cli/src/helper\\.rs$|^${net}(?:terminal|process)\\.rs$|^crates/ioswitch-terminal/src/(?:process|fence)\\.rs$`,
         ),
         ["pnpm test:rust store_powershell -- --ignored"],
+    ],
+    // 真的 ChatGPT：登录页、停止和外面打开的。CI 没有装，那里用 Edge 代替测流程
+    [
+        new RegExp(
+            `^${net}desktop\\.rs$|^${tauri}src/(?:chatgpt|outside)\\.rs$|^${tauri}tests/acceptance/chatgpt\\.rs$`,
+        ),
+        ["pnpm test:rust chatgpt_real -- --ignored"],
     ],
     // 核对对方权限
     [

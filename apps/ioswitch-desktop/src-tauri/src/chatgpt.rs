@@ -1,6 +1,7 @@
 //! 账号的 ChatGPT 桌面应用：打开、停止，和它点开的网页。启动和关闭在 `network/desktop.rs`。
 
 use std::{
+    ffi::OsString,
     sync::{Arc, Weak},
     thread,
 };
@@ -21,6 +22,15 @@ const FOLDER: &str = "chatgpt";
 impl Core {
     /// 打开当前档案里一个 GPT 账号的 ChatGPT。已经打开时回到原来的窗口
     pub fn open_desktop(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        self.open_desktop_with(id, vec![])
+    }
+
+    /// `open` 是要转交给它的链接或文件夹
+    pub(crate) fn open_desktop_with(
+        self: &Arc<Self>,
+        id: &str,
+        open: Vec<OsString>,
+    ) -> Result<(), String> {
         let account = {
             let inner = lock(&self.inner);
             let current = inner.saved.current.as_deref().unwrap_or_default();
@@ -47,6 +57,7 @@ impl Core {
                 program,
                 home,
                 data: root.join(&account.id).join(FOLDER),
+                open,
                 link: self.own_browser(&account.id),
                 account: account.id,
             })

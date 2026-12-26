@@ -87,7 +87,11 @@ const sameKind = (profile: Profile, account: Account) =>
     accountsOf(profile).filter(item => item.id !== account.id && item.kind === account.kind);
 
 /** 启动 ChatGPT，已经打开时回到原来的窗口。停止时等它自己退出 */
-async function runDesktop(account: Account, stop: boolean) {
+async function runDesktop(
+    account: Account,
+    stop: boolean,
+    run: () => Promise<unknown> = () => invoke(stop ? "close_desktop" : "open_desktop", { id: account.id }),
+) {
     if (account.kind !== "GPT") return toast("暂未支持");
     if (switching.has(account.id)) return;
     switching.add(account.id);
@@ -95,7 +99,7 @@ async function runDesktop(account: Account, stop: boolean) {
     host?.draw();
     let problem = "";
     try {
-        await invoke(stop ? "close_desktop" : "open_desktop", { id: account.id });
+        await run();
     } catch (error) {
         problem = String(error);
     }
@@ -188,6 +192,53 @@ function drawLink() {
         // 放不下时先省略域名后面的。域名自己就太长时省略它的前面，结尾才看得出是谁的网站
         `<span class="site"><span>打开&nbsp;</span><span class="tail" data-tip="${esc(asking.host)}" data-tip-cut><bdi>${esc(asking.host)}</bdi></span><bdi class="path">${esc(asking.path)}</bdi></span>`,
     );
+}
+
+/** 正在问怎么处理的、从外面打开的 ChatGPT */
+let outside: NonNullable<Snapshot["outside"]> | null = null;
+let outsideSeen = 0;
+
+/** 正开着别的弹窗时，等它关掉再问 */
+export function askOutside(snapshot: Snapshot | null) {
+    const found = snapshot?.outside;
+    if (!found || found.seq <= outsideSeen || (dialog.open && !outside)) return;
+    outsideSeen = found.seq;
+    outside = found;
+    if (found.running) {
+        return openDialog(
+            "关闭正在运行的 ChatGPT",
+            '<div class="dbody"><p>它不是从 IOSwitch 打开的，<strong>不走档案的节点</strong></p></div>',
+            '<button type="button" class="btn" data-action="close-dialog">先不关</button><button class="btn primary" autofocus data-action="account-outside-close">关闭</button>',
+        );
+    }
+    const list = accountsOf(currentProfile()).filter(item => item.kind === "GPT");
+    const rows = list.map(
+        item =>
+            `<button class="choice" data-key="${item.id}" data-action="account-outside" data-id="${item.id}"><span class="logo">${LOGO.GPT}</span><span class="grow cut">${esc(masked ? "****" : item.name)}</span></button>`,
+    );
+    const empty = `<div class="empty" data-key="empty"><p>这个档案还没有 GPT 账号</p><button class="btn" data-action="account-add" data-id="GPT">${icon("plus")}添加 GPT 账号</button></div>`;
+    openDialog(
+        "用哪个账号打开 ChatGPT",
+        `<div class="choices link-choices" tabindex="-1" autofocus style="--rows: ${Math.min(5, list.length)}">${rows.join("") || empty}</div>`,
+    );
+}
+
+async function openOutside(found: NonNullable<Snapshot["outside"]>, id: string) {
+    outside = null;
+    closeDialog();
+    const account = findAccount(currentProfile(), id);
+    if (account) await runDesktop(account, false, () => invoke("choose_outside", { seq: found.seq, account: id }));
+}
+
+async function closeOutside(found: NonNullable<Snapshot["outside"]>) {
+    outside = null;
+    closeDialog();
+    try {
+        await invoke("close_outside", { seq: found.seq });
+        toast("已关闭 ChatGPT");
+    } catch (error) {
+        toast(String(error), true);
+    }
 }
 
 async function openLink(link: NonNullable<Snapshot["link"]>, id: string) {
@@ -427,6 +478,7 @@ async function add(profile: Profile, name: string) {
     if (problem) return openAdd(problem);
     const created = currentProfile()?.accounts.find(item => !before.has(item.id));
     if (asking && created) void openLink(asking, created.id);
+    else if (outside && created) void openOutside(outside, created.id);
     else closeDialog();
     toast(`已添加 ${name}`);
     // 账号多时新卡片在最后，可能在屏幕外
@@ -485,6 +537,8 @@ export function bindAccounts(next: Host) {
             tab = KINDS.find(kind => kind === id) ?? tab;
             openAdd();
         } else if (action === "account-link" && asking) void openLink(asking, id);
+        else if (action === "account-outside" && outside) void openOutside(outside, id);
+        else if (action === "account-outside-close" && outside) void closeOutside(outside);
         else if (action === "account-web" && account) void openWeb(account);
         else if (action === "account-run" && account) void runDesktop(account, false);
         else if (action === "account-remove" && account) void remove(profile, account, button);
@@ -495,7 +549,10 @@ export function bindAccounts(next: Host) {
         if (dialog.open) return;
         if (asking) void invoke("dismiss_link", { seq: asking.seq });
         asking = null;
+        if (outside) void invoke("dismiss_outside", { seq: outside.seq });
+        outside = null;
         askLink(next.snapshot());
+        askOutside(next.snapshot());
     });
     document.addEventListener("input", event => {
         if (event.target instanceof HTMLInputElement && event.target.id === "account-name") openAdd();
