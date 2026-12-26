@@ -19,6 +19,7 @@ import {
     toast,
     usageLevel,
 } from "./ui";
+import { shortTokens } from "./usage";
 
 type Kind = Platform;
 
@@ -54,6 +55,8 @@ interface Account extends SavedAccount {
     /** 每段时间已用的百分比和恢复时间，没用过时没有恢复时间，还不知道时 `used` 为空 */
     windows: { minutes: number; used: number | null; reset: number | null }[];
     quota?: Quota;
+    /** 今天用的总 Token */
+    today: number;
 }
 
 const LOGO: Record<Kind, string> = {
@@ -106,6 +109,7 @@ const accountsOf = (profile: Profile | undefined): Account[] =>
             plan: signedIn ? planName(quota.plan) : "Free",
             windows: known.length ? known : unknown,
             quota,
+            today: host?.snapshot()?.tokens_today[saved.id] ?? 0,
         };
     });
 
@@ -305,7 +309,7 @@ function card(
             <div class="row"><h2 class="cut" data-tip="${esc(name)}" data-tip-cut>${esc(name)}</h2>${account.plan ? planBadge(account.kind, account.plan) : ""}${cli ? '<span class="tag" data-key="cli" data-tip="终端里的 codex 用这个账号">CLI</span>' : ""}${account.ticket === undefined ? "" : `<span class="tag" data-key="ticket">${icon("ticket")}${account.ticket}</span>`}${running ? (offline ? '<span class="tag bad enter" data-key="lost">已断网</span>' : liveTag("运行中")) : ""}</div>
             <div class="small muted cut">${expired ? `<span class="s-warn" data-key="expired">${SIGN_IN}</span>` : email}</div>
         </div>
-        <div class="usage ${account.quota?.checking ? "checking" : ""}" ${note ? `data-tip="${esc(note)}"` : ""}>${account.windows.map(meter).join("")}</div>
+        <div class="usage ${account.quota?.checking ? "checking" : ""}" ${note ? `data-tip="${esc(note)}"` : ""}>${account.windows.map(meter).join("")}${account.signedIn ? `<button class="today" data-key="today" data-action="account-usage" data-id="${id}">今天 ${shortTokens(account.today)} Token</button>` : ""}</div>
         <div class="acts">
             ${button("account-run", `${act} ${name}${isGpt ? " 的 ChatGPT" : ""}`, moving ? `正在${act}` : `${act}${isGpt ? " ChatGPT" : ""}`, running ? "stop" : "play", moving, offline && !running)}
             ${button("account-web", `${shown ? "查看" : "打开"} ${name} 网页版`, busy ? "正在打开" : `${shown ? "查看" : "打开"}网页版 · ${browser}`, "globe", busy, offline && !shown, shown)}

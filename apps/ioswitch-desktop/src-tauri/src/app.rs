@@ -34,6 +34,7 @@ use crate::{
     proxies::{Importable, Loaded, Proxy, ProxyInfo, Verge},
     quota::{Quota, Quotas},
     terminals::{self, Finder, Found, Window},
+    usage::Books,
 };
 
 #[derive(Clone, Serialize)]
@@ -106,6 +107,8 @@ pub struct Snapshot {
     pub guard_chatgpt: bool,
     /// GPT 账号的邮箱、套餐和额度
     pub quotas: HashMap<String, Quota>,
+    /// GPT 账号今天用的总 Token
+    pub tokens_today: HashMap<String, u64>,
 }
 
 struct AppTarget {
@@ -165,6 +168,10 @@ pub struct Core {
     pub(crate) codex: Mutex<()>,
     /// 各账号的额度。需要同时持有时先锁 `inner`
     pub(crate) quotas: Mutex<Quotas>,
+    /// 各账号的用量。需要同时持有时先锁 `inner`
+    pub(crate) usage: Mutex<Books>,
+    /// 今天用的总 Token。单独放，读记录时快照不用等
+    pub(crate) tokens_today: Mutex<HashMap<String, u64>>,
     pub(crate) inner: Mutex<Inner>,
     /// 把主窗口显示到前面。测试里没有窗口
     pub(crate) show: OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -624,6 +631,8 @@ impl Core {
             web_data: RwLock::new(()),
             codex: Mutex::new(()),
             quotas: Mutex::default(),
+            usage: Mutex::default(),
+            tokens_today: Mutex::default(),
             inner: Mutex::new(Inner {
                 saved,
                 loaded: HashMap::new(),
@@ -725,6 +734,7 @@ impl Core {
             outside: inner.outside,
             guard_chatgpt: !inner.saved.chatgpt_free,
             quotas: lock(&self.quotas).shown.clone(),
+            tokens_today: lock(&self.tokens_today).clone(),
         }
     }
 

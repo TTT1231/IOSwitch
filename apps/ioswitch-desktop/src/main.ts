@@ -58,13 +58,14 @@ import {
     regionName,
     toast,
 } from "./ui";
+import { bindUsage, refreshUsage, showUsageOf, usageChoices, usagePage } from "./usage";
 
-const PAGES = ["profiles", "proxies", "protection", "settings"] as const;
+const PAGES = ["profiles", "proxies", "usage", "protection", "settings"] as const;
 
 type Page = (typeof PAGES)[number];
 
-/** 就地展开的列表：档案、代理、某个代理的节点、新建档案时选代理、终端、账号的更多操作，以及设置里终端的窗口 */
-type MenuKind = "profile" | "proxy" | "node" | "setup-proxy" | "terminal" | "account" | "window" | "program";
+/** 就地展开的列表：档案、代理、某个代理的节点、新建档案时选代理、终端、账号的更多操作、用量页的账号，以及设置里终端的窗口 */
+type MenuKind = "profile" | "proxy" | "node" | "setup-proxy" | "terminal" | "account" | "usage" | "window" | "program";
 
 interface UiState {
     snapshot: Snapshot | null;
@@ -365,6 +366,7 @@ function menuItems(snapshot: Snapshot, menu: NonNullable<UiState["menu"]>): Menu
     }
     if (menu.kind === "terminal") return TERMINALS.map(item => ({ ...item, icon: "term", used: false }));
     if (menu.kind === "account") return current ? accountMenu(current, menu.owner) : [];
+    if (menu.kind === "usage") return usageChoices(snapshot);
     if (menu.kind === "window") return windowChoices(snapshot, menu.owner);
     if (menu.kind === "program") return programChoices(snapshot, menu.owner);
     const chosen = menu.kind === "proxy" ? current?.proxy : S.setup?.proxy;
@@ -450,6 +452,7 @@ function pick(snapshot: Snapshot, value: string) {
     closeMenu();
     if (kind === "setup-proxy") return value === IMPORT ? openImport(chooseSetupProxy) : chooseSetupProxy(value);
     if (kind === "terminal") return void openTerminal(value);
+    if (kind === "usage") return showUsageOf(value);
     if (kind === "window") return chooseWindow(owner, value);
     if (kind === "program") return chooseProgram(owner, value);
     if (kind === "account") {
@@ -850,6 +853,7 @@ function paint(top: boolean) {
     const pages = {
         profiles: profilesPage,
         proxies: proxiesPage,
+        usage: (shot: Snapshot) => usagePage(shot, S.menu?.kind === "usage"),
         protection: protectionPage,
         settings: (shot: Snapshot) => settingsPage(shot, S.menu?.kind === "window" ? S.menu.owner : null),
     };
@@ -1070,12 +1074,14 @@ function bindEvents() {
     const icons: Record<Page, string> = {
         profiles: "layers",
         proxies: "plane",
+        usage: "bars",
         protection: "shield",
         settings: "gear",
     };
     PAGES.forEach((page, index) => (navs[index]!.innerHTML = icon(icons[page])));
     bindAccounts({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
     bindEnvironment(() => S.snapshot && drawChecks(S.snapshot));
+    bindUsage({ draw });
     bindProxies({ snapshot: () => S.snapshot, refresh: () => refresh(true) });
     bindProtection({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
     bindSettings({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
@@ -1091,6 +1097,7 @@ function bindEvents() {
                 S.page = page;
                 draw(true);
                 if (page === "settings") void findWindows();
+                if (page === "usage") void refreshUsage();
             }
             return;
         }
@@ -1099,7 +1106,12 @@ function bindEvents() {
         const id = target.dataset.id ?? "";
         const snapshot = S.snapshot;
         if (!snapshot) return;
-        if (action === "close-dialog") closeDialog();
+        if (action === "account-usage") {
+            S.page = "usage";
+            showUsageOf(id);
+            main.scrollTop = 0;
+            void refreshUsage();
+        } else if (action === "close-dialog") closeDialog();
         else if (action === "activate") void activateProfile(id);
         else if (action?.startsWith("pick-") && target.hasAttribute("aria-haspopup")) {
             // 菜单打开时点按钮会先触发自动收起，这一次点击不再打开
@@ -1111,6 +1123,7 @@ function bindEvents() {
             else if (action === "pick-window") openMenu("window", target, target.dataset.shell);
             else if (action === "pick-program") openMenu("program", target, target.dataset.shell);
             else if (action === "pick-account") openMenu("account", target, id);
+            else if (action === "pick-usage") openMenu("usage", target);
             else openNodes(findProfile(snapshot, snapshot.current)?.proxy ?? "");
         } else if (action === "pick") pick(snapshot, id);
         else if (action === "confirm-create") void createProfile();
@@ -1262,3 +1275,6 @@ window.setInterval(() => draw(), 60_000);
 window.setInterval(() => {
     if (!document.hidden && S.page === "profiles") checkQuotas();
 }, 15_000);
+window.setInterval(() => {
+    if (!document.hidden && S.page === "usage") void refreshUsage();
+}, 5_000);
