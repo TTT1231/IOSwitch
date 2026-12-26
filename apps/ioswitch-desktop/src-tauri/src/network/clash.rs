@@ -153,7 +153,8 @@ impl Node {
         canonical_proxy_type(kind)?;
         let name = text(node, "name")?;
         // 机场拿节点名写的套餐提醒，不是能用的节点
-        if ["剩余流量", "套餐到期"].iter().any(|it| name.contains(it)) {
+        let notices = ["剩余流量", "距离下次重置剩余", "套餐到期", "过期时间"];
+        if notices.iter().any(|it| name.contains(it)) {
             return None;
         }
         Some(Self {
@@ -914,7 +915,9 @@ proxies:
         let (dir, mut config) = load("notices");
         let notices = "proxies:
   - { name: '剩余流量：88.5 GB', type: trojan, server: a.test, port: 1 }
+  - { name: '距离下次重置剩余：12 天', type: trojan, server: a.test, port: 1 }
   - { name: '🔔 套餐到期：2027-01-01', type: trojan, server: a.test, port: 1 }
+  - { name: '过期时间：2027-01-01', type: trojan, server: a.test, port: 1 }
 ";
         let list = |name: &str| {
             format!("{notices}  - {{ name: {name}, type: trojan, server: a.test, port: 1 }}\n")
