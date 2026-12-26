@@ -121,3 +121,32 @@ fn terminal_cli_ssh_uses_the_profile_in_every_shell() {
         );
     }
 }
+
+/// Git 走 SSH 结束后，提示符出来时控制台已经恢复。没恢复时 PowerShell 会把回车当成 m。
+/// 用 CMD 看：它不改模式，看到的就是 Git 留下的
+#[test]
+fn terminal_cli_git_over_ssh_restores_the_console() {
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let home = bash_home(&world, "");
+    fs::write(
+        home.join(".gitconfig"),
+        format!("[core]\n\tsshCommand = ssh {QUIET}\n"),
+    )
+    .unwrap();
+    let app = shell_app("cmd", cmd(), &world.dir);
+    let network = desktop.core.network();
+    let pid = network
+        .launch_terminal(&app, Shell::Cmd, None, None)
+        .unwrap();
+    for round in 0..3 {
+        let name = format!("git-{round}.txt");
+        type_into(
+            pid,
+            &format!("git ls-remote git@round{round}.test:a/b.git & echo DONE > {name}"),
+        );
+        let left = super::console::left_in_bash_mode(pid, &world.dir.join(name));
+        assert!(!left, "第 {round} 次之后控制台没有恢复");
+        assert!(world.saw("socks", &format!("round{round}.test:22")));
+    }
+}

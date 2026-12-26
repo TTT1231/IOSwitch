@@ -73,6 +73,13 @@ pub fn shims() -> Result<PathBuf, String> {
 
 pub fn run(name: &str, args: &[OsString]) -> ExitCode {
     let first = args.first().and_then(|arg| arg.to_str());
+    if first == Some(GIT) {
+        // 脚本只为启动本程序设的，不传给用户的 ssh 和它的 ProxyCommand
+        for name in ["MSYS_NO_PATHCONV", "MSYS2_ARG_CONV_EXCL"] {
+            // SAFETY: 刚启动，还没有别的线程
+            unsafe { std::env::remove_var(name) };
+        }
+    }
     let result = match first {
         Some(TUNNEL) => tunnel(&args[1..]).map(|()| 0),
         Some(PLAN) => prepare(name, &args[1..]).map(|(program, args)| {
