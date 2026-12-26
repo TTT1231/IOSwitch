@@ -1,5 +1,7 @@
 //! 每个 GPT 账号有自己的一份 Codex 数据，和它的浏览器数据放在一起。终端里的 `codex`
-//! 用档案的默认 CLI 账号，由 `CODEX_HOME` 指过去。原来的 `.codex` 不读也不改。
+//! 用档案的默认 CLI 账号，由 `CODEX_HOME` 指过去。用户目录下的 `.codex` 不读也不改。
+//!
+//! 账号目录照着用户目录排：`.codex`、`Documents\Codex`、`Documents\ChatGPT`，用过的人一看就懂。
 
 use std::{
     fs,
@@ -9,7 +11,7 @@ use std::{
 };
 
 use tauri::State;
-use toml_edit::{DocumentMut, Item};
+use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::{
     accounts::{Account, Platform},
@@ -17,7 +19,13 @@ use crate::{
     sqlite,
 };
 
-const FOLDER: &str = "codex-home";
+const FOLDER: &str = ".codex";
+/// ChatGPT 新建的项目和不选项目的对话放哪。它默认放在用户的「文档」里，不看 `CODEX_HOME`，
+/// 不设的话几个账号和从外面打开的会混在一起
+const WORK: [(&str, &str); 2] = [
+    ("defaultProjectParent", r"Documents\ChatGPT"),
+    ("projectlessWorkspaceRoot", r"Documents\Codex"),
+];
 /// Codex 执行命令用的沙箱。另一种（elevated）换成别的 Windows 用户运行，带不上断网标记，
 /// 会直连外网；那几个用户整台电脑共用，几个账号还会互相影响
 const SANDBOX: &str = "unelevated";
@@ -66,34 +74,76 @@ pub(crate) fn prepare(home: &Path) -> io::Result<()> {
     }
 }
 
+/// 打开 ChatGPT 前用，比终端多设工作文件夹。用户在 ChatGPT 里自己换过的不动，
+/// 换了数据存放位置的，原来设的要跟着改
+pub(crate) fn prepare_desktop(home: &Path) -> io::Result<()> {
+    prepare(home)?;
+    let account = home.parent().unwrap_or(home);
+    let own = Path::new(account.file_name().unwrap_or_default());
+    edit(&home.join("config.toml"), "desktop", |desktop| {
+        let mut changed = false;
+        for (key, folder) in WORK {
+            let path = account.join(folder);
+            let now = desktop.get(key).and_then(Item::as_str).map(Path::new);
+            if now.is_some_and(|now| !now.ends_with(own.join(folder))) {
+                continue;
+            }
+            fs::create_dir_all(&path)?;
+            if now != Some(&path) {
+                desktop.insert(key, toml_edit::value(&*path.to_string_lossy()));
+                changed = true;
+            }
+        }
+        Ok(changed)
+    })
+}
+
 /// 已有的配置只管这一项。ChatGPT 和 `codex` 会劝用户换成要管理员的沙箱，换了就换回来，
-/// 不然命令能绕过断网保护。写坏了的配置不动，`codex` 自己会报错
+/// 不然命令能绕过断网保护
 fn plain_sandbox(file: &Path) -> io::Result<()> {
+    edit(file, "windows", |windows| {
+        if windows.get("sandbox").and_then(Item::as_str) == Some(SANDBOX) {
+            return Ok(false);
+        }
+        windows.insert("sandbox", toml_edit::value(SANDBOX));
+        Ok(true)
+    })
+}
+
+/// 改配置里的一个表，`change` 返回有没有改。写坏了的配置不动，`codex` 自己会报错
+fn edit(
+    file: &Path,
+    table: &str,
+    change: impl FnOnce(&mut dyn TableLike) -> io::Result<bool>,
+) -> io::Result<()> {
     let text = fs::read_to_string(file)?;
     let Ok(mut config) = text.parse::<DocumentMut>() else {
         return Ok(());
     };
-    let windows = config["windows"].or_insert(toml_edit::table());
-    let Some(windows) = windows.as_table_like_mut() else {
+    let item = config[table].or_insert(toml_edit::table());
+    let Some(item) = item.as_table_like_mut() else {
         return Ok(());
     };
-    if windows.get("sandbox").and_then(Item::as_str) == Some(SANDBOX) {
+    if !change(item)? {
         return Ok(());
     }
-    windows.insert("sandbox", toml_edit::value(SANDBOX));
     let next = file.with_extension("toml.ioswitch");
     fs::write(&next, config.to_string())?;
     fs::rename(next, file)
 }
 
-/// 账号数据从 `from` 搬到 `to` 以后，改 Codex 记着的对话位置。它记的是完整路径，
+/// 账号数据从 `from` 搬到 `to` 以后，改 Codex 记着的对话位置和工作文件夹。它记的是完整路径，
 /// 不改的话以前的对话都打不开。整个库删掉它会重建，但改过的名字、置顶和分组就没了
 pub(crate) fn repath(from: &Path, to: &Path) -> Result<(), i32> {
     let text = |path: &Path| path.to_string_lossy().replace('\'', "''");
     for account in fs::read_dir(to).into_iter().flatten().flatten() {
-        let old = from.join(account.file_name()).join(FOLDER);
-        let new = account.path().join(FOLDER);
-        for entry in fs::read_dir(&new).into_iter().flatten().flatten() {
+        let old = from.join(account.file_name());
+        let new = account.path();
+        for entry in fs::read_dir(new.join(FOLDER))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             let name = entry.file_name().to_string_lossy().into_owned();
             // 文件名里的数字随 Codex 的版本变
             if !(name.starts_with("state_") && name.ends_with(".sqlite")) {
@@ -101,11 +151,16 @@ pub(crate) fn repath(from: &Path, to: &Path) -> Result<(), i32> {
             }
             let new = text(&new);
             // 继续过的对话，Codex 会改成带前缀的写法
-            for prefix in ["", r"\\?\"] {
+            for (column, prefix) in [
+                ("rollout_path", ""),
+                ("rollout_path", r"\\?\"),
+                ("cwd", ""),
+                ("cwd", r"\\?\"),
+            ] {
                 let old = format!("{prefix}{}", text(&old));
                 let sql = format!(
-                    "UPDATE threads SET rollout_path = '{new}' || substr(rollout_path, length('{old}') + 1) \
-                     WHERE substr(rollout_path, 1, length('{old}') + 1) = '{old}\\' COLLATE NOCASE"
+                    "UPDATE threads SET {column} = '{new}' || substr({column}, length('{old}') + 1) \
+                     WHERE substr({column}, 1, length('{old}') + 1) = '{old}\\' COLLATE NOCASE"
                 );
                 match sqlite::run(&entry.path(), &sql) {
                     // 以后的版本可能不这么记了
@@ -230,6 +285,38 @@ mod tests {
     }
 
     #[test]
+    fn chatgpt_works_inside_the_account_folder() {
+        let root = std::env::temp_dir().join(format!("ioswitch-work-{}", std::process::id()));
+        let read = |home: &Path| {
+            let text = fs::read_to_string(home.join("config.toml")).unwrap();
+            let config: DocumentMut = text.parse().unwrap();
+            WORK.map(|(key, _)| PathBuf::from(config["desktop"][key].as_str().unwrap()))
+        };
+        let folders = |home: &Path| WORK.map(|(_, folder)| home.parent().unwrap().join(folder));
+        let first = home(&root.join("原来"), "a");
+        prepare_desktop(&first).unwrap();
+        assert_eq!(read(&first), folders(&first));
+        assert!(folders(&first).iter().all(|path| path.is_dir()));
+        let text = fs::read_to_string(first.join("config.toml")).unwrap();
+        prepare_desktop(&first).unwrap();
+        assert_eq!(fs::read_to_string(first.join("config.toml")).unwrap(), text);
+
+        // 搬走以后跟着改，自己换过的不动
+        let moved = home(&root.join("新 位置"), "a");
+        fs::create_dir_all(&moved).unwrap();
+        fs::write(moved.join("config.toml"), &text).unwrap();
+        prepare_desktop(&moved).unwrap();
+        assert_eq!(read(&moved), folders(&moved));
+        let own = "[desktop]\ndefaultProjectParent = 'D:\\我的'\nx = 1\n";
+        fs::write(moved.join("config.toml"), own).unwrap();
+        prepare_desktop(&moved).unwrap();
+        let [project, chat] = read(&moved);
+        assert_eq!(project, Path::new(r"D:\我的"));
+        assert_eq!(chat, folders(&moved)[1]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn moving_the_data_keeps_old_chats_reachable() {
         let root = std::env::temp_dir().join(format!("ioswitch-codex-it's-{}", std::process::id()));
         let (from, to) = (root.join("原来"), root.join("新 位置"));
@@ -242,7 +329,7 @@ mod tests {
         };
         let file = new.join("state_5.sqlite");
         let run = |sql: &str| sqlite::run(&file, sql);
-        run("CREATE TABLE threads (rollout_path TEXT, name TEXT)").unwrap();
+        run("CREATE TABLE threads (rollout_path TEXT, name TEXT, cwd TEXT)").unwrap();
         // 大小写不同的也是同一个位置，别处的不动
         let upper = path(&from).to_uppercase();
         for (path, name) in [
@@ -251,7 +338,10 @@ mod tests {
             (r"C:\别处\a.jsonl", "三"),
             (&format!(r"\\?\{}", path(&from)), "四"),
         ] {
-            run(&format!("INSERT INTO threads VALUES ('{path}', '{name}')")).unwrap();
+            run(&format!(
+                "INSERT INTO threads VALUES ('{path}', '{name}', '{path}')"
+            ))
+            .unwrap();
         }
         // 没有这张表的跳过
         sqlite::run(&new.join("state_9.sqlite"), "CREATE TABLE x (y)").unwrap();
@@ -260,7 +350,8 @@ mod tests {
         let at = |path: &str, name: &str| {
             run(&format!(
                 "CREATE TEMP TABLE c (n CHECK (n = 1)); INSERT INTO c SELECT count(*) FROM threads \
-                 WHERE name = '{name}' AND rollout_path = '{path}' COLLATE NOCASE"
+                 WHERE name = '{name}' AND rollout_path = '{path}' COLLATE NOCASE \
+                 AND cwd = rollout_path"
             ))
             .is_ok()
         };

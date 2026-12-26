@@ -48,7 +48,7 @@ fn codex_in_every_terminal_uses_the_default_account() {
         &world,
         "export CODEX_HOME=/c/other\nexport CODEX_SQLITE_HOME=/c/other\n",
     );
-    let home = |id: &str| world.dir.join("browsers").join(id).join("codex-home");
+    let home = |id: &str| world.dir.join("browsers").join(id).join(".codex");
     let file = |name: &str| world.dir.join(format!("{name}.txt"));
     let to_cmd = |name: &str| {
         format!(

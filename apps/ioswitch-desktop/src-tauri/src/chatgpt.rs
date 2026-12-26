@@ -15,8 +15,8 @@ use crate::{
     network::{DesktopLaunch, Linker},
 };
 
-/// 窗口自己的数据，和这个账号的浏览器数据并排
-const FOLDER: &str = "chatgpt";
+/// 窗口自己的数据，和这个账号的浏览器数据并排。名字和 ChatGPT 平时用的一样
+const FOLDER: &str = "Codex";
 
 impl Core {
     /// 打开当前档案里一个 GPT 账号的 ChatGPT。已经打开时回到原来的窗口
@@ -39,7 +39,7 @@ impl Core {
         let home = codex::home(&root, &account.id);
         {
             let _codex = self.use_codex();
-            codex::prepare(&home).map_err(|_| "账号的数据目录不能用，请重试")?;
+            codex::prepare_desktop(&home).map_err(|_| "账号的数据目录不能用，请重试")?;
         }
         self.manager
             .open_desktop(&DesktopLaunch {

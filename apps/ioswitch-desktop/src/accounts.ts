@@ -314,7 +314,8 @@ export function pickAccountMenu(profile: Profile | undefined, id: string, value:
     if (value === "browser") return void openBrowser(account);
     if (value === "cli") return void setCli(profile, account);
     if (value !== "remove") return;
-    const what = account.kind === "GPT" ? "登录、对话和网页版的数据都会删除" : "登录状态也会清除";
+    const what =
+        account.kind === "GPT" ? "登录、对话、网页版的数据和在 ChatGPT 里新建的项目都会删除" : "登录状态也会清除";
     openDialog(
         `删除账号 ${account.name}`,
         `<div class="dbody"><p>${what}，<strong>无法恢复</strong></p></div>${heirs(profile, account)}`,

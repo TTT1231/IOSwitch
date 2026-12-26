@@ -99,7 +99,7 @@ impl Apps {
 
     /// 用这个账号窗口数据的主进程
     fn roots(&self, id: &str) -> Vec<u32> {
-        let mark = format!("--user-data-dir={}", self.dir(id).join("chatgpt").display());
+        let mark = format!("--user-data-dir={}", self.dir(id).join("Codex").display());
         let all = processes();
         let mine = all.processes().values().filter(|process| {
             let args: Vec<_> = process
@@ -153,7 +153,15 @@ fn chatgpt_runs_once_per_account_side_by_side() {
             .any(|line| line.contains(&inner) && line.contains("DIRECT"))
     };
     assert!(wait_long(reached), "窗口访问不了局域网");
-    assert!(apps.dir(&a).join("codex-home/config.toml").is_file());
+    for id in [&a, &b] {
+        // 新建的项目和对话也放在账号自己的目录里，不放用户的「文档」
+        let config = fs::read_to_string(apps.dir(id).join(".codex/config.toml")).unwrap();
+        for name in ["ChatGPT", "Codex"] {
+            let folder = apps.dir(id).join("Documents").join(name);
+            assert!(folder.is_dir());
+            assert!(config.contains(&*folder.to_string_lossy()), "{config}");
+        }
+    }
     let mut names = core.running_apps();
     names.sort();
     assert_eq!(names, ["GPT · 一号 ChatGPT", "GPT · 二号 ChatGPT"]);
@@ -341,7 +349,7 @@ fn chatgpt_real_signs_in_through_the_account_browser() {
     let mut outside = Command::new(program)
         .arg(format!("--user-data-dir={}", dir.display()))
         .arg("--proxy-server=http://127.0.0.1:9")
-        .env("CODEX_HOME", apps.dir(&a).join("codex-home"))
+        .env("CODEX_HOME", apps.dir(&a).join(".codex"))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
