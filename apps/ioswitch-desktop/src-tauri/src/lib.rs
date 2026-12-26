@@ -2,11 +2,13 @@ pub mod accounts;
 pub mod app;
 mod badge;
 pub mod browser;
+mod chatgpt;
 mod codex;
 pub mod ipc;
 pub mod links;
 mod map;
 pub mod network;
+mod outside;
 pub mod proxies;
 mod sqlite;
 pub mod terminals;
@@ -52,6 +54,7 @@ pub fn run() {
             tray::setup(app)?;
             let handle = app.handle().clone();
             core.set_show(move || tray::show(&handle));
+            core.watch_outside();
             // 启动内核和核对出口要几秒，不能挡住窗口
             let scheduler = core.clone();
             std::thread::spawn(move || core.resume());
@@ -98,6 +101,9 @@ pub fn run() {
             accounts::open_web,
             accounts::used_browsers,
             codex::set_cli_account,
+            chatgpt::open_desktop,
+            chatgpt::close_desktop,
+            outside::set_guard_chatgpt,
             links::choose_link,
             links::dismiss_link,
         ])

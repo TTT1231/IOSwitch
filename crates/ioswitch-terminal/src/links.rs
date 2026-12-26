@@ -1,6 +1,9 @@
 //! 终端里打开的网页。日常浏览器不认代理变量，会用真实 IP 直连，所以拦下来，
 //! 把网址交给 IOSwitch 用账号网页版打开。
 //!
+//! `localhost` 和本机上的网页文件也一样，不能落到日常浏览器：它没开着时，从终端里启动的会带上断网标记，
+//! 之后用户自己用它也上不了外网，还会跟着终端一起关掉。
+//!
 //! 认 `BROWSER` 的程序直接把网址交给 `ioswitch.exe`。不认的会启动系统默认浏览器：
 //! 作业里一出现新进程，Windows 就通知这里，在浏览器联网前结束它。
 
@@ -93,20 +96,15 @@ pub fn host(url: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
-/// 本机上的网页不出这台电脑，照常用日常浏览器打开
-pub fn is_local(url: &str) -> bool {
-    host(url).is_some_and(|host| {
-        let host = host.trim_end_matches('.');
-        host.eq_ignore_ascii_case("localhost")
-            || host.to_ascii_lowercase().ends_with(".localhost")
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    })
+/// 写成 `file://` 的网页文件
+pub fn is_file(target: &str) -> bool {
+    target
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
 }
 
-/// 浏览器的启动参数里要打开的外部网址。自动化用的浏览器和本机网页返回空
-fn external(args: &[String]) -> Option<&str> {
+/// 浏览器的启动参数里要打开的网址或网页文件。自动化用的浏览器返回空
+fn page<'a>(args: &'a [String], browser: &str) -> Option<&'a str> {
     let own = args.iter().any(|arg| {
         let name = arg.trim_start_matches('-');
         name.len() < arg.len()
@@ -119,9 +117,12 @@ fn external(args: &[String]) -> Option<&str> {
     if own {
         return None;
     }
-    args.iter()
-        .map(String::as_str)
-        .find(|arg| host(arg).is_some() && !is_local(arg))
+    let find = |wanted: fn(&str) -> bool| args.iter().map(String::as_str).find(|arg| wanted(arg));
+    // explorer 也用来打开文件夹和别的文件，只管它打开的网址
+    find(|arg| host(arg).is_some()).or_else(|| {
+        find(|arg| is_file(arg) || Path::new(arg).is_absolute())
+            .filter(|_| browser != "explorer.exe")
+    })
 }
 
 /// 系统打开 http 网址用的程序的文件名，小写
@@ -152,7 +153,7 @@ fn file_name(path: &Path) -> String {
 }
 
 /// 进程的启动参数，不含程序自己。刚创建时可能还没写好，返回空
-fn arguments(process: &Process) -> Option<Vec<String>> {
+pub fn arguments(process: &Process) -> Option<Vec<String>> {
     const COMMAND_LINE: i32 = 60;
     let mut buffer = vec![0usize; 8192];
     // SAFETY: 缓冲区按指针对齐，长度如实传入。开头是 UNICODE_STRING，指向同一个缓冲区里的正文
@@ -191,9 +192,9 @@ fn arguments(process: &Process) -> Option<Vec<String>> {
     }
 }
 
-/// 新进程是要打开外部网页的浏览器时，结束它并返回网址
+/// 新进程是要打开网页的浏览器时，结束它并返回网址或文件
 pub fn intercept(pid: u32, default: Option<&str>) -> Option<String> {
-    let process = Process::open_with(pid, Process::CONTROL | PROCESS_SUSPEND_RESUME).ok()?;
+    let process = open_new(pid).ok()?;
     let name = file_name(&process.image().ok()?);
     if !BROWSERS.contains(&name.as_str()) && default != Some(name.as_str()) {
         return None;
@@ -204,7 +205,18 @@ pub fn intercept(pid: u32, default: Option<&str>) -> Option<String> {
             None
         })
     })?;
-    let url = external(&args)?.to_string();
+    let url = page(&args, &name)?.to_string();
+    stop_new(process);
+    Some(url)
+}
+
+/// 打开刚启动的程序，之后交给 [`stop_new`]
+pub fn open_new(pid: u32) -> io::Result<Process> {
+    Process::open_with(pid, Process::CONTROL | PROCESS_SUSPEND_RESUME)
+}
+
+/// 结束刚启动的程序。先停住它，启动它的程序走完创建步骤后才结束，不然对方会报错
+pub fn stop_new(process: Process) {
     // 第一次可能早于主线程创建，隔一会儿再停一次
     for _ in 0..3 {
         // SAFETY: 句柄具有挂起权限
@@ -215,7 +227,6 @@ pub fn intercept(pid: u32, default: Option<&str>) -> Option<String> {
         thread::sleep(SETTLE);
         process.kill(0);
     });
-    Some(url)
 }
 
 struct Port(OwnedHandle);
@@ -233,7 +244,7 @@ impl Drop for Watch {
     }
 }
 
-/// 拦下作业里打开外部网页的日常浏览器，网址交给 `open`。要在作业里有进程之前调用
+/// 拦下作业里打开网页的日常浏览器，网址交给 `open`。要在作业里有进程之前调用
 pub fn watch(job: impl AsHandle, open: impl Fn(String) + Send + 'static) -> io::Result<Watch> {
     // SAFETY: 返回值检查后交给 OwnedHandle；结构体按要求填写，长度如实传入
     let port = unsafe {
@@ -296,27 +307,39 @@ mod tests {
     }
 
     #[test]
-    fn only_external_pages_in_everyday_browsers_are_taken() {
+    fn pages_in_everyday_browsers_are_taken() {
         let login = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455";
         for list in [
             &["--single-argument", login][..],
             &[login],
             &["-osint", "-url", login],
         ] {
-            assert_eq!(external(&args(list)), Some(login));
+            assert_eq!(page(&args(list), "chrome.exe"), Some(login));
+        }
+        for url in [
+            "http://localhost:5173/",
+            "http://127.0.0.1:1455/auth/callback",
+            "http://[::1]:3000",
+        ] {
+            for browser in ["chrome.exe", "explorer.exe"] {
+                assert_eq!(page(&args(&[url]), browser), Some(url));
+            }
+        }
+        for file in ["file:///C:/report.html", r"C:\做好的 网页\report.html"] {
+            let list = args(&["--single-argument", file]);
+            assert_eq!(page(&list, "chrome.exe"), Some(file));
+            assert_eq!(page(&list, "explorer.exe"), None);
         }
         for list in [
             &[][..],
-            &["http://localhost:5173/"],
-            &["http://127.0.0.1:1455/auth/callback"],
-            &["http://[::1]:3000"],
-            &["file:///C:/report.html"],
+            &["--version"],
+            &["report.html"],
             &["--type=renderer", login],
             &["--user-data-dir=C:\\Temp\\x", login],
             &["--headless=new", login],
             &["-profile", "C:\\x", login],
         ] {
-            assert_eq!(external(&args(list)), None, "{list:?}");
+            assert_eq!(page(&args(list), "chrome.exe"), None, "{list:?}");
         }
     }
 
@@ -333,7 +356,6 @@ mod tests {
         assert_eq!(host("http://[::1]:80/"), Some("::1"));
         assert_eq!(host("https://"), None);
         assert_eq!(host("ftp://a.test/"), None);
-        assert!(!is_local("https://localhost.evil.test/"));
     }
 
     #[test]

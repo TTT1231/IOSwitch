@@ -48,7 +48,7 @@ fn codex_in_every_terminal_uses_the_default_account() {
         &world,
         "export CODEX_HOME=/c/other\nexport CODEX_SQLITE_HOME=/c/other\n",
     );
-    let home = |id: &str| world.dir.join("browsers").join(id).join("codex-home");
+    let home = |id: &str| world.dir.join("browsers").join(id).join(".codex");
     let file = |name: &str| world.dir.join(format!("{name}.txt"));
     let to_cmd = |name: &str| {
         format!(
@@ -146,7 +146,8 @@ fn codex_in_every_terminal_uses_the_default_account() {
     let shown = read_when_ready(&file("once"), |shown| shown.contains(']'));
     same(&shown, &home(&first), "只执行一条命令");
     let config = fs::read_to_string(home(&first).join("config.toml")).unwrap();
-    assert_eq!(config, "model = \"x\"\n");
+    assert!(config.starts_with("model = \"x\"\n"), "{config}");
+    assert!(config.contains("sandbox = \"unelevated\""), "{config}");
 
     core.set_cli_account(&a, &second).unwrap();
     same(&plain("second"), &home(&second), "换了默认账号");

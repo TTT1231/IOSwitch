@@ -4,6 +4,7 @@ mod browser;
 pub mod clash;
 mod config;
 mod controller;
+mod desktop;
 pub mod download;
 mod instance;
 pub mod ipcheck;
@@ -38,6 +39,7 @@ pub use browser::{Launch as BrowserLaunch, WebState};
 use clash::Download;
 pub(crate) use config::WEB_HOST;
 pub use config::render;
+pub use desktop::{DesktopState, Guard, Launch as DesktopLaunch, Options as DesktopOptions};
 use ioswitch_terminal::fence::{Fence, Problem, Watch};
 pub use ioswitch_terminal::protocol::Shell;
 use ioswitch_terminal::zone::Keeper;
@@ -150,6 +152,8 @@ pub struct Settings {
     pub fence: Option<Fence>,
     /// 账号网页版的浏览器
     pub browser: crate::browser::Options,
+    /// ChatGPT 桌面应用
+    pub desktop: DesktopOptions,
     /// 改 Windows 的时区。为空时不改，测试不能动电脑的时区
     pub zone: Option<Arc<Keeper>>,
 }
@@ -186,6 +190,7 @@ impl Settings {
             cli: None,
             fence: None,
             browser: crate::browser::Options::default(),
+            desktop: DesktopOptions::default(),
             zone: None,
         }
     }
@@ -241,6 +246,8 @@ pub struct State {
     pub apps: Vec<String>,
     /// 正在核对或已经打开的账号网页版
     pub web: Vec<WebState>,
+    /// 打开的和正在打开的 ChatGPT 桌面应用
+    pub desktop: Vec<DesktopState>,
     /// 当前线路依赖的订阅。没有自动更新时为空
     pub subscriptions: Vec<SubscriptionStatus>,
     /// 线路连续连不上时查出的原因。恢复后为空
@@ -418,6 +425,8 @@ struct RunningApp {
     window: Option<window::Guard>,
     /// 账号网页版才有
     web: Option<browser::Web>,
+    /// ChatGPT 桌面应用才有
+    desktop: Option<desktop::Desktop>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -425,6 +434,7 @@ enum Kind {
     App,
     Terminal,
     Browser,
+    Desktop,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -729,6 +739,16 @@ impl Manager {
     /// 正常关闭一个账号的网页版，没打开时什么也不做
     pub fn close_browser(&self, account: &str) {
         self.0.close_browser(account);
+    }
+
+    /// 打开账号的 ChatGPT 桌面应用。已经打开时回到原来的窗口
+    pub fn open_desktop(&self, launch: &DesktopLaunch) -> Result<(), Error> {
+        self.0.open_desktop(launch)
+    }
+
+    /// 让一个账号的 ChatGPT 正常退出，没打开时什么也不做
+    pub fn close_desktop(&self, account: &str) {
+        self.0.close_desktop(account);
     }
 
     /// 正在运行的档案。启动中、失败或停止时为空
@@ -1184,6 +1204,7 @@ impl State {
             ip_check: None,
             apps: vec![],
             web: vec![],
+            desktop: vec![],
             subscriptions: vec![],
             stalled: None,
             error: None,
@@ -1196,11 +1217,13 @@ impl Inner {
     fn refresh_apps(&mut self) {
         let mut running = vec![];
         let mut web = vec![];
+        let mut desktop = vec![];
         if let Some(session) = &mut self.session {
-            // 还在启动的终端没有根进程，先留着。浏览器可能自己重启换进程，由它的监视移除
+            // 还在启动的终端没有根进程，先留着。浏览器可能自己重启换进程，ChatGPT 退出后
+            // 还要收拾它留下的程序，都由各自的监视移除
             session.children.retain_mut(|app| {
                 app.stage == Stage::Starting
-                    || app.kind == Kind::Browser
+                    || matches!(app.kind, Kind::Browser | Kind::Desktop)
                     || app.child.as_mut().is_some_and(ManagedChild::is_running)
             });
             running = session
@@ -1222,9 +1245,20 @@ impl Inner {
                     })
                 })
                 .collect();
+            desktop = session
+                .children
+                .iter()
+                .filter_map(|app| {
+                    Some(DesktopState {
+                        account: app.desktop.as_ref()?.account.clone(),
+                        open: app.stage == Stage::Running,
+                    })
+                })
+                .collect();
         }
         self.state.apps = running;
         self.state.web = web;
+        self.state.desktop = desktop;
     }
 }
 
@@ -1232,22 +1266,28 @@ impl Shared {
     /// 清理当前会话：先拿走会话（未完成的终端启动随即取消），结束受管应用，再停内核。
     /// 全程不请求管理接口：它可能正卡着，端口也可能已被别的程序占用，会把密钥发给对方。
     /// 即使有应用没退出也照样停内核，让残留进程断网
-    /// 用户主动停档、切档、换线路时（`gentle`），先让网页版的浏览器保存好数据自己退出
+    /// 用户主动停档、切档、换线路时（`gentle`），先让网页版的浏览器和 ChatGPT 保存好数据自己退出
     fn clean(&self, gentle: bool) -> Result<(), Error> {
         let Some(session) = lock(&self.inner).session.take() else {
             return Ok(());
         };
         if gentle {
-            let (web, other): (Vec<_>, Vec<_>) = session
-                .children
-                .iter()
-                .partition(|app| app.kind == Kind::Browser && app.stage == Stage::Running);
-            if !web.is_empty() {
+            let (own, other): (Vec<_>, Vec<_>) = session.children.iter().partition(|app| {
+                matches!(app.kind, Kind::Browser | Kind::Desktop) && app.stage == Stage::Running
+            });
+            if !own.is_empty() {
                 for app in other {
                     app.job.stop();
                 }
-                let jobs: Vec<_> = web.iter().map(|app| app.job.clone()).collect();
-                browser::close(&jobs, self.settings.browser.close);
+                let jobs = |kind| {
+                    let same = own.iter().filter(|app| app.kind == kind);
+                    same.map(|app| app.job.clone()).collect::<Vec<_>>()
+                };
+                let (web, desktop) = (jobs(Kind::Browser), jobs(Kind::Desktop));
+                thread::scope(|scope| {
+                    scope.spawn(|| browser::close(&web, self.settings.browser.close));
+                    scope.spawn(|| desktop::quit(&desktop, self.settings.desktop.close));
+                });
             }
         }
         let left = match &self.stopper {
@@ -1867,6 +1907,7 @@ impl Shared {
             job,
             window: None,
             web: None,
+            desktop: None,
         });
         inner.refresh_apps();
         Ok(pid)

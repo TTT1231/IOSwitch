@@ -1,6 +1,7 @@
 //! 终端里打开的网页。每次都让用户在主窗口里选用哪个账号打开，不替用户决定。
 
 use std::{
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -43,6 +44,16 @@ pub(crate) struct Links {
     last: Option<(String, Instant)>,
 }
 
+/// 弹窗标题里显示的网站和路径。网页文件只显示文件名
+fn shown(url: &str) -> Option<(&str, String)> {
+    if let Some(host) = links::host(url) {
+        return Some((host, shown_path(url)));
+    }
+    let file = links::is_file(url) || Path::new(url).is_absolute();
+    let name = url.rsplit(['/', '\\']).next()?;
+    (file && !name.is_empty()).then(|| (name, String::new()))
+}
+
 /// 网址里域名后面的开头一段，只有一个 `/` 时不显示
 fn shown_path(url: &str) -> String {
     let rest = url.split_once("://").map_or("", |(_, rest)| rest);
@@ -83,7 +94,7 @@ impl Core {
         let _ = self.show.set(Box::new(show));
     }
 
-    fn show(&self) {
+    pub(crate) fn show(&self) {
         if let Some(show) = self.show.get() {
             show();
         }
@@ -91,7 +102,7 @@ impl Core {
 
     /// 终端里来的网页，请用户在主窗口里选用哪个账号打开。返回时网页还没打开
     pub fn open_link(&self, url: &str) -> Result<(), String> {
-        let host = links::host(url)
+        let (host, path) = shown(url)
             .filter(|_| url.len() <= MAX_URL && !url.chars().any(char::is_control))
             .ok_or("网址无效")?;
         let run = self.manager.run().ok_or("请先在 IOSwitch 里激活档案")?;
@@ -111,7 +122,7 @@ impl Core {
             inner.links.pending = Some(Pending {
                 seq: inner.web_seq,
                 host: host.into(),
-                path: shown_path(url),
+                path,
                 kind: Platform::of(host),
                 url: url.into(),
                 profile: run.profile,
@@ -172,6 +183,10 @@ mod tests {
         ] {
             assert_eq!(shown_path(url), path, "{url}");
         }
+        for file in [r"C:\做好的\report.html", "file:///C:/a/report.html"] {
+            assert_eq!(shown(file), Some(("report.html", String::new())), "{file}");
+        }
+        assert_eq!(shown("report.html"), None);
         let long = format!("https://claude.ai/oauth?state={}", "密".repeat(500));
         assert_eq!(shown_path(&long).chars().count(), SHOWN_PATH);
     }

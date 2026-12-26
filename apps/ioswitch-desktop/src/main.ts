@@ -10,6 +10,7 @@ import {
     isMasked,
     pickAccountMenu,
     reportFailures,
+    reportOutside,
 } from "./accounts";
 import { bindEnvironment, environmentSection } from "./browsers";
 import { bindTips, morph, placeMenu } from "./dom";
@@ -266,7 +267,7 @@ function profilesPage(snapshot: Snapshot): string {
         return `<div class="wrap enter" data-key="profiles">${head}${problems}${launchShield(snapshot, settling)}</div>`;
     const body = staysListed(snapshot)
         ? offlineCard(snapshot) +
-          accountsSection(profile, snapshot.manager.web, {
+          accountsSection(profile, snapshot.manager, {
               menu: S.menu?.kind === "account" ? S.menu.owner : undefined,
               offline: isOffline(snapshot),
               waiting: isMoving(snapshot),
@@ -883,6 +884,7 @@ function applySnapshot(next: Snapshot, force: boolean) {
     drawChecks(next);
     reportFailures(next);
     askLink(next);
+    reportOutside(next);
     offerAtStart(next.block_claude === null, () => void refresh(true).then(() => toast("已安装断网保护")));
 }
 
@@ -1248,6 +1250,7 @@ async function poll(first = false) {
     const lively =
         S.action ||
         S.snapshot?.manager.web.some(web => !web.open) ||
+        S.snapshot?.manager.desktop.some(item => !item.open) ||
         S.snapshot?.proxies.some(proxy => proxy.testing || proxy.updating);
     window.setTimeout(() => void poll(), lively ? 250 : 800);
 }

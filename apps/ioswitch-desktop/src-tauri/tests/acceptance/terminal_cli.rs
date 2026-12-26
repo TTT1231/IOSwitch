@@ -2397,7 +2397,7 @@ fn terminal_cli_tool_configs_do_not_override_the_profile() {
         .add_account(&a, Platform::Gpt, "主账号", Browser::Edge)
         .unwrap();
     write(
-        &format!("browsers/{codex}/codex-home/.env"),
+        &format!("browsers/{codex}/.codex/.env"),
         format!("HTTPS_PROXY={other}\n"),
     );
     let log = world.dir.join("plain.log");
@@ -2420,7 +2420,7 @@ fn terminal_cli_tool_configs_do_not_override_the_profile() {
     }
     let shown = read_when_ready(&log, |text| text.contains("不走档案"));
     assert!(
-        shown.contains("Codex") && shown.contains(r"codex-home\.env"),
+        shown.contains("Codex") && shown.contains(r"\.codex\.env"),
         "{shown}"
     );
     let _ = Command::new("taskkill")

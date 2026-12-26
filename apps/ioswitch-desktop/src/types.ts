@@ -173,6 +173,8 @@ export interface ManagerState {
     ip_check: IpCheck | null;
     apps: string[];
     web: WebState[];
+    /** 账号的 ChatGPT 桌面应用，`open` 为假时还在打开 */
+    desktop: { account: string; open: boolean }[];
     subscriptions: Subscription[];
     /** 线路连续连不上：机场节点连不上，或者机场节点通、出口节点连不上 */
     stalled: "node" | "exit" | null;
@@ -280,8 +282,12 @@ export interface Snapshot {
     /** 浏览器数据的存放位置，`browsers_moved` 是用户自己选的 */
     browsers_dir: string;
     browsers_moved: boolean;
-    /** 换线路后没能重新打开的网页版，`seq` 递增 */
-    web_failures: { seq: number; account: string; message: string }[];
+    /** 自动打开时没能打开的：网页版、ChatGPT，和 ChatGPT 里点开的网页。`seq` 递增 */
+    web_failures: { seq: number; what: "web" | "desktop" | "link"; account: string; message: string }[];
     /** 终端里打开的网页，等用户选账号。认不出平台时 `kind` 为空 */
     link: { seq: number; host: string; path: string; kind: Platform | null } | null;
+    /** 最近一次拦下从外面打开的 ChatGPT，递增的编号 */
+    outside: number | null;
+    /** 拦不拦从外面打开的 ChatGPT */
+    guard_chatgpt: boolean;
 }

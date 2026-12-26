@@ -116,8 +116,7 @@ impl Drop for Links {
     }
 }
 
-/// 只有一个账号也要问。认 BROWSER 的程序和直接启动日常浏览器的程序都一样，
-/// 日常浏览器不会运行，本机网页照常
+/// 只有一个账号也要问。认 BROWSER 的程序和直接启动日常浏览器的程序都一样，日常浏览器不会运行
 #[test]
 fn links_in_a_managed_terminal_open_in_the_account_page() {
     let links = Links::new();
@@ -133,10 +132,59 @@ fn links_in_a_managed_terminal_open_in_the_account_page() {
         links.choose("console.anthropic.com", &account),
         "直接启动浏览器的程序"
     );
-    type_into(shell, &links.everyday("http://localhost:9/", "local"));
-    assert!(wait(|| links.ran("local")), "本机网页也被拦了");
     assert!(!links.ran("outside"), "日常浏览器运行了");
     assert!(links.core().snapshot().web_failures.is_empty());
+}
+
+/// 本机网页和网页文件也用账号的浏览器打开。落到日常浏览器的话，它会带着断网标记启动，
+/// 之后用户自己用它也上不了外网
+#[test]
+fn local_pages_open_in_the_account_page_too() {
+    let links = Links::new();
+    let core = links.core();
+    let account = links.add("主号");
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let asked = Arc::new(std::sync::Mutex::new(String::new()));
+    let seen = asked.clone();
+    thread::spawn(move || {
+        for stream in server.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut buffer = [0; 4096];
+            let size = stream.read(&mut buffer).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buffer[..size]).into_owned();
+            seen.lock().unwrap().push_str(&head);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    });
+    let opened = |name: &str, page: &str| {
+        let link = || core.snapshot().link.filter(|link| link.host == name);
+        assert!(wait(|| link().is_some()), "没有问用哪个账号打开 {name}");
+        core.choose_link(link().unwrap().seq, &account).unwrap();
+        let wanted = format!("GET /{page} ");
+        assert!(
+            wait_long(|| asked.lock().unwrap().contains(&wanted)),
+            "{name} 没有打开"
+        );
+    };
+    let shell = links.managed_cmd();
+    let url = format!("http://localhost:{port}/direct");
+    type_into(shell, &links.everyday(&url, "local"));
+    opened("localhost", "direct");
+    type_into(
+        shell,
+        &format!("\"%BROWSER%\" http://127.0.0.1:{port}/variable"),
+    );
+    opened("127.0.0.1", "variable");
+
+    let file = links.world.dir.join("做好的 report.html");
+    let text = format!("<script>location = 'http://localhost:{port}/file'</script>");
+    fs::write(&file, text).unwrap();
+    core.open_link(&file.to_string_lossy()).unwrap();
+    opened("做好的 report.html", "file");
+    assert!(!links.ran("local"), "日常浏览器运行了");
 }
 
 /// 普通连接也一样。档案停了以后不打开网页，也不放日常浏览器去直连
@@ -218,7 +266,7 @@ fn links_always_ask_and_any_account_can_open_them() {
     assert!(other.kind.is_none());
     core.dismiss_link(other.seq);
     assert!(core.snapshot().link.is_none());
-    for bad in ["javascript:alert(1)", "https://", "file:///C:/x"] {
+    for bad in ["javascript:alert(1)", "https://", "report.html"] {
         assert!(core.open_link(bad).is_err(), "{bad}");
     }
 }

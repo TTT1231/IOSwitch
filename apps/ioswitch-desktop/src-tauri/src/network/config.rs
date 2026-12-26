@@ -150,7 +150,7 @@ pub fn render(
     });
     rules.splice(1..1, deny);
 
-    // 网页版照上面的规则，网页访问不了局域网。终端可以，除了 DNS：路由器会把查询转到外网
+    // 网页版照上面的规则，网页访问不了局域网。终端和 ChatGPT 可以，除了 DNS：路由器会把查询转到外网
     let web = rules.clone();
     for net in LAN {
         let deny = format!("IP-CIDR,{net},REJECT,no-resolve");

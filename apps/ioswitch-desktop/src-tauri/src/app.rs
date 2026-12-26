@@ -100,6 +100,9 @@ pub struct Snapshot {
     pub web_failures: Vec<WebFailure>,
     /// 终端里打开的网页，等用户选账号
     pub link: Option<links::Pending>,
+    /// 最近一次拦下从外面打开的 ChatGPT，是递增的编号，界面凭它判断提示过没有
+    pub outside: Option<u64>,
+    pub guard_chatgpt: bool,
 }
 
 struct AppTarget {
@@ -180,6 +183,7 @@ pub(crate) struct Inner {
     pub web_failures: Vec<WebFailure>,
     pub web_seq: u64,
     pub links: links::Links,
+    pub outside: Option<u64>,
 }
 
 /// `all` 为假时只在测档案正在用的那个节点
@@ -251,6 +255,9 @@ pub(crate) struct Saved {
     /// Windows 的时区不跟随出口
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub timezone_off: bool,
+    /// 不拦从外面打开的 ChatGPT
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chatgpt_free: bool,
     /// 用户选的浏览器数据位置，没选过时放在 IOSwitch 自己的目录里
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browsers_dir: Option<PathBuf>,
@@ -513,6 +520,7 @@ impl Core {
                 Box::new(ioswitch_terminal::zone::System),
                 std::env::current_exe().ok(),
             )));
+            settings.desktop.guard = network::Guard::Store;
         }
         let core = Self::build(data_dir, default, clash_dir, settings);
         #[cfg(feature = "desktop-e2e")]
@@ -624,6 +632,7 @@ impl Core {
                 web_failures: vec![],
                 web_seq: 0,
                 links: links::Links::default(),
+                outside: None,
             }),
             show: OnceLock::new(),
             manager: Manager::new(settings),
@@ -707,6 +716,8 @@ impl Core {
             browsers_moved: inner.saved.browsers_dir.is_some(),
             web_failures: inner.web_failures.clone(),
             link: inner.links.pending.clone(),
+            outside: inner.outside,
+            guard_chatgpt: !inner.saved.chatgpt_free,
         }
     }
 
@@ -1405,13 +1416,7 @@ fn app_targets(powershells: &[ShellVersion]) -> Vec<AppTarget> {
         });
     }
     // 桌面客户端的界面请求通常不读代理变量，验证通过前不提供启动入口
-    for (id, name) in [
-        ("chatgpt", "ChatGPT"),
-        ("codex", "Codex"),
-        ("claude", "Claude"),
-    ] {
-        targets.push(AppTarget::missing(id, name, "下期支持"));
-    }
+    targets.push(AppTarget::missing("claude", "Claude", "下期支持"));
     targets
 }
 
