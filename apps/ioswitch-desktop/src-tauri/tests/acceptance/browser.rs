@@ -510,10 +510,9 @@ fn web_stays_closed_when_webrtc_is_unguarded() {
 fn web_clears_only_a_new_directory_signed_in_by_itself() {
     const SIGNED_IN: &str = r#"{"account_info":[{"account_id":"1"}]}"#;
     let web = Web::with(|settings| {
-        // CI 没有登录微软账号。让 Edge 用别的目录，账号目录里的登录由测试来写，不会被 Edge 盖掉
-        let mut dir = OsString::from("--user-data-dir=");
-        dir.push(settings.log_file.with_file_name("edge-elsewhere"));
-        settings.browser.args.push(dir);
+        // CI 没有登录微软账号。让 Edge 用别的用户文件夹，账号文件夹里的登录由测试来写，不会被 Edge 盖掉。
+        let arg = "--profile-directory=Elsewhere";
+        settings.browser.args.push(arg.into());
     });
     web.core.set_webrtc_guard(false).unwrap();
     let new = web.add(Platform::Gpt, "新账号", Browser::Edge);
@@ -538,6 +537,8 @@ fn web_clears_only_a_new_directory_signed_in_by_itself() {
 
     web.core.open_web(&old).unwrap();
     assert!(web.is_open(&old));
+    let used = web.dir(&old).join("edge/Elsewhere");
+    assert!(used.is_dir(), "Edge 没有用别的用户文件夹");
     assert!(keep.exists(), "清掉了用户的数据");
     let signed_in = &preferences(&web.user(&old, Browser::Edge))["account_info"];
     assert_eq!(signed_in[0]["account_id"], "1");
