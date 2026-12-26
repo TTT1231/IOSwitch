@@ -15,6 +15,14 @@ use ioswitch_terminal::{fence, process::Process};
 
 use super::*;
 
+/// 代替用的窗口一打开就访问它
+const PAGE: &str = "chatgpt-page.test";
+
+/// 局域网里的网页，也是一打开就访问
+fn lan_page(world: &World) -> String {
+    format!("{}:{}", lan_ip(), world.port("lan_a"))
+}
+
 struct Apps {
     // 先停内核和应用，再删临时目录
     core: Arc<Core>,
@@ -31,7 +39,8 @@ impl Drop for Apps {
 
 impl Apps {
     fn new(real: bool) -> Self {
-        let mut world = World::new();
+        let lan = (!real).then(lan_ip);
+        let mut world = World::with_lan(lan);
         world.settings.browser.args = [
             "--ignore-certificate-errors",
             "--window-position=-32000,-32000",
@@ -48,11 +57,17 @@ impl Apps {
             // 看着真的，确认不会误关自己打开的
             world.settings.desktop.guard = Guard::Store;
         } else {
+            let inner = format!("http://{}/", lan_page(&world));
             world.settings.desktop = DesktopOptions {
                 program: Some(Browser::Edge.find().unwrap()),
-                args: ["--no-first-run", "--window-position=-32000,-32000"]
-                    .map(OsString::from)
-                    .into(),
+                args: [
+                    "--no-first-run",
+                    "--window-position=-32000,-32000",
+                    &format!("https://{PAGE}/"),
+                    &inner,
+                ]
+                .map(OsString::from)
+                .into(),
                 ..DesktopOptions::default()
             };
         }
@@ -107,7 +122,7 @@ impl Apps {
     }
 }
 
-/// 几个账号同时开，各用各的数据，都带断网标记；再点回到原来的；停一个不影响另一个
+/// 几个账号同时开，各用各的数据，都带断网标记，窗口里的网页经档案打开，局域网的直接连；再点回到原来的；停一个不影响另一个
 #[test]
 fn chatgpt_runs_once_per_account_side_by_side() {
     let apps = Apps::new(false);
@@ -127,6 +142,17 @@ fn chatgpt_runs_once_per_account_side_by_side() {
     for root in roots.iter().flatten() {
         assert!(fence::marked(&Process::open_query(*root).unwrap()).unwrap());
     }
+    assert!(
+        wait_long(|| apps.world.saw("socks", PAGE)),
+        "窗口里的网页没有经过档案"
+    );
+    let inner = lan_page(&apps.world);
+    let reached = || {
+        let log = core.network().log_since(0);
+        log.lines()
+            .any(|line| line.contains(&inner) && line.contains("DIRECT"))
+    };
+    assert!(wait_long(reached), "窗口访问不了局域网");
     assert!(apps.dir(&a).join("codex-home/config.toml").is_file());
     let mut names = core.running_apps();
     names.sort();

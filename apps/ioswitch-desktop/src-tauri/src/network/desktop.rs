@@ -8,6 +8,7 @@
 use std::{
     ffi::OsString,
     io,
+    net::Ipv4Addr,
     os::windows::io::AsHandle,
     path::{Path, PathBuf},
     sync::{Arc, Weak},
@@ -23,8 +24,8 @@ use ioswitch_terminal::{
 use serde::Serialize;
 
 use super::{
-    Endpoint, Error, Kind, Linker, RunningApp, Shared, Stage, Status, browser, config::WEB_HOST,
-    instance::Ticket, lock, next_instance, process::Job, profile_env,
+    Endpoint, Error, Kind, Linker, RunningApp, Shared, Stage, Status, browser, instance::Ticket,
+    lock, next_instance, process::Job, profile_env,
 };
 use crate::{accounts::Platform, browser::window};
 
@@ -136,15 +137,13 @@ fn problem(message: &str) -> Error {
     Error::Command(message.into())
 }
 
-/// 界面的请求不读代理变量，要用参数。域名也不能由它自己查，会漏给本地网络
+/// 界面的请求不读代理变量，要用参数。入口和它里面的 `codex` 一样，能访问局域网
 fn args(launch: &Launch, proxy_port: u16) -> Vec<OsString> {
     let mut data = OsString::from("--user-data-dir=");
     data.push(&launch.data);
     vec![
         data,
-        format!("--proxy-server=http://{WEB_HOST}:{proxy_port}").into(),
-        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE [::1]"
-            .into(),
+        format!("--proxy-server=http://{}:{proxy_port}", Ipv4Addr::LOCALHOST).into(),
         "--disable-quic".into(),
         format!("--webrtc-ip-handling-policy={}", webrtc::VALUE).into(),
     ]
