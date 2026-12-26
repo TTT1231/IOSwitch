@@ -7,6 +7,7 @@ import {
     accountsSection,
     askLink,
     bindAccounts,
+    checkQuotas,
     isMasked,
     pickAccountMenu,
     reportFailures,
@@ -1257,3 +1258,7 @@ async function poll(first = false) {
 void poll(true);
 // “几分钟前”随时间变化
 window.setInterval(() => draw(), 60_000);
+// 看着账号时额度才联网查，缩到托盘后不查
+window.setInterval(() => {
+    if (!document.hidden && S.page === "profiles") checkQuotas();
+}, 15_000);

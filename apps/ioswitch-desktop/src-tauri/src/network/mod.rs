@@ -2,6 +2,7 @@
 
 mod browser;
 pub mod clash;
+mod codex;
 mod config;
 mod controller;
 mod desktop;
@@ -154,6 +155,8 @@ pub struct Settings {
     pub browser: crate::browser::Options,
     /// ChatGPT 桌面应用
     pub desktop: DesktopOptions,
+    /// 测试用：代替 `codex` 的程序和参数。为空时用电脑上装的
+    pub codex: Option<(PathBuf, Vec<OsString>)>,
     /// 改 Windows 的时区。为空时不改，测试不能动电脑的时区
     pub zone: Option<Arc<Keeper>>,
 }
@@ -191,6 +194,7 @@ impl Settings {
             fence: None,
             browser: crate::browser::Options::default(),
             desktop: DesktopOptions::default(),
+            codex: None,
             zone: None,
         }
     }
@@ -744,6 +748,11 @@ impl Manager {
     /// 打开账号的 ChatGPT 桌面应用。已经打开时回到原来的窗口
     pub fn open_desktop(&self, launch: &DesktopLaunch) -> Result<(), Error> {
         self.0.open_desktop(launch)
+    }
+
+    /// 让官方的 `codex` 查账号和额度，`home` 是账号的数据目录
+    pub fn ask_codex(&self, home: &Path) -> Result<codex::Answer, Error> {
+        self.0.ask_codex(home)
     }
 
     /// 让一个账号的 ChatGPT 正常退出，没打开时什么也不做

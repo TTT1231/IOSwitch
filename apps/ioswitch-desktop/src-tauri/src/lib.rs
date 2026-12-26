@@ -10,6 +10,7 @@ mod map;
 pub mod network;
 mod outside;
 pub mod proxies;
+pub mod quota;
 mod sqlite;
 pub mod terminals;
 mod tray;
@@ -55,6 +56,7 @@ pub fn run() {
             let handle = app.handle().clone();
             core.set_show(move || tray::show(&handle));
             core.watch_outside();
+            core.watch_quotas();
             // 启动内核和核对出口要几秒，不能挡住窗口
             let scheduler = core.clone();
             std::thread::spawn(move || core.resume());
@@ -104,6 +106,8 @@ pub fn run() {
             chatgpt::open_desktop,
             chatgpt::close_desktop,
             outside::set_guard_chatgpt,
+            quota::check_quotas,
+            quota::refresh_quota,
             links::choose_link,
             links::dismiss_link,
         ])

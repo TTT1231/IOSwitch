@@ -5896,6 +5896,9 @@ mod chatgpt;
 #[path = "acceptance/codex.rs"]
 mod codex;
 
+#[path = "acceptance/quota.rs"]
+mod quota;
+
 #[path = "support/console.rs"]
 mod console;
 

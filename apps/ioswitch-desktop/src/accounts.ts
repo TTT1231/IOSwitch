@@ -3,12 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 
 import { browserLogo, browserName, browserPicker, defaultBrowser } from "./browsers";
 import { offerFence } from "./fence";
-import type { BrowserId, ManagerState, Platform, Profile, SavedAccount, Snapshot, WebState } from "./types";
+import type { BrowserId, ManagerState, Platform, Profile, Quota, SavedAccount, Snapshot, WebState } from "./types";
 import {
     closeDialog,
     dialog,
     errorLine,
     esc,
+    formatAgo,
     formatDay,
     formatReset,
     icon,
@@ -23,23 +24,36 @@ type Kind = Platform;
 
 const KINDS: readonly Kind[] = ["GPT", "Claude", "Gemini"];
 
-/** 订阅档位。Pro 后面的倍数是用量 */
-type Plan = "Free" | "Plus" | "Pro" | "Pro 10x" | "Pro 20x" | "Pro 50x" | "Max" | "Ultra";
+/** Codex 给的套餐代号对应的名字。企业和教育版有好几种代号，按开头认 */
+const PLANS: [code: string, name: string][] = [
+    ["free", "Free"],
+    ["go", "Go"],
+    ["plus", "Plus"],
+    ["prolite", "Pro Lite"],
+    ["promax", "Pro Max"],
+    ["pro", "Pro"],
+    ["team", "Team"],
+    ["business", "Business"],
+    ["self_serve_business", "Business"],
+    ["ent", "Enterprise"],
+    ["edu", "Edu"],
+];
+const planName = (code: string | null) => PLANS.find(([start]) => code?.startsWith(start))?.[1] ?? "";
 
 /** 字体和底色跟随各家官网，高低由文字说明，不另外配色 */
-const planBadge = (kind: Kind, plan: Plan) =>
+const planBadge = (kind: Kind, plan: string) =>
     `<span class="plan ${plan === "Free" ? "free" : ""}" data-key="plan" data-kind="${kind}">${plan}</span>`;
 
-type Usage = [used: number, reset: number | null];
-
 interface Account extends SavedAccount {
-    /** 登录后才有 */
+    signedIn: boolean;
+    /** 联网查过才有 */
     email: string | null;
-    plan: Plan;
+    /** 不知道时为空 */
+    plan: string;
     ticket?: number;
-    /** 已用百分比和恢复时间，没用过时没有恢复时间 */
-    hours: Usage;
-    week: Usage;
+    /** 每段时间已用的百分比和恢复时间，没用过时没有恢复时间，还不知道时 `used` 为空 */
+    windows: { minutes: number; used: number | null; reset: number | null }[];
+    quota?: Quota;
 }
 
 const LOGO: Record<Kind, string> = {
@@ -59,7 +73,12 @@ function kindTabs(current: Kind, action: string): string {
     return `<div class="tabs" style="--at: ${KINDS.indexOf(current)}" role="group" aria-label="账号类型">${tabs.join("")}</div>`;
 }
 
-const UNUSED: Usage = [0, null];
+const WEEK = 7 * 24 * 60;
+const windowName = (minutes: number) =>
+    minutes === WEEK ? "1周" : minutes % 1440 ? `${Math.round(minutes / 60)}小时` : `${minutes / 1440}天`;
+
+/** 登录失效时后端给的原因，直接写在卡片上 */
+const SIGN_IN = "需要重新登录";
 
 /** 刚点了启动或停止 ChatGPT，还没做完 */
 const switching = new Set<string>();
@@ -70,15 +89,50 @@ let tab: Kind = "GPT";
 let forward = false;
 let masked = false;
 
-/** 登录信息和用量还没接上，先按没登录显示 */
+/** Claude 和 Gemini 的还没接上，按没登录显示 */
 const accountsOf = (profile: Profile | undefined): Account[] =>
-    (profile?.accounts ?? []).map(saved => ({
-        ...saved,
-        email: null,
-        plan: "Free",
-        hours: UNUSED,
-        week: UNUSED,
-    }));
+    (profile?.accounts ?? []).map(saved => {
+        const quota = host?.snapshot()?.quotas[saved.id];
+        const signedIn = quota?.signed_in === true;
+        const known = (quota?.windows ?? []).map(item =>
+            // 过了恢复时间，在查到新的之前就是没用过
+            item.reset !== null && item.reset <= Date.now() ? { ...item, used: 0, reset: null } : item,
+        );
+        const unknown = [300, WEEK].map(minutes => ({ minutes, used: signedIn ? null : 0, reset: null }));
+        return {
+            ...saved,
+            signedIn,
+            email: quota?.email ?? null,
+            plan: signedIn ? planName(quota.plan) : "Free",
+            windows: known.length ? known : unknown,
+            quota,
+        };
+    });
+
+/** 额度是什么时候的，没查到时写明原因 */
+function quotaNote({ quota, signedIn }: Account): string {
+    if (!quota || !signedIn) return "";
+    if (quota.checking) return "正在查额度";
+    const at = quota.at === null ? "还没有额度，用过一次就有了" : `额度更新于 ${formatAgo(quota.at)}`;
+    return quota.problem ? `${quota.problem} · ${at}` : at;
+}
+
+/** 正在显示账号时定时调用，旧了才会真的去查 */
+export function checkQuotas() {
+    const snapshot = host?.snapshot();
+    if (snapshot?.manager.status !== "running") return;
+    if (Object.values(snapshot.quotas).some(item => item.signed_in)) void invoke("check_quotas").catch(() => {});
+}
+
+async function refreshQuota(account: Account) {
+    let problem = "";
+    const asked = invoke("refresh_quota", { id: account.id }).catch(error => (problem = String(error)));
+    // 先显示正在查
+    window.setTimeout(() => void host?.refresh(), 50);
+    await asked;
+    await host?.refresh();
+    toast(problem || `${account.name} 的额度已更新`, Boolean(problem));
+}
 
 const findAccount = (profile: Profile | undefined, id: string) => accountsOf(profile).find(item => item.id === id);
 
@@ -230,10 +284,17 @@ function card(
     const browser = browserName(account.browser);
     const busy = opening.has(id) || web?.open === false;
     const shown = web?.open === true && !busy;
-    const meter = (label: string, [used, reset]: Usage, format: (ms: number) => string) => {
-        const [level, note] = usageLevel(used);
-        return `<span class="muted">${label}</span><span class="meter ${level}" role="img" aria-label="${label} ${used}%${note}"><i style="width:${Math.min(used, 100)}%"></i></span><span class="used ${level}">${used}%</span><span class="muted">${reset === null ? "" : format(reset)}</span>`;
+    const meter = ({ minutes, used, reset }: Account["windows"][number]) => {
+        const label = windowName(minutes);
+        const [level, hint] = usageLevel(used ?? 0);
+        const text = used === null ? "—" : `${used}%`;
+        const until = reset === null ? "" : (minutes < 1440 ? formatReset : formatDay)(reset);
+        return `<span class="muted">${label}</span><span class="meter ${level}" role="img" aria-label="${label} ${used === null ? "还不知道" : text}${hint}"><i style="width:${Math.min(used ?? 0, 100)}%"></i></span><span class="used ${level}">${text}</span><span class="muted">${until}</span>`;
     };
+    const note = quotaNote(account);
+    const expired = account.quota?.problem === SIGN_IN;
+    const who = account.signedIn ? (account.email ?? "已登录") : "未登录";
+    const email = masked && account.email !== null ? "****@****" : esc(who);
     const isGpt = account.kind === "GPT";
     const act = running ? "停止" : "启动";
     const button = (action: string, label: string, tip: string, mark: string, busy: boolean, off = false, on = false) =>
@@ -241,10 +302,10 @@ function card(
     return `<article class="card account ${running && !offline ? "live" : ""}" data-key="${id}">
         <div class="logo">${LOGO[account.kind]}</div>
         <div class="who">
-            <div class="row"><h2 class="cut" data-tip="${esc(name)}" data-tip-cut>${esc(name)}</h2>${planBadge(account.kind, account.plan)}${cli ? '<span class="tag" data-key="cli" data-tip="终端里的 codex 用这个账号">CLI</span>' : ""}${account.ticket === undefined ? "" : `<span class="tag" data-key="ticket">${icon("ticket")}${account.ticket}</span>`}${running ? (offline ? '<span class="tag bad enter" data-key="lost">已断网</span>' : liveTag("运行中")) : ""}</div>
-            <div class="small muted cut">${account.email === null ? "未登录" : masked ? "****@****" : esc(account.email)}</div>
+            <div class="row"><h2 class="cut" data-tip="${esc(name)}" data-tip-cut>${esc(name)}</h2>${account.plan ? planBadge(account.kind, account.plan) : ""}${cli ? '<span class="tag" data-key="cli" data-tip="终端里的 codex 用这个账号">CLI</span>' : ""}${account.ticket === undefined ? "" : `<span class="tag" data-key="ticket">${icon("ticket")}${account.ticket}</span>`}${running ? (offline ? '<span class="tag bad enter" data-key="lost">已断网</span>' : liveTag("运行中")) : ""}</div>
+            <div class="small muted cut">${expired ? `<span class="s-warn" data-key="expired">${SIGN_IN}</span>` : email}</div>
         </div>
-        <div class="usage">${meter("5小时", account.hours, formatReset)}${meter("1周", account.week, formatDay)}</div>
+        <div class="usage ${account.quota?.checking ? "checking" : ""}" ${note ? `data-tip="${esc(note)}"` : ""}>${account.windows.map(meter).join("")}</div>
         <div class="acts">
             ${button("account-run", `${act} ${name}${isGpt ? " 的 ChatGPT" : ""}`, moving ? `正在${act}` : `${act}${isGpt ? " ChatGPT" : ""}`, running ? "stop" : "play", moving, offline && !running)}
             ${button("account-web", `${shown ? "查看" : "打开"} ${name} 网页版`, busy ? "正在打开" : `${shown ? "查看" : "打开"}网页版 · ${browser}`, "globe", busy, offline && !shown, shown)}
@@ -300,6 +361,9 @@ export function accountMenu(profile: Profile, id: string) {
         // 点 × 只是收到托盘，从这里回到窗口
         ...(isRunning(id) ? [{ value: "show", name: "查看 ChatGPT", icon: "window", used: false }] : []),
         { value: "browser", name: "浏览器设置", icon: "gear", note: browserName(account.browser), used: false },
+        ...(account.signedIn && host?.snapshot()?.manager.status === "running"
+            ? [{ value: "quota", name: "刷新额度", icon: "sync", used: false }]
+            : []),
         ...(account.kind === "GPT" && id !== profile.cli
             ? [{ value: "cli", name: "设为默认 CLI 账号", icon: "term", used: false }]
             : []),
@@ -312,6 +376,7 @@ export function pickAccountMenu(profile: Profile | undefined, id: string, value:
     if (!account || !profile) return;
     if (value === "show") return void runDesktop(account, false);
     if (value === "browser") return void openBrowser(account);
+    if (value === "quota") return void refreshQuota(account);
     if (value === "cli") return void setCli(profile, account);
     if (value !== "remove") return;
     const what =

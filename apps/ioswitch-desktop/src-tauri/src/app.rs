@@ -32,6 +32,7 @@ use crate::{
         self, App, Manager, Profile, Settings, State as NetworkState, Status, clash, latency,
     },
     proxies::{Importable, Loaded, Proxy, ProxyInfo, Verge},
+    quota::{Quota, Quotas},
     terminals::{self, Finder, Found, Window},
 };
 
@@ -103,6 +104,8 @@ pub struct Snapshot {
     /// 最近一次拦下从外面打开的 ChatGPT，是递增的编号，界面凭它判断提示过没有
     pub outside: Option<u64>,
     pub guard_chatgpt: bool,
+    /// GPT 账号的邮箱、套餐和额度
+    pub quotas: HashMap<String, Quota>,
 }
 
 struct AppTarget {
@@ -160,6 +163,8 @@ pub struct Core {
     pub(crate) web_data: RwLock<()>,
     /// 建和删账号的 Codex 数据互斥，见 `use_codex`
     pub(crate) codex: Mutex<()>,
+    /// 各账号的额度。需要同时持有时先锁 `inner`
+    pub(crate) quotas: Mutex<Quotas>,
     pub(crate) inner: Mutex<Inner>,
     /// 把主窗口显示到前面。测试里没有窗口
     pub(crate) show: OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -618,6 +623,7 @@ impl Core {
             line: Mutex::new(()),
             web_data: RwLock::new(()),
             codex: Mutex::new(()),
+            quotas: Mutex::default(),
             inner: Mutex::new(Inner {
                 saved,
                 loaded: HashMap::new(),
@@ -718,6 +724,7 @@ impl Core {
             link: inner.links.pending.clone(),
             outside: inner.outside,
             guard_chatgpt: !inner.saved.chatgpt_free,
+            quotas: lock(&self.quotas).shown.clone(),
         }
     }
 
