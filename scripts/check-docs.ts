@@ -10,9 +10,6 @@ const BEHAVIOR = "docs/desktop/behavior-core.md";
 const foreign = [
     // Chrome 自己的文字
     "由贵单位管理",
-    // 机场起的节点名
-    "剩余流量",
-    "套餐到期",
 ];
 
 const HOLE = "\0";
