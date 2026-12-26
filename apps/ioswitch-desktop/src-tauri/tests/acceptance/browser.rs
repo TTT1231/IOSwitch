@@ -1170,11 +1170,11 @@ fn accounts_are_kept_and_removed_with_their_data() {
     // 数据被占用时什么都不删
     let file = web.dir(&first).join("edge/Local State");
     let held = fs::File::open(&file).unwrap();
-    assert!(core.remove_account(profile, &first).is_err());
+    assert!(core.remove_account(profile, &first, None).is_err());
     assert!(file.exists());
     drop(held);
     core.open_web(&first).unwrap();
-    core.remove_account(profile, &first).unwrap();
+    core.remove_account(profile, &first, None).unwrap();
     assert!(!web.dir(&first).exists() && web.states().is_empty());
     assert_eq!(web.roots(&first), NONE);
 
@@ -1225,7 +1225,7 @@ fn web_data_moves_to_the_chosen_place_and_back() {
     assert!(wait_long(|| fs::rename(&disk, &gone).is_ok()));
     for error in [
         core.open_web(&id).unwrap_err(),
-        core.remove_account(&web.profile, &id).unwrap_err(),
+        core.remove_account(&web.profile, &id, None).unwrap_err(),
     ] {
         assert!(error.contains("找不到浏览器数据的存放位置"), "{error}");
     }

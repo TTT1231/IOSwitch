@@ -171,6 +171,7 @@ fn start(
             badge: PLAIN_BADGE,
             cwd: Some(cwd),
             zone: prepared.timezone.as_deref(),
+            codex: Some(&prepared.codex),
             temp: &temp,
         },
     );

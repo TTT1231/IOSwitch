@@ -187,6 +187,8 @@ export interface Profile {
     node: string;
     activated: boolean;
     accounts: SavedAccount[];
+    /** 默认 CLI 账号的编号，终端里的 `codex` 用它 */
+    cli: string | null;
 }
 
 export interface Node {
@@ -282,4 +284,6 @@ export interface Snapshot {
     web_failures: { seq: number; account: string; message: string }[];
     /** 终端里打开的网页，等用户选账号。认不出平台时 `kind` 为空 */
     link: { seq: number; host: string; path: string; kind: Platform | null } | null;
+    /** IOSwitch 以外的终端也在用的账号 */
+    cli_outside: string | null;
 }

@@ -5890,6 +5890,9 @@ fn node_change_rebuilds_core() {
 #[path = "acceptance/browser.rs"]
 mod browser;
 
+#[path = "acceptance/codex.rs"]
+mod codex;
+
 #[path = "support/console.rs"]
 mod console;
 

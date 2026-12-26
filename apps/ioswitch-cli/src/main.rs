@@ -22,7 +22,7 @@ use args::Command;
 #[cfg(test)]
 use clean_env as _;
 use ioswitch_terminal::{
-    env, fence,
+    codex, env, fence,
     pipe::Wait,
     process::{self, Refused},
     protocol::{Reply, Request},
@@ -90,7 +90,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// 卸载时删掉断网保护和给 Chrome 写的 WebRTC 策略。两样合起来只请求一次管理员确认：
+/// 卸载时恢复 `CODEX_HOME`，删掉断网保护和给 Chrome 写的 WebRTC 策略。后两样合起来只请求一次管理员确认：
 /// 提权的那个带着 `sid`，是策略所属的用户，没写过策略时是 `-`。
 /// 还有程序要靠断网保护时留着规则：规则一删，它们就能直连外网
 fn cleanup(sid: Option<&str>) -> Result<(), Refused> {
@@ -106,6 +106,8 @@ fn cleanup(sid: Option<&str>) -> Result<(), Refused> {
         }
         return Ok(rules?);
     }
+    // 不用管理员，先做，后面取消了也已经恢复
+    let codex = codex::Outside::default().restore();
     let owned = policy.owned()?;
     let mut removed = true;
     if owned || fence::present() {
@@ -119,7 +121,7 @@ fn cleanup(sid: Option<&str>) -> Result<(), Refused> {
     }
     policy.disable()?;
     match removed {
-        true => Ok(()),
+        true => Ok(codex?),
         false => Err(std::io::Error::other("断网保护没有删掉").into()),
     }
 }

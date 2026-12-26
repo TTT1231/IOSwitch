@@ -31,12 +31,16 @@ const GIT_PROXIES: [&str; 2] = ["http.proxy", "http.https://github.com.proxy"];
 /// curl 没有这样的变量，由 `cli/ssh/curl.exe` 加参数
 const GIT_REVOCATION: &str = "http.schannelCheckRevoke";
 const CARGO_REVOCATION: &str = "CARGO_HTTP_CHECK_REVOKE";
+/// Codex 的数据目录，每个账号一个
+pub const CODEX_HOME: &str = "CODEX_HOME";
+/// 单独指定 Codex 的数据库放哪。留着它，几个账号会用同一个数据库
+pub const CODEX_SQLITE: &str = "CODEX_SQLITE_HOME";
 /// 只放行本机，访问本机服务不经过内核
 pub const NO_PROXY: &str = "localhost,127.0.0.1";
 /// 普通连接留在子 Shell 里的来源标记，只用于显示和避免重复嵌套，不代表受管
 pub const CONNECTION: &str = "IOSWITCH_CONNECTION";
 /// 启动脚本用的内部变量。脚本用完就删，新环境构造时也清掉，不让子进程继承
-pub const INTERNAL: [&str; 8] = [
+pub const INTERNAL: [&str; 9] = [
     "IOSWITCH_CHECK",
     "IOSWITCH_REPORT",
     "IOSWITCH_TICKET",
@@ -45,6 +49,7 @@ pub const INTERNAL: [&str; 8] = [
     "IOSWITCH_RC",
     "IOSWITCH_SSH",
     "IOSWITCH_TZ",
+    "IOSWITCH_CODEX",
 ];
 
 pub fn proxy_url(port: u16) -> String {
@@ -171,6 +176,7 @@ where
             && !is_internal(&key)
             && !is_git_config(&key)
             && !key.eq_ignore_ascii_case(CARGO_REVOCATION)
+            && !key.eq_ignore_ascii_case(CODEX_SQLITE)
     });
     env.extend(git);
     env.push((CARGO_REVOCATION.into(), "false".into()));

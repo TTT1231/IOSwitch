@@ -307,6 +307,7 @@ fn prepare(
             proxy_port: run.proxy_port,
             marker: protocol::marker(&run.profile, &run.run),
             timezone: core.manager.timezone(),
+            codex: core.codex_home(&run.profile),
         },
         run,
     ))

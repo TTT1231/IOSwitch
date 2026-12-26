@@ -26,7 +26,7 @@ use super::{
 use crate::accounts::Platform;
 use ioswitch_terminal::{
     check::{self, EXPIRED},
-    fence,
+    env, fence,
     pipe::{self, Listener, Pipe, Wait},
     process::{self as terminal_process, Process},
     protocol::{self, Launch, LaunchReply, Shell, Stage, StartPlan},
@@ -101,7 +101,7 @@ impl Shared {
         let report = pipe::launch_name(&token).map_err(|error| failed(&error.to_string()))?;
         let listener = Listener::bind(&report).map_err(|error| failed(&error.to_string()))?;
         let since = now();
-        let (ticket, port) = {
+        let (ticket, port, profile) = {
             let _flow = lock(&self.flow);
             let mut inner = lock(&self.inner);
             let session = inner
@@ -125,8 +125,10 @@ impl Shared {
                 web: None,
             });
             let ticket = Ticket::new(self, session.run_id.clone(), id, job);
-            (ticket, session.endpoint.proxy_port)
+            (ticket, session.endpoint.proxy_port, session.profile.clone())
         };
+        let codex = lock(&self.codex).clone();
+        let codex = codex.and_then(|home| home(&profile));
         let cancelled = || !ticket.current();
 
         // 打开窗口，让它运行助手。控制台窗口由桌面直接创建，助手一开始就在作业里
@@ -225,7 +227,14 @@ impl Shared {
                 raw: None,
                 cwd: app.cwd.clone(),
                 proxy_port: port,
-                extra: zone.map(|zone| ("TZ".into(), zone)).into_iter().collect(),
+                extra: zone
+                    .map(|zone| ("TZ".into(), zone))
+                    .into_iter()
+                    .chain(codex.map(|codex| {
+                        let codex = codex.to_string_lossy().into_owned();
+                        (env::CODEX_HOME.into(), codex)
+                    }))
+                    .collect(),
                 job,
             }
         } else {
@@ -244,6 +253,7 @@ impl Shared {
                     badge: badge.unwrap_or_default(),
                     cwd: app.cwd.as_deref(),
                     zone: zone.as_deref(),
+                    codex: codex.as_deref(),
                     temp: &temp,
                 },
             );

@@ -194,7 +194,9 @@ export function askLink(snapshot: Snapshot | null) {
 function drawLink() {
     if (!asking) return;
     const all = accountsOf(currentProfile());
-    const list = all.filter(item => item.kind === linkTab);
+    // 默认 CLI 账号排第一，多半是在给它登录
+    const cli = currentProfile()?.cli;
+    const list = all.filter(item => item.kind === linkTab).sort((a, b) => Number(b.id === cli) - Number(a.id === cli));
     // 焦点放在列表上，不放在第一个账号上：弹窗是自己冒出来的，正在打字的人按回车会误开
     // 按最多的一类留出高度，切换时弹窗不跳动
     const rows = Math.min(5, Math.max(...KINDS.map(kind => all.filter(item => item.kind === kind).length)));
@@ -235,6 +237,7 @@ function card(
     account: Account,
     web: WebState | undefined,
     menuOpen: boolean,
+    cli: boolean,
     locked: boolean,
     offline: boolean,
 ): string {
@@ -253,7 +256,7 @@ function card(
     return `<article class="card account ${running && !offline ? "live" : ""}" data-key="${id}">
         <div class="logo">${LOGO[account.kind]}</div>
         <div class="who">
-            <div class="row"><h2 class="cut" data-tip="${esc(name)}" data-tip-cut>${esc(name)}</h2>${planBadge(account.kind, account.plan)}${account.ticket === undefined ? "" : `<span class="tag" data-key="ticket">${icon("ticket")}${account.ticket}</span>`}${running ? (offline ? '<span class="tag bad enter" data-key="lost">已断网</span>' : liveTag("运行中")) : ""}</div>
+            <div class="row"><h2 class="cut" data-tip="${esc(name)}" data-tip-cut>${esc(name)}</h2>${planBadge(account.kind, account.plan)}${cli ? '<span class="tag" data-key="cli" data-tip="终端里的 codex 用这个账号">CLI</span>' : ""}${account.ticket === undefined ? "" : `<span class="tag" data-key="ticket">${icon("ticket")}${account.ticket}</span>`}${running ? (offline ? '<span class="tag bad enter" data-key="lost">已断网</span>' : liveTag("运行中")) : ""}</div>
             <div class="small muted cut">${account.email === null ? "未登录" : masked ? "****@****" : esc(account.email)}</div>
         </div>
         <div class="usage">${meter("5小时", account.hours, formatReset)}${meter("1周", account.week, formatDay)}</div>
@@ -282,6 +285,7 @@ export function accountsSection(profile: Profile, web: WebState[], { menu, offli
             item,
             web.find(found => found.account === item.id),
             item.id === menu,
+            item.id === profile.cli,
             busy(item),
             offline,
         ),
@@ -303,20 +307,69 @@ export function accountMenu(profile: Profile, id: string) {
     if (!account) return [];
     return [
         { value: "browser", name: "浏览器设置", icon: "gear", note: browserName(account.browser), used: false },
+        ...(account.kind !== "GPT"
+            ? []
+            : id === profile.cli
+              ? [{ value: "cli-outside", name: "CLI 设置", icon: "term", used: false }]
+              : [{ value: "cli", name: "设为默认 CLI 账号", icon: "term", used: false }]),
         { value: "remove", name: "删除", icon: "trash", used: false, divided: true },
     ];
 }
 
 export function pickAccountMenu(profile: Profile | undefined, id: string, value: string) {
     const account = findAccount(profile, id);
-    if (!account) return;
+    if (!account || !profile) return;
     if (value === "browser") return void openBrowser(account);
+    if (value === "cli") return void setCli(profile, account);
+    if (value === "cli-outside") return drawCli(account);
     if (value !== "remove") return;
+    const what = account.kind === "GPT" ? "登录、对话和网页版的数据都会删除" : "登录状态也会清除";
     openDialog(
         `删除账号 ${account.name}`,
-        '<div class="dbody"><p>登录状态也会清除，<strong>无法恢复</strong></p></div>',
+        `<div class="dbody"><p>${what}，<strong>无法恢复</strong></p></div>${heirs(profile, account)}`,
         `<button type="button" class="btn" autofocus data-action="close-dialog">取消</button><button class="btn danger" data-action="account-remove" data-id="${id}">删除</button>`,
     );
+}
+
+/** 删的是默认 CLI 账号，又有别的 GPT 账号时，问由谁接替 */
+function heirs(profile: Profile, account: Account): string {
+    const others = sameKind(profile, account);
+    if (account.id !== profile.cli || !others.length) return "";
+    const row = (id: string, name: string) =>
+        `<label class="choice" data-key="${id}"><input type="radio" name="heir" value="${id}" ${id ? "" : "checked"} /><span class="grow cut">${esc(name)}</span></label>`;
+    const rows = [row("", "暂不设置"), ...others.map(item => row(item.id, item.name))];
+    return `<div class="heirs" role="radiogroup" aria-labelledby="heirs-title"><p id="heirs-title">默认 CLI 账号改成</p><div class="choices">${rows.join("")}</div></div>`;
+}
+
+async function setCli(profile: Profile, account: Account) {
+    if (saving) return;
+    const problem = await call("set_cli_account", { profile: profile.id, id: account.id });
+    toast(problem || `新打开的终端里，codex 用 ${account.name}`, Boolean(problem));
+}
+
+/** 正在改 IOSwitch 以外的终端 */
+let cliBusy = false;
+
+function drawCli(account: Account) {
+    const on = host?.snapshot()?.cli_outside === account.id;
+    openDialog(
+        "CLI 设置",
+        `<div class="dbody"><label class="row pref cli-outside"><span>同时用于 IOSwitch 以外的终端<small class="muted">在外面用时不走档案代理</small></span><input type="checkbox" role="switch" class="switch" id="cli-outside" data-id="${account.id}" ${on ? "checked" : ""} ${cliBusy ? "disabled" : ""} /></label></div>`,
+    );
+}
+
+async function setOutside(profile: Profile, account: Account, input: HTMLInputElement) {
+    if (cliBusy) return;
+    const on = input.checked;
+    cliBusy = true;
+    const request = call("set_cli_outside", { profile: profile.id, on });
+    drawCli(account);
+    const problem = await request;
+    cliBusy = false;
+    // 没改成时开关退回原来的位置
+    if (problem) input.checked = !on;
+    if (input.isConnected) drawCli(account);
+    toast(problem || (on ? "新打开的终端都会用这个账号" : "已恢复原来的设置"), Boolean(problem));
 }
 
 /** 弹窗里正在选的浏览器。`used` 是这个账号用过的，换到没用过的要重新登录 */
@@ -437,9 +490,10 @@ async function saveBrowser(profile: Profile) {
 
 async function remove(profile: Profile, account: Account, button: HTMLElement) {
     if (saving) return;
+    const heir = document.querySelector<HTMLInputElement>('#dialog input[name="heir"]:checked')?.value || null;
     button.innerHTML = `${icon("run", "spin")}正在删除`;
     document.querySelectorAll<HTMLButtonElement>("#dialog button").forEach(item => (item.disabled = true));
-    const problem = await call("remove_account", { profile: profile.id, id: account.id });
+    const problem = await call("remove_account", { profile: profile.id, id: account.id, heir });
     closeDialog();
     states.delete(account.id);
     toast(problem || `已删除 ${account.name}`, Boolean(problem));
@@ -492,7 +546,14 @@ export function bindAccounts(next: Host) {
     });
     document.addEventListener("change", event => {
         const input = event.target;
-        if (!(input instanceof HTMLInputElement) || input.name !== "browser") return;
+        if (!(input instanceof HTMLInputElement)) return;
+        if (input.id === "cli-outside") {
+            const profile = currentProfile();
+            const account = findAccount(profile, input.dataset.id ?? "");
+            if (profile && account) void setOutside(profile, account, input);
+            return;
+        }
+        if (input.name !== "browser") return;
         chosen = input.value === "chrome" ? "chrome" : "edge";
         if (input.form?.id === "account-browser") drawBrowser();
     });
