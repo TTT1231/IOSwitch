@@ -4,14 +4,15 @@
 use std::{
     fs,
     os::windows::io::AsRawHandle,
+    path::Path,
     time::{Duration, Instant},
 };
 
 use windows_sys::Win32::{
     Foundation::ERROR_INVALID_FUNCTION,
     System::Console::{
-        AttachConsole, FreeConsole, INPUT_RECORD, KEY_EVENT, SetConsoleCtrlHandler,
-        WriteConsoleInputW,
+        AttachConsole, ENABLE_VIRTUAL_TERMINAL_INPUT, FreeConsole, GetConsoleMode, INPUT_RECORD,
+        KEY_EVENT, SetConsoleCtrlHandler, WriteConsoleInputW,
     },
 };
 
@@ -86,4 +87,31 @@ pub fn type_into(pid: u32, line: &str) {
     };
     assert!(ok != 0, "输入失败：{}", std::io::Error::last_os_error());
     detach();
+}
+
+/// 等命令写好 `done`，之后 200 毫秒里控制台有没有停在 Git Bash 程序用的输入模式。
+/// 要在命令运行时就开始看：异常只有几十毫秒
+pub fn left_in_bash_mode(pid: u32, done: &Path) -> bool {
+    attach(pid);
+    let input = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("CONIN$")
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(60);
+    let mut ready: Option<Instant> = None;
+    let mut left = false;
+    while ready.is_none_or(|at| at.elapsed() < Duration::from_millis(200)) {
+        assert!(Instant::now() < end, "{} 没有写完", done.display());
+        if ready.is_none() && fs::metadata(done).is_ok_and(|file| file.len() > 0) {
+            ready = Some(Instant::now());
+        }
+        let mut mode = 0;
+        // SAFETY: 句柄是控制台输入
+        assert!(unsafe { GetConsoleMode(input.as_raw_handle(), &mut mode) } != 0);
+        left |= ready.is_some() && mode & ENABLE_VIRTUAL_TERMINAL_INPUT != 0;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    detach();
+    left
 }
