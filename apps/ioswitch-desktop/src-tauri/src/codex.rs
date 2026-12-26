@@ -281,7 +281,31 @@ fn repath_files(home: &Path, old: &str, new: &str) -> io::Result<()> {
     }
     files
         .iter()
-        .try_for_each(|file| repath_file(file, old, new))
+        .try_for_each(|file| repath_file(file, old, new))?;
+    repath_worktrees(home, old, new)
+}
+
+/// Codex 给项目另开的 Git 工作树，在 `worktrees\编号\项目名` 里。它和项目互相记着对方的位置，
+/// 断了就提交不了，项目那边过一阵还会把它当成已经删掉的清理掉
+fn repath_worktrees(home: &Path, old: &str, new: &str) -> io::Result<()> {
+    let list = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten();
+    for tree in list(home.join("worktrees")).flat_map(|entry| list(entry.path())) {
+        let link = tree.path().join(".git");
+        if !link.is_file() {
+            continue;
+        }
+        repath_file(&link, old, new)?;
+        let text = fs::read_to_string(&link).unwrap_or_default();
+        let Some(project) = text.trim().strip_prefix("gitdir: ") else {
+            continue;
+        };
+        // 项目可能在别的硬盘上，没插时改不了
+        let back = Path::new(project).join("gitdir");
+        if back.is_file() {
+            repath_file(&back, old, new)?;
+        }
+    }
+    Ok(())
 }
 
 /// 数据库里的。整个库删掉它会重建，但改过的名字、置顶和分组就没了
@@ -599,6 +623,47 @@ mod tests {
         // 不是数据库的算失败，由调用方退回去
         fs::write(new.join("state_6.sqlite"), "x".repeat(4096)).unwrap();
         assert!(repath(&from, &to).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn moving_the_data_keeps_git_worktrees_connected() {
+        let root = std::env::temp_dir().join(format!("ioswitch-tree-{}", std::process::id()));
+        let (from, to) = (root.join("from"), root.join("to"));
+        let id = "01234567";
+        let git = |dir: &Path, args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            let git = git
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .arg("-C");
+            let done = git.arg(dir).args(args).output().unwrap();
+            let text = String::from_utf8_lossy(&done.stderr);
+            assert!(done.status.success(), "{args:?} {text}");
+            String::from_utf8(done.stdout).unwrap()
+        };
+        // 一个项目在账号目录里，一个在别处
+        let inside = |root: &Path| root.join(id).join(r"Documents\ChatGPT\p");
+        let outside = root.join("outside");
+        let tree = |root: &Path, name: &str| home(root, id).join("worktrees").join(name).join("p");
+        for (project, name) in [(&inside(&from), "a"), (&outside, "b")] {
+            fs::create_dir_all(project).unwrap();
+            git(project, &["init", "-q"]);
+            git(project, &["commit", "-q", "--allow-empty", "-m", "x"]);
+            let tree = tree(&from, name).to_string_lossy().into_owned();
+            git(project, &["worktree", "add", "-q", &tree]);
+        }
+        fs::rename(&from, &to).unwrap();
+        repath(&from, &to).unwrap();
+        for (project, name) in [(&inside(&to), "a"), (&outside, "b")] {
+            let tree = tree(&to, name);
+            git(&tree, &["commit", "-q", "--allow-empty", "-m", "y"]);
+            let known = git(project, &["worktree", "list", "--porcelain"]);
+            let wanted = tree.to_string_lossy().replace('\\', "/");
+            assert!(
+                known.contains(&wanted) && !known.contains("prunable"),
+                "{known}"
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
