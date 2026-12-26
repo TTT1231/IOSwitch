@@ -44,8 +44,11 @@ pub(crate) struct Links {
     last: Option<(String, Instant)>,
 }
 
-/// 弹窗标题里显示的网站和路径。网页文件只显示文件名
+/// 弹窗标题里显示的网站和路径。网页文件只显示文件名，只是打开浏览器时都是空的
 fn shown(url: &str) -> Option<(&str, String)> {
+    if url.is_empty() {
+        return Some(("", String::new()));
+    }
     if let Some(host) = links::host(url) {
         return Some((host, shown_path(url)));
     }
@@ -187,6 +190,7 @@ mod tests {
             assert_eq!(shown(file), Some(("report.html", String::new())), "{file}");
         }
         assert_eq!(shown("report.html"), None);
+        assert_eq!(shown(""), Some(("", String::new())));
         let long = format!("https://claude.ai/oauth?state={}", "密".repeat(500));
         assert_eq!(shown_path(&long).chars().count(), SHOWN_PATH);
     }

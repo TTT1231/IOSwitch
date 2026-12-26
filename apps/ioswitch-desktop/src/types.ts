@@ -284,7 +284,7 @@ export interface Snapshot {
     browsers_moved: boolean;
     /** 自动打开时没能打开的：网页版、ChatGPT，和 ChatGPT 里点开的网页。`seq` 递增 */
     web_failures: { seq: number; what: "web" | "desktop" | "link"; account: string; message: string }[];
-    /** 终端里打开的网页，等用户选账号。认不出平台时 `kind` 为空 */
+    /** 终端里打开的网页，等用户选账号。认不出平台时 `kind` 为空，只是打开浏览器时 `host` 是空的 */
     link: { seq: number; host: string; path: string; kind: Platform | null } | null;
     /** 最近一次拦下从外面打开的 ChatGPT，递增的编号 */
     outside: number | null;

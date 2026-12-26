@@ -185,6 +185,23 @@ fn local_pages_open_in_the_account_page_too() {
     core.open_link(&file.to_string_lossy()).unwrap();
     opened("做好的 report.html", "file");
     assert!(!links.ran("local"), "日常浏览器运行了");
+
+    // 像 `start chrome` 那样不带网址，也用账号的浏览器
+    core.network().close_browser(&account);
+    assert!(wait(|| core.snapshot().manager.web.is_empty()));
+    let chrome = links.world.dir.join("chrome.exe");
+    let running = || {
+        let all = processes();
+        let mut all = all.processes().values();
+        all.any(|process| process.exe() == Some(&chrome) && alive(process.pid().as_u32()))
+    };
+    type_into(shell, &format!("start \"\" \"{}\"", chrome.display()));
+    let link = || core.snapshot().link.filter(|link| link.host.is_empty());
+    assert!(wait(|| link().is_some()), "没有问用哪个账号打开");
+    assert!(wait(|| !running()), "日常浏览器还开着");
+    core.choose_link(link().unwrap().seq, &account).unwrap();
+    let web = core.snapshot().manager.web;
+    assert!(web.len() == 1 && web[0].account == account && web[0].open);
 }
 
 /// 普通连接也一样。档案停了以后不打开网页，也不放日常浏览器去直连

@@ -240,13 +240,16 @@ function drawLink() {
         `<button class="choice" data-key="${item.id}" data-action="account-link" data-id="${item.id}"><span class="logo">${LOGO[item.kind]}</span><span class="grow cut">${esc(masked ? "****" : item.name)}</span><span class="in-browser" role="img" aria-label="${browserName(item.browser)}" data-tip="${browserName(item.browser)}">${browserLogo(item.browser)}</span></button>`;
     const empty = `<div class="empty" data-key="empty"><p>还没有 ${linkTab} 账号</p><button class="btn" data-action="account-add" data-id="${linkTab}">${icon("plus")}添加 ${linkTab} 账号</button></div>`;
     openDialog(
-        `打开 ${asking.host}`,
+        // 终端里只是打开浏览器，没有网址
+        asking.host ? `打开 ${asking.host}` : "打开浏览器",
         `<div class="dbody">${kindTabs(linkTab, "account-link-tab")}</div>
         <div class="choices link-choices slide" tabindex="-1" autofocus style="--rows: ${rows}" data-key="${linkTab}" data-from="${linkForward ? "right" : "left"}">${list.map(choice).join("") || empty}</div>`,
         "",
         "",
         // 放不下时先省略域名后面的。域名自己就太长时省略它的前面，结尾才看得出是谁的网站
-        `<span class="site"><span>打开&nbsp;</span><span class="tail" data-tip="${esc(asking.host)}" data-tip-cut><bdi>${esc(asking.host)}</bdi></span><bdi class="path">${esc(asking.path)}</bdi></span>`,
+        asking.host
+            ? `<span class="site"><span>打开&nbsp;</span><span class="tail" data-tip="${esc(asking.host)}" data-tip-cut><bdi>${esc(asking.host)}</bdi></span><bdi class="path">${esc(asking.path)}</bdi></span>`
+            : undefined,
     );
 }
 

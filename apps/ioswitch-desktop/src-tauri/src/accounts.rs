@@ -428,7 +428,8 @@ impl Core {
         self.open_account(id, None)
     }
 
-    /// 给了 `link` 就打开这个网页，不打开新标签页。已经开着时在原窗口里新开标签页
+    /// 给了 `link` 就打开这个网页，不打开新标签页。已经开着时在原窗口里新开标签页。
+    /// `link` 是空的文字时只是打开浏览器
     pub(crate) fn open_account(&self, id: &str, link: Option<&str>) -> Result<bool, String> {
         let (account, program, follow_language, webrtc) = {
             let inner = lock(&self.inner);
@@ -460,7 +461,7 @@ impl Core {
         self.manager
             .open_browser(&BrowserLaunch {
                 label: format!("{} · {}", account.kind.name(), account.name),
-                link: link.map(Into::into),
+                link: link.filter(|link| !link.is_empty()).map(Into::into),
                 dir: root.join(&account.id),
                 account: account.id,
                 platform: account.kind,

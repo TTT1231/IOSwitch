@@ -44,8 +44,8 @@ const GH_BROWSER: &str = "GH_BROWSER";
 
 /// 不管是不是默认浏览器都拦。explorer 会把网址转交给桌面，再打开默认浏览器
 const BROWSERS: [&str; 4] = ["chrome.exe", "msedge.exe", "firefox.exe", "explorer.exe"];
-/// 带这些参数的是自动化或自己配好的浏览器，不是打开登录页
-const OWN_SETUP: [&str; 7] = [
+/// 带这些参数的是自动化或自己配好的浏览器，或者浏览器自己的子进程和后台启动，没有要打开的窗口
+const OWN_SETUP: [&str; 9] = [
     "type",
     "user-data-dir",
     "profile",
@@ -53,6 +53,8 @@ const OWN_SETUP: [&str; 7] = [
     "proxy-server",
     "remote-debugging-port",
     "remote-debugging-pipe",
+    "contentproc",
+    "no-startup-window",
 ];
 /// 停住浏览器后等启动它的程序走完创建步骤，再结束它，免得对方报错
 const SETTLE: Duration = Duration::from_millis(200);
@@ -103,7 +105,8 @@ pub fn is_file(target: &str) -> bool {
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
 }
 
-/// 浏览器的启动参数里要打开的网址或网页文件。自动化用的浏览器返回空
+/// 浏览器的启动参数里要打开的网址或网页文件，只是打开浏览器时是空的文字，例如 `start chrome`。
+/// 自动化用的浏览器返回 `None`
 fn page<'a>(args: &'a [String], browser: &str) -> Option<&'a str> {
     let own = args.iter().any(|arg| {
         let name = arg.trim_start_matches('-');
@@ -117,12 +120,18 @@ fn page<'a>(args: &'a [String], browser: &str) -> Option<&'a str> {
     if own {
         return None;
     }
-    let find = |wanted: fn(&str) -> bool| args.iter().map(String::as_str).find(|arg| wanted(arg));
+    // 单独一个窗口的网页应用写成 `--app=网址`
+    let values = || {
+        args.iter()
+            .map(|arg| arg.strip_prefix("--app=").unwrap_or(arg))
+    };
+    let url = values().find(|arg| host(arg).is_some());
     // explorer 也用来打开文件夹和别的文件，只管它打开的网址
-    find(|arg| host(arg).is_some()).or_else(|| {
-        find(|arg| is_file(arg) || Path::new(arg).is_absolute())
-            .filter(|_| browser != "explorer.exe")
-    })
+    if url.is_some() || browser == "explorer.exe" {
+        return url;
+    }
+    let file = values().find(|arg| is_file(arg) || Path::new(arg).is_absolute());
+    Some(file.unwrap_or_default())
 }
 
 /// 系统打开 http 网址用的程序的文件名，小写
@@ -192,7 +201,7 @@ pub fn arguments(process: &Process) -> Option<Vec<String>> {
     }
 }
 
-/// 新进程是要打开网页的浏览器时，结束它并返回网址或文件
+/// 新进程是日常浏览器时，结束它并返回要打开的网址或文件，没有时是空的文字
 pub fn intercept(pid: u32, default: Option<&str>) -> Option<String> {
     let process = open_new(pid).ok()?;
     let name = file_name(&process.image().ok()?);
@@ -244,7 +253,7 @@ impl Drop for Watch {
     }
 }
 
-/// 拦下作业里打开网页的日常浏览器，网址交给 `open`。要在作业里有进程之前调用
+/// 拦下作业里打开的日常浏览器，网址交给 `open`。要在作业里有进程之前调用
 pub fn watch(job: impl AsHandle, open: impl Fn(String) + Send + 'static) -> io::Result<Watch> {
     // SAFETY: 返回值检查后交给 OwnedHandle；结构体按要求填写，长度如实传入
     let port = unsafe {
@@ -330,10 +339,15 @@ mod tests {
             assert_eq!(page(&list, "chrome.exe"), Some(file));
             assert_eq!(page(&list, "explorer.exe"), None);
         }
+        for list in [&[][..], &["--new-window"], &["--profile-directory=Default"]] {
+            assert_eq!(page(&args(list), "chrome.exe"), Some(""), "{list:?}");
+            assert_eq!(page(&args(list), "explorer.exe"), None, "{list:?}");
+        }
+        let app = args(&["--app=http://localhost:5173/"]);
+        assert_eq!(page(&app, "chrome.exe"), Some("http://localhost:5173/"));
         for list in [
-            &[][..],
-            &["--version"],
-            &["report.html"],
+            &["--no-startup-window", "/prefetch:5"][..],
+            &["-contentproc", "--channel=1", "tab"],
             &["--type=renderer", login],
             &["--user-data-dir=C:\\Temp\\x", login],
             &["--headless=new", login],
