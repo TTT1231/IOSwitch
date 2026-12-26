@@ -52,6 +52,9 @@ struct Record {
     /// Edge 新标签页的推广关过一次了
     #[serde(default)]
     new_tab: bool,
+    /// Edge 新标签页的热门新闻关过一次了
+    #[serde(default)]
+    hot_news: bool,
 }
 
 /// 网站语言和浏览器菜单怎么处理
@@ -283,6 +286,10 @@ impl UserData {
                 clean_new_tab(&mut prefs);
                 record.new_tab = true;
             }
+            if fresh || !record.hot_news {
+                clean_hot_news(&mut prefs);
+                record.hot_news = true;
+            }
             object(&mut prefs, "profile").insert("name".into(), label.into());
             let edge = object(&mut prefs, "edge");
             // Edge 会把 Windows 的地区告诉网站，菜单是繁体时网站仍读到 zh-CN。2 是从不
@@ -414,29 +421,39 @@ fn browser_time(time: SystemTime) -> u64 {
 
 /// 关掉 Edge 新标签页里的推广和资讯，和用户在它的「页面设置」里关掉一样
 fn clean_new_tab(prefs: &mut Value) {
-    const NAVIGATION: &str = "recommended_sites";
     let page = object(prefs, "ntp");
     // 显示推广链接
     page.insert("hide_default_top_sites".into(), true.into());
-    // 在新选项卡中打开
-    page.insert("topsites_open_in_new_tab".into(), false.into());
     // 显示内容，连同小工具和信息流。布局是 3（自定义）时才按这一项来
     page.insert("news_feed_display".into(), "off".into());
     page.insert("layout_mode".into(), 3.into());
-    // 网站导航没有单独的设置，只记在用户做过的选择里
+    // 网站导航
+    choose(prefs, "recommended_sites", 0.into());
+}
+
+/// 关掉搜索框下面的热门新闻。快速链接在新选项卡中打开也在这里关，
+/// 不写进用户的选择，打开信息流时它会跟着打开
+fn clean_hot_news(prefs: &mut Value) {
+    // 键名写的是 Copilot 建议，管的是「显示必应热点」
+    choose(prefs, "ntp.show_copilot_suggestions_toggle", false.into());
+    choose(prefs, "ntp.topsites_open_in_new_tab", false.into());
+}
+
+/// 有些设置没有单独的键，Edge 只记在用户做过的选择里
+fn choose(prefs: &mut Value, setting: &str, value: Value) {
+    let page = object(prefs, "ntp");
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    let choice = json!({
-        "setting": NAVIGATION,
-        "source": "ntp",
-        "timestamp": now.unwrap_or_default().as_millis() as u64,
-        "value": 0,
-    });
     let mut choices = match page.remove("record_user_choices") {
         Some(Value::Array(choices)) => choices,
         _ => vec![],
     };
-    choices.retain(|choice| choice["setting"] != NAVIGATION);
-    choices.push(choice);
+    choices.retain(|choice| choice["setting"] != setting);
+    choices.push(json!({
+        "setting": setting,
+        "source": "ntp",
+        "timestamp": now.unwrap_or_default().as_millis() as u64,
+        "value": value,
+    }));
     page.insert("record_user_choices".into(), choices.into());
 }
 
@@ -773,7 +790,6 @@ mod tests {
                 continue;
             }
             assert_eq!(page["hide_default_top_sites"], true);
-            assert_eq!(page["topsites_open_in_new_tab"], false);
             assert_eq!(page["news_feed_display"], "off");
             assert_eq!(page["layout_mode"], 3);
             let choices = page["record_user_choices"].as_array().unwrap();
@@ -783,15 +799,43 @@ mod tests {
                 .collect();
             assert_eq!(
                 choices,
-                [("other", &json!(1)), ("recommended_sites", &json!(0))]
+                [
+                    ("other", &json!(1)),
+                    ("recommended_sites", &json!(0)),
+                    ("ntp.show_copilot_suggestions_toggle", &json!(false)),
+                    ("ntp.topsites_open_in_new_tab", &json!(false)),
+                ]
             );
-            change(&data, |prefs| {
-                prefs["ntp"]["news_feed_display"] = "always".into();
+            let mine = json!({
+                "news_feed_display": "always",
+                "record_user_choices": [
+                    {"setting": "ntp.show_copilot_suggestions_toggle", "value": true},
+                ],
             });
+            change(&data, |prefs| prefs["ntp"] = mine.clone());
             round(&data, Language::Unknown);
-            let page = data.preferences().unwrap()["ntp"].clone();
-            assert_eq!(page["news_feed_display"], "always");
+            assert_eq!(data.preferences().unwrap()["ntp"], mine);
         }
+    }
+
+    /// 以前只关过推广的账号，热门新闻也关一次，不动用户重新打开的信息流
+    #[test]
+    fn edge_hot_news_is_cleaned_after_an_earlier_cleanup() {
+        let temp = Temp::new("hot-news");
+        let data = UserData::new(&temp.0, Browser::Edge);
+        round(&data, Language::Unknown);
+        let mut before = data.before_check("GPT", Language::Unknown).unwrap();
+        before.record.hot_news = false;
+        data.after_check(before).unwrap();
+        change(&data, |prefs| {
+            prefs["ntp"] = json!({"news_feed_display": "always"});
+        });
+        round(&data, Language::Unknown);
+        let page = data.preferences().unwrap()["ntp"].clone();
+        assert_eq!(page["news_feed_display"], "always");
+        let choices = page["record_user_choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 2);
+        assert!(choices.iter().all(|choice| choice["value"] == false));
     }
 
     #[test]
