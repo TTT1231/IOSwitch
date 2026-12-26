@@ -300,8 +300,15 @@ fn web_opens_each_account_in_its_own_browser() {
     // Edge 认得关掉推广的设置，运行过也没有改回去
     let page = preferences(&web.user(&gpt, Browser::Edge))["ntp"].clone();
     assert_eq!(page["hide_default_top_sites"], true);
-    assert_eq!(page["topsites_open_in_new_tab"], false);
     assert_eq!(page["news_feed_display"], "off");
+    let choices = page["record_user_choices"].as_array().unwrap();
+    for setting in [
+        "ntp.show_copilot_suggestions_toggle",
+        "ntp.topsites_open_in_new_tab",
+    ] {
+        let choice = choices.iter().find(|choice| choice["setting"] == setting);
+        assert_eq!(choice.unwrap()["value"], false, "{setting}");
+    }
 }
 
 /// 出口对不上、一直查不到时不打开，不访问账号网站，也不留进程。第一次超时会重试
