@@ -317,6 +317,8 @@ fn chatgpt_real_signs_in_through_the_account_browser() {
     core.open_desktop(&b).unwrap();
     let roots = [&a, &b].map(|id| apps.roots(id));
     assert!(roots.iter().all(|found| found.len() == 1), "{roots:?}");
+    // 后开的把它完全盖住时，它不画界面，按钮一直不出来。先回到前面，和用户点登录时一样
+    core.open_desktop(&a).unwrap();
     let script = apps.world.dir.join("sign-in.ps1");
     fs::write(&script, format!("\u{feff}{SIGN_IN}")).unwrap();
     let clicked = Command::new("powershell.exe")
