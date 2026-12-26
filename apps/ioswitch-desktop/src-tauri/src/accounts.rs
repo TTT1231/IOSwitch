@@ -14,6 +14,7 @@ use tauri::State;
 use crate::{
     app::{Core, Saved, SavedProfile, blocking, lock},
     browser::{Browser, Version, files},
+    codex,
     network::{self, BrowserLaunch},
 };
 
@@ -100,7 +101,7 @@ fn own_folder(chosen: &Path) -> Result<PathBuf, String> {
     Ok(chosen.join(NAME))
 }
 
-const BUSY: &str = "账号的浏览器数据正在使用，关掉相关程序后重试";
+const BUSY: &str = "账号的数据正在使用，关掉用着它的终端和程序后重试";
 
 impl Core {
     fn browsers_dir(&self) -> PathBuf {
@@ -113,7 +114,7 @@ impl Core {
     }
 
     /// 自己选的位置不见了多半是硬盘没插。这时不能新建一份空的，也不能当成已经删掉
-    fn ready_browsers_dir(&self) -> Result<PathBuf, String> {
+    pub(crate) fn ready_browsers_dir(&self) -> Result<PathBuf, String> {
         let dir = self.browsers_dir();
         let moved = lock(&self.inner).saved.browsers_dir.is_some();
         if moved && !dir.is_dir() {
@@ -184,15 +185,21 @@ impl Core {
             clean(&new);
             match error.kind() {
                 io::ErrorKind::StorageFull => "那里空间不够，数据还在原来的位置",
-                io::ErrorKind::PermissionDenied => BUSY,
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ResourceBusy => BUSY,
                 _ => "没能移动，数据还在原来的位置",
             }
         })?;
-        if let Err(error) = self.update(|saved| {
-            saved.browsers_dir = custom;
-            Ok(())
-        }) {
+        let done = codex::repath(&old, &new)
+            .map_err(|_| "没能移动，数据还在原来的位置".into())
+            .and_then(|()| {
+                self.update(|saved| {
+                    saved.browsers_dir = custom;
+                    Ok(())
+                })
+            });
+        if let Err(error) = done {
             moved.undo();
+            let _ = codex::repath(&new, &old);
             clean(&new);
             return Err(error);
         }
@@ -229,7 +236,8 @@ impl Core {
         lock(&self.inner).edit(&self.profiles_file, change)
     }
 
-    /// 每一类分开显示，各自不重名就行。大小写不同也算重名
+    /// 每一类分开显示，各自不重名就行。大小写不同也算重名。
+    /// 档案里第一个 GPT 账号自动成为默认 CLI 账号，加完就能用 `codex`
     pub fn add_account(
         &self,
         profile: &str,
@@ -243,7 +251,8 @@ impl Core {
         }
         let id = new_id()?;
         self.update(|saved| {
-            let accounts = &mut saved.find_mut(profile)?.accounts;
+            let profile = saved.find_mut(profile)?;
+            let accounts = &mut profile.accounts;
             if accounts.iter().any(|account| {
                 account.kind == kind && account.name.to_lowercase() == name.to_lowercase()
             }) {
@@ -251,6 +260,9 @@ impl Core {
                     "已经有叫“{name}”的 {} 账号了，换个名字",
                     kind.name()
                 ));
+            }
+            if kind == Platform::Gpt && !accounts.iter().any(|item| item.kind == kind) {
+                profile.cli = Some(id.clone());
             }
             accounts.push(Account {
                 id: id.clone(),
@@ -262,18 +274,34 @@ impl Core {
         })
     }
 
-    /// 先关掉它的浏览器，再删掉账号和两个浏览器的数据。数据还被占用时什么都不删
-    pub fn remove_account(&self, profile: &str, id: &str) -> Result<(), String> {
-        find(lock(&self.inner).saved.find(profile)?, id)?;
+    /// 先关掉它的浏览器，再删掉账号和它的全部数据。数据还被占用时什么都不删。
+    /// 删的是默认 CLI 账号时由 `heir` 接替，没给就不再有默认的
+    pub fn remove_account(
+        &self,
+        profile: &str,
+        id: &str,
+        heir: Option<&str>,
+    ) -> Result<(), String> {
+        let heir = {
+            let inner = lock(&self.inner);
+            let saved = inner.saved.find(profile)?;
+            find(saved, id)?;
+            let default = saved.cli.as_deref() == Some(id);
+            let heir = heir.filter(|heir| default && *heir != id);
+            heir.map(|heir| saved.gpt(heir)).transpose()?;
+            heir
+        };
         let _data = self.use_web_data();
+        let _codex = self.use_codex();
         let root = self.ready_browsers_dir()?;
         self.manager.close_browser(id);
         let gone = files::retire(&root, id).map_err(|_| BUSY.to_string())?;
         let result = self.update(|saved| {
-            saved
-                .find_mut(profile)?
-                .accounts
-                .retain(|account| account.id != id);
+            let profile = saved.find_mut(profile)?;
+            profile.accounts.retain(|account| account.id != id);
+            if profile.cli.as_deref() == Some(id) {
+                profile.cli = heir.map(Into::into);
+            }
             Ok(())
         });
         if let Some(gone) = gone {
@@ -496,8 +524,12 @@ pub async fn remove_account(
     core: State<'_, Arc<Core>>,
     profile: String,
     id: String,
+    heir: Option<String>,
 ) -> Result<(), String> {
-    blocking(core, move |core| core.remove_account(&profile, &id)).await
+    blocking(core, move |core| {
+        core.remove_account(&profile, &id, heir.as_deref())
+    })
+    .await
 }
 
 #[tauri::command]

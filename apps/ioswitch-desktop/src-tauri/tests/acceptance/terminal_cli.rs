@@ -13,7 +13,9 @@ use std::{
 };
 
 use ioswitch_desktop_lib::{
+    accounts::Platform,
     app::Core,
+    browser::Browser,
     ipc,
     network::{App, Host, Settings, Shell},
 };
@@ -101,8 +103,6 @@ pub fn desktop(world: &mut World) -> (Desktop, String, String) {
     unsafe {
         std::env::set_var("IOSWITCH_PIPE", &name);
         std::env::set_var("IOSWITCH_DESKTOP", std::env::current_exe().unwrap());
-        // 进入终端时会查 Codex 的配置，不读用户自己的
-        std::env::set_var("CODEX_HOME", world.dir.join("no-codex"));
     }
     let server = ipc::start(
         core.clone(),
@@ -2374,7 +2374,7 @@ fn terminal_cli_opening_accepts_the_exit_of_an_updated_node() {
 #[test]
 fn terminal_cli_tool_configs_do_not_override_the_profile() {
     let mut world = World::new();
-    let (desktop, _a, _b) = desktop(&mut world);
+    let (desktop, a, _b) = desktop(&mut world);
     let other = format!("http://127.0.0.1:{}", world.port("http"));
     let write = |file: &str, text: String| {
         let path = world.dir.join(file);
@@ -2391,12 +2391,19 @@ fn terminal_cli_tool_configs_do_not_override_the_profile() {
         "pnpm/.npmrc",
         format!("proxy={other}\nhttps-proxy={other}\n"),
     );
-    write("codex/.env", format!("HTTPS_PROXY={other}\n"));
+    // 查的是默认 CLI 账号的配置，不是电脑原来的
+    let codex = desktop
+        .core
+        .add_account(&a, Platform::Gpt, "主账号", Browser::Edge)
+        .unwrap();
+    write(
+        &format!("browsers/{codex}/codex-home/.env"),
+        format!("HTTPS_PROXY={other}\n"),
+    );
     let log = world.dir.join("plain.log");
     let mut child = without_proxies(Command::new(&desktop.cli).arg("-c").current_dir(&world.dir))
         .env("ComSpec", cmd())
         .env("CARGO_HOME", world.dir.join("cargo"))
-        .env("CODEX_HOME", world.dir.join("codex"))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(fs::File::create(&log).unwrap())
@@ -2413,7 +2420,7 @@ fn terminal_cli_tool_configs_do_not_override_the_profile() {
     }
     let shown = read_when_ready(&log, |text| text.contains("不走档案"));
     assert!(
-        shown.contains("Codex") && shown.contains(r"codex\.env"),
+        shown.contains("Codex") && shown.contains(r"codex-home\.env"),
         "{shown}"
     );
     let _ = Command::new("taskkill")

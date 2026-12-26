@@ -1,13 +1,9 @@
 //! 默认收藏的图标。浏览器只在用户打开过网站后才有图标，这里提前放进它的图标库。
 //! 只在这个目录没有浏览器运行时写。
 
-use std::{
-    ffi::{CString, c_char, c_int, c_void},
-    fmt::Write,
-    io,
-    path::Path,
-    ptr,
-};
+use std::{fmt::Write, io, path::Path};
+
+use crate::sqlite;
 
 /// 收藏的网址，和图标原来的网址、16 和 32 像素的图
 pub struct Icon {
@@ -60,44 +56,8 @@ pub fn add(file: &Path, icons: &[Icon]) -> io::Result<()> {
     run(file, &sql)
 }
 
-// Windows 自带的 SQLite
-#[link(name = "winsqlite3", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn sqlite3_open(file: *const c_char, db: *mut *mut c_void) -> c_int;
-    fn sqlite3_exec(
-        db: *mut c_void,
-        sql: *const c_char,
-        row: *const c_void,
-        data: *mut c_void,
-        error: *mut *mut c_char,
-    ) -> c_int;
-    fn sqlite3_close(db: *mut c_void) -> c_int;
-}
-
 fn run(file: &Path, sql: &str) -> io::Result<()> {
-    let name = file.to_str().ok_or(io::ErrorKind::InvalidInput)?;
-    let (name, sql) = (CString::new(name)?, CString::new(sql)?);
-    let mut db = ptr::null_mut();
-    // SAFETY: 两个字符串在调用期间有效。打开失败时 db 也要关，为空时关闭什么都不做；
-    // 没提交的改动在关闭时退回
-    let code = unsafe {
-        let mut code = sqlite3_open(name.as_ptr(), &mut db);
-        if code == 0 {
-            code = sqlite3_exec(
-                db,
-                sql.as_ptr(),
-                ptr::null(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            );
-        }
-        sqlite3_close(db);
-        code
-    };
-    match code {
-        0 => Ok(()),
-        code => Err(io::Error::other(format!("图标库写不进去（{code}）"))),
-    }
+    sqlite::run(file, sql).map_err(|code| io::Error::other(format!("图标库写不进去（{code}）")))
 }
 
 #[cfg(test)]

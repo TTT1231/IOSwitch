@@ -2,11 +2,13 @@ pub mod accounts;
 pub mod app;
 mod badge;
 pub mod browser;
+mod codex;
 pub mod ipc;
 pub mod links;
 mod map;
 pub mod network;
 pub mod proxies;
+mod sqlite;
 pub mod terminals;
 mod tray;
 
@@ -95,6 +97,7 @@ pub fn run() {
             accounts::set_webrtc_guard,
             accounts::open_web,
             accounts::used_browsers,
+            codex::set_cli_account,
             links::choose_link,
             links::dismiss_link,
         ])

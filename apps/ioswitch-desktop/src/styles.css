@@ -1719,6 +1719,18 @@ button.field svg {
 .browser-entry {
     margin-bottom: 0;
 }
+.heirs {
+    margin-bottom: 8px;
+    color: var(--muted);
+}
+.heirs > p {
+    margin: 4px 0 6px;
+    padding: 0 24px;
+}
+.heirs > .choices {
+    max-height: 220px;
+    padding-bottom: 0;
+}
 .browser-note {
     min-height: 20px;
     margin: 10px 0 0;

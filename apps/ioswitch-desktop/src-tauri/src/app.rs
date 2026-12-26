@@ -56,6 +56,9 @@ pub struct SavedProfile {
     pub activated: bool,
     #[serde(default)]
     pub accounts: Vec<Account>,
+    /// 默认 CLI 账号的编号，终端里的 `codex` 用它的数据
+    #[serde(default)]
+    pub cli: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -152,6 +155,8 @@ pub struct Core {
     pub(crate) line: Mutex<()>,
     /// 用到浏览器数据时拿读锁，换存放位置时拿写锁
     pub(crate) web_data: RwLock<()>,
+    /// 建和删账号的 Codex 数据互斥，见 `use_codex`
+    pub(crate) codex: Mutex<()>,
     pub(crate) inner: Mutex<Inner>,
     /// 把主窗口显示到前面。测试里没有窗口
     pub(crate) show: OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -526,6 +531,7 @@ impl Core {
         };
         core.update_early();
         core.take_links();
+        core.serve_codex();
         Ok(core)
     }
 
@@ -539,6 +545,7 @@ impl Core {
         let core = Self::build(data_dir, default, clash_dir, settings);
         core.update_early();
         core.take_links();
+        core.serve_codex();
         Ok(core)
     }
 
@@ -602,6 +609,7 @@ impl Core {
             powershells,
             line: Mutex::new(()),
             web_data: RwLock::new(()),
+            codex: Mutex::new(()),
             inner: Mutex::new(Inner {
                 saved,
                 loaded: HashMap::new(),
@@ -982,6 +990,7 @@ impl Core {
                     node: node.into(),
                     activated: false,
                     accounts: vec![],
+                    cli: None,
                 });
                 if !running {
                     saved.current = Some(id.clone());
@@ -1013,6 +1022,7 @@ impl Core {
             self.stop()?;
         }
         let _data = self.use_web_data();
+        let _codex = self.use_codex();
         let gone = self.retire_accounts(id)?;
         let removed = lock(&self.inner).edit(&self.profiles_file, |saved| {
             saved.profiles.retain(|profile| profile.id != id);

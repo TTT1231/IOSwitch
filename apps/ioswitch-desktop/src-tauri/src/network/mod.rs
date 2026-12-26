@@ -264,6 +264,9 @@ pub type Updater = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// 接住受管终端里打开的外部网页
 pub type Linker = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// 档案的终端用哪个 Codex 数据目录。参数是档案编号
+pub type CodexHome = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+
 /// 正在使用的出口，供调用方保存
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exit {
@@ -347,6 +350,7 @@ struct Shared {
     /// 线路连不上时提前更新订阅。没有设置时只提示
     updater: Mutex<Option<Updater>>,
     linker: Mutex<Option<Linker>>,
+    codex: Mutex<Option<CodexHome>>,
     /// 给 Chrome 写了 WebRTC 策略，还没告诉用户
     chrome_policy: AtomicBool,
     /// 要先锁它再锁 `inner`
@@ -547,6 +551,7 @@ impl Manager {
             inner: Mutex::new(inner),
             updater: Mutex::new(None),
             linker: Mutex::new(None),
+            codex: Mutex::new(None),
             chrome_policy: AtomicBool::new(false),
             zone: Mutex::new(zone::Zone::default()),
         }))
@@ -560,6 +565,11 @@ impl Manager {
     /// 受管终端里打开的外部网页交给谁。没设时不拦日常浏览器
     pub fn set_linker(&self, linker: Linker) {
         *lock(&self.0.linker) = Some(linker);
+    }
+
+    /// 受管终端里的 `codex` 用哪个数据目录。没设时不动用户的 `CODEX_HOME`
+    pub fn set_codex(&self, home: CodexHome) {
+        *lock(&self.0.codex) = Some(home);
     }
 
     /// 换了 ipapi.is 密钥。下次检查起用新的，不自动重新检查

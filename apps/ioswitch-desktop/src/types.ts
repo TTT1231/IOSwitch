@@ -187,6 +187,8 @@ export interface Profile {
     node: string;
     activated: boolean;
     accounts: SavedAccount[];
+    /** 默认 CLI 账号的编号，终端里的 `codex` 用它 */
+    cli: string | null;
 }
 
 export interface Node {
