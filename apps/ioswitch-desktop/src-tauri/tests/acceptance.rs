@@ -170,12 +170,21 @@ impl World {
 
     /// 修改模拟服务的行为，返回到目前为止收到的请求
     fn control(&self, query: &str) -> Json {
-        let (_, body) = curl(&[
-            "--noproxy",
-            "*",
-            &format!("http://127.0.0.1:{}/?{query}", self.port("control")),
-        ]);
-        serde_json::from_str(&body).expect("模拟服务没有响应")
+        let url = format!("http://127.0.0.1:{}/?{query}", self.port("control"));
+        let start = Instant::now();
+        let (code, body) = curl(&["--noproxy", "*", &url]);
+        serde_json::from_str(&body).unwrap_or_else(|error| {
+            let (took, running) = (start.elapsed(), alive(self.mock.id()));
+            // TEMP 压测用
+            let port = self.port("control").to_string();
+            let net = Command::new("netstat").args(["-ano", "-p", "TCP"]).output().unwrap();
+            let net = String::from_utf8_lossy(&net.stdout).into_owned();
+            let lines: Vec<_> = net.lines().filter(|l| l.contains(&format!(":{port} "))).collect();
+            let listen = lines.iter().filter(|l| l.contains("LISTENING")).collect::<Vec<_>>();
+            let again: Vec<_> = (0..3).map(|_| { let t = Instant::now(); let r = curl(&["--noproxy", "*", &url]); (r.0, r.1.len(), t.elapsed()) }).collect();
+            eprintln!("TEMP 端口 {port} 模拟服务 {} 监听 {listen:?} 连接 {} 总行 {} 再试 {again:?}", self.mock.id(), lines.len(), net.lines().count());
+            panic!("模拟服务没有响应：{error}，状态 {code}，用时 {took:?}，进程还在 {running}")
+        })
     }
 
     fn saw(&self, kind: &str, text: &str) -> bool {
@@ -309,7 +318,7 @@ fn wait(mut done: impl FnMut() -> bool) -> bool {
 /// 返回 (状态码, 响应体)，连接失败时状态码为 000
 fn curl(args: &[&str]) -> (String, String) {
     let output = Command::new("curl.exe")
-        .args(["-s", "-k", "-m", "8", "-w", "\n%{http_code}"])
+        .args(["-s", "-S", "-k", "-m", "8", "-w", "\n%{http_code}"])
         .args(args)
         .env_remove("http_proxy")
         .env_remove("https_proxy")
@@ -317,6 +326,10 @@ fn curl(args: &[&str]) -> (String, String) {
         .env_remove("no_proxy")
         .output()
         .unwrap();
+    if !output.status.success() {
+        // 只在用例失败时看得到，用来分清超时、拒绝和断开
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     let (body, code) = text.rsplit_once('\n').unwrap();
     (code.into(), body.into())
