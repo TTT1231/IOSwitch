@@ -290,7 +290,7 @@ fn web_opens_each_account_in_its_own_browser() {
         let sites = saved["roots"]["bookmark_bar"]["children"]
             .as_array()
             .unwrap();
-        assert_eq!(sites.len(), 4, "{browser}");
+        assert_eq!(sites.len(), 5, "{browser}");
         assert!(saved["checksum"].is_string(), "{browser} 没有读收藏");
     }
     assert_eq!(
