@@ -468,6 +468,111 @@ fn web_is_guarded_without_the_extension_or_policy() {
     assert!(web.is_open(&gpt) && web.is_open(&claude));
 }
 
+/// 防护都没生效时，核对页要测出 WebRTC 直连，不打开窗口。同一个参数写两次只认最后一个，用它盖掉兜底的
+#[test]
+fn web_stays_closed_when_webrtc_is_unguarded() {
+    let web = Web::with(|settings| {
+        settings.browser.args.extend(
+            [
+                "--disable-extensions",
+                "--webrtc-ip-handling-policy=default",
+            ]
+            .map(OsString::from),
+        );
+    });
+    let gpt = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    let claude = web.add(Platform::Claude, "工作", Browser::Chrome);
+    thread::scope(|scope| {
+        for id in [&gpt, &claude] {
+            scope.spawn(|| {
+                let error = web.core.open_web(id).unwrap_err();
+                assert!(error.contains("WebRTC 防护未开启"), "{error}");
+            });
+        }
+    });
+    // 写扩展或策略失败也是同样的提示，确认两个浏览器都真的核对过
+    assert!(web.world.control("")["web_exit"].as_u64().unwrap() >= 2);
+    assert!(web.states().is_empty());
+    assert!(!web.visited(NEW_TAB), "没通过却打开了窗口");
+    assert_eq!(web.roots(&gpt), NONE);
+    assert_eq!(web.roots(&claude), NONE);
+}
+
+/// 新目录自动登录了微软账号时不打开，并清掉这个目录。以前就有的目录里是用户自己登录的，不能清
+#[test]
+fn web_clears_only_a_new_directory_signed_in_by_itself() {
+    const SIGNED_IN: &str = r#"{"account_info":[{"account_id":"1"}]}"#;
+    let web = Web::with(|settings| {
+        // CI 没有登录微软账号。让 Edge 用别的目录，账号目录里的登录由测试来写，不会被 Edge 盖掉
+        let mut dir = OsString::from("--user-data-dir=");
+        dir.push(settings.log_file.with_file_name("edge-elsewhere"));
+        settings.browser.args.push(dir);
+    });
+    web.core.set_webrtc_guard(false).unwrap();
+    let new = web.add(Platform::Gpt, "新账号", Browser::Edge);
+    let old = web.add(Platform::Gpt, "旧账号", Browser::Edge);
+    let prefs = |id: &str| web.user(id, Browser::Edge).join("Preferences");
+    let keep = web.user(&old, Browser::Edge).join("keep.txt");
+    fs::create_dir_all(keep.parent().unwrap()).unwrap();
+    fs::write(&keep, "登录").unwrap();
+    fs::write(prefs(&old), SIGNED_IN).unwrap();
+
+    // 第一次查出口不回应，留出时间写登录
+    web.world.control("web_hang=1");
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(wait_long(|| web.world.control("")["web_exit"] != 0));
+            fs::write(prefs(&new), SIGNED_IN).unwrap();
+        });
+        web.assert_blocked(&new, "自动登录了微软账号");
+    });
+    assert!(!web.dir(&new).join("edge").exists(), "没有清掉新目录");
+    assert!(!web.dir(&new).join("edge.json").exists());
+
+    web.core.open_web(&old).unwrap();
+    assert!(web.is_open(&old));
+    assert!(keep.exists(), "清掉了用户的数据");
+    let signed_in = &preferences(&web.user(&old, Browser::Edge))["account_info"];
+    assert_eq!(signed_in[0]["account_id"], "1");
+}
+
+/// 浏览器一直不交回结果时，到了整体上限就结束它，不等它自己退出
+#[test]
+fn web_stays_closed_when_the_check_times_out() {
+    let web = Web::with(|settings| {
+        settings.browser.check = Duration::from_secs(5);
+        // 一次请求就比整体上限久
+        settings.browser.request = Duration::from_secs(30);
+    });
+    web.core.set_webrtc_guard(false).unwrap();
+    let id = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    web.world.control("web_hang=99");
+    web.assert_blocked(&id, "核对超时");
+    let log = fs::read_to_string(web.world.dir.join("exit-probe.log")).unwrap();
+    assert!(log.contains("失败：浏览器没有按时交回结果"), "{log}");
+}
+
+/// 核对到一半浏览器自己退出时马上报错，不等到超时。再点一次能打开
+#[test]
+fn web_can_be_retried_after_the_browser_exits_during_the_check() {
+    let web = Web::with(|settings| settings.browser.request = Duration::from_secs(8));
+    web.core.set_webrtc_guard(false).unwrap();
+    let id = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    web.world.control("web_hang=99");
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(wait_long(|| web.world.control("")["web_exit"] != 0));
+            kill(web.roots(&id)[0]);
+        });
+        web.assert_blocked(&id, "Edge 没能打开，请重试");
+    });
+    let log = fs::read_to_string(web.world.dir.join("exit-probe.log")).unwrap();
+    assert!(log.contains("失败：浏览器没交回结果就退出了"), "{log}");
+    web.world.control("web_hang=");
+    web.core.open_web(&id).unwrap();
+    assert!(web.is_open(&id));
+}
+
 /// IOSwitch 带着 Windows 的兼容性标记启动时，两个浏览器照样打得开
 #[test]
 fn web_opens_when_started_with_a_compat_layer() {
