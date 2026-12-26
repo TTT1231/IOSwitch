@@ -11,7 +11,7 @@ use ioswitch_desktop_lib::{
 use ioswitch_terminal::{
     fence::{self, Fence, Problem},
     process::Process,
-    webrtc::Policy,
+    webrtc::{Policy, Root, read_text},
 };
 
 use super::{direct::Direct, poll::Poll, *};
@@ -970,6 +970,123 @@ fn web_language_follows_the_exit_region() {
     assert_eq!(check.language.result, Match::Own);
     assert_ne!(check.language.actual.as_deref(), Some("zh-TW"));
     assert_ne!(country(), 0x5457);
+}
+
+/// 时区和节点不一致时照样打开，只在检查结果里标出来；一致时标为一致
+#[test]
+fn web_opens_and_tells_whether_the_timezone_matches() {
+    let web = Web::with(|settings| settings.ip_check = Some(check_plan()));
+    web.core.set_webrtc_guard(false).unwrap();
+    let id = web.add(Platform::Gpt, "主账号", Browser::Edge);
+    let open = |zone: &str| {
+        web.world.control(&format!("check_zone={zone}"));
+        web.core.recheck().unwrap();
+        // 时区由 IPPure 给，等它查到再打开，不然用的是按国家推的
+        let found = || web.core.snapshot().manager.ip_check;
+        assert!(wait(|| found().is_some_and(|check| check.quality.is_some())));
+        web.core.open_web(&id).unwrap();
+        assert!(web.is_open(&id), "{zone}");
+        let check = web.states().remove(0).check.unwrap();
+        web.core.network().close_browser(&id);
+        check.timezone
+    };
+    // 每台电脑的时区不一样，先看浏览器读到的是什么
+    let first = open("Asia/Tokyo");
+    let own = first.actual.clone().unwrap();
+    let other = if own == "Asia/Tokyo" {
+        open("Europe/London")
+    } else {
+        first
+    };
+    assert_eq!(other.result, Match::Different, "{other:?}");
+    // 浏览器把 Etc/UTC 写成 UTC
+    let same = open(if own == "UTC" { "Etc/UTC" } else { &own });
+    assert_eq!(same.result, Match::Same, "{same:?}");
+}
+
+/// 当前用户注册表里测试用的键，用完连里面的一起删
+struct TestKey(String);
+
+impl TestKey {
+    fn set(&self, key: &str, name: &str, value: &str) {
+        let key = format!(r"HKCU\{}\{key}", self.0);
+        self.reg(&["add", &key, "/v", name, "/t", "REG_SZ", "/d", value, "/f"]);
+    }
+
+    fn reg(&self, args: &[&str]) {
+        let out = Command::new("reg.exe").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+    }
+}
+
+impl Drop for TestKey {
+    fn drop(&mut self) {
+        let _ = Command::new("reg.exe")
+            .args(["delete", &format!(r"HKCU\{}", self.0), "/f"])
+            .output();
+    }
+}
+
+/// 公司等别处已经给 Chrome 设了别的 WebRTC 策略：不打开，也不改那条策略。Edge 不用策略，照常打开
+#[test]
+fn web_stays_closed_when_another_policy_controls_webrtc() {
+    let web = Web::new();
+    // 和 `Web::with` 里测试用的策略是同一个键
+    let key = TestKey(format!(r"Software\IOSwitch-test-{}", std::process::id()));
+    key.set("Chrome", "WebRtcIPHandling", "default");
+    let chrome = web.add(Platform::Gpt, "主账号", Browser::Chrome);
+    web.assert_blocked(&chrome, "Chrome 的 WebRTC 设置被其他策略占用");
+    let left = read_text(
+        Root::User,
+        &format!(r"{}\Chrome", key.0),
+        "WebRtcIPHandling",
+    );
+    assert_eq!(left.unwrap().as_deref(), Some("default"));
+    let edge = web.add(Platform::Gpt, "备用", Browser::Edge);
+    web.core.open_web(&edge).unwrap();
+    assert!(web.is_open(&edge));
+}
+
+/// 管理策略指定了浏览器的数据目录时，几个账号会用到同一份数据，所以不打开
+#[test]
+fn web_stays_closed_when_a_policy_forces_the_data_directory() {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RegCloseKey, RegOpenKeyW, RegOverridePredefKey,
+    };
+    let web = Web::new();
+    let ids = Browser::ALL.map(|browser| web.add(Platform::Gpt, browser.name(), browser));
+    let key = TestKey(format!(
+        r"Software\IOSwitch-test-{}-policies",
+        std::process::id()
+    ));
+    for policy in [r"Microsoft\Edge", r"Google\Chrome"] {
+        key.set(
+            &format!(r"SOFTWARE\Policies\{policy}"),
+            "UserDataDir",
+            r"C:\shared",
+        );
+    }
+    // 只让本进程把测试用的键当成当前用户的注册表，真正的策略不动
+    let name: Vec<u16> = key.0.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: 名字以 0 结尾，打开的句柄用完关闭
+    unsafe {
+        let mut fake = std::ptr::null_mut();
+        assert_eq!(RegOpenKeyW(HKEY_CURRENT_USER, name.as_ptr(), &mut fake), 0);
+        assert_eq!(RegOverridePredefKey(HKEY_CURRENT_USER, fake), 0);
+        RegCloseKey(fake);
+    }
+    let errors = ids.each_ref().map(|id| web.core.open_web(id));
+    // SAFETY: 恢复成真正的当前用户
+    assert_eq!(
+        unsafe { RegOverridePredefKey(HKEY_CURRENT_USER, std::ptr::null_mut()) },
+        0
+    );
+    for (id, error) in ids.iter().zip(errors) {
+        let error = error.unwrap_err();
+        assert!(error.contains("的管理策略指定了数据目录"), "{error}");
+        assert_eq!(web.roots(id), NONE);
+    }
+    assert!(web.states().is_empty());
 }
 
 /// 节点不符合账号所属平台的条件就不打开，查不到的也算。GPT 只看出口地区，没有密钥也能打开

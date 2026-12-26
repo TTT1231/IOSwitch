@@ -5,7 +5,7 @@
 //   socks=on|off、doh=on|off、doh_off=cf|google|both、doh_keep=on（DoH 响应后不断开）、exit=<IP>|none、exit_failures=<次数>、exit_delay=<毫秒>（出口探测晚这么久才回应）。
 // 中转：fail_relay=<编号> 拒绝连接，hang_relay=<编号> 不回应，relay_key=<密码> 换掉 relay_k 的密码。
 // 出口和 DNS 检查：check_loc=<网站看到的地区>、check_trace=ok|limit、check_delay=<毫秒>、
-//   check_dns=<逗号分开的 DNS 服务器>、check_geo=<IP>=<地区>,…（没列的按 check_loc）、
+//   check_zone=<IPPure 认成的时区>、check_dns=<逗号分开的 DNS 服务器>、check_geo=<IP>=<地区>,…（没列的按 check_loc）、
 //   check_more=on|off（browserleaks 和 surfshark 打不开）、
 //   check_google=<登录页、服务条款、YouTube 认成的地区，逗号分开，- 是打不开>（没写的按 check_loc）。ipapi.is 的密钥是 bad 时按无效处理。
 //   check_asn=<ASN 注册地>、check_score=<IPPure 系数>、check_risk=<逗号分开的风险标记，例如 vpn,tor>。
@@ -174,6 +174,7 @@ async function ipCheck(url, res) {
                 asOrganization: "Mock ISP",
                 countryCode: mode.check_loc,
                 city: "Tokyo",
+                timezone: mode.check_zone,
                 fraudScore: Number(mode.check_score),
                 isResidential: false,
                 isBroadcast: false,
