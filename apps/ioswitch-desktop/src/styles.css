@@ -1719,14 +1719,6 @@ button.field svg {
 .browser-entry {
     margin-bottom: 0;
 }
-.cli-outside {
-    gap: 24px;
-    color: var(--text);
-}
-.cli-outside small {
-    display: block;
-    font-size: 13px;
-}
 .heirs {
     margin-bottom: 8px;
     color: var(--muted);

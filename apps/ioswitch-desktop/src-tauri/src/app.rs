@@ -100,8 +100,6 @@ pub struct Snapshot {
     pub web_failures: Vec<WebFailure>,
     /// 终端里打开的网页，等用户选账号
     pub link: Option<links::Pending>,
-    /// IOSwitch 以外的终端也在用的账号
-    pub cli_outside: Option<String>,
 }
 
 struct AppTarget {
@@ -515,7 +513,6 @@ impl Core {
                 Box::new(ioswitch_terminal::zone::System),
                 std::env::current_exe().ok(),
             )));
-            settings.codex = Some(ioswitch_terminal::codex::Outside::default());
         }
         let core = Self::build(data_dir, default, clash_dir, settings);
         #[cfg(feature = "desktop-e2e")]
@@ -710,7 +707,6 @@ impl Core {
             browsers_moved: inner.saved.browsers_dir.is_some(),
             web_failures: inner.web_failures.clone(),
             link: inner.links.pending.clone(),
-            cli_outside: self.outside_account(&inner.saved),
         }
     }
 
@@ -1027,11 +1023,6 @@ impl Core {
         }
         let _data = self.use_web_data();
         let _codex = self.use_codex();
-        let outside = self.outside().filter(|used| {
-            let inner = lock(&self.inner);
-            let profile = inner.saved.find(id);
-            profile.is_ok_and(|profile| profile.accounts.iter().any(|item| item.id == *used))
-        });
         let gone = self.retire_accounts(id)?;
         let removed = lock(&self.inner).edit(&self.profiles_file, |saved| {
             saved.profiles.retain(|profile| profile.id != id);
@@ -1049,10 +1040,7 @@ impl Core {
             // 没删完的下次打开软件时接着删
             let _ = fs::remove_dir_all(dir);
         }
-        match outside {
-            Some(_) => self.go_outside(None),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// 选好节点就留一份底稿，之后来源变了也能激活。解析不了时留到激活时再报错

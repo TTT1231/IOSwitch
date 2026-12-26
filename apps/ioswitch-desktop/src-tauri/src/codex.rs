@@ -12,14 +12,13 @@ use tauri::State;
 
 use crate::{
     accounts::{Account, Platform},
-    app::{Core, Saved, SavedProfile, blocking, lock},
+    app::{Core, SavedProfile, blocking, lock},
     sqlite,
 };
 
 const FOLDER: &str = "codex-home";
 /// 从来不建。指到这里时 `codex` 会报错退出，不会退回用户目录下的 `.codex`
 const NOWHERE: &str = "no-default-codex-account";
-const OUTSIDE: &str = "没能改 IOSwitch 以外的终端，请重试";
 
 fn home(root: &Path, id: &str) -> PathBuf {
     root.join(id).join(FOLDER)
@@ -141,68 +140,12 @@ impl Core {
 
     /// 换档案的默认 CLI 账号。之后新开的终端用它，已经开着的不变
     pub fn set_cli_account(&self, profile: &str, id: &str) -> Result<(), String> {
-        let _data = self.use_web_data();
-        let _codex = self.use_codex();
-        let old = {
-            let mut inner = lock(&self.inner);
-            let saved = inner.saved.find(profile)?;
-            saved.gpt(id)?;
-            let old = saved.cli_account().map(|account| account.id.clone());
-            inner.edit(&self.profiles_file, |saved| {
-                saved.find_mut(profile)?.cli = Some(id.into());
-                Ok(())
-            })?;
-            old
-        };
-        let used = self.outside();
-        if used.is_some() && used == old {
-            return self.go_outside(Some(id));
-        }
-        Ok(())
-    }
-
-    /// 默认 CLI 账号要不要也用于 IOSwitch 以外的终端
-    pub fn set_cli_outside(&self, profile: &str, on: bool) -> Result<(), String> {
-        let _data = self.use_web_data();
-        let _codex = self.use_codex();
-        if !on {
-            return self.go_outside(None);
-        }
-        let id = {
-            let inner = lock(&self.inner);
-            let account = inner.saved.find(profile)?.cli_account();
-            account.ok_or("先选一个默认 CLI 账号")?.id.clone()
-        };
-        self.go_outside(Some(&id))
-    }
-
-    /// IOSwitch 以外的终端现在用哪个账号。查的是 Windows 里的环境变量，不另外保存，
-    /// 用户自己改过就不算
-    pub(crate) fn outside_account(&self, saved: &Saved) -> Option<String> {
-        let now = self.manager.settings().codex.as_ref()?.current().ok()??;
-        let root = self.browsers_root(saved);
-        saved
-            .profiles
-            .iter()
-            .flat_map(|profile| &profile.accounts)
-            .find(|account| home(&root, &account.id).to_string_lossy() == now)
-            .map(|account| account.id.clone())
-    }
-
-    pub(crate) fn outside(&self) -> Option<String> {
-        self.outside_account(&lock(&self.inner).saved)
-    }
-
-    /// 让 IOSwitch 以外的终端换成这个账号，没给就恢复原样
-    pub(crate) fn go_outside(&self, id: Option<&str>) -> Result<(), String> {
-        let outside = self.manager.settings().codex.as_ref().ok_or(OUTSIDE)?;
-        let Some(id) = id else {
-            return outside.restore().map_err(|_| OUTSIDE.into());
-        };
-        let home = home(&self.ready_browsers_dir()?, id);
-        prepare(&home)
-            .and_then(|()| outside.set(&home.to_string_lossy()))
-            .map_err(|_| OUTSIDE.into())
+        let mut inner = lock(&self.inner);
+        inner.saved.find(profile)?.gpt(id)?;
+        inner.edit(&self.profiles_file, |saved| {
+            saved.find_mut(profile)?.cli = Some(id.into());
+            Ok(())
+        })
     }
 
     /// 终端打开时从这里问用哪个目录
@@ -221,15 +164,6 @@ pub async fn set_cli_account(
     id: String,
 ) -> Result<(), String> {
     blocking(core, move |core| core.set_cli_account(&profile, &id)).await
-}
-
-#[tauri::command]
-pub async fn set_cli_outside(
-    core: State<'_, Arc<Core>>,
-    profile: String,
-    on: bool,
-) -> Result<(), String> {
-    blocking(core, move |core| core.set_cli_outside(&profile, on)).await
 }
 
 #[cfg(test)]

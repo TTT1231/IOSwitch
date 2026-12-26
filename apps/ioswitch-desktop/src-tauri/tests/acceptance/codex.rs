@@ -1,10 +1,8 @@
 //! 每个 GPT 账号自己的 Codex 数据，和档案的默认 CLI 账号。终端是真的，`codex` 不用装。
-//! 「IOSwitch 以外的终端」写到测试用的注册表键里，不动电脑的环境变量。
 
 use std::process::{Command, Stdio};
 
 use ioswitch_desktop_lib::{accounts::Platform, app::Core, browser::Browser, network::Shell};
-use ioswitch_terminal::codex::Outside;
 
 use super::terminal_cli::{
     bash, bash_home, cmd, desktop, read_when_ready, shell_app, type_into, windows_powershell,
@@ -30,53 +28,6 @@ fn cli_of(core: &Core, profile: &str) -> Option<String> {
     let profiles = core.snapshot().profiles;
     let found = profiles.into_iter().find(|item| item.id == profile);
     found.unwrap().cli
-}
-
-/// 用完连里面的一起删
-struct TestKey(String);
-
-impl TestKey {
-    fn install(world: &mut World) -> Self {
-        let key = Self(format!(
-            r"Software\IOSwitch-test-codex-{}",
-            std::process::id()
-        ));
-        world.settings.codex = Some(Outside::testing(&key.0));
-        key
-    }
-
-    fn reg(&self, args: &[&str]) -> std::process::Output {
-        let key = format!(r"HKCU\{}\Environment", self.0);
-        Command::new("reg.exe")
-            .arg(args[0])
-            .arg(key)
-            .args(&args[1..])
-            .output()
-            .unwrap()
-    }
-
-    /// 像用户自己在系统设置里改一样
-    fn user_sets(&self, value: &str) {
-        let args = ["add", "/v", "CODEX_HOME", "/d", value, "/f"];
-        assert!(self.reg(&args).status.success());
-    }
-
-    fn holds(&self, value: &Path) -> bool {
-        let shown = self.reg(&["query", "/v", "CODEX_HOME"]).stdout;
-        String::from_utf8_lossy(&shown).contains(&*value.to_string_lossy())
-    }
-
-    fn empty(&self) -> bool {
-        !self.reg(&["query", "/v", "CODEX_HOME"]).status.success()
-    }
-}
-
-impl Drop for TestKey {
-    fn drop(&mut self) {
-        let _ = Command::new("reg.exe")
-            .args(["delete", &format!(r"HKCU\{}", self.0), "/f"])
-            .output();
-    }
 }
 
 /// 三种受管终端、只执行一条命令的终端和 `ioswitch -c` 都用默认账号的目录。电脑原来设的、
@@ -262,67 +213,4 @@ fn codex_default_account_changes_and_removal() {
     fs::rename(&disk, &gone).unwrap();
     assert_eq!(core.codex_home(&profile), moved);
     assert!(!disk.exists());
-}
-
-/// 勾选「同时用于 IOSwitch 以外的终端」后，跟着默认账号和存放位置走；取消、删账号、删档案都恢复原样；
-/// 用户后来自己改的不覆盖
-#[test]
-fn codex_outside_follows_the_default_and_is_restored() {
-    let mut world = World::new();
-    let key = TestKey::install(&mut world);
-    let core = world.open();
-    let proxy = import(&world, &core);
-    let profile = core.create_profile("工作", &proxy, "出口").unwrap();
-    assert!(core.set_cli_outside(&profile, true).is_err(), "还没有账号");
-    let first = add(&core, &profile, "一号");
-    let second = add(&core, &profile, "二号");
-    let third = add(&core, &profile, "三号");
-    let used = || core.snapshot().cli_outside;
-    let mine = Path::new(r"D:\mine\.codex");
-    key.user_sets(&mine.to_string_lossy());
-    assert_eq!(used(), None);
-
-    core.set_cli_outside(&profile, true).unwrap();
-    let home = core.codex_home(&profile);
-    assert!(key.holds(&home) && home.is_dir());
-    assert_eq!(used().as_ref(), Some(&first));
-    core.set_cli_account(&profile, &second).unwrap();
-    assert!(key.holds(&core.codex_home(&profile)));
-    assert_eq!(used().as_ref(), Some(&second));
-    core.set_browsers_dir(Some(&world.dir.join("disk")))
-        .unwrap();
-    assert!(key.holds(&core.codex_home(&profile)));
-    core.set_browsers_dir(None).unwrap();
-    core.remove_account(&profile, &second, Some(&third))
-        .unwrap();
-    assert!(key.holds(&core.codex_home(&profile)));
-    // 删的不是在用的，不影响
-    core.remove_account(&profile, &first, None).unwrap();
-    assert_eq!(used().as_ref(), Some(&third));
-    core.set_cli_outside(&profile, false).unwrap();
-    assert!(key.holds(mine) && used().is_none());
-
-    core.set_cli_outside(&profile, true).unwrap();
-    core.remove_account(&profile, &third, None).unwrap();
-    assert!(key.holds(mine));
-
-    add(&core, &profile, "四号");
-    core.set_cli_outside(&profile, true).unwrap();
-    let later = Path::new(r"D:\later\.codex");
-    key.user_sets(&later.to_string_lossy());
-    assert_eq!(used(), None, "用户改过就不算在用");
-    core.delete_profile(&profile).unwrap();
-    assert!(key.holds(later));
-
-    assert!(
-        key.reg(&["delete", "/v", "CODEX_HOME", "/f"])
-            .status
-            .success()
-    );
-    let profile = core.create_profile("另一个", &proxy, "出口").unwrap();
-    add(&core, &profile, "一号");
-    core.set_cli_outside(&profile, true).unwrap();
-    assert!(!key.empty());
-    core.delete_profile(&profile).unwrap();
-    assert!(key.empty(), "原来没有，删掉档案后也不该有");
 }

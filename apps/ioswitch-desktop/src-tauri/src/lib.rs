@@ -98,7 +98,6 @@ pub fn run() {
             accounts::open_web,
             accounts::used_browsers,
             codex::set_cli_account,
-            codex::set_cli_outside,
             links::choose_link,
             links::dismiss_link,
         ])

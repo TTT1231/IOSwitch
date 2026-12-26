@@ -38,7 +38,6 @@ pub use browser::{Launch as BrowserLaunch, WebState};
 use clash::Download;
 pub(crate) use config::WEB_HOST;
 pub use config::render;
-use ioswitch_terminal::codex::Outside;
 use ioswitch_terminal::fence::{Fence, Problem, Watch};
 pub use ioswitch_terminal::protocol::Shell;
 use ioswitch_terminal::zone::Keeper;
@@ -153,8 +152,6 @@ pub struct Settings {
     pub browser: crate::browser::Options,
     /// 改 Windows 的时区。为空时不改，测试不能动电脑的时区
     pub zone: Option<Arc<Keeper>>,
-    /// 改 IOSwitch 以外的终端用的 Codex 账号。为空时不能改，测试不能动电脑的环境变量
-    pub codex: Option<Outside>,
 }
 
 impl Settings {
@@ -190,7 +187,6 @@ impl Settings {
             fence: None,
             browser: crate::browser::Options::default(),
             zone: None,
-            codex: None,
         }
     }
 }

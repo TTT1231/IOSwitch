@@ -165,7 +165,6 @@ impl Core {
         if new == old {
             return Ok(());
         }
-        let outside = self.outside();
         if new.starts_with(&old) || old.starts_with(&new) {
             return Err(UNUSABLE.into());
         }
@@ -206,10 +205,7 @@ impl Core {
         }
         moved.finish();
         clean(&old);
-        match outside {
-            Some(id) => self.go_outside(Some(&id)),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// 上次没删完的账号数据
@@ -297,7 +293,6 @@ impl Core {
         };
         let _data = self.use_web_data();
         let _codex = self.use_codex();
-        let outside = self.outside().is_some_and(|used| used == id);
         let root = self.ready_browsers_dir()?;
         self.manager.close_browser(id);
         let gone = files::retire(&root, id).map_err(|_| BUSY.to_string())?;
@@ -316,11 +311,7 @@ impl Core {
                 Err(_) => files::unretire(&gone),
             }
         }
-        result?;
-        if outside {
-            return self.go_outside(heir);
-        }
-        Ok(())
+        result
     }
 
     /// 准备删除一个档案下全部账号的数据，返回删除和放回要用的目录

@@ -307,11 +307,9 @@ export function accountMenu(profile: Profile, id: string) {
     if (!account) return [];
     return [
         { value: "browser", name: "浏览器设置", icon: "gear", note: browserName(account.browser), used: false },
-        ...(account.kind !== "GPT"
-            ? []
-            : id === profile.cli
-              ? [{ value: "cli-outside", name: "CLI 设置", icon: "term", used: false }]
-              : [{ value: "cli", name: "设为默认 CLI 账号", icon: "term", used: false }]),
+        ...(account.kind === "GPT" && id !== profile.cli
+            ? [{ value: "cli", name: "设为默认 CLI 账号", icon: "term", used: false }]
+            : []),
         { value: "remove", name: "删除", icon: "trash", used: false, divided: true },
     ];
 }
@@ -321,7 +319,6 @@ export function pickAccountMenu(profile: Profile | undefined, id: string, value:
     if (!account || !profile) return;
     if (value === "browser") return void openBrowser(account);
     if (value === "cli") return void setCli(profile, account);
-    if (value === "cli-outside") return drawCli(account);
     if (value !== "remove") return;
     const what = account.kind === "GPT" ? "登录、对话和网页版的数据都会删除" : "登录状态也会清除";
     openDialog(
@@ -345,31 +342,6 @@ async function setCli(profile: Profile, account: Account) {
     if (saving) return;
     const problem = await call("set_cli_account", { profile: profile.id, id: account.id });
     toast(problem || `新打开的终端里，codex 用 ${account.name}`, Boolean(problem));
-}
-
-/** 正在改 IOSwitch 以外的终端 */
-let cliBusy = false;
-
-function drawCli(account: Account) {
-    const on = host?.snapshot()?.cli_outside === account.id;
-    openDialog(
-        "CLI 设置",
-        `<div class="dbody"><label class="row pref cli-outside"><span>同时用于 IOSwitch 以外的终端<small class="muted">在外面用时不走档案代理</small></span><input type="checkbox" role="switch" class="switch" id="cli-outside" data-id="${account.id}" ${on ? "checked" : ""} ${cliBusy ? "disabled" : ""} /></label></div>`,
-    );
-}
-
-async function setOutside(profile: Profile, account: Account, input: HTMLInputElement) {
-    if (cliBusy) return;
-    const on = input.checked;
-    cliBusy = true;
-    const request = call("set_cli_outside", { profile: profile.id, on });
-    drawCli(account);
-    const problem = await request;
-    cliBusy = false;
-    // 没改成时开关退回原来的位置
-    if (problem) input.checked = !on;
-    if (input.isConnected) drawCli(account);
-    toast(problem || (on ? "新打开的终端都会用这个账号" : "已恢复原来的设置"), Boolean(problem));
 }
 
 /** 弹窗里正在选的浏览器。`used` 是这个账号用过的，换到没用过的要重新登录 */
@@ -547,12 +519,6 @@ export function bindAccounts(next: Host) {
     document.addEventListener("change", event => {
         const input = event.target;
         if (!(input instanceof HTMLInputElement)) return;
-        if (input.id === "cli-outside") {
-            const profile = currentProfile();
-            const account = findAccount(profile, input.dataset.id ?? "");
-            if (profile && account) void setOutside(profile, account, input);
-            return;
-        }
         if (input.name !== "browser") return;
         chosen = input.value === "chrome" ? "chrome" : "edge";
         if (input.form?.id === "account-browser") drawBrowser();
