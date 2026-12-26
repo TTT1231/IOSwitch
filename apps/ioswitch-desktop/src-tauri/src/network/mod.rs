@@ -155,6 +155,8 @@ pub struct Settings {
     pub browser: crate::browser::Options,
     /// ChatGPT 桌面应用
     pub desktop: DesktopOptions,
+    /// 账号数据默认放哪。为空时放在 IOSwitch 自己的数据目录里，测试用
+    pub accounts_dir: Option<PathBuf>,
     /// 测试用：代替 `codex` 的程序和参数。为空时用电脑上装的
     pub codex: Option<(PathBuf, Vec<OsString>)>,
     /// 改 Windows 的时区。为空时不改，测试不能动电脑的时区
@@ -194,6 +196,7 @@ impl Settings {
             fence: None,
             browser: crate::browser::Options::default(),
             desktop: DesktopOptions::default(),
+            accounts_dir: None,
             codex: None,
             zone: None,
         }
@@ -362,6 +365,8 @@ struct Shared {
     updater: Mutex<Option<Updater>>,
     linker: Mutex<Option<Linker>>,
     codex: Mutex<Option<CodexHome>>,
+    /// 应用都关掉以后再做的事
+    after: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// 给 Chrome 写了 WebRTC 策略，还没告诉用户
     chrome_policy: AtomicBool,
     /// 要先锁它再锁 `inner`
@@ -566,6 +571,7 @@ impl Manager {
             updater: Mutex::new(None),
             linker: Mutex::new(None),
             codex: Mutex::new(None),
+            after: Mutex::new(None),
             chrome_policy: AtomicBool::new(false),
             zone: Mutex::new(zone::Zone::default()),
         }))
@@ -584,6 +590,11 @@ impl Manager {
     /// 受管终端里的 `codex` 用哪个数据目录。没设时不动用户的 `CODEX_HOME`
     pub fn set_codex(&self, home: CodexHome) {
         *lock(&self.0.codex) = Some(home);
+    }
+
+    /// 档案停下、换线路、出问题全部关闭时，应用都关掉以后调用
+    pub fn set_after(&self, after: impl Fn() + Send + 'static) {
+        *lock(&self.0.after) = Some(Box::new(after));
     }
 
     /// 换了 ipapi.is 密钥。下次检查起用新的，不自动重新检查
@@ -1309,6 +1320,9 @@ impl Shared {
         };
         let core_pid = session.endpoint.core_pid;
         drop(session);
+        if let Some(after) = &*lock(&self.after) {
+            after();
+        }
         if !left.is_empty() {
             return Err(Error::Leftover(left));
         }

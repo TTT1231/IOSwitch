@@ -42,17 +42,15 @@ const BROWSER: &str = "BROWSER";
 /// gh 先认它。gh 按 Unix 的规则拆命令，路径要加引号、用正斜杠
 const GH_BROWSER: &str = "GH_BROWSER";
 
-/// 不管是不是默认浏览器都拦。explorer 会把网址转交给桌面，再打开默认浏览器
-const BROWSERS: [&str; 4] = ["chrome.exe", "msedge.exe", "firefox.exe", "explorer.exe"];
-/// 带这些参数的是自动化或自己配好的浏览器，或者浏览器自己的子进程和后台启动，没有要打开的窗口
-const OWN_SETUP: [&str; 9] = [
+/// 不管是不是默认浏览器都拦。别的浏览器只有设成默认时才拦，登录链接会用它打开。explorer 会把网址转交给桌面，再打开默认浏览器
+const BROWSERS: [&str; 3] = ["chrome.exe", "msedge.exe", "explorer.exe"];
+/// 带这些参数的不管：自己指定了数据目录，用不到日常浏览器的登录；没有窗口；
+/// 或者是浏览器自己的子进程和后台启动
+const OWN_SETUP: [&str; 6] = [
     "type",
     "user-data-dir",
     "profile",
     "headless",
-    "proxy-server",
-    "remote-debugging-port",
-    "remote-debugging-pipe",
     "contentproc",
     "no-startup-window",
 ];
@@ -120,11 +118,13 @@ fn page<'a>(args: &'a [String], browser: &str) -> Option<&'a str> {
     if own {
         return None;
     }
-    // 单独一个窗口的网页应用写成 `--app=网址`
-    let values = || {
-        args.iter()
-            .map(|arg| arg.strip_prefix("--app=").unwrap_or(arg))
+    // 单独一个窗口的网页应用写成 `--app=网址`，有的程序指定用 Edge，写成 `microsoft-edge:网址`
+    let bare = |arg: &'a String| {
+        let mut forms = ["--app=", "microsoft-edge:"].iter();
+        let found = forms.find_map(|form| arg.strip_prefix(form));
+        found.unwrap_or(arg)
     };
+    let values = || args.iter().map(bare);
     let url = values().find(|arg| host(arg).is_some());
     // explorer 也用来打开文件夹和别的文件，只管它打开的网址
     if url.is_some() || browser == "explorer.exe" {
@@ -343,8 +343,13 @@ mod tests {
             assert_eq!(page(&args(list), "chrome.exe"), Some(""), "{list:?}");
             assert_eq!(page(&args(list), "explorer.exe"), None, "{list:?}");
         }
-        let app = args(&["--app=http://localhost:5173/"]);
-        assert_eq!(page(&app, "chrome.exe"), Some("http://localhost:5173/"));
+        for form in ["--app=", "microsoft-edge:"] {
+            let list = args(&["--single-argument", &format!("{form}{login}")]);
+            assert_eq!(page(&list, "msedge.exe"), Some(login));
+        }
+        // 只指定端口和代理，用的还是日常浏览器自己的数据
+        let debug = args(&["--remote-debugging-port=9222", "--proxy-server=x:1", login]);
+        assert_eq!(page(&debug, "chrome.exe"), Some(login));
         for list in [
             &["--no-startup-window", "/prefetch:5"][..],
             &["-contentproc", "--channel=1", "tab"],

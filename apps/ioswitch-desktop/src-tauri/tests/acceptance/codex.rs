@@ -215,3 +215,65 @@ fn codex_default_account_changes_and_removal() {
     assert_eq!(core.codex_home(&profile), moved);
     assert!(!disk.exists());
 }
+
+/// `codex` 的后台服务自己脱离了终端。停档案、换数据的位置、删账号、重新打开软件时都要关掉它，
+/// 不然它一直用着旧线路，数据也删不掉
+#[test]
+fn codex_service_does_not_outlive_the_profile() {
+    let world = World::new();
+    let core = world.open();
+    let proxy = import(&world, &core);
+    let profile = core.create_profile("工作", &proxy, "出口").unwrap();
+    let id = add(&core, &profile, "一号");
+    // 编号短，整条路径才放得下
+    assert!(id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    let ping = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\PING.EXE");
+    let start = |dir: &Path| {
+        fs::create_dir_all(dir).unwrap();
+        let program = dir.join("codex.exe");
+        if !program.exists() {
+            fs::copy(&ping, &program).unwrap();
+        }
+        let mut command = Command::new(program);
+        let command = command
+            .args(["-n", "120", "127.0.0.1"])
+            .stdout(Stdio::null());
+        command.spawn().unwrap()
+    };
+    let inside = || {
+        core.codex_home(&profile)
+            .join("packages/app-server-daemon/releases/x/bin")
+    };
+    let mut other = start(&world.dir.join("elsewhere"));
+
+    core.activate(&profile).unwrap();
+    let mut service = [start(&inside()), start(&inside())];
+    core.stop().unwrap();
+    for child in &mut service {
+        assert!(child.try_wait().unwrap().is_some(), "停了档案还在");
+    }
+
+    let mut service = start(&inside());
+    let old = core.codex_home(&profile);
+    core.set_browsers_dir(Some(&world.dir.join("disk")))
+        .unwrap();
+    assert!(service.try_wait().unwrap().is_some() && !old.exists());
+    assert!(!inside().exists(), "复制的程序也搬过来了");
+    assert!(
+        core.codex_home(&profile)
+            .starts_with(world.dir.join("disk").join(".ioswitch"))
+    );
+
+    // 上次被强制结束时留下的
+    let mut service = start(&inside());
+    let again = world.open();
+    assert!(service.try_wait().unwrap().is_some(), "重新打开后还在");
+    drop(again);
+
+    let mut service = start(&inside());
+    core.remove_account(&profile, &id, None).unwrap();
+    assert!(service.try_wait().unwrap().is_some());
+    assert!(other.try_wait().unwrap().is_none(), "关了别处的");
+    other.kill().unwrap();
+    other.wait().unwrap();
+}

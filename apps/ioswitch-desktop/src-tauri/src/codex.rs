@@ -8,8 +8,10 @@ use std::{
     io::{self, Write as _},
     path::{Path, PathBuf},
     sync::{Arc, MutexGuard},
+    time::Duration,
 };
 
+use ioswitch_terminal::process::{self, Process};
 use tauri::State;
 use toml_edit::{DocumentMut, Item, TableLike};
 
@@ -20,6 +22,8 @@ use crate::{
 };
 
 pub(crate) const FOLDER: &str = ".codex";
+/// 后台服务运行的程序，在 `.codex` 里
+const SERVICE: &str = r"packages\app-server-daemon";
 /// ChatGPT 新建的项目和不选项目的对话放哪。它默认放在用户的「文档」里，不看 `CODEX_HOME`，
 /// 不设的话几个账号和从外面打开的会混在一起
 const WORK: [(&str, &str); 2] = [
@@ -132,6 +136,39 @@ fn edit(
     fs::rename(next, file)
 }
 
+/// 关掉这个账号的 Codex 后台服务。几个终端里的 `codex` 共用它，它自己脱离了终端，
+/// 终端全关了还在：一直用着旧线路，账号的数据也删不掉、搬不走。
+/// 它运行的是复制到账号目录里的程序，按位置认
+pub(crate) fn stop_service(root: &Path, id: &str) {
+    let own = home(root, id).join(SERVICE);
+    if !own.is_dir() {
+        return;
+    }
+    let own = format!("{}\\", own.display()).to_lowercase();
+    let mine = |pid: &u32| {
+        let image = Process::open_query(*pid).ok()?.image().ok()?;
+        let image = image.to_string_lossy().to_lowercase();
+        image.starts_with(&own).then(|| Process::open(*pid).ok())?
+    };
+    // 有两个进程互相看着，关一遍再看一遍
+    for _ in 0..3 {
+        let found: Vec<_> = process::pids()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(mine)
+            .collect();
+        if found.is_empty() {
+            return;
+        }
+        for process in &found {
+            process.kill(0);
+        }
+        for process in &found {
+            let _ = process.wait(Some(Duration::from_secs(2)));
+        }
+    }
+}
+
 /// 账号数据从 `from` 搬到 `to` 以后，改 Codex 记着的对话位置和工作文件夹。它记的是完整路径，
 /// 不改的话以前的对话都打不开。整个库删掉它会重建，但改过的名字、置顶和分组就没了
 pub(crate) fn repath(from: &Path, to: &Path) -> Result<(), i32> {
@@ -230,6 +267,33 @@ impl Core {
         })
     }
 
+    pub(crate) fn stop_codex_services(&self) {
+        let (root, ids) = self.gpt_accounts();
+        for id in ids {
+            stop_service(&root, &id);
+        }
+    }
+
+    /// 换数据的位置前，后台服务复制的那份程序也不要了：里面有写死完整路径的链接，
+    /// 搬过去就断了。`codex` 下次会重新放，有几百 MB，也不用跟着搬
+    pub(crate) fn drop_codex_services(&self) {
+        self.stop_codex_services();
+        let (root, ids) = self.gpt_accounts();
+        for id in ids {
+            let _ = fs::remove_dir_all(home(&root, &id).join(SERVICE));
+        }
+    }
+
+    /// 应用全部关闭时，Codex 的后台服务也关掉
+    pub(crate) fn stop_services_too(self: &Arc<Self>) {
+        let core = Arc::downgrade(self);
+        self.manager.set_after(move || {
+            if let Some(core) = core.upgrade() {
+                core.stop_codex_services();
+            }
+        });
+    }
+
     /// 终端打开时从这里问用哪个目录
     pub(crate) fn serve_codex(self: &Arc<Self>) {
         let core = Arc::downgrade(self);
@@ -320,7 +384,7 @@ mod tests {
     fn moving_the_data_keeps_old_chats_reachable() {
         let root = std::env::temp_dir().join(format!("ioswitch-codex-it's-{}", std::process::id()));
         let (from, to) = (root.join("原来"), root.join("新 位置"));
-        let id = "0123456789abcdef0123456789abcdef";
+        let id = "01234567";
         let new = home(&to, id);
         fs::create_dir_all(&new).unwrap();
         let path = |root: &Path| {
