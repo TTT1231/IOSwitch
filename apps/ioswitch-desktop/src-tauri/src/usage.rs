@@ -283,22 +283,23 @@ impl Book {
     fn count(&self, local: &Local, now: u64) -> Usage {
         let (today, _) = local.day_and_hour(now);
         let mut rows = BTreeMap::<(i64, u32, &str), [u64; 4]>::new();
-        let mut days = BTreeMap::<i64, u64>::new();
+        let mut days = BTreeMap::<i64, [u64; 4]>::new();
         for record in &self.records {
             let (day, hour) = local.day_and_hour(record.at);
             let ago = today - day;
             if !(0..KEPT).contains(&ago) {
                 continue;
             }
-            *days.entry(day).or_default() += record.fresh + record.output;
+            let values = [record.fresh, record.cached, record.output, record.took];
+            let sums = days.entry(day).or_default();
+            for (sum, value) in sums.iter_mut().zip(values) {
+                *sum += value;
+            }
             if ago < DETAIL {
                 // 只有今天按小时看
                 let hour = if ago == 0 { hour } else { 0 };
                 let row = rows.entry((day, hour, &record.model)).or_default();
-                for (sum, value) in
-                    row.iter_mut()
-                        .zip([record.fresh, record.cached, record.output, record.took])
-                {
+                for (sum, value) in row.iter_mut().zip(values) {
                     *sum += value;
                 }
             }
@@ -314,9 +315,18 @@ impl Book {
                 output,
                 took,
             });
+        let days = days
+            .into_iter()
+            .map(|(day, [fresh, cached, output, took])| Day {
+                day,
+                fresh,
+                cached,
+                output,
+                took,
+            });
         Usage {
             rows: rows.collect(),
-            days: days.into_iter().collect(),
+            days: days.collect(),
         }
     }
 }
@@ -334,11 +344,21 @@ pub struct Row {
     pub took: u64,
 }
 
+/// 一天里全部模型的
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Day {
+    pub day: i64,
+    pub fresh: u64,
+    pub cached: u64,
+    pub output: u64,
+    pub took: u64,
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Usage {
     pub rows: Vec<Row>,
-    /// 最近一年每天的总 Token
-    pub days: Vec<(i64, u64)>,
+    /// 最近一年每天的
+    pub days: Vec<Day>,
 }
 
 #[derive(Debug, Serialize)]
@@ -365,11 +385,9 @@ impl Core {
         // 读的时候不能换存放位置
         let _data = self.use_web_data();
         let (root, ids) = self.gpt_accounts();
-        let (local, now) = (self.local_zone(), now_ms());
-        let (today, _) = local.day_and_hour(now);
+        let now = now_ms();
         let mut books = lock(&self.usage);
         books.all.retain(|id, _| ids.contains(id));
-        let mut sums = HashMap::new();
         for id in ids {
             let dir = root.join(&id);
             if !dir.is_dir() {
@@ -381,14 +399,7 @@ impl Core {
             }
             // 存不下来时下次再读一遍
             let _ = book.look();
-            let recent = book
-                .records
-                .iter()
-                .filter(|record| now.saturating_sub(record.at) < 2 * DAY as u64);
-            let recent = recent.filter(|record| local.day_and_hour(record.at).0 == today);
-            sums.insert(id, recent.map(|record| record.fresh + record.output).sum());
         }
-        *lock(&self.tokens_today) = sums;
     }
 
     /// 全部 GPT 账号的用量
@@ -505,7 +516,14 @@ mod tests {
         let local = Local::utc();
         let usage = book.count(&local, now);
         let day = i64::try_from(now).unwrap() / DAY;
-        assert_eq!(usage.days, [(day, 400 + 80 + 20 + 15 + 2 + 7)]);
+        let [whole] = &usage.days[..] else {
+            panic!("{:?}", usage.days);
+        };
+        assert_eq!(whole.day, day);
+        assert_eq!(whole.fresh + whole.output, 400 + 80 + 20 + 15 + 2 + 7);
+        let sum = |pick: fn(&Row) -> u64| usage.rows.iter().map(pick).sum::<u64>();
+        assert_eq!(whole.cached, sum(|row| row.cached));
+        assert_eq!(whole.took, sum(|row| row.took));
         let models: Vec<_> = usage
             .rows
             .iter()

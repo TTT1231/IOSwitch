@@ -19,11 +19,10 @@ import {
     toast,
     usageLevel,
 } from "./ui";
-import { shortTokens } from "./usage";
 
 type Kind = Platform;
 
-const KINDS: readonly Kind[] = ["GPT", "Claude", "Gemini"];
+export const KINDS: readonly Kind[] = ["GPT", "Claude", "Gemini"];
 
 /** Codex 给的套餐代号对应的名字。企业和教育版有好几种代号，按开头认 */
 const PLANS: [code: string, name: string][] = [
@@ -55,8 +54,6 @@ interface Account extends SavedAccount {
     /** 每段时间已用的百分比和恢复时间，没用过时没有恢复时间，还不知道时 `used` 为空 */
     windows: { minutes: number; used: number | null; reset: number | null }[];
     quota?: Quota;
-    /** 今天用的总 Token */
-    today: number;
 }
 
 const LOGO: Record<Kind, string> = {
@@ -68,7 +65,7 @@ const LOGO: Record<Kind, string> = {
 export const kindLogo = (kind: Platform) => LOGO[kind];
 
 /** 切换账号类型，页面和选账号的弹窗共用 */
-function kindTabs(current: Kind, action: string): string {
+export function kindTabs(current: Kind, action: string): string {
     const tabs = KINDS.map(
         kind =>
             `<button data-key="${kind}" data-action="${action}" data-id="${kind}" aria-pressed="${kind === current}">${LOGO[kind]}${kind}</button>`,
@@ -109,7 +106,6 @@ const accountsOf = (profile: Profile | undefined): Account[] =>
             plan: signedIn ? planName(quota.plan) : "Free",
             windows: known.length ? known : unknown,
             quota,
-            today: host?.snapshot()?.tokens_today[saved.id] ?? 0,
         };
     });
 
@@ -128,13 +124,22 @@ export function checkQuotas() {
     if (Object.values(snapshot.quotas).some(item => item.signed_in)) void invoke("check_quotas").catch(() => {});
 }
 
+/** 刚点了刷新额度，快照里还没有 */
+const refreshing = new Set<string>();
+
 async function refreshQuota(account: Account) {
+    if (refreshing.has(account.id)) return;
+    refreshing.add(account.id);
+    host?.draw();
     let problem = "";
-    const asked = invoke("refresh_quota", { id: account.id }).catch(error => (problem = String(error)));
-    // 先显示正在查
-    window.setTimeout(() => void host?.refresh(), 50);
-    await asked;
+    try {
+        await invoke("refresh_quota", { id: account.id });
+    } catch (error) {
+        problem = String(error);
+    }
     await host?.refresh();
+    refreshing.delete(account.id);
+    host?.draw();
     toast(problem || `${account.name} 的额度已更新`, Boolean(problem));
 }
 
@@ -296,6 +301,7 @@ function card(
         return `<span class="muted">${label}</span><span class="meter ${level}" role="img" aria-label="${label} ${used === null ? "还不知道" : text}${hint}"><i style="width:${Math.min(used ?? 0, 100)}%"></i></span><span class="used ${level}">${text}</span><span class="muted">${until}</span>`;
     };
     const note = quotaNote(account);
+    const checking = refreshing.has(id) || account.quota?.checking === true;
     const expired = account.quota?.problem === SIGN_IN;
     const who = account.signedIn ? (account.email ?? "已登录") : "未登录";
     const email = masked && account.email !== null ? "****@****" : esc(who);
@@ -309,7 +315,10 @@ function card(
             <div class="row"><h2 class="cut" data-tip="${esc(name)}" data-tip-cut>${esc(name)}</h2>${account.plan ? planBadge(account.kind, account.plan) : ""}${cli ? '<span class="tag" data-key="cli" data-tip="终端里的 codex 用这个账号">CLI</span>' : ""}${account.ticket === undefined ? "" : `<span class="tag" data-key="ticket">${icon("ticket")}${account.ticket}</span>`}${running ? (offline ? '<span class="tag bad enter" data-key="lost">已断网</span>' : liveTag("运行中")) : ""}</div>
             <div class="small muted cut">${expired ? `<span class="s-warn" data-key="expired">${SIGN_IN}</span>` : email}</div>
         </div>
-        <div class="usage ${account.quota?.checking ? "checking" : ""}" ${note ? `data-tip="${esc(note)}"` : ""}>${account.windows.map(meter).join("")}${account.signedIn ? `<button class="today" data-key="today" data-action="account-usage" data-id="${id}">今天 ${shortTokens(account.today)} Token</button>` : ""}</div>
+        <div class="quota">
+            <div class="usage" ${note ? `data-tip="${esc(note)}"` : ""}>${account.windows.map(meter).join("")}</div>
+            ${isGpt ? `<button class="icon ${account.signedIn ? "" : "unused"}" data-key="refresh" data-action="account-quota" data-id="${id}" data-tip="${checking ? "正在刷新" : "刷新额度"}" aria-label="刷新 ${esc(name)} 的额度" ${checking ? 'aria-busy="true"' : ""} ${checking || host?.snapshot()?.manager.status !== "running" ? "disabled" : ""}>${icon("sync", checking ? "spin" : "")}</button>` : ""}
+        </div>
         <div class="acts">
             ${button("account-run", `${act} ${name}${isGpt ? " 的 ChatGPT" : ""}`, moving ? `正在${act}` : `${act}${isGpt ? " ChatGPT" : ""}`, running ? "stop" : "play", moving, offline && !running)}
             ${button("account-web", `${shown ? "查看" : "打开"} ${name} 网页版`, busy ? "正在打开" : `${shown ? "查看" : "打开"}网页版 · ${browser}`, "globe", busy, offline && !shown, shown)}
@@ -365,9 +374,6 @@ export function accountMenu(profile: Profile, id: string) {
         // 点 × 只是收到托盘，从这里回到窗口
         ...(isRunning(id) ? [{ value: "show", name: "查看 ChatGPT", icon: "window", used: false }] : []),
         { value: "browser", name: "浏览器设置", icon: "gear", note: browserName(account.browser), used: false },
-        ...(account.signedIn && host?.snapshot()?.manager.status === "running"
-            ? [{ value: "quota", name: "刷新额度", icon: "sync", used: false }]
-            : []),
         ...(account.kind === "GPT" && id !== profile.cli
             ? [{ value: "cli", name: "设为默认 CLI 账号", icon: "term", used: false }]
             : []),
@@ -380,7 +386,6 @@ export function pickAccountMenu(profile: Profile | undefined, id: string, value:
     if (!account || !profile) return;
     if (value === "show") return void runDesktop(account, false);
     if (value === "browser") return void openBrowser(account);
-    if (value === "quota") return void refreshQuota(account);
     if (value === "cli") return void setCli(profile, account);
     if (value !== "remove") return;
     const what =
@@ -561,6 +566,7 @@ export function bindAccounts(next: Host) {
             tab = KINDS.find(kind => kind === id) ?? tab;
             openAdd();
         } else if (action === "account-link" && asking) void openLink(asking, id);
+        else if (action === "account-quota" && account) void refreshQuota(account);
         else if (action === "account-web" && account) void openWeb(account);
         else if (action === "account-run" && account) void runDesktop(account, isRunning(id));
         else if (action === "account-remove" && account) void remove(profile, account, button);

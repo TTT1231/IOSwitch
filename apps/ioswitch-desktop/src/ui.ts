@@ -39,8 +39,8 @@ const ICONS: Record<string, string> = {
     edit: '<path d="M4 20h4L19.5 8.5a2.8 2.8 0 0 0-4-4L4 16zM13.5 6.5l4 4"/>',
     ticket: '<path d="M3 7h18v3a2 2 0 0 0 0 4v3H3v-3a2 2 0 0 0 0-4zM14 7v2M14 11v2M14 15v2"/>',
     more: '<path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3"/>',
-    // 用量页：三根高低不同的柱子
-    bars: '<path d="M5 20v-7M12 20V4M19 20v-10"/>',
+    // 用量页：底线上三根高低不同的柱子
+    bars: '<path d="M3.5 20.5h17M6.5 16v-4.5M12 16V4M17.5 16V8"/>',
     user: '<circle cx="12" cy="8" r="4"/><path d="M4.5 20c.8-3.600 3.800-5.500 7.500-5.500s6.700 1.900 7.500 5.500"/>',
     window: '<rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M3 9.5h18"/>',
     stop: '<rect x="6" y="6" width="12" height="12" rx="1" fill="currentColor"/>',
