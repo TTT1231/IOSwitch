@@ -151,8 +151,13 @@ impl Node {
     fn read(node: &Value) -> Option<Self> {
         let kind = text(node, "type")?;
         canonical_proxy_type(kind)?;
+        let name = text(node, "name")?;
+        // 机场拿节点名写的套餐提醒，不是能用的节点
+        if ["剩余流量", "套餐到期"].iter().any(|it| name.contains(it)) {
+            return None;
+        }
         Some(Self {
-            name: text(node, "name")?.into(),
+            name: name.into(),
             kind: kind.into(),
             relay: text(node, "dialer-proxy").map(Into::into),
         })
@@ -901,6 +906,25 @@ proxies:
                 .to_string()
                 .contains("sub.yaml")
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn airport_notices_are_not_nodes() {
+        let (dir, mut config) = load("notices");
+        let notices = "proxies:
+  - { name: '剩余流量：88.5 GB', type: trojan, server: a.test, port: 1 }
+  - { name: '🔔 套餐到期：2027-01-01', type: trojan, server: a.test, port: 1 }
+";
+        let list = |name: &str| {
+            format!("{notices}  - {{ name: {name}, type: trojan, server: a.test, port: 1 }}\n")
+        };
+        config.root["proxies"] =
+            serde_yaml_ng::from_str::<Value>(&list("香港")).unwrap()["proxies"].clone();
+        fs::write(dir.join("providers/sub.yaml"), list("日本")).unwrap();
+        let nodes = config.candidates().unwrap();
+        let names: Vec<_> = nodes.iter().map(|node| node.name.as_str()).collect();
+        assert_eq!(names, ["香港", "日本"], "直接列出的和订阅缓存里的都要去掉");
         fs::remove_dir_all(dir).unwrap();
     }
 
