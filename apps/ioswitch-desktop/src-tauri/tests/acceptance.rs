@@ -175,14 +175,6 @@ impl World {
         let (code, body) = curl(&["--noproxy", "*", &url]);
         serde_json::from_str(&body).unwrap_or_else(|error| {
             let (took, running) = (start.elapsed(), alive(self.mock.id()));
-            // TEMP 压测用
-            let port = self.port("control").to_string();
-            let net = Command::new("netstat").args(["-ano", "-p", "TCP"]).output().unwrap();
-            let net = String::from_utf8_lossy(&net.stdout).into_owned();
-            let lines: Vec<_> = net.lines().filter(|l| l.contains(&format!(":{port} "))).collect();
-            let listen = lines.iter().filter(|l| l.contains("LISTENING")).collect::<Vec<_>>();
-            let again: Vec<_> = (0..3).map(|_| { let t = Instant::now(); let r = curl(&["--noproxy", "*", &url]); (r.0, r.1.len(), t.elapsed()) }).collect();
-            eprintln!("TEMP 端口 {port} 模拟服务 {} 监听 {listen:?} 连接 {} 总行 {} 再试 {again:?}", self.mock.id(), lines.len(), net.lines().count());
             panic!("模拟服务没有响应：{error}，状态 {code}，用时 {took:?}，进程还在 {running}")
         })
     }
