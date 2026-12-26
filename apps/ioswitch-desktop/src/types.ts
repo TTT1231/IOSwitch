@@ -290,4 +290,21 @@ export interface Snapshot {
     outside: number | null;
     /** 拦不拦从外面打开的 ChatGPT */
     guard_chatgpt: boolean;
+    /** GPT 账号的额度，按账号编号 */
+    quotas: Record<string, Quota>;
+}
+
+export interface Quota {
+    signed_in: boolean;
+    /** 联网查过一次才有 */
+    email: string | null;
+    /** Codex 给的套餐代号 */
+    plan: string | null;
+    /** 每段时间已用的百分比，`reset` 是恢复时间，毫秒 */
+    windows: { minutes: number; used: number; reset: number | null }[];
+    /** 什么时候的数，毫秒 */
+    at: number | null;
+    checking: boolean;
+    /** 上次联网没查到的原因 */
+    problem: string | null;
 }

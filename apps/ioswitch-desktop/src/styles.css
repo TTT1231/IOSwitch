@@ -1448,6 +1448,9 @@ button.chip:is(.warn, .bad):hover:enabled {
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
 }
+.usage.checking {
+    opacity: 0.55;
+}
 .usage > :nth-child(4n + 3) {
     text-align: right;
 }

@@ -16,7 +16,8 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, DuplicateHandle, ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER, FILETIME,
-        GetLastError, HANDLE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        GetLastError, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     },
     Security::{
         Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY,
@@ -688,7 +689,51 @@ pub fn spawn_detached(
     }
 }
 
-/// 同上，用于微软商店里的窗口程序。它启动的程序默认会脱离作业，要一起留住，
+/// 同上，接管它的标准输入输出，不要报错。用于和 `codex` 对话。
+/// 返回时本进程已经不拿着对面那两头，它退出后读的一方就会结束
+pub fn spawn_piped(
+    program: &Path,
+    args: &[OsString],
+    env: &[(OsString, OsString)],
+) -> io::Result<(Suspended, io::PipeWriter, io::PipeReader)> {
+    let mut line = vec![];
+    push_arg(&mut line, program.as_os_str());
+    for arg in args {
+        line.push(b' ' as u16);
+        push_arg(&mut line, arg);
+    }
+    line.push(0);
+    let (input, writer) = io::pipe()?;
+    let (reader, output) = io::pipe()?;
+    for end in [input.as_raw_handle(), output.as_raw_handle()] {
+        // SAFETY: 句柄在调用期间有效
+        if unsafe { SetHandleInformation(end, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_USESTDHANDLES,
+        hStdInput: input.as_raw_handle(),
+        hStdOutput: output.as_raw_handle(),
+        ..Default::default()
+    };
+    // SAFETY: 两个句柄可继承，活到创建完；启动信息里没有属性表
+    let child = unsafe {
+        create(
+            &wide(program.as_os_str()),
+            &mut line,
+            &environment_block(env),
+            None,
+            &startup,
+            CREATE_NO_WINDOW,
+            true,
+        )
+    }?;
+    Ok((child, writer, reader))
+}
+
+/// 同 [`spawn_detached`]，用于微软商店里的窗口程序。它启动的程序默认会脱离作业，要一起留住，
 /// 不然它打开的日常浏览器拦不到
 pub fn spawn_app(
     program: &Path,
