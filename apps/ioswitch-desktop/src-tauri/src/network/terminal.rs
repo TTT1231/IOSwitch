@@ -352,7 +352,13 @@ impl Shared {
                     if !ticket.current() {
                         Error::App(CHANGED.into())
                     } else if !shell.alive() {
-                        failed("终端在启动脚本执行完之前退出了")
+                        // 退出码能分清是检查没通过、启动脚本自己退出，还是程序没启动起来
+                        let code = match shell.wait(Some(Duration::ZERO)) {
+                            Ok(Some(code)) if code > 0xFFFF => format!("（退出码 {code:#X}）"),
+                            Ok(Some(code)) => format!("（退出码 {code}）"),
+                            _ => String::new(),
+                        };
+                        failed(&format!("终端在启动脚本执行完之前退出了{code}"))
                     } else if error.kind() == io::ErrorKind::TimedOut {
                         failed("启动脚本执行太久，终端没有打开")
                     } else {
