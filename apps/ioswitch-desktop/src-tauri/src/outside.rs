@@ -83,7 +83,8 @@ impl Core {
                 kept.retain(Process::alive);
                 if old.is_none() {
                     kept = found;
-                } else if kept.is_empty() && !found.is_empty() {
+                } else if kept.is_empty() && !found.is_empty() && core.guards_chatgpt() {
+                    // 忙的时候找一遍要很久，用户可能刚关掉开关才打开的，动手前再看一次
                     found.into_iter().for_each(links::stop_new);
                     core.tell_outside();
                 }

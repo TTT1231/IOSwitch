@@ -91,6 +91,11 @@
 ; 断网保护和给 Chrome 写过的策略也删掉，一起只要一次管理员确认；都没有就不弹，升级时保留。
 ; 删规则前再查一次，还有带标记的程序开着就留着规则
 !macro NSIS_HOOK_POSTUNINSTALL
+  ; 卸载时勾了删除数据，账号的也删掉。它不在 Tauri 自己会删的那个文件夹里
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $UpdateMode <> 1
+    RmDir /r "$PROFILE\.ioswitch"
+  ${EndIf}
   ${If} ${FileExists} "${IOSWITCH_MAINT}"
   ${AndIfNot} ${FileExists} "$INSTDIR\cli\ioswitch.exe"
     nsExec::ExecToLog '"${IOSWITCH_MAINT}" __path remove'

@@ -352,7 +352,7 @@ h3 {
     scrollbar-width: thin;
     scrollbar-color: #cfcfcf transparent;
 }
-:is(.btn, .icon, button.chip):active:enabled {
+:is(.btn, .icon, button.chip, button.tag):active:enabled {
     scale: 0.97;
 }
 /* 只在元素第一次出现时播放，内容更新不会重来 */
@@ -1825,6 +1825,26 @@ button.chip:is(.warn, .bad):hover:enabled {
 .account .tag svg {
     width: 14px;
     height: 14px;
+}
+button.tag.on {
+    position: relative;
+}
+/* 标签矮，点的范围放大一圈 */
+button.tag.on::after {
+    content: "";
+    position: absolute;
+    inset: -6px -3px;
+}
+button.tag[aria-busy] {
+    opacity: 1;
+}
+button.tag.on:hover:enabled {
+    background: color-mix(in srgb, var(--ok), #000 15%);
+}
+.account button.tag svg {
+    width: 12px;
+    height: 12px;
+    margin: 0 -3px;
 }
 .who {
     flex: 1;

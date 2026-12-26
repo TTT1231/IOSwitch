@@ -86,8 +86,10 @@ pub(crate) struct Reopen {
     desktop: Vec<String>,
 }
 
+/// 也是数据目录的名字，要短：里面的项目目录可能很深，路径不能超过 Windows 的 260 个字符；
+/// Codex 后台服务的套接字更短，整条路径只能有 107 个
 fn new_id() -> Result<String, String> {
-    let mut bytes = [0u8; 16];
+    let mut bytes = [0u8; 4];
     getrandom::fill(&mut bytes).map_err(|_| "没能生成账号编号，请重试".to_string())?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
@@ -102,7 +104,7 @@ fn find<'a>(profile: &'a SavedProfile, id: &str) -> Result<&'a Account, String> 
 
 /// 在用户选的文件夹里单独建一个，不和里面别的东西混在一起
 fn own_folder(chosen: &Path) -> Result<PathBuf, String> {
-    const NAME: &str = "IOSwitch Browsers";
+    const NAME: &str = ".ioswitch";
     // 浏览器的数据放在网络位置会损坏
     if !chosen.is_absolute() || chosen.to_string_lossy().starts_with(r"\\") {
         return Err("只能放在本机硬盘上，换一个".into());
@@ -121,8 +123,14 @@ impl Core {
     }
 
     pub(crate) fn browsers_root(&self, saved: &Saved) -> PathBuf {
-        let own = || self.data_dir.join("browsers");
+        let own = || self.default_root();
         saved.browsers_dir.clone().unwrap_or_else(own)
+    }
+
+    fn default_root(&self) -> PathBuf {
+        let own = || self.data_dir.join("browsers");
+        let chosen = self.manager.settings().accounts_dir.clone();
+        chosen.unwrap_or_else(own)
     }
 
     /// 自己选的位置不见了多半是硬盘没插。这时不能新建一份空的，也不能当成已经删掉
@@ -173,9 +181,7 @@ impl Core {
     pub fn set_browsers_dir(&self, chosen: Option<&Path>) -> Result<(), String> {
         const UNUSABLE: &str = "这个位置不能用，换一个";
         let custom = chosen.map(own_folder).transpose()?;
-        let new = custom
-            .clone()
-            .unwrap_or_else(|| self.data_dir.join("browsers"));
+        let new = custom.clone().unwrap_or_else(|| self.default_root());
         let _data = self.claim_web_data()?;
         let old = self.browsers_dir();
         if new == old {
@@ -184,6 +190,7 @@ impl Core {
         if new.starts_with(&old) || old.starts_with(&new) {
             return Err(UNUSABLE.into());
         }
+        self.drop_codex_services();
         // 自己选的位置别的 Windows 用户可能读得到，只留给当前用户
         let made = match custom {
             Some(_) => network::protect(&new).map_err(|_| ()),
@@ -224,8 +231,9 @@ impl Core {
         Ok(())
     }
 
-    /// 上次没删完的账号数据
+    /// 上次没删完的账号数据，和 IOSwitch 被强制结束时留下的 Codex 后台服务
     pub(crate) fn sweep_accounts(&self) {
+        self.stop_codex_services();
         files::sweep(&self.browsers_dir());
     }
 
@@ -265,7 +273,17 @@ impl Core {
         if name.is_empty() || name.chars().count() > 30 || name.chars().any(char::is_control) {
             return Err("账号名称需要 1 到 30 个字符".into());
         }
-        let id = new_id()?;
+        let root = self.browsers_dir();
+        let used = |saved: &Saved, id: &str| {
+            let mut all = saved.profiles.iter().flat_map(|item| &item.accounts);
+            all.any(|account| account.id == id) || root.join(id).exists()
+        };
+        let id = loop {
+            let id = new_id()?;
+            if !used(&lock(&self.inner).saved, &id) {
+                break id;
+            }
+        };
         self.update(|saved| {
             let profile = saved.find_mut(profile)?;
             let accounts = &mut profile.accounts;
@@ -312,6 +330,7 @@ impl Core {
         let root = self.ready_browsers_dir()?;
         self.manager.close_browser(id);
         self.manager.close_desktop(id);
+        codex::stop_service(&root, id);
         let gone = files::retire(&root, id).map_err(|_| BUSY.to_string())?;
         let result = self.update(|saved| {
             let profile = saved.find_mut(profile)?;
@@ -340,6 +359,7 @@ impl Core {
         let root = self.ready_browsers_dir()?;
         let mut gone = vec![];
         for account in accounts {
+            codex::stop_service(&root, &account.id);
             match files::retire(&root, &account.id) {
                 Ok(dir) => gone.extend(dir),
                 Err(_) => {
@@ -428,7 +448,8 @@ impl Core {
         self.open_account(id, None)
     }
 
-    /// 给了 `link` 就打开这个网页，不打开新标签页。已经开着时在原窗口里新开标签页
+    /// 给了 `link` 就打开这个网页，不打开新标签页。已经开着时在原窗口里新开标签页。
+    /// `link` 是空的文字时只是打开浏览器
     pub(crate) fn open_account(&self, id: &str, link: Option<&str>) -> Result<bool, String> {
         let (account, program, follow_language, webrtc) = {
             let inner = lock(&self.inner);
@@ -460,7 +481,7 @@ impl Core {
         self.manager
             .open_browser(&BrowserLaunch {
                 label: format!("{} · {}", account.kind.name(), account.name),
-                link: link.map(Into::into),
+                link: link.filter(|link| !link.is_empty()).map(Into::into),
                 dir: root.join(&account.id),
                 account: account.id,
                 platform: account.kind,

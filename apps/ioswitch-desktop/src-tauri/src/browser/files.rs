@@ -151,12 +151,11 @@ impl UserData {
         &self.dir
     }
 
-    /// 浏览器里的用户文件夹，用账号编号的前 8 位。都叫 Default 时，几个账号的 Edge 会抢同一个管道。
-    /// 不用完整的编号：网页缓存的目录很深，路径会超过 Windows 的 260 个字符
+    /// 浏览器里的用户文件夹，用账号编号。都叫 Default 时，几个账号的 Edge 会抢同一个管道
     pub fn user(&self) -> &str {
         let account = self.dir.parent().and_then(Path::file_name);
         let account = account.and_then(OsStr::to_str);
-        account.and_then(|id| id.get(..8)).unwrap_or("Default")
+        account.unwrap_or("Default")
     }
 
     fn profile(&self) -> PathBuf {
@@ -530,7 +529,7 @@ const RELEASE: Duration = Duration::from_secs(3);
 
 /// 账号目录的名字就是账号编号，只认 IOSwitch 生成的格式，避免拼出别的路径
 pub fn valid_id(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+    id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// 准备删除一个账号的全部浏览器数据。还有文件被占用时整体失败，什么都不删
@@ -1055,8 +1054,8 @@ mod tests {
             let data = UserData::new(&Path::new("browsers").join(id), Browser::Edge);
             data.user().to_owned()
         };
-        assert_eq!(user("0123456789abcdef0123456789abcdef"), "01234567");
-        assert_eq!(user("fedcba9876543210fedcba9876543210"), "fedcba98");
+        assert_eq!(user("01234567"), "01234567");
+        assert_eq!(user("fedcba98"), "fedcba98");
     }
 
     #[test]
@@ -1136,10 +1135,7 @@ mod tests {
 
     #[test]
     fn data_moves_to_another_place_or_stays_whole() {
-        const IDS: [&str; 2] = [
-            "0123456789abcdef0123456789abcdef",
-            "fedcba9876543210fedcba9876543210",
-        ];
+        const IDS: [&str; 2] = ["01234567", "fedcba98"];
         let other = |_: &Path, _: &Path| Err(io::Error::from_raw_os_error(17));
         let same: fn(&Path, &Path) -> io::Result<()> = rename;
         for (name, across) in [("same", false), ("across", true)] {
@@ -1184,7 +1180,7 @@ mod tests {
     #[test]
     fn retire_is_all_or_nothing() {
         let temp = Temp::new("retire");
-        let id = "0123456789abcdef0123456789abcdef";
+        let id = "01234567";
         assert!(retire(&temp.0, "..").is_err());
         assert_eq!(retire(&temp.0, id).unwrap(), None);
         fs::create_dir_all(temp.0.join(id).join("edge")).unwrap();

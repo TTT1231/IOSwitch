@@ -1203,7 +1203,7 @@ fn web_data_moves_to_the_chosen_place_and_back() {
 
     core.set_browsers_dir(Some(&disk)).unwrap();
     assert!(running.iter().all(|pid| !alive(*pid)) && web.states().is_empty());
-    let place = disk.join("IOSwitch Browsers");
+    let place = disk.join(".ioswitch");
     let moved = place.join(&id);
     assert!(keep(&moved).exists() && !web.dir(&id).exists());
     let snapshot = core.snapshot();

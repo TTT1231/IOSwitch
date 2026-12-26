@@ -344,6 +344,13 @@ fn chatgpt_real_signs_in_through_the_account_browser() {
     let web = core.snapshot().manager.web;
     assert!(web.len() == 1 && web[0].account == a && web[0].open);
 
+    // 连着点几次回到窗口，不能当成从外面打开的
+    for _ in 0..5 {
+        core.open_desktop(&a).unwrap();
+    }
+    thread::sleep(Duration::from_millis(500));
+    assert!(core.snapshot().outside.is_none(), "误拦了自己打开的");
+
     // 像从开始菜单打开一样，没有登录过的新目录，也不联网
     let dir = apps.world.dir.join("outside");
     let program = DesktopOptions::default().find().unwrap();

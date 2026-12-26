@@ -529,6 +529,9 @@ impl Core {
                 std::env::current_exe().ok(),
             )));
             settings.desktop.guard = network::Guard::Store;
+            // 和 GPT 的 `.codex` 一样放在用户目录下，路径短。
+            // 不能用 AppData\Local\IOSwitch，那是安装目录
+            settings.accounts_dir = app.path().home_dir().ok().map(|dir| dir.join(".ioswitch"));
         }
         let core = Self::build(data_dir, default, clash_dir, settings);
         #[cfg(feature = "desktop-e2e")]
@@ -548,6 +551,7 @@ impl Core {
         core.update_early();
         core.take_links();
         core.serve_codex();
+        core.stop_services_too();
         Ok(core)
     }
 
@@ -562,6 +566,7 @@ impl Core {
         core.update_early();
         core.take_links();
         core.serve_codex();
+        core.stop_services_too();
         Ok(core)
     }
 
