@@ -188,7 +188,15 @@ fn usage_is_counted_for_each_account() {
     write(&claude, "r4", 900);
     core.look_usage();
     let today = |core: &Core| {
-        let mut all: Vec<_> = core.snapshot().tokens_today.into_iter().collect();
+        let report = core.usage();
+        let mut all: Vec<_> = report
+            .accounts
+            .into_iter()
+            .map(|(id, usage)| {
+                let today = usage.days.iter().filter(|item| item.day == report.today);
+                (id, today.map(|item| item.fresh + item.output).sum::<u64>())
+            })
+            .collect();
         all.sort_by_key(|item| item.1);
         all
     };

@@ -292,8 +292,6 @@ export interface Snapshot {
     guard_chatgpt: boolean;
     /** GPT 账号的额度，按账号编号 */
     quotas: Record<string, Quota>;
-    /** GPT 账号今天用的总 Token，不算缓存 */
-    tokens_today: Record<string, number>;
 }
 
 export interface Quota {

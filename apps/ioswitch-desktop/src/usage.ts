@@ -1,15 +1,12 @@
-// 用量页：总 Token、缓存命中率、输出速度，模型占比和一年的活跃度。数字来自本机的对话记录
+// 用量页：每个账号用了多少，一种颜色一个账号，曲线和模型里也用它。数字来自本机的对话记录
 import { invoke } from "@tauri-apps/api/core";
 
+import { KINDS, kindTabs } from "./accounts";
+import { moveTo } from "./dom";
 import type { Snapshot } from "./types";
 import { esc, icon } from "./ui";
 
-interface Row {
-    /** 从 1970 年 1 月 1 日起的第几天 */
-    day: number;
-    /** 只有今天的分小时 */
-    hour: number;
-    model: string;
+interface Sum {
     /** 不算缓存的输入 */
     fresh: number;
     cached: number;
@@ -18,28 +15,59 @@ interface Row {
     took: number;
 }
 
+interface Row extends Sum {
+    /** 从 1970 年 1 月 1 日起的第几天 */
+    day: number;
+    /** 只有今天的分小时 */
+    hour: number;
+    model: string;
+}
+
 interface Report {
     today: number;
     hour: number;
-    accounts: Record<string, { rows: Row[]; days: [day: number, total: number][] }>;
+    /** days 是最近一年每天的 */
+    accounts: Record<string, { rows: Row[]; days: (Sum & { day: number })[] }>;
 }
-
-type Sum = Pick<Row, "fresh" | "cached" | "output" | "took">;
 
 const RANGES = [1, 7, 30, 90] as const;
 const WEEKS = 53;
 const DAY = 24 * 60 * 60 * 1000;
 /** 超过几个模型就把用得少的合成「其他」 */
 const MODELS = 5;
+/** 有几种账号颜色，再多的账号都用灰色 */
+const COLORS = 8;
 
 let report: Report | null = null;
 let range: (typeof RANGES)[number] = 30;
-/** 空的是全部账号 */
+/** 看哪个应用的 */
+let kind: (typeof KINDS)[number] = "GPT";
+/** 只看哪个账号，空的是全部 */
 let who = "";
-/** 活跃度里点选的那天，没点过时是今天 */
-let picked: number | null = null;
 
-export function shortTokens(count: number): string {
+interface Person {
+    id: string;
+    name: string;
+    color: string;
+    /** 选的这段时间里的 */
+    rows: Row[];
+    /** 最近一年每天的 */
+    days: Map<number, Sum>;
+}
+
+/** 小卡片里的一行 */
+interface Fact {
+    color?: string;
+    name: string;
+    value: string;
+}
+
+/** 鼠标能停的地方和小卡片里的内容。同一天在曲线和活跃度里用同一个名字，会一起标出来 */
+const spots = new Map<string, { title: string; facts: () => Fact[] }>();
+let hot = "";
+const spot = (key: string) => `data-spot="${key}" ${key === hot ? "data-on" : ""}`;
+
+function shortTokens(count: number): string {
     // 先看四舍五入后够不够进位，免得显示 1000.0K
     if (count >= 999_950) return `${(count / 1e6).toFixed(2)}M`;
     return count >= 1000 ? `${(count / 1000).toFixed(1)}K` : String(count);
@@ -55,151 +83,247 @@ const add = (rows: Sum[]): Sum => ({
 
 const dateOf = (day: number) => new Date(day * DAY);
 const shortDate = (day: number) => `${dateOf(day).getUTCMonth() + 1}/${dateOf(day).getUTCDate()}`;
+const longDate = (day: number) =>
+    `${dateOf(day).getUTCMonth() + 1}月${dateOf(day).getUTCDate()}日 周${"日一二三四五六"[dateOf(day).getUTCDay()]}`;
 
-interface Card {
+/** 坐标轴上的字，整数不带小数 */
+function tickText(value: number): string {
+    const [size, unit] = value >= 1e6 ? [1e6, "M"] : value >= 1000 ? [1000, "K"] : [1, ""];
+    return `${Number((value / size).toFixed(2))}${unit}`;
+}
+
+const cacheText = (sum: Sum) =>
+    sum.fresh + sum.cached ? `${((sum.cached / (sum.fresh + sum.cached)) * 100).toFixed(1)}%` : "—";
+const speedText = (sum: Sum) => (sum.took ? (sum.output / (sum.took / 1000)).toFixed(1) : "—");
+/** 占多少，用了一点点的不写成 0.0% */
+const partText = (part: number) => (part < 0.001 ? "&lt;0.1%" : `${(part * 100).toFixed(1)}%`);
+
+/** 长条里一个账号的那一段，没用过的不占地方 */
+const barHtml = (id: string, color: string, part: number) =>
+    part ? `<i class="${color}" data-key="${id}" style="width:${(part * 100).toFixed(2)}%"></i>` : "";
+
+/** 看全部时写每个账号用了多少，只看一个账号时写它的明细 */
+function factsOf(people: Person[], sumOf: (person: Person) => Sum): Fact[] {
+    const sums = people.map(person => ({ person, sum: sumOf(person) })).filter(item => total(item.sum));
+    const whole = add(sums.map(item => item.sum));
+    if (!sums.length) return [];
+    if (people.length === 1)
+        return [
+            { name: "Token", value: shortTokens(total(whole)) },
+            { name: "缓存命中", value: cacheText(whole) },
+            { name: "输出速度", value: `${speedText(whole)} Token/秒` },
+        ];
+    sums.sort((a, b) => total(b.sum) - total(a.sum));
+    const facts: Fact[] = sums.map(({ person, sum }) => ({
+        color: person.color,
+        name: person.name,
+        value: shortTokens(total(sum)),
+    }));
+    return facts.length > 1 ? [...facts, { name: "总计", value: shortTokens(total(whole)) }] : facts;
+}
+
+/** 停在大数字上时用“万”再说一遍 */
+function wordsOf(count: number): string {
+    const size = count >= 1e8 ? `约 ${(count / 1e8).toFixed(2)} 亿` : `约 ${Math.round(count / 1e4)} 万`;
+    return `${count >= 1e4 ? size : count} Token，新输入加输出，不算缓存`;
+}
+
+const sumHtml = (sum: Sum) =>
+    `<span class="person-sum"><strong ${total(sum) ? `data-tip="${wordsOf(total(sum))}"` : ""}>${shortTokens(total(sum))}</strong>${total(sum) ? "Token" : "没有使用"}</span>`;
+
+/** 每个账号一张卡片，点了只看它，再点一次看全部。只有一个账号时不用选，数字写在曲线上面 */
+function peopleHtml(people: Person[]): string {
+    if (people.length < 2) return "";
+    const sums = people.map(person => ({ ...person, sum: add(person.rows) }));
+    const all = add(sums.map(item => item.sum));
+    const partOf = (sum: Sum) => (total(all) ? total(sum) / total(all) : 0);
+    const card = (id: string, color: string, name: string, sum: Sum, bar: string, part: string) =>
+        `<button class="person ${color}" data-key="${id || "all"}" data-action="usage-account" data-id="${id === who ? "" : id}" ${spot(`u${id}`)} aria-pressed="${id === who}">
+            <span class="person-name">${id ? "<b></b>" : ""}<span class="cut grow" data-tip="${esc(name)}" data-tip-cut>${esc(name)}</span>${part}</span>
+            ${sumHtml(sum)}
+            <span class="part">${bar}</span>
+        </button>`;
+    const cards = sums.map(({ id, name, color, sum }) => {
+        const part = partOf(sum);
+        return card(id, color, name, sum, barHtml(id, color, part), part ? `<small>占 ${partText(part)}</small>` : "");
+    });
+    const bar = sums.map(({ id, color, sum }) => barHtml(id, color, partOf(sum)));
+    return `<div class="people" data-key="people" role="group" aria-label="看哪个账号">${card("", "", "全部账号", all, bar.join(""), "")}${cards.join("")}</div>`;
+}
+
+interface Slot {
+    /** 小卡片用的名字，见 spots */
     key: string;
-    name: string;
-    value: (sum: Sum) => number | null;
-    show: (value: number) => string;
-    /** 比例和速度看的是起伏，不从 0 画 */
-    rate: boolean;
+    /** 横轴上的字 */
+    label: string;
+    title: string;
+    has: (row: Row) => boolean;
 }
 
-const CARDS: Card[] = [
-    { key: "total", name: "总 Token", value: total, show: shortTokens, rate: false },
-    {
-        key: "cache",
-        name: "缓存命中率",
-        value: sum => (sum.fresh + sum.cached ? (sum.cached / (sum.fresh + sum.cached)) * 100 : null),
-        show: value => `${value.toFixed(1)}%`,
-        rate: true,
-    },
-    {
-        key: "speed",
-        name: "输出速度",
-        value: sum => (sum.took ? sum.output / (sum.took / 1000) : null),
-        show: value => `${value.toFixed(1)} Token/秒`,
-        rate: true,
-    },
-];
-
-interface Point {
-    /** 横向的位置，0 到 100 */
-    x: number;
-    y: number;
-    text: string;
+/** 坐标轴从 0 到最大值，每隔多少一条线，都取整 */
+function ticksTo(most: number): number[] {
+    const rough = Math.max(most, 4) / 4;
+    const ten = 10 ** Math.floor(Math.log10(rough));
+    const step = [1, 2, 2.5, 5, 10].map(times => times * ten).find(size => size >= rough * 0.999)!;
+    return Array.from({ length: Math.ceil(most / step - 1e-6) + 1 || 1 }, (_, at) => at * step);
 }
 
-/** 每段时间一个点，没有数的时间跳过 */
-function pointsOf(card: Card, slots: { label: string; sum: Sum }[]): Point[] {
-    const known = slots.flatMap(({ label, sum }, at) => {
-        const value = card.value(sum);
-        return value === null ? [] : [{ at, label, value }];
+/** 过每个点的平滑曲线，两点之间不会冲过头，没用的日子不会画到 0 以下 */
+function curveOf(points: { x: number; y: number }[]): string {
+    const slopes = points.slice(1).map((next, at) => (next.y - points[at]!.y) / (next.x - points[at]!.x));
+    const tilt = points.map((_, at) => {
+        const [before, after] = [slopes[at - 1], slopes[at]];
+        if (before === undefined || after === undefined) return before ?? after ?? 0;
+        return before * after > 0 ? (2 * before * after) / (before + after) : 0;
     });
-    const values = known.map(item => item.value);
-    const high = Math.max(...values);
-    const low = Math.min(...values);
-    const from = card.rate ? low - (high - low) * 0.6 - 0.1 : 0;
-    return known.map(({ at, label, value }) => ({
-        x: slots.length > 1 ? (at / (slots.length - 1)) * 100 : 50,
-        y: 38 - ((value - from) / (high - from || 1)) * 32,
-        text: `${label} · ${card.show(value)}`,
-    }));
+    const at = (x: number, y: number) => `${x.toFixed(2)} ${y.toFixed(2)}`;
+    return points
+        .map((point, i) => {
+            const last = points[i - 1];
+            if (!last) return `M${at(point.x, point.y)}`;
+            const third = (point.x - last.x) / 3;
+            return `C${at(last.x + third, last.y + tilt[i - 1]! * third)} ${at(point.x - third, point.y - tilt[i]! * third)} ${at(point.x, point.y)}`;
+        })
+        .join("");
 }
 
-function cardHtml(card: Card, slots: { label: string; sum: Sum }[], sum: Sum): string {
-    const points = pointsOf(card, slots);
-    const value = card.value(sum);
-    // 只有一个点时画成一小段，不然什么都看不见
-    const drawn =
-        points.length === 1
-            ? [
-                  { ...points[0]!, x: 0 },
-                  { ...points[0]!, x: 100 },
-              ]
-            : points;
-    const line = drawn.map(({ x, y }) => `${x.toFixed(2)},${y.toFixed(2)}`).join(" ");
-    const area = line && `${drawn[0]!.x.toFixed(2)},44 ${line} ${drawn.at(-1)!.x.toFixed(2)},44`;
-    // 每个点占一条竖的感应区，鼠标不用正好停在线上
-    const spots = points.map(({ x, text }, at) => {
-        const left = at ? (points[at - 1]!.x + x) / 2 : 0;
-        const right = at < points.length - 1 ? (points[at + 1]!.x + x) / 2 : 100;
-        const inside = right > left ? ((x - left) / (right - left)) * 100 : 50;
-        return `<i data-key="${at}" data-text="${esc(text)}" style="left:${left.toFixed(2)}%;width:${(right - left).toFixed(2)}%;--x:${inside.toFixed(1)}%"></i>`;
+/** 一个账号一条线。wide 是横轴一共几格，今天还没过完时比 slots 多 */
+function chartHtml(people: Person[], slots: Slot[], wide: number, alone: boolean): string {
+    const lines = people
+        .map(person => ({ ...person, sums: slots.map(slot => add(person.rows.filter(slot.has))) }))
+        .filter(line => line.sums.some(total));
+    for (const [at, { key, title }] of slots.entries())
+        spots.set(key, {
+            title,
+            facts: () => factsOf(people, person => lines.find(line => line.id === person.id)?.sums[at] ?? add([])),
+        });
+    const sum = add(people.flatMap(person => person.rows));
+    const rates = total(sum)
+        ? `<span data-tip="输入里有多少是从缓存读的，越高越省">缓存命中率 <b>${cacheText(sum)}</b></span><span data-tip="模型每秒写出多少 Token">输出速度 <b>${speedText(sum)}</b> Token/秒</span>`
+        : "";
+    const [person] = people;
+    const lead =
+        alone && person
+            ? `<div class="person-name ${person.color}"><b></b><span class="cut">${esc(person.name)}</span><small>${range === 1 ? "今天" : `最近 ${range} 天`}</small></div>${sumHtml(sum)}`
+            : "";
+    const heading = `${lead}<div class="trend-head"><h2 class="grow">${range === 1 ? "每小时用量" : "每天用量"}</h2>${rates}</div>`;
+    if (!lines.length)
+        return `<section class="card trend" data-key="trend">${heading}<div class="unused-plot enter" data-key="unused">${range === 1 ? "今天" : `最近 ${range} 天`}还没有使用</div></section>`;
+
+    const spikes = lines.flatMap(({ sums }) => sums.map((sum, at) => ({ at, value: total(sum) })));
+    const top = spikes.reduce((best, item) => (item.value > best.value ? item : best));
+    const ticks = ticksTo(top.value);
+    const high = ticks.at(-1)!;
+    const xOf = (at: number) => (at / (wide - 1)) * 100;
+    const yOf = (value: number) => 100 - (value / high) * 100;
+    const curves = lines.map(({ id, color, sums }) => {
+        const line = curveOf(sums.map((sum, at) => ({ x: xOf(at), y: yOf(total(sum)) })));
+        // 几条线叠在一起时不涂底色，免得看不清
+        const area = lines.length === 1 ? `${line}L${xOf(sums.length - 1).toFixed(2)} 100L0 100Z` : "";
+        return `<g class="${color}" data-key="${id}">${area ? `<path class="area" data-key="area" d="${area}"/>` : ""}<path class="line" data-key="line" ${spot(`u${id}`)} d="${line}"/></g>`;
     });
-    return `<article class="card stat" data-key="${card.key}">
-        <div class="stat-head"><span>${card.name}</span><span class="stat-at" data-key="at"></span></div>
-        <div class="stat-value">${value === null ? "—" : card.show(value)}</div>
-        <div class="stat-line"><svg viewBox="0 0 100 44" preserveAspectRatio="none" aria-hidden="true"><polygon points="${area}"/><polyline points="${line}"/></svg>${spots.join("")}</div>
-    </article>`;
+    const marks = ticks.map(
+        tick => `<div class="tick" style="top:${yOf(tick).toFixed(2)}%"><span>${tickText(tick)}</span></div>`,
+    );
+    // 从最后一格往前数着写，最近的那天总有字
+    const gap = { 1: 4, 7: 1, 30: 5, 90: 15 }[range];
+    const names = Array.from({ length: wide }, (_, at) => at)
+        .filter(at => (range === 1 ? at : wide - 1 - at) % gap === 0)
+        .map(
+            at =>
+                `<span class="date" style="left:${xOf(at).toFixed(2)}%">${range === 1 ? `${at}:00` : slots[at]!.label}</span>`,
+        );
+    // 最高的那天直接写出来，不用一个个去找
+    const side = xOf(top.at) > 94 ? "end" : xOf(top.at) < 6 ? "start" : "";
+    const peak = `<span class="peak ${side}" style="left:${xOf(top.at).toFixed(2)}%;top:${yOf(top.value).toFixed(2)}%">${slots[top.at]!.label} · ${shortTokens(top.value)}</span>`;
+    // 每格占一条竖的感应区，鼠标不用正好停在线上
+    const half = 50 / (wide - 1);
+    const strips = slots.map(({ key, label }, at) => {
+        const dots = lines
+            .map(({ color, sums }) => ({ color, value: total(sums[at]!) }))
+            .filter(({ value }) => value || lines.length === 1)
+            .map(({ color, value }) => `<b class="${color}" style="--y:${(yOf(value) / 100).toFixed(4)}"></b>`);
+        return `<i data-key="${key}" ${spot(key)} data-label="${label}" style="left:${(xOf(at) - half).toFixed(2)}%;width:${(half * 2).toFixed(2)}%">${dots.join("")}</i>`;
+    });
+    return `<section class="card trend" data-key="trend">${heading}<div class="plot" data-key="plot" role="img" aria-label="每个账号的用量曲线">${marks.join("")}${names.join("")}<svg class="curve enter ${lines.length === 1 ? lines[0]!.color : ""}" data-key="${range}-${who}" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="fade" x1="0" y1="0" x2="0" y2="1"><stop offset="0"/><stop offset="1"/></linearGradient></defs>${curves.join("")}</svg>${peak}${strips.join("")}</div></section>`;
 }
 
-/** 颜色跟着模型走，换时间和账号都不变：按一直以来用得多少排，超过几个的都算其他 */
-function namedModels(all: Row[]): string[] {
+/** 每个模型一行，长条里的颜色是哪个账号用的 */
+function modelsHtml(people: Person[]): string {
     const sums = new Map<string, number>();
-    for (const row of all) sums.set(row.model, (sums.get(row.model) ?? 0) + total(row));
-    const names = [...sums].filter(([, sum]) => sum > 0);
-    names.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-    return names.slice(0, names.length > MODELS ? MODELS - 1 : MODELS).map(([name]) => name);
-}
-
-function modelsHtml(rows: Row[], named: string[]): string {
-    const whole = total(add(rows));
-    if (!whole) return "";
-    const kinds = named.map((name, at) => ({
-        name: name || "未知模型",
-        color: `m${at + 1}`,
-        rows: rows.filter(row => row.model === name),
+    for (const row of people.flatMap(person => person.rows))
+        sums.set(row.model, (sums.get(row.model) ?? 0) + total(row));
+    const models = [...sums].filter(([, sum]) => sum).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    if (!models.length) return "";
+    const whole = models.reduce((all, [, sum]) => all + sum, 0);
+    const named = models.slice(0, models.length > MODELS ? MODELS - 1 : MODELS).map(([name]) => name);
+    const kinds = named.map(model => ({
+        name: model || "未知模型",
+        has: (row: Row) => row.model === model,
     }));
-    kinds.push({ name: "其他", color: "m0", rows: rows.filter(row => !named.includes(row.model)) });
-    const shown = kinds.map(kind => ({ ...kind, sum: total(add(kind.rows)) })).filter(kind => kind.sum);
-    shown.sort((a, b) => Number(a.color === "m0") - Number(b.color === "m0") || b.sum - a.sum);
-    const bar = shown.map(
-        kind =>
-            `<b class="${kind.color}" data-key="${kind.color}" style="flex-grow:${(kind.sum / whole).toFixed(4)}"></b>`,
-    );
-    const list = shown.map(
-        kind =>
-            `<li data-key="${kind.color}"><b class="${kind.color}"></b><span class="cut">${esc(kind.name)}</span><strong>${shortTokens(kind.sum)}</strong><span class="muted">${((kind.sum / whole) * 100).toFixed(1)}%</span></li>`,
-    );
-    return `<section class="card share" data-key="share"><h2>模型占比</h2><div class="share-bar" aria-hidden="true">${bar.join("")}</div><ul>${list.join("")}</ul></section>`;
+    if (models.length > named.length) kinds.push({ name: "其他", has: row => !named.includes(row.model) });
+    const lines = kinds.map(({ name, has }, at) => {
+        const sumOf = (person: Person) => add(person.rows.filter(has));
+        const parts = people.map(person => ({ ...person, sum: total(sumOf(person)) }));
+        const sum = parts.reduce((all, part) => all + part.sum, 0);
+        spots.set(`m${at}`, { title: name, facts: () => factsOf(people, sumOf) });
+        const bar = parts.map(part => barHtml(part.id, part.color, part.sum / whole));
+        return `<li data-key="${at}" ${spot(`m${at}`)}><span class="cut">${esc(name)}</span><span class="part">${bar.join("")}</span><strong>${shortTokens(sum)}</strong><span class="muted">${partText(sum / whole)}</span></li>`;
+    });
+    return `<section class="card models" data-key="models"><h2>模型</h2><ul>${lines.join("")}</ul></section>`;
 }
 
-function heatHtml(days: Map<number, number>, today: number): string {
+function heatHtml(people: Person[], today: number): string {
     // 一列一周，从周日开始。1970 年 1 月 1 日是周四
     const weekday = (day: number) => (day + 4) % 7;
     const first = today - weekday(today) - (WEEKS - 1) * 7;
-    const top = Math.max(...days.values(), 1);
-    const chosen = picked !== null && picked >= first && picked <= today ? picked : today;
-    const say = (day: number) => {
-        const sum = days.get(day) ?? 0;
-        const at = dateOf(day);
-        return `${at.getUTCMonth() + 1}月${at.getUTCDate()}日 · ${sum ? `${shortTokens(sum)} Token` : "没有使用"}`;
-    };
+    // 按多少天比它少来分深浅。照最多的一天分的话，偶尔用得特别多就把别的天都压成一样浅
+    const days = Array.from({ length: today - first + 1 }, (_, at) =>
+        people.reduce((sum, person) => sum + total(person.days.get(first + at) ?? add([])), 0),
+    );
+    const sorted = days.filter(Boolean);
+    sorted.sort((a, b) => a - b);
+    const levelOf = (sum: number) =>
+        sum ? Math.min(4, 1 + Math.floor((sorted.filter(other => other < sum).length / sorted.length) * 4)) : 0;
     const cells = [];
     const months = [];
     for (let day = first; day <= today; day++) {
-        const sum = days.get(day) ?? 0;
+        const sum = days[day - first]!;
         const column = Math.floor((day - first) / 7) + 2;
-        const level = sum ? Math.min(4, Math.ceil((sum / top) * 4)) : 0;
-        if (dateOf(day).getUTCDate() === 1 && column < WEEKS)
-            months.push(`<span style="grid-column:${column}/span 3">${dateOf(day).getUTCMonth() + 1}月</span>`);
+        if (dateOf(day).getUTCDate() === 1 && column < WEEKS) {
+            const at = dateOf(day);
+            const next = Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + 1) / DAY;
+            spots.set(`m${day}`, {
+                title: `${at.getUTCFullYear()}年${at.getUTCMonth() + 1}月`,
+                facts: () =>
+                    factsOf(people, person =>
+                        add([...person.days].filter(([key]) => key >= day && key < next).map(([, sum]) => sum)),
+                    ),
+            });
+            months.push(
+                `<span class="month" ${spot(`m${day}`)} style="grid-column:${column}/span 3">${at.getUTCMonth() + 1}月</span>`,
+            );
+        }
+        spots.set(`d${day}`, {
+            title: longDate(day),
+            facts: () => factsOf(people, person => person.days.get(day) ?? add([])),
+        });
         cells.push(
-            `<i class="l${level}" data-key="${day}" data-action="usage-day" data-id="${day}" data-text="${say(day)}" ${day === chosen ? "data-on" : ""} style="grid-area:${weekday(day) + 2}/${column}"></i>`,
+            `<i class="l${levelOf(sum)}" data-key="${day}" ${spot(`d${day}`)} style="grid-area:${weekday(day) + 2}/${column}"></i>`,
         );
     }
     const names = ["周一", "周三", "周五"].map((name, at) => `<span style="grid-area:${at * 2 + 3}/1">${name}</span>`);
-    return `<section class="card heat" data-key="heat">
-        <div class="row"><h2>活跃度</h2><span class="muted" data-key="day" data-default="${say(chosen)}">${say(chosen)}</span><span class="grow"></span><span class="heat-key" aria-hidden="true">少${[0, 1, 2, 3, 4].map(level => `<b class="l${level}"></b>`).join("")}多</span></div>
-        <div class="heat-grid" role="img" aria-label="最近一年每天的总 Token，颜色越深用得越多。${say(chosen)}">${months.join("")}${names.join("")}${cells.join("")}</div>
+    return `<section class="card heat ${people.length === 1 ? people[0]!.color : ""}" data-key="heat">
+        <div class="row"><h2>活跃度</h2><span class="muted">最近一年</span><span class="grow"></span><span class="heat-key" aria-hidden="true">少${[0, 1, 2, 3, 4].map(level => `<b class="l${level}"></b>`).join("")}多</span></div>
+        <div class="heat-grid" role="img" aria-label="最近一年每天的总 Token，颜色越深用得越多，用了 ${sorted.length} 天">${months.join("")}${names.join("")}${cells.join("")}</div>
     </section>`;
 }
 
-/** 全部 GPT 账号，不同档案里重名的带上档案名 */
-export function usageAccounts(snapshot: Snapshot): { value: string; name: string }[] {
+/** 正在看的应用的全部账号，不同档案里重名的带上档案名 */
+function usageAccounts(snapshot: Snapshot): { value: string; name: string }[] {
     const all = snapshot.profiles.flatMap(profile =>
         profile.accounts
-            .filter(item => item.kind === "GPT")
+            .filter(item => item.kind === kind)
             .map(item => ({ value: item.id, name: item.name, profile: profile.name })),
     );
     return all.map(({ value, name, profile }) => ({
@@ -208,55 +332,56 @@ export function usageAccounts(snapshot: Snapshot): { value: string; name: string
     }));
 }
 
-export const usageChoices = (snapshot: Snapshot) =>
-    [{ value: "", name: "全部账号" }, ...usageAccounts(snapshot)].map(item => ({
-        ...item,
-        icon: "user",
-        used: item.value === who,
-    }));
-
-export function usagePage(snapshot: Snapshot, menuOpen: boolean): string {
+export function usagePage(snapshot: Snapshot): string {
     const accounts = usageAccounts(snapshot);
     // 选中的账号可能刚删掉
     if (who && !accounts.some(item => item.value === who)) who = "";
-    const wrap = (body: string, tools = "") =>
-        `<div class="wrap enter" data-key="usage"><div class="row title"><h1 class="grow">用量</h1>${tools}</div>${body}</div>`;
-    if (!report) return wrap(`<div class="loading" data-key="loading">${icon("run", "spin")}</div>`);
-    const { today, hour } = report;
-    const books = Object.values(report.accounts);
-    if (!books.some(book => book.days.length))
-        return wrap('<div class="empty" data-key="empty">还没有用量，用 GPT 账号的 ChatGPT 或 codex 聊过就有了</div>');
-
-    const chosen = who ? [report.accounts[who] ?? { rows: [], days: [] }] : books;
-    const rows = chosen.flatMap(book => book.rows).filter(row => row.day > today - range);
-    const slots =
-        range === 1
-            ? Array.from({ length: hour + 1 }, (_, at) => ({
-                  label: `${at}:00`,
-                  sum: add(rows.filter(row => row.hour === at)),
-              }))
-            : Array.from({ length: range }, (_, at) => {
-                  const day = today - range + 1 + at;
-                  return { label: shortDate(day), sum: add(rows.filter(row => row.day === day)) };
-              });
-    const sum = add(rows);
-    const days = new Map<number, number>();
-    for (const [day, count] of chosen.flatMap(book => book.days)) days.set(day, (days.get(day) ?? 0) + count);
-
-    const name = accounts.find(item => item.value === who)?.name ?? "全部账号";
-    const picker =
-        accounts.length > 1
-            ? `<button class="chip" data-key="who" data-action="pick-usage" aria-haspopup="listbox" aria-expanded="${menuOpen}" aria-label="账号 ${esc(name)}">${icon("user")}<span class="cut">${esc(name)}</span>${icon("down")}</button>`
-            : "";
     const tabs = RANGES.map(
         item =>
             `<button data-key="${item}" data-action="usage-range" data-id="${item}" aria-pressed="${item === range}">${item === 1 ? "今天" : `${item} 天`}</button>`,
     );
+    const wrap = (body: string) =>
+        `<div class="wrap enter" data-key="usage"><h1 class="title">用量</h1><div class="row usage-bar">${kindTabs(kind, "usage-kind")}${kind === "GPT" ? `<span class="grow"></span><div class="tabs ranges" style="--at: ${RANGES.indexOf(range)}" role="group" aria-label="时间范围">${tabs.join("")}</div>` : ""}</div>${body}</div>`;
+    if (!report) return wrap(`<div class="loading" data-key="loading">${icon("run", "spin")}</div>`);
+    const { today, hour, accounts: books } = report;
+    if (kind !== "GPT") return wrap(`<div class="empty" data-key="${kind}">暂不支持 ${kind} 的用量</div>`);
+    // 颜色按账号的先后分，换时间也不变。一直没用过的不占颜色
+    const known = accounts.filter(({ value }) => books[value]?.days.length).map(item => item.value);
+    if (!known.length)
+        return wrap('<div class="empty" data-key="empty">还没有用量，用 GPT 账号的 ChatGPT 或 codex 聊过就有了</div>');
+
+    const people = accounts.map(({ value, name }): Person => {
+        const at = known.indexOf(value) + 1;
+        return {
+            id: value,
+            name,
+            color: `c${at > COLORS ? 0 : at}`,
+            rows: (books[value]?.rows ?? []).filter(row => row.day > today - range),
+            days: new Map((books[value]?.days ?? []).map(item => [item.day, item])),
+        };
+    });
+    const chosen = who ? people.filter(person => person.id === who) : people;
+    const slots: Slot[] =
+        range === 1
+            ? Array.from({ length: hour + 1 }, (_, at) => ({
+                  key: `h${at}`,
+                  label: `${at}:00`,
+                  title: `今天 ${at}:00–${at + 1}:00`,
+                  has: row => row.hour === at,
+              }))
+            : Array.from({ length: range }, (_, at) => {
+                  const day = today - range + 1 + at;
+                  return { key: `d${day}`, label: shortDate(day), title: longDate(day), has: row => row.day === day };
+              });
+    spots.clear();
+    // 曲线和活跃度里同一天的内容一样，后画的盖掉先画的
     return wrap(
-        `<div class="row bar"><div class="tabs ranges" style="--at: ${RANGES.indexOf(range)}" role="group" aria-label="时间范围">${tabs.join("")}</div><span class="grow"></span>${picker}</div>
-        <div class="stats">${CARDS.map(card => cardHtml(card, slots, sum)).join("")}</div>
-        ${modelsHtml(rows, namedModels(books.flatMap(book => book.rows)))}
-        ${heatHtml(days, today)}`,
+        [
+            peopleHtml(people),
+            chartHtml(chosen, slots, range === 1 ? 24 : range, people.length === 1),
+            modelsHtml(chosen),
+            heatHtml(chosen, today),
+        ].join(""),
     );
 }
 
@@ -276,32 +401,64 @@ export async function refreshUsage() {
     host?.draw();
 }
 
-export function showUsageOf(account: string) {
-    who = account;
-    host?.draw();
-}
-
-/** 鼠标停在哪个点、哪一天，就在标题旁边写出来，离开后恢复 */
-function hover(event: PointerEvent) {
-    const spot = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-text]") : null;
-    for (const label of document.querySelectorAll<HTMLElement>(".stat-at, .heat [data-default]")) {
-        const inside = spot && label.closest(".card") === spot.closest(".card");
-        const text = inside ? spot.dataset.text! : (label.dataset.default ?? "");
-        if (label.textContent !== text) label.textContent = text;
+/** 鼠标停在哪，就在旁边弹出那一天或那个模型里每个账号的数字 */
+function hover(tip: HTMLElement, target: HTMLElement | null) {
+    const key = target?.dataset.spot ?? "";
+    const found = spots.get(key);
+    if (key !== hot) {
+        hot = key;
+        for (const item of document.querySelectorAll<HTMLElement>("[data-spot]"))
+            item.toggleAttribute("data-on", item.dataset.spot === key);
     }
+    if (!target || !found) {
+        if (tip.matches(":popover-open")) tip.hidePopover();
+        return;
+    }
+    const facts = found.facts();
+    const lines = facts.map(
+        ({ color, name, value }) =>
+            `<span>${color ? `<i class="${color}"></i>` : ""}<span class="cut">${esc(name)}</span></span><b>${value}</b>`,
+    );
+    tip.innerHTML = `<p>${esc(found.title)}</p>${lines.length ? `<div>${lines.join("")}</div>` : "没有使用"}`;
+    if (!tip.matches(":popover-open")) tip.showPopover();
+    // 曲线上挨着最高的那个点，模型挨着长条，别的挨着自己。右边放不下就放左边
+    const dots = [...target.querySelectorAll("b, .part")].map(item => item.getBoundingClientRect());
+    dots.sort((a, b) => a.top - b.top);
+    const from = dots[0] ?? target.getBoundingClientRect();
+    const size = tip.getBoundingClientRect();
+    // 模型的数字就在右边，放下面才不会挡住，下面放不下就放上面。月份下面是格子，放上面
+    const month = target.matches(".month");
+    if (month || target.closest(".models")) {
+        const below = from.bottom + 14;
+        const above = from.top - size.height - 14;
+        const top = month || below + size.height > innerHeight - 8 ? above : below;
+        return moveTo(tip, Math.min(from.left, innerWidth - size.width - 8), Math.max(8, top));
+    }
+    const right = from.right + 14;
+    const left = right + size.width > innerWidth - 8 ? from.left - size.width - 14 : right;
+    // 曲线上不挡住下面的日期
+    const floor = target.closest(".plot")?.getBoundingClientRect().bottom ?? innerHeight;
+    const top = Math.min(from.top + 8, Math.min(floor, innerHeight - 4) - size.height - 4);
+    moveTo(tip, Math.max(8, left), Math.max(8, top));
 }
 
-export function bindUsage(next: Host) {
+export function bindUsage(tip: HTMLElement, next: Host) {
     host = next;
-    document.addEventListener("pointerover", hover);
-    document.documentElement.addEventListener("pointerleave", hover);
+    const hide = () => hover(tip, null);
+    document.addEventListener("pointerover", event =>
+        hover(tip, event.target instanceof Element ? event.target.closest<HTMLElement>("[data-spot]") : null),
+    );
+    document.documentElement.addEventListener("pointerleave", hide);
+    document.addEventListener("scroll", hide, true);
     document.addEventListener("click", event => {
         const target = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-action]") : null;
         if (!target) return;
         if (target.dataset.action === "usage-range")
             range = RANGES.find(item => String(item) === target.dataset.id) ?? range;
-        else if (target.dataset.action === "usage-day") picked = Number(target.dataset.id);
+        else if (target.dataset.action === "usage-kind") kind = KINDS.find(item => item === target.dataset.id) ?? kind;
+        else if (target.dataset.action === "usage-account") who = target.dataset.id ?? "";
         else return;
+        hide();
         host?.draw();
     });
 }

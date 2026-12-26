@@ -74,7 +74,7 @@
     }
 }
 /* 防护页的盾牌自己会随窗口缩放，只放大标题 */
-:is(.rail, .wrap, .sky h1, dialog, #menu, #tip, #toast, .proxy-menu) {
+:is(.rail, .wrap, .sky h1, dialog, #menu, #tip, #facts, #toast, .proxy-menu) {
     zoom: var(--zoom);
 }
 * {
@@ -113,7 +113,7 @@ button:disabled {
     outline: 2px solid var(--focus);
     outline-offset: 2px;
 }
-/* 刚用过鼠标时不显示焦点框，按一下键盘就恢复。填写框照常显示 */
+/* 刚用过鼠标时不显示焦点框，用 Tab 或方向键移动时恢复。填写框照常显示 */
 :root[data-pointer] :focus-visible:not(.field) {
     outline: none;
 }
@@ -1111,6 +1111,7 @@ button.chip:is(.warn, .bad):hover:enabled {
     position: absolute;
     inset: 0 auto 0 0;
     width: var(--tab);
+    box-sizing: border-box;
     border: 1px solid var(--line-strong);
     border-radius: var(--r-pill);
     background: var(--bg);
@@ -1146,146 +1147,357 @@ button.chip:is(.warn, .bad):hover:enabled {
     opacity: 0.8;
 }
 /* 用量页 */
+.usage-bar {
+    margin-bottom: 14px;
+}
 .tabs.ranges {
-    --tab: 72px;
-    grid-template-columns: repeat(4, 72px);
+    --tab: 64px;
+    grid-template-columns: repeat(4, 64px);
 }
-.stats {
+/* 一种颜色一个账号，卡片、曲线、模型和活跃度里都用它 */
+.c0 {
+    --c: #a3a3a3;
+}
+.c1 {
+    --c: #257de0;
+}
+.c2 {
+    --c: #e8641f;
+}
+.c3 {
+    --c: #009e7f;
+}
+.c4 {
+    --c: #8e5bd0;
+}
+.c5 {
+    --c: #c48500;
+}
+.c6 {
+    --c: #d6457f;
+}
+.c7 {
+    --c: #0b8fb8;
+}
+.c8 {
+    --c: #6f8412;
+}
+.people {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 12px;
-    margin: 16px 0 12px;
+    grid-template-columns: repeat(auto-fit, minmax(178px, 1fr));
+    gap: 10px;
+    margin-bottom: 12px;
 }
-.card.stat {
-    display: block;
-    margin: 0;
-    padding: 0;
-    overflow: hidden;
+.person {
+    display: grid;
+    min-width: 0;
+    padding: 14px 16px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-card);
+    background: var(--bg);
+    color: var(--muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    text-align: left;
+    white-space: nowrap;
 }
-.stat-head {
+.person:hover {
+    border-color: var(--line-strong);
+    background: var(--side);
+}
+.person[aria-pressed="true"] {
+    border-color: var(--c, var(--text));
+    box-shadow: 0 0 0 1px var(--c, var(--text));
+}
+.person-name {
     display: flex;
-    justify-content: space-between;
+    min-width: 0;
+    align-items: center;
     gap: 8px;
-    padding: 14px 16px 0;
+    color: var(--text);
+    font-size: 13px;
+}
+.person-name b {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--c);
+}
+.person-name small {
+    flex: none;
+    color: var(--muted);
+    font-size: 12px;
+}
+.person-sum {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    margin: 6px 0 10px;
     color: var(--muted);
     font-size: 13px;
-    white-space: nowrap;
-}
-.stat-value {
-    padding: 2px 16px 8px;
-    font-size: 24px;
-    font-weight: 600;
     font-variant-numeric: tabular-nums;
-    white-space: nowrap;
 }
-.stat-line {
-    position: relative;
-    height: 44px;
+.person-sum strong {
+    color: var(--text);
+    font-size: 26px;
+    font-weight: 600;
+    line-height: 1.25;
 }
-.stat-line svg {
-    display: block;
-    width: 100%;
+.part {
+    display: flex;
+    gap: 2px;
+    height: 6px;
+    overflow: hidden;
+    border-radius: var(--r-pill);
+    background: var(--active);
+}
+.part i {
+    min-width: 2px;
     height: 100%;
-    fill: none;
-    stroke: var(--muted);
-    stroke-width: 1.5;
-    stroke-linejoin: round;
+    border-radius: 2px;
+    background: var(--c, var(--text));
+    transition: width 0.25s cubic-bezier(0.2, 0, 0, 1);
 }
-.stat-line polyline {
-    vector-effect: non-scaling-stroke;
+/* 不铺底槽，免得像额度进度条 */
+.person .part {
+    background: none;
 }
-.stat-line polygon {
-    fill: var(--soft);
-    stroke: none;
-}
-/* 感应区伸到整张卡片，竖线标出正在看的点 */
-.stat-line i {
-    position: absolute;
-    inset: -90px auto 0 0;
-}
-.stat-line i::after {
-    content: "";
-    position: absolute;
-    inset: 90px auto 0 var(--x);
-    width: 1px;
-    background: var(--text);
-    opacity: 0;
-}
-.stat-line i:hover::after {
-    opacity: 0.5;
-}
-.m0 {
-    background: #a3a3a3;
-}
-.m1 {
-    background: #257de0;
-}
-.m2 {
-    background: #e8641f;
-}
-.m3 {
-    background: #009e7f;
-}
-.m4 {
-    background: #8e5bd0;
-}
-.m5 {
-    background: #c48500;
-}
-.card:is(.share, .heat) {
+.card:is(.trend, .models, .heat) {
     display: block;
     margin: 0 0 12px;
     padding: 14px 16px;
 }
-.card:is(.share, .heat) h2 {
+.card:is(.trend, .models, .heat) h2 {
     font-size: 14px;
 }
-.share-bar {
+.trend-head {
     display: flex;
-    gap: 2px;
-    height: 10px;
-    margin: 12px 0 6px;
+    align-items: baseline;
+    gap: 20px;
+    color: var(--muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
 }
-.share-bar b {
-    flex: 1 1 0;
-    min-width: 3px;
-    border-radius: 3px;
+.trend-head :is(h2, b) {
+    color: var(--text);
 }
-.share ul {
+.trend-head b {
+    font-weight: 600;
+}
+.plot {
+    position: relative;
+    height: 190px;
+    margin: 30px 20px 26px 48px;
+    color: var(--muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+.unused-plot {
+    display: grid;
+    height: 246px;
+    place-items: center;
+    color: var(--muted);
+}
+.plot svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+}
+.plot .line {
+    fill: none;
+    stroke: var(--c);
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    vector-effect: non-scaling-stroke;
+    transition: opacity var(--fast);
+}
+/* 停在一个账号的卡片上时，别的线变淡 */
+.curve:has([data-on]) .line:not([data-on]) {
+    opacity: 0.15;
+}
+.plot .area {
+    fill: url("#fade");
+}
+.plot stop {
+    stop-color: var(--c, var(--text));
+    stop-opacity: 0.14;
+}
+.plot stop + stop {
+    stop-opacity: 0;
+}
+/* 横线拉满，刻度的字在线的左边 */
+.plot .tick {
+    position: absolute;
+    inset: 0 0 auto;
+    border-top: 1px solid var(--line);
+}
+.plot .tick span {
+    position: absolute;
+    right: calc(100% + 10px);
+    translate: 0 -50%;
+}
+.plot .date {
+    position: absolute;
+    top: calc(100% + 10px);
+    translate: -50%;
+    line-height: 1;
+}
+.plot .peak {
+    position: absolute;
+    padding-bottom: 6px;
+    translate: -50% -100%;
+    color: var(--text);
+    font-weight: 600;
+    line-height: 1.2;
+}
+.plot .peak.end {
+    translate: calc(-100% + 16px) -100%;
+}
+.plot .peak.start {
+    translate: 0 -100%;
+}
+.plot i {
+    position: absolute;
+    top: -24px;
+    bottom: -28px;
+}
+.plot i::before {
+    content: "";
+    position: absolute;
+    inset: 24px auto 28px 50%;
+    border-left: 1px dashed #9a9a9a;
+}
+.plot i::after {
+    content: attr(data-label);
+    position: absolute;
+    bottom: 1px;
+    left: 50%;
+    padding: 3px 8px;
+    translate: -50%;
+    border-radius: var(--r-tag);
+    background: var(--primary);
+    color: #fff;
+    font-style: normal;
+    line-height: 1.2;
+    white-space: nowrap;
+}
+.plot i:not([data-on])::before,
+.plot i:not([data-on])::after,
+.plot i:not([data-on]) b {
+    visibility: hidden;
+}
+.plot i[data-on] {
+    z-index: 1;
+}
+/* 感应区比画图的地方高，点的位置要按画图的地方算 */
+.plot i b {
+    position: absolute;
+    top: calc(24px + (100% - 52px) * var(--y));
+    left: 50%;
+    width: 9px;
+    height: 9px;
+    translate: -50% -50%;
+    border-radius: 50%;
+    background: var(--c);
+    box-shadow: 0 0 0 2px var(--bg);
+}
+/* 停在一天或一个模型上时跟着的小卡片 */
+#facts {
+    position: fixed;
+    inset: auto;
     margin: 0;
+    padding: 10px 16px 12px 14px;
+    border: 0;
+    border-radius: 12px;
+    background: var(--bg);
+    box-shadow: var(--shadow);
+    color: var(--muted);
+    font-size: 13px;
+    pointer-events: none;
+}
+#facts p {
+    max-width: 240px;
+    margin: 0 0 6px;
+    overflow: hidden;
+    color: var(--text);
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+#facts div {
+    display: grid;
+    grid-template-columns: minmax(0, auto) auto;
+    gap: 5px 24px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+#facts div > span {
+    display: flex;
+    max-width: 180px;
+    align-items: center;
+    gap: 8px;
+}
+#facts i {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--c);
+}
+#facts b {
+    color: var(--text);
+    font-weight: 600;
+    text-align: right;
+}
+.models ul {
+    margin: 6px 0 0;
     padding: 0;
     list-style: none;
 }
-.share li {
+.models li {
     display: grid;
-    grid-template-columns: 10px minmax(0, 1fr) auto 56px;
+    grid-template-columns: 150px minmax(0, 1fr) 72px 52px;
     align-items: center;
-    gap: 10px;
-    padding: 6px 0;
+    gap: 14px;
+    padding: 7px 0;
     font-size: 13px;
     font-variant-numeric: tabular-nums;
-}
-.share li > b {
-    height: 10px;
-    border-radius: 3px;
-}
-.share li > :last-child {
     text-align: right;
+}
+.models li > .cut {
+    text-align: left;
+}
+.models strong {
+    font-weight: 600;
+}
+.models .part {
+    height: 8px;
+}
+/* 停在一个模型上时，别的变淡 */
+.models li {
+    transition: opacity var(--fast);
+}
+.models:has([data-on]) li:not([data-on]) {
+    opacity: 0.4;
 }
 .l0 {
     background: var(--active);
 }
 .l1 {
-    background: #c9c9c9;
+    background: color-mix(in srgb, var(--c, var(--text)) 24%, var(--bg));
 }
 .l2 {
-    background: #969696;
+    background: color-mix(in srgb, var(--c, var(--text)) 48%, var(--bg));
 }
 .l3 {
-    background: #5c5c5c;
+    background: color-mix(in srgb, var(--c, var(--text)) 74%, var(--bg));
 }
 .l4 {
-    background: var(--text);
+    background: var(--c, var(--text));
 }
 .heat .row {
     gap: 12px;
@@ -1316,28 +1528,16 @@ button.chip:is(.warn, .bad):hover:enabled {
     line-height: 1;
     white-space: nowrap;
 }
+.heat-grid .month:hover {
+    color: var(--text);
+}
 .heat-grid i {
     aspect-ratio: 1;
     border-radius: 2px;
-    cursor: pointer;
 }
 .heat-grid i[data-on] {
     outline: 1.5px solid var(--text);
-    outline-offset: 1px;
-}
-/* 账号卡片上今天用了多少，点了去用量页 */
-.usage .today {
-    grid-column: 1 / -1;
-    justify-self: start;
-    padding: 0;
-    border: 0;
-    background: none;
-    color: var(--muted);
-    font-size: 13px;
-}
-.usage .today:hover {
-    color: var(--text);
-    text-decoration: underline;
+    outline-offset: 0.5px;
 }
 /* 设置：白底卡片里一种终端一行，行之间一条细线 */
 .card.group {
@@ -1633,6 +1833,15 @@ button.chip:is(.warn, .bad):hover:enabled {
 .who .row {
     gap: 6px;
 }
+.quota {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+/* 没登录的留着位置，几张卡片的额度对得齐 */
+.quota .icon.unused {
+    visibility: hidden;
+}
 .usage {
     display: grid;
     grid-template-columns: 38px 100px 36px 96px;
@@ -1642,9 +1851,6 @@ button.chip:is(.warn, .bad):hover:enabled {
     line-height: 20px;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
-}
-.usage.checking {
-    opacity: 0.55;
 }
 .usage > :nth-child(4n + 3) {
     text-align: right;
@@ -2651,9 +2857,12 @@ dialog[open]::backdrop {
     .account {
         flex-wrap: wrap;
     }
-    .account .usage {
+    .account .quota {
         order: 1;
         flex-basis: 100%;
+    }
+    .account .usage {
+        flex: 1;
         grid-template-columns: 38px 1fr 36px 96px;
     }
 }
@@ -2671,9 +2880,12 @@ dialog[open]::backdrop {
         flex-wrap: wrap;
         margin: 0;
     }
-    .account .usage {
+    .account .quota {
         order: 1;
         flex-basis: 100%;
+    }
+    .account .usage {
+        flex: 1;
         grid-template-columns: 38px 1fr 36px auto;
     }
 }
