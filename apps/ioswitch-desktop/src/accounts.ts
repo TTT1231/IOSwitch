@@ -63,7 +63,6 @@ const UNUSED: Usage = [0, null];
 
 /** 刚点了启动或停止 ChatGPT，还没做完 */
 const switching = new Set<string>();
-const stopping = new Set<string>();
 /** 刚点了打开网页版，快照里还没有 */
 const opening = new Set<string>();
 let tab: Kind = "GPT";
@@ -91,7 +90,6 @@ async function runDesktop(account: Account, stop: boolean) {
     if (account.kind !== "GPT") return toast("暂未支持");
     if (switching.has(account.id)) return;
     switching.add(account.id);
-    if (stop) stopping.add(account.id);
     host?.draw();
     let problem = "";
     try {
@@ -101,7 +99,6 @@ async function runDesktop(account: Account, stop: boolean) {
     }
     await host?.refresh();
     switching.delete(account.id);
-    stopping.delete(account.id);
     host?.draw();
     if (problem && !offerFence(problem, () => void runDesktop(account, stop))) toast(problem, true);
 }
@@ -238,7 +235,7 @@ function card(
         return `<span class="muted">${label}</span><span class="meter ${level}" role="img" aria-label="${label} ${used}%${note}"><i style="width:${Math.min(used, 100)}%"></i></span><span class="used ${level}">${used}%</span><span class="muted">${reset === null ? "" : format(reset)}</span>`;
     };
     const isGpt = account.kind === "GPT";
-    const moves = stopping.has(id) ? "正在停止" : "正在启动";
+    const act = running ? "停止" : "启动";
     const button = (action: string, label: string, tip: string, mark: string, busy: boolean, off = false, on = false) =>
         `<button class="btn open ${on ? "on" : ""}" data-key="${action}" data-action="${action}" data-id="${id}" data-tip="${tip}" aria-label="${esc(label)}" ${busy ? 'aria-busy="true"' : ""} ${busy || off ? "disabled" : ""}>${busy ? icon("run", "spin") : icon(mark)}</button>`;
     return `<article class="card account ${running && !offline ? "live" : ""}" data-key="${id}">
@@ -249,7 +246,7 @@ function card(
         </div>
         <div class="usage">${meter("5小时", account.hours, formatReset)}${meter("1周", account.week, formatDay)}</div>
         <div class="acts">
-            ${button("account-run", `${running ? "查看" : "启动"} ${name}${isGpt ? " 的 ChatGPT" : ""}`, moving ? moves : `${running ? "查看" : "启动"}${isGpt ? " ChatGPT" : ""}`, running && !moving ? "window" : "play", moving, offline && !running, running && !moving)}
+            ${button("account-run", `${act} ${name}${isGpt ? " 的 ChatGPT" : ""}`, moving ? `正在${act}` : `${act}${isGpt ? " ChatGPT" : ""}`, running ? "stop" : "play", moving, offline && !running)}
             ${button("account-web", `${shown ? "查看" : "打开"} ${name} 网页版`, busy ? "正在打开" : `${shown ? "查看" : "打开"}网页版 · ${browser}`, "globe", busy, offline && !shown, shown)}
             <button class="icon" data-action="pick-account" data-id="${id}" data-tip="更多" aria-label="${esc(name)} 更多操作" aria-haspopup="listbox" aria-expanded="${menuOpen}">${icon("more")}</button>
         </div>
@@ -300,8 +297,8 @@ export function accountMenu(profile: Profile, id: string) {
     const account = findAccount(profile, id);
     if (!account) return [];
     return [
-        // 关掉窗口只是收到托盘，要彻底关从这里停
-        ...(isRunning(id) ? [{ value: "stop", name: "停止 ChatGPT", icon: "stop", used: false }] : []),
+        // 点 × 只是收到托盘，从这里回到窗口
+        ...(isRunning(id) ? [{ value: "show", name: "查看 ChatGPT", icon: "window", used: false }] : []),
         { value: "browser", name: "浏览器设置", icon: "gear", note: browserName(account.browser), used: false },
         ...(account.kind === "GPT" && id !== profile.cli
             ? [{ value: "cli", name: "设为默认 CLI 账号", icon: "term", used: false }]
@@ -313,7 +310,7 @@ export function accountMenu(profile: Profile, id: string) {
 export function pickAccountMenu(profile: Profile | undefined, id: string, value: string) {
     const account = findAccount(profile, id);
     if (!account || !profile) return;
-    if (value === "stop") return void runDesktop(account, true);
+    if (value === "show") return void runDesktop(account, false);
     if (value === "browser") return void openBrowser(account);
     if (value === "cli") return void setCli(profile, account);
     if (value !== "remove") return;
@@ -495,7 +492,7 @@ export function bindAccounts(next: Host) {
             openAdd();
         } else if (action === "account-link" && asking) void openLink(asking, id);
         else if (action === "account-web" && account) void openWeb(account);
-        else if (action === "account-run" && account) void runDesktop(account, false);
+        else if (action === "account-run" && account) void runDesktop(account, isRunning(id));
         else if (action === "account-remove" && account) void remove(profile, account, button);
         next.draw();
     });
