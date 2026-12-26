@@ -241,8 +241,8 @@ IP 一致后，再看节点符不符合账号所属平台的条件，有一项�
 | 账号目录里 | 放什么 |
 | --- | --- |
 | `.codex` | 登录、对话、设置和沙箱，终端里的 `codex` 也用它 |
-| `Documents\ChatGPT` | 在 ChatGPT 里新建的项目。在 ChatGPT 的设置里换过位置的，按换的来 |
-| `Documents\Codex` | 不选项目的对话用的文件夹，也可以换 |
+| `Documents\ChatGPT` | 在 ChatGPT 里新建的项目 |
+| `Documents\Codex` | 不选项目的对话用的文件夹。在 ChatGPT 的设置里换过的，按换的来 |
 | `Codex` | 窗口自己的数据 |
 
 - 打开前和网页版一样，先确认节点 IP 和地区，再查断网保护，有一项没过就不打开。
