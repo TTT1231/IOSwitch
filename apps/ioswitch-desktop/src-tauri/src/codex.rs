@@ -369,16 +369,32 @@ fn repath_databases(home: &Path, old: &str, new: &str) -> io::Result<()> {
 /// 账号数据从 `from` 搬到 `to` 以后，改 Codex 和 ChatGPT 记着的位置。它们记的是完整路径，
 /// 不改的话项目找不到，接着聊以前的对话时还在旧文件夹里干活
 pub(crate) fn repath(from: &Path, to: &Path) -> io::Result<()> {
+    let own = |root: &Path, id: &std::ffi::OsStr| root.join(id).to_string_lossy().into_owned();
+    let real = real(from).filter(|real| real != from);
     for account in fs::read_dir(to).into_iter().flatten().flatten() {
         let home = account.path().join(FOLDER);
-        let [old, new] = [from, to].map(|root| {
-            let path = root.join(account.file_name());
-            path.to_string_lossy().into_owned()
-        });
-        repath_databases(&home, &old, &new)?;
-        repath_files(&home, &old, &new)?;
+        let id = account.file_name();
+        let new = own(to, &id);
+        for from in [Some(from), real.as_deref()].into_iter().flatten() {
+            let old = own(from, &id);
+            repath_databases(&home, &old, &new)?;
+            repath_files(&home, &old, &new)?;
+        }
     }
     Ok(())
+}
+
+/// Git 和 Codex 会把缩写（`RUNNER~1`）和链接换成真正的位置再记下来，两种写法都要找。
+/// 已经搬空的文件夹可能不在了，看它的上一层
+fn real(path: &Path) -> Option<PathBuf> {
+    let full = fs::canonicalize(path)
+        .or_else(|_| {
+            let up = fs::canonicalize(path.parent().unwrap_or(path))?;
+            io::Result::Ok(up.join(path.file_name().unwrap_or_default()))
+        })
+        .ok()?;
+    let full = full.to_string_lossy().into_owned();
+    Some(full.strip_prefix(r"\\?\").unwrap_or(&full).into())
 }
 
 impl SavedProfile {
