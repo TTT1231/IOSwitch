@@ -1,6 +1,7 @@
 /** 代理页，以及导入和编辑弹窗 */
 import { invoke } from "@tauri-apps/api/core";
 
+import { moveTo, zoomOf } from "./dom";
 import { plainError } from "./errors";
 import type { Proxy, Snapshot } from "./types";
 import {
@@ -458,8 +459,10 @@ function bindCardMenu() {
             else if (!current.profiles.some(profile => profile.proxy === selected.id)) openEdit(selected, true);
         };
         menu.showPopover();
-        menu.style.left = `${Math.max(6, Math.min(event.clientX, innerWidth - menu.offsetWidth - 6))}px`;
-        menu.style.top = `${Math.max(6, Math.min(event.clientY, innerHeight - menu.offsetHeight - 6))}px`;
+        const zoom = zoomOf(menu);
+        const right = innerWidth - menu.offsetWidth * zoom - 6;
+        const bottom = innerHeight - menu.offsetHeight * zoom - 6;
+        moveTo(menu, Math.max(6, Math.min(event.clientX, right)), Math.max(6, Math.min(event.clientY, bottom)));
         menu.querySelector("button")?.focus({ preventScroll: true });
     });
     menu.addEventListener("keydown", event => {

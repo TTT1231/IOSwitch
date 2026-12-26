@@ -74,8 +74,7 @@ export function bindTips(tip: HTMLElement) {
             : below + size.height > innerHeight
               ? from.top - size.height - 6
               : below;
-        tip.style.left = `${Math.max(8, Math.min(left, innerWidth - size.width - 8))}px`;
-        tip.style.top = `${top}px`;
+        moveTo(tip, Math.max(8, Math.min(left, innerWidth - size.width - 8)), top);
     };
     const enter = (target: HTMLElement | null) => {
         if (target === owner) return;
@@ -101,16 +100,26 @@ export function bindTips(tip: HTMLElement) {
     document.documentElement.addEventListener("pointerleave", hide);
 }
 
+/** 大窗口里弹出层放大了多少，见 styles.css 的 --zoom */
+export const zoomOf = (element: HTMLElement) => Number(getComputedStyle(element).zoom) || 1;
+
+/** 按窗口里的位置摆放弹出层。写进样式的数值会跟着放大，先除回去 */
+export function moveTo(element: HTMLElement, left: number, top: number) {
+    const zoom = zoomOf(element);
+    element.style.left = `${left / zoom}px`;
+    element.style.top = `${top / zoom}px`;
+}
+
 /** 把弹出层放到按钮下方，放不下时收缩高度 */
 export function placeMenu(menu: HTMLElement, anchor: HTMLElement) {
     const from = anchor.getBoundingClientRect();
     const top = from.bottom + 6;
-    menu.style.maxHeight = `${Math.min(420, innerHeight - top - 12)}px`;
-    menu.style.top = `${top}px`;
-    const { offsetWidth: width } = menu;
+    const zoom = zoomOf(menu);
+    menu.style.maxHeight = `${Math.min(420, (innerHeight - top - 12) / zoom)}px`;
+    const width = menu.offsetWidth * zoom;
     // 按钮在右半边时与它右对齐
     const right = from.left + from.width / 2 > innerWidth / 2;
     const left = right ? from.right - width : from.left;
-    menu.style.left = `${Math.max(8, Math.min(left, innerWidth - width - 8))}px`;
+    moveTo(menu, Math.max(8, Math.min(left, innerWidth - width - 8)), top);
     menu.style.transformOrigin = right ? "top right" : "top left";
 }
