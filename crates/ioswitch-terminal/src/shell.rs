@@ -12,7 +12,7 @@
 use std::path::Path;
 
 use crate::{
-    claude,
+    claude, codex,
     env::{self, CLEARED, CODEX_HOME, CODEX_SQLITE, INTERNAL},
     protocol::Shell,
     ssh,
@@ -319,22 +319,24 @@ pub fn finish_env(
         env.push(("PROMPT".into(), "$P$G".into()));
     }
     env::overlay(env, extra);
-    // 用户配置又改了 PATH 时，启动脚本把 cli/ssh 和 cli/claude 一起放回最前面
-    let claude = env
+    // 用户配置又改了 PATH 时，启动脚本把 cli/ssh 和它后面的 cli/claude、cli/codex 一起放回最前面
+    let others: Vec<_> = env
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
-        .and_then(|(_, path)| {
-            std::env::split_paths(path)
-                .nth(1)
-                .filter(|dir| dir.ends_with(claude::NAME))
-        });
+        .into_iter()
+        .flat_map(|(_, path)| std::env::split_paths(path).skip(1))
+        .take_while(|dir| dir.ends_with(claude::NAME) || dir.ends_with(codex::NAME))
+        .collect();
     let front = env.iter_mut().find(|(key, _)| key == "IOSWITCH_SSH");
-    if let (Some(claude), Some((_, front))) = (claude, front) {
+    let Some((_, front)) = front else {
+        return;
+    };
+    for dir in others {
         match shell {
-            Shell::Bash => front.push(format!(":{}", ssh::msys_path(&claude))),
+            Shell::Bash => front.push(format!(":{}", ssh::msys_path(&dir))),
             _ => {
                 front.push(";");
-                front.push(claude);
+                front.push(dir);
             }
         }
     }
@@ -449,6 +451,12 @@ mod tests {
         assert_eq!(env(path, Shell::PowerShell), r"S;C:\cli\claude");
         assert_eq!(env(path, Shell::Bash), "S:/c/cli/claude");
         assert_eq!(env(r"C:\cli\ssh;C:\bin", Shell::Bash), "S");
+        let both = r"C:\cli\ssh;C:\cli\claude;C:\cli\codex;C:\bin";
+        assert_eq!(env(both, Shell::Cmd), r"S;C:\cli\claude;C:\cli\codex");
+        assert_eq!(
+            env(r"C:\cli\ssh;C:\cli\codex;C:\bin", Shell::Bash),
+            "S:/c/cli/codex"
+        );
     }
 
     /// 没有节点标识时提示符原样保留，不露出变量名，也不多出空格

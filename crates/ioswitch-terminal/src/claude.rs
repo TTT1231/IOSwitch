@@ -11,7 +11,7 @@ use std::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    env::{NO_PROXY, proxy_url},
+    env::{NO_PROXY, proxy_url, value},
     ssh::other_dirs,
 };
 
@@ -48,12 +48,6 @@ pub fn find(path: &OsStr, home: &OsStr, skip: &Path) -> Option<PathBuf> {
         .chain(Some(Path::new(home).join(r".local\bin")).filter(|dir| dir.is_absolute()))
         .flat_map(|dir| FILES.map(|file| dir.join(file)))
         .find(|program| program.is_file())
-}
-
-fn value<'a>(env: &'a [(OsString, OsString)], name: &str) -> &'a OsStr {
-    env.iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map_or(OsStr::new(""), |(_, value)| value)
 }
 
 /// 装了 Claude Code 就把 `cli/claude` 放到 PATH 最前。没装时不放，免得看起来像装了

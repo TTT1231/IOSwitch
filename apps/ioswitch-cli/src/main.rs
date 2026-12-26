@@ -6,6 +6,7 @@ mod check;
 mod claude;
 mod client;
 mod close;
+mod codex;
 mod connect;
 mod ctrl;
 mod curl;
@@ -37,6 +38,9 @@ fn main() -> ExitCode {
     if claude::invoked() {
         return claude::run(args);
     }
+    if codex::invoked() {
+        return codex::run(args);
+    }
     if curl::invoked() {
         return curl::run(args);
     }
@@ -47,7 +51,7 @@ fn main() -> ExitCode {
         Some(fence::COMMAND) => return fence_run(&args[1..]),
         Some("__path") => return path::run(&args[1..]),
         Some("__close") => return close::run(&args[1..]),
-        // 构建时生成 cli/ssh 和旁边的 cli/claude
+        // 构建时生成 cli/ssh 和旁边的 cli/claude、cli/codex
         Some("__shims") if args.len() == 2 => {
             return match ssh::install(std::path::Path::new(&args[1])) {
                 Ok(()) => ExitCode::SUCCESS,

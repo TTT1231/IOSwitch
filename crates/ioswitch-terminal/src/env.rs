@@ -3,7 +3,7 @@
 //! Windows 的环境变量名不分大小写，Git Bash 里可以同时导出 `http_proxy` 和 `HTTP_PROXY`，
 //! 所以比较时不分大小写，每种写法分别检查。提示只写变量名，不写值，值里可能有代理密码。
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 
 use serde::{Deserialize, Serialize};
 
@@ -186,6 +186,13 @@ where
             .map(|(key, value)| (key.into(), value.into())),
     );
     env
+}
+
+/// 环境里的一项，不分大小写，没有时是空的
+pub(crate) fn value<'a>(env: &'a [(OsString, OsString)], name: &str) -> &'a OsStr {
+    env.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map_or(OsStr::new(""), |(_, value)| value)
 }
 
 /// 加上几个变量，同名的换掉

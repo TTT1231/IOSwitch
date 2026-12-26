@@ -17,7 +17,7 @@ use std::{
 };
 
 use ioswitch_terminal::{
-    claude,
+    claude, codex,
     process::{Job, Process},
     ssh::{self, BASH_ENV, GIT, NAMES, PLAN, TUNNEL, Tools},
 };
@@ -40,7 +40,7 @@ pub fn invoked() -> Option<&'static str> {
 }
 
 /// 构建时生成 `cli/ssh`：每个程序一份 exe 给 Windows 程序用，一份脚本给 Git Bash 用。
-/// curl 和旁边的 `cli/claude` 只要 exe
+/// curl 和旁边的 `cli/claude`、`cli/codex` 只要 exe
 pub fn install(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let own = std::env::current_exe()?;
@@ -49,14 +49,19 @@ pub fn install(dir: &Path) -> io::Result<()> {
         std::fs::write(dir.join(name), SCRIPT)?;
     }
     std::fs::copy(&own, dir.join(curl::NAME).with_extension("exe"))?;
-    let claude = claude::dir(dir);
-    std::fs::create_dir_all(&claude)?;
-    std::fs::copy(&own, claude.join("claude.exe"))?;
+    for (dir, name) in [
+        (claude::dir(dir), claude::NAME),
+        (codex::dir(dir), codex::NAME),
+    ] {
+        std::fs::create_dir_all(&dir)?;
+        std::fs::copy(&own, dir.join(name).with_extension("exe"))?;
+    }
     std::fs::write(dir.join(BASH_ENV), BASH_SCRIPT)
 }
 
-/// 在构造好的环境上接上 `cli/ssh` 和 `cli/claude`。启动脚本靠 PATH 里的顺序认出它们
+/// 在构造好的环境上接上 `cli/ssh`、`cli/claude` 和 `cli/codex`。启动脚本靠 PATH 里的顺序认出它们
 pub fn attach(env: &mut Vec<(OsString, OsString)>, dir: &Path) {
+    codex::attach(env, &codex::dir(dir));
     claude::attach(env, &claude::dir(dir));
     ssh::attach(env, dir);
 }
