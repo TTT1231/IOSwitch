@@ -3,6 +3,7 @@
 
 pub mod check;
 pub mod files;
+mod icons;
 pub mod locale;
 pub mod window;
 

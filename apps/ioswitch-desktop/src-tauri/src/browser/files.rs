@@ -12,7 +12,11 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Browser, locale};
+use super::{
+    Browser,
+    icons::{self, Icon},
+    locale,
+};
 
 /// 核对时先挪开的标签页记录
 const ASIDE: &str = "Sessions.ioswitch";
@@ -21,12 +25,51 @@ const PLACEMENT: &str = "/browser/window_placement";
 /// 浏览器第一次启动时按 Windows 的地区写下，之后一直用它
 const COUNTRY: &str = "countryid_at_install";
 
-/// 新账号收藏夹栏里的网址，用来自己查出口
-const BOOKMARKS: [(&str, &str); 4] = [
-    ("IPPure", "https://ippure.com/"),
-    ("CleanIP", "https://cleanip.io/"),
-    ("ping0.cc", "https://ping0.cc/"),
+/// 新账号收藏夹栏里的网址：几个查出口的网站，和 GitHub
+const BOOKMARKS: [(&str, &str); 5] = [
+    ("IP检测 | IPPure", "https://ippure.com/"),
+    ("IP纯净度检测 | CleanIP", "https://cleanip.io/"),
+    ("共享人数检测 | ping0.cc", "https://ping0.cc/"),
     ("ip.net.coffee", "https://ip.net.coffee/"),
+    ("GitHub", "https://github.com/"),
+];
+
+macro_rules! icon {
+    ($page:literal, $url:literal, $name:literal) => {
+        Icon {
+            page: $page,
+            url: $url,
+            images: [
+                include_bytes!(concat!("icons/", $name, "-16.png")),
+                include_bytes!(concat!("icons/", $name, "-32.png")),
+            ],
+        }
+    };
+}
+
+/// 上面几个网站的图标
+const ICONS: [Icon; 5] = [
+    icon!(
+        "https://ippure.com/",
+        "https://ippure.com/favicon.ico",
+        "ippure"
+    ),
+    icon!(
+        "https://cleanip.io/",
+        "https://cleanip.io/favicon.ico",
+        "cleanip"
+    ),
+    icon!("https://ping0.cc/", "https://ping0.cc/favicon.ico", "ping0"),
+    icon!(
+        "https://ip.net.coffee/",
+        "https://ip.net.coffee/favicon.ico",
+        "ipnetcoffee"
+    ),
+    icon!(
+        "https://github.com/",
+        "https://github.com/favicon.ico",
+        "github"
+    ),
 ];
 
 /// 语言的归属。现在的值和 `last` 不同，就是用户自己改过，不再覆盖
@@ -55,6 +98,9 @@ struct Record {
     /// Edge 新标签页的热门新闻关过一次了
     #[serde(default)]
     hot_news: bool,
+    /// 默认收藏的图标放过一次了
+    #[serde(default)]
+    icons: bool,
 }
 
 /// 网站语言和浏览器菜单怎么处理
@@ -182,7 +228,7 @@ impl UserData {
         write(&file, &serde_json::to_string(&state)?)
     }
 
-    /// 全新目录的默认设置：收藏夹栏始终显示，里面放几个查 IP 的网站。
+    /// 全新目录的默认设置：收藏夹栏始终显示，里面放几个查 IP 的网站和 GitHub。
     /// 只写这一次，之后用户怎么改都不再动
     fn set_defaults(&self, prefs: &mut Value) -> io::Result<()> {
         // Edge 和 Chrome 用同一项，Chrome 会自己换成新版的“一律显示”
@@ -280,6 +326,10 @@ impl UserData {
             .filter(|first| !first.is_empty());
         if fresh {
             self.set_defaults(&mut prefs)?;
+        }
+        if fresh || !record.icons {
+            // 图标放不进去不影响打开，下次再试
+            record.icons = icons::add(&self.profile().join("Favicons"), &ICONS).is_ok();
         }
         if self.browser == Browser::Edge {
             if fresh || !record.new_tab {
@@ -757,6 +807,8 @@ mod tests {
                 .map(|item| item["url"].as_str().unwrap())
                 .collect();
             assert_eq!(urls, BOOKMARKS.map(|(_, url)| url));
+            assert_eq!(urls, ICONS.map(|icon| icon.page));
+            assert!(data.record().icons);
             // 用户隐藏了收藏夹栏、删光了收藏，下次打开不再加回来
             change(&data, |prefs| {
                 prefs["bookmark_bar"]["show_on_all_tabs"] = false.into();
