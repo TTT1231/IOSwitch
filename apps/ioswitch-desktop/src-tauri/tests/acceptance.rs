@@ -5326,30 +5326,21 @@ fn ordinary_children_fail_when_profile_upstream_closes() {
             ],
         ),
     ];
-    // CI 上第一次启动偶尔要好几秒，会占满下面的 10 秒，先各启动一次。还卡的话就不是启动慢
-    let started = [
-        ("python", ["-c", "import urllib.request"]),
-        ("node", ["-e", "fetch"]),
-    ]
-    .map(|(program, args)| {
-        let begin = Instant::now();
-        let out = Command::new(program).args(args).output().unwrap();
-        assert!(out.status.success(), "{program} 启动不了");
-        (program, begin.elapsed())
-    });
     for online in [true, false] {
         if !online {
             world.control("socks=off");
         }
+        // 整套测试里只有这里用 Python，CI 上第一次启动量到过 16 秒，算在线路通的这一轮里
+        let limit = Duration::from_secs(if online { 60 } else { 10 });
         for (program, args) in &clients {
             let offset = manager.log_offset();
             let args = args.iter().map(|v| v.to_string()).collect::<Vec<_>>();
             let out = manager
-                .run_command(program, &args, Duration::from_secs(10))
-                // CI 上偶尔有一个卡满 10 秒，写明是哪个、请求到没到内核
+                .run_command(program, &args, limit)
+                // 写明是哪个超时、请求到没到内核
                 .unwrap_or_else(|error| {
                     let log = manager.log_since(offset);
-                    panic!("{program} {args:?} 上游在线 {online}：{error:?}\n第一次启动用时：{started:?}\n内核日志：{log}")
+                    panic!("{program} {args:?} 上游在线 {online}：{error:?}\n内核日志：{log}")
                 });
             if online {
                 assert_eq!(out.code, Some(0), "{program} {}", out.stderr);
