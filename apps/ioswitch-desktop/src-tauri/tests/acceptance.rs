@@ -5293,6 +5293,18 @@ fn upstream_down_never_direct() {
     );
 }
 
+fn note(line: &str) {
+    use std::io::Write as _;
+    if let Ok(path) = std::env::var("PROBE_FILE") {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(file, "{line}").unwrap();
+    }
+}
+
 #[test]
 fn ordinary_children_fail_when_profile_upstream_closes() {
     let world = World::new();
@@ -5332,9 +5344,40 @@ fn ordinary_children_fail_when_profile_upstream_closes() {
         ("node", ["-e", "fetch"]),
     ]
     .map(|(program, args)| {
+        if program == "python" {
+            let begin = Instant::now();
+            Command::new(program).args(["-c", "pass"]).output().unwrap();
+            note(&format!("cold bare python {:?}", begin.elapsed()));
+        }
         let begin = Instant::now();
-        let out = Command::new(program).args(args).output().unwrap();
+        let extra: &[&str] = if program == "python" {
+            &["-X", "importtime"]
+        } else {
+            &[]
+        };
+        let out = Command::new(program)
+            .args(extra)
+            .args(args)
+            .output()
+            .unwrap();
         assert!(out.status.success(), "{program} 启动不了");
+        note(&format!("cold {program} {:?}", begin.elapsed()));
+        let mut slow = String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter_map(|l| {
+                let us = l
+                    .strip_prefix("import time:")?
+                    .split('|')
+                    .next()?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()?;
+                Some((us, l.rsplit('|').next()?.trim().to_owned()))
+            })
+            .collect::<Vec<_>>();
+        slow.sort_by(|a, b| b.cmp(a));
+        slow.truncate(8);
+        note(&format!("  slowest imports us {slow:?}"));
         (program, begin.elapsed())
     });
     for online in [true, false] {
@@ -5344,8 +5387,10 @@ fn ordinary_children_fail_when_profile_upstream_closes() {
         for (program, args) in &clients {
             let offset = manager.log_offset();
             let args = args.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+            let begin = Instant::now();
             let out = manager
                 .run_command(program, &args, Duration::from_secs(10))
+                .inspect(|_| note(&format!("run {program} online={online} {:?}", begin.elapsed())))
                 // CI 上偶尔有一个卡满 10 秒，写明是哪个、请求到没到内核
                 .unwrap_or_else(|error| {
                     let log = manager.log_since(offset);
