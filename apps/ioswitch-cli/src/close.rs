@@ -37,7 +37,7 @@ const LIMIT: Duration = Duration::from_secs(15);
 
 const DESKTOP_EXE: &str = "ioswitch-desktop.exe";
 /// 安装目录里会运行的程序，除了卸载程序
-const INSTALLED: [&str; 10] = [
+const INSTALLED: [&str; 11] = [
     DESKTOP_EXE,
     "mihomo.exe",
     r"cli\ioswitch.exe",
@@ -48,6 +48,7 @@ const INSTALLED: [&str; 10] = [
     r"cli\claude\claude.exe",
     r"cli\codex\codex.exe",
     r"cli\agy\agy.exe",
+    r"cli\code\code.exe",
 ];
 
 #[derive(Default)]

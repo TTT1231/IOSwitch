@@ -5931,6 +5931,9 @@ mod terminal_cli;
 #[path = "acceptance/terminal_ssh.rs"]
 mod terminal_ssh;
 
+#[path = "acceptance/vscode.rs"]
+mod vscode;
+
 #[path = "acceptance/windows.rs"]
 mod windows;
 

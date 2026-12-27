@@ -22,6 +22,7 @@ pub mod protocol;
 pub mod shell;
 pub mod ssh;
 pub mod tools;
+pub mod vscode;
 #[cfg(windows)]
 pub mod webrtc;
 #[cfg(windows)]

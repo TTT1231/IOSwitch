@@ -1,0 +1,426 @@
+//! 终端里的 `code` 开一个单独的 VS Code。VS Code 按数据目录只开一个：用原来的目录，
+//! 新窗口会交给用户从桌面打开的那个，它没有断网保护的标记，走的是本机网络。
+//! 所以 `cli/code` 排在 PATH 前面，换一个数据目录再启动用户原来的。
+
+use std::{
+    ffi::{OsStr, OsString},
+    fs, io,
+    ops::Range,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    env::{proxy_url, value},
+    npm,
+    ssh::other_dirs,
+};
+
+pub const NAME: &str = "code";
+/// 节点的标识，留在终端里给 `cli/code` 写进窗口标题
+pub const NODE: &str = "IOSWITCH_NODE";
+/// 不写节点名时的标识
+pub const PLAIN: &str = "IOSwitch";
+const EXE: &str = "Code.exe";
+const DATA_DIR: &str = "--user-data-dir";
+/// 不开窗口、也不认数据目录的子命令
+const OTHERS: [&str; 3] = ["tunnel", "serve-web", "agent"];
+/// VS Code 在 Windows 上默认的窗口标题
+const TITLE: &str = "${dirty}${activeEditorShort}${separator}${rootName}${separator}${profileName}${separator}${appName}";
+/// 上次写进设置的内容
+const RECORD: &str = "ioswitch.json";
+
+/// `cli/code`，和 ioswitch.exe 放在一起
+pub fn dir(cli: &Path) -> PathBuf {
+    cli.with_file_name(NAME)
+}
+
+/// 数据放哪。和账号的数据在一起，卸载时勾了删除数据就一起删
+pub fn data(home: &OsStr) -> PathBuf {
+    Path::new(home).join(r".ioswitch\vscode")
+}
+
+/// 用户自己的 `code.cmd`。PATH 里先找到的是别的编辑器装的 `code` 时不管，那是用户选的
+pub fn find(path: &OsStr, local: &OsStr, skip: &Path) -> Option<PathBuf> {
+    let script = |root: &Path| root.join(r"bin\code.cmd");
+    for dir in other_dirs(path, skip) {
+        // 安装目录本身也可能在 PATH 里，这时直接敲 code 启动的是 Code.exe
+        if dir.join(EXE).is_file() {
+            return Some(script(&dir)).filter(|file| file.is_file());
+        }
+        if dir.join("code.cmd").is_file() {
+            let own = dir.parent().is_some_and(|root| root.join(EXE).is_file());
+            return own.then(|| dir.join("code.cmd"));
+        }
+    }
+    let usual = script(&Path::new(local).join(r"Programs\Microsoft VS Code"));
+    (usual.is_absolute() && usual.is_file()).then_some(usual)
+}
+
+/// 装了 VS Code 才放
+pub fn attach(env: &mut Vec<(OsString, OsString)>, dir: &Path) {
+    if dir.join("code.exe").is_file()
+        && find(value(env, "PATH"), value(env, "LOCALAPPDATA"), dir).is_some()
+    {
+        npm::front(env, dir);
+    }
+}
+
+/// 用户自己指定了数据目录，或者不开窗口的，原样启动
+pub fn untouched(args: &[OsString]) -> bool {
+    let first = args.first().and_then(|arg| arg.to_str());
+    first.is_some_and(|first| OTHERS.contains(&first))
+        || args
+            .iter()
+            .any(|arg| arg.to_string_lossy().starts_with(DATA_DIR))
+}
+
+/// 插件目录不用指定，它不跟着数据目录走，和外面的共用
+pub fn args(data: &Path, port: u16) -> [OsString; 2] {
+    let mut dir = OsString::from(format!("{DATA_DIR}="));
+    dir.push(data);
+    [dir, format!("--proxy-server={}", proxy_url(port)).into()]
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Record {
+    port: u16,
+    node: String,
+}
+
+fn record(data: &Path) -> Record {
+    fs::read_to_string(data.join(RECORD))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// 用这个目录开着的 VS Code 的进程号。它异常退出时文件会留着，要再看进程在不在
+pub fn lock(data: &Path) -> Option<u32> {
+    let text = fs::read_to_string(data.join("code.lock")).ok()?;
+    text.trim().parse().ok()
+}
+
+/// 已经开着的那个用的是不是同一条线路。换过线路还开着的，新窗口交给它会一直连不上
+pub fn same_line(data: &Path, port: u16) -> bool {
+    record(data).port == port
+}
+
+/// 启动前写好设置。第一次从用户平时用的 `usual` 复制一份，之后只改代理和窗口标题
+pub fn prepare(data: &Path, usual: &Path, node: &str, port: u16) -> io::Result<()> {
+    let user = data.join("User");
+    let settings = user.join("settings.json");
+    if !data.join(RECORD).is_file() {
+        fs::create_dir_all(user.join("snippets"))?;
+        for name in ["settings.json", "keybindings.json"] {
+            copy(&usual.join(name), &user.join(name))?;
+        }
+        if let Ok(files) = fs::read_dir(usual.join("snippets")) {
+            for file in files.flatten().filter(|file| file.path().is_file()) {
+                copy(&file.path(), &user.join("snippets").join(file.file_name()))?;
+            }
+        }
+    }
+    let old = match fs::read_to_string(&settings) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    let new = adjust(&old, &record(data).node, node, port);
+    if new != old {
+        fs::write(&settings, new)?;
+    }
+    let next = Record {
+        port,
+        node: node.into(),
+    };
+    fs::write(data.join(RECORD), serde_json::to_string(&next)?)
+}
+
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::copy(from, to) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// 设置里的代理优先于启动参数，复制来的可能写着别的代理。标题前面加节点名，换了节点就换掉。
+/// 登录了设置同步的，标题不同步到外面的 VS Code，代理本来就不同步
+fn adjust(text: &str, old: &str, node: &str, port: u16) -> String {
+    let quoted = |text: &str| Value::from(text).to_string();
+    let text = set(text, "http.proxy", &quoted(&proxy_url(port)));
+    let title = get(&text, "window.title");
+    let title = title.as_deref().unwrap_or(TITLE);
+    let title = title
+        .strip_prefix(&format!("{old} "))
+        .filter(|_| !old.is_empty())
+        .unwrap_or(title);
+    let text = set(&text, "window.title", &quoted(&format!("{node} {title}")));
+    let ignored = "settingsSync.ignoredSettings";
+    let title = quoted("window.title");
+    match member(&text, ignored) {
+        Some(at) if text[at.clone()].contains(&title) => text,
+        Some(at) if text[at.clone()].starts_with('[') => {
+            let empty = text[at.start + 1..at.end - 1].trim().is_empty();
+            let comma = if empty { "" } else { ", " };
+            let at = at.start + 1;
+            format!("{}{title}{comma}{}", &text[..at], &text[at..])
+        }
+        _ => set(&text, ignored, &format!("[{title}]")),
+    }
+}
+
+fn get(text: &str, key: &str) -> Option<String> {
+    serde_json::from_str(&text[member(text, key)?]).ok()
+}
+
+/// 改一项设置。用户的设置带注释，不能整个解析再写回去，只换这一处的文字
+fn set(text: &str, key: &str, value: &str) -> String {
+    if let Some(at) = member(text, key) {
+        return format!("{}{value}{}", &text[..at.start], &text[at.end..]);
+    }
+    let Some(open) = tokens(text).find(|token| text[token.clone()].starts_with('{')) else {
+        return format!("{{\n    \"{key}\": {value}\n}}\n");
+    };
+    let empty = tokens(&text[open.end..])
+        .next()
+        .is_none_or(|next| text[open.end..][next].starts_with('}'));
+    let comma = if empty { "\n" } else { "," };
+    format!(
+        "{}\n    \"{key}\": {value}{comma}{}",
+        &text[..open.end],
+        &text[open.end..]
+    )
+}
+
+/// 最外层这一项的值在哪。写了几次时以最后一个为准，和 VS Code 一样
+fn member(text: &str, key: &str) -> Option<Range<usize>> {
+    let name = Value::from(key).to_string();
+    let mut found = None;
+    let mut depth = 0;
+    let mut all = tokens(text).peekable();
+    while let Some(token) = all.next() {
+        match &text[token.clone()] {
+            "{" | "[" => depth += 1,
+            "}" | "]" => depth -= 1,
+            word if depth == 1 && word == name => {
+                if all.next_if(|next| &text[next.clone()] == ":").is_none() {
+                    continue;
+                }
+                let Some(first) = all.next() else { break };
+                let mut end = first.end;
+                let mut inside = i32::from(["{", "["].contains(&&text[first.clone()]));
+                while inside > 0 {
+                    let Some(next) = all.next() else { return found };
+                    match &text[next.clone()] {
+                        "{" | "[" => inside += 1,
+                        "}" | "]" => inside -= 1,
+                        _ => {}
+                    }
+                    end = next.end;
+                }
+                found = Some(first.start..end);
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// 带注释的 JSON 里的一个个词，跳过空白和注释
+fn tokens(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let bytes = text.as_bytes();
+    let mut at = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    std::iter::from_fn(move || {
+        loop {
+            let rest = &bytes[at..];
+            let first = *rest.first()?;
+            if first.is_ascii_whitespace() {
+                at += 1;
+            } else if rest.starts_with(b"//") {
+                at += rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+            } else if rest.starts_with(b"/*") {
+                let end = rest[2..].windows(2).position(|pair| pair == b"*/");
+                at += end.map_or(rest.len(), |end| end + 4);
+            } else {
+                let start = at;
+                at += match first {
+                    b'"' => {
+                        let mut end = 1;
+                        while end < rest.len() && rest[end] != b'"' {
+                            end += if rest[end] == b'\\' { 2 } else { 1 };
+                        }
+                        (end + 1).min(rest.len())
+                    }
+                    b'{' | b'}' | b'[' | b']' | b':' | b',' => 1,
+                    _ => rest
+                        .iter()
+                        .position(|b| b.is_ascii_whitespace() || b"{}[]:,\"/".contains(b))
+                        .unwrap_or(rest.len())
+                        .max(1),
+                };
+                return Some(start..at);
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("ioswitch-vscode-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn file(&self, path: &str) -> PathBuf {
+            let path = self.0.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "").unwrap();
+            path
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 安装目录和里面的 bin 哪个在 PATH 里都行；别的编辑器装的 `code` 排在前面时不管
+    #[test]
+    fn only_the_users_vscode_is_wrapped() {
+        let temp = Temp::new("find");
+        let [own, code, cursor, local] =
+            ["own", "vs code", "cursor", "local"].map(|name| temp.0.join(name));
+        temp.file(r"own\code.exe");
+        temp.file(r"vs code\Code.exe");
+        let script = temp.file(r"vs code\bin\code.cmd");
+        temp.file(r"cursor\Cursor.exe");
+        temp.file(r"cursor\bin\code.cmd");
+        let search = |dirs: &[&Path]| {
+            let path = std::env::join_paths(dirs).unwrap();
+            find(&path, local.as_os_str(), &own)
+        };
+        let (bin, other) = (code.join("bin"), cursor.join("bin"));
+        assert_eq!(search(&[&own, &bin]), Some(script.clone()));
+        assert_eq!(search(&[&own, &code, &bin]), Some(script.clone()));
+        assert_eq!(search(&[&own, &other, &bin]), None);
+        assert_eq!(search(&[&own]), None);
+        let usual = temp.file(r"local\Programs\Microsoft VS Code\bin\code.cmd");
+        assert_eq!(search(&[&own]), Some(usual));
+
+        let mut env: Vec<(OsString, OsString)> = vec![("Path".into(), bin.clone().into())];
+        attach(&mut env, &own);
+        let path = std::env::join_paths([&own, &bin]).unwrap();
+        assert_eq!(value(&env, "PATH"), path);
+        let mut env: Vec<(OsString, OsString)> = vec![("Path".into(), other.clone().into())];
+        attach(&mut env, &own);
+        assert_eq!(value(&env, "PATH"), other, "别的编辑器的也换了");
+    }
+
+    #[test]
+    fn some_commands_are_left_alone() {
+        let args = |items: &[&str]| items.iter().map(Into::into).collect::<Vec<OsString>>();
+        for left in [
+            &["tunnel", "--name", "x"][..],
+            &[".", "--user-data-dir", "x"],
+            &["--user-data-dir=x"],
+        ] {
+            assert!(untouched(&args(left)), "{left:?}");
+        }
+        for changed in [&["."][..], &[], &["-r", "tunnel"], &["--diff", "a", "b"]] {
+            assert!(!untouched(&args(changed)), "{changed:?}");
+        }
+    }
+
+    /// 注释、缩进和别的设置原样留着，只看最外层
+    #[test]
+    fn settings_keep_their_comments() {
+        let text = "{\n  // \"http.proxy\": \"no\",\n  \"a\": {\"http.proxy\": \"inner\"},\n  /* } */ \"http.proxy\" : \"http://127.0.0.1:7897\", // 旧的\n  \"b\": [1, {\"c\": \"}\"}],\n}\n";
+        let new = set(text, "http.proxy", "\"x\"");
+        assert_eq!(new, text.replace("\"http://127.0.0.1:7897\"", "\"x\""));
+        assert_eq!(text[member(text, "b").unwrap()], *"[1, {\"c\": \"}\"}]");
+        assert_eq!(
+            set("// 头\n{\"a\": 1}", "b", "2"),
+            "// 头\n{\n    \"b\": 2,\"a\": 1}"
+        );
+        for empty in ["", "{}", "{ // 空\n}"] {
+            assert_eq!(get(&set(empty, "b", "\"2\""), "b").as_deref(), Some("2"));
+        }
+        // 没写完的文件也不能出错
+        for broken in [
+            "{\"b\"",
+            "{\"b\":",
+            "{\"b\": [",
+            "{\"b\": \"x",
+            "/*",
+            "\"\\",
+        ] {
+            let _ = set(broken, "b", "1");
+        }
+    }
+
+    #[test]
+    fn title_follows_the_node() {
+        let title = |text: &str| get(text, "window.title").unwrap();
+        let first = adjust("", "", "US01", 7890);
+        assert_eq!(title(&first), format!("US01 {TITLE}"));
+        assert_eq!(
+            get(&first, "http.proxy").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        let ignored: Vec<String> =
+            serde_json::from_str(&first[member(&first, "settingsSync.ignoredSettings").unwrap()])
+                .unwrap();
+        assert_eq!(ignored, ["window.title"]);
+        assert_eq!(adjust(&first, "US01", "US01", 7890), first, "越加越多");
+        let next = adjust(&first, "US01", "JP02", 7891);
+        assert_eq!(title(&next), format!("JP02 {TITLE}"));
+        // 用户自己的标题也只加前缀，已有的不同步名单接着用
+        let own =
+            r#"{"window.title": "我的 \"${rootName}\"", "settingsSync.ignoredSettings": ["a"]}"#;
+        let own = adjust(own, "", "US01", 7890);
+        assert_eq!(title(&own), "US01 我的 \"${rootName}\"");
+        assert!(own.contains(r#"["window.title", "a"]"#), "{own}");
+    }
+
+    /// 第一次复制用户平时的设置，之后用户在这里改的不再覆盖
+    #[test]
+    fn settings_are_copied_only_once() {
+        let temp = Temp::new("copy");
+        let (usual, data) = (temp.0.join("usual"), temp.0.join("data"));
+        temp.file(r"usual\snippets\a.json");
+        fs::write(usual.join("settings.json"), "{\"editor.fontSize\": 15}").unwrap();
+        fs::write(usual.join("keybindings.json"), "[]").unwrap();
+        prepare(&data, &usual, "US01", 7890).unwrap();
+        let settings = data.join(r"User\settings.json");
+        let read = || fs::read_to_string(&settings).unwrap();
+        assert!(read().contains("\"editor.fontSize\": 15"));
+        assert!(data.join(r"User\keybindings.json").is_file());
+        assert!(data.join(r"User\snippets\a.json").is_file());
+        assert_eq!(
+            fs::read_to_string(usual.join("settings.json")).unwrap(),
+            "{\"editor.fontSize\": 15}",
+            "平时用的不能改"
+        );
+        assert!(same_line(&data, 7890) && !same_line(&data, 7891));
+
+        fs::write(&settings, read().replace("15", "20")).unwrap();
+        prepare(&data, &usual, "JP02", 7891).unwrap();
+        assert!(read().contains("\"editor.fontSize\": 20"));
+        assert!(get(&read(), "window.title").unwrap().starts_with("JP02 $"));
+        assert!(same_line(&data, 7891));
+        // 平时没用过 VS Code 的也能开
+        prepare(&temp.0.join("new"), &temp.0.join("none"), "US01", 7890).unwrap();
+    }
+}

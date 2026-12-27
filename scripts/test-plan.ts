@@ -20,6 +20,7 @@ const steps = [
     "pnpm test:rust chatgpt_real -- --ignored",
     "pnpm test:rust antigravity_real -- --ignored",
     "pnpm test:rust agy_real -- --ignored",
+    "pnpm test:rust vscode_real -- --ignored",
     "cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored",
     "pnpm test:rust line_ -- --ignored",
     "pnpm test:e2e:web",
@@ -73,6 +74,13 @@ const rules: [RegExp, Step[]][] = [
             `^${tauri}src/gemini\\.rs$|^${net}antigravity\\.rs$|^${tauri}tests/acceptance/agy\\.rs$|^apps/ioswitch-cli/src/agy\\.rs$|^crates/ioswitch-terminal/src/agy\\.rs$`,
         ),
         ["pnpm test:rust agy_real -- --ignored"],
+    ],
+    // 真的 VS Code：单独的数据目录和代理参数还认不认。CI 没有装，那里用脚本代替
+    [
+        new RegExp(
+            `^${tauri}tests/acceptance/vscode\\.rs$|^apps/ioswitch-cli/src/vscode\\.rs$|^crates/ioswitch-terminal/src/vscode\\.rs$`,
+        ),
+        ["pnpm test:rust vscode_real -- --ignored"],
     ],
     // 核对对方权限
     [

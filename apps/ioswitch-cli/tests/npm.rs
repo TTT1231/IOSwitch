@@ -122,3 +122,80 @@ fn agy_uses_the_default_account() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("没有找到 agy"));
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// `cli/code`：用单独的数据目录和档案代理启动用户的 VS Code，设置第一次复制过来。
+/// 换过线路、上一个还开着时说清楚，不把新窗口交给它
+#[test]
+fn code_opens_a_separate_vscode() {
+    let root = std::env::temp_dir().join(format!("ioswitch code 测试 {}", protocol::ticket()));
+    let bin = root.join(r"Microsoft VS Code\bin");
+    let usual = root.join(r"roaming\Code\User");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&usual).unwrap();
+    std::fs::write(usual.join("settings.json"), "{\"a\": 1 // 注释\n}").unwrap();
+    std::fs::write(bin.join("code.cmd"), "@echo %*\r\n@exit /b 3\r\n").unwrap();
+    // 当作开着的 VS Code，按文件名认
+    let program = root.join(r"Microsoft VS Code\Code.exe");
+    std::fs::copy(std::env::var_os("ComSpec").unwrap(), &program).unwrap();
+    let made = Command::new(env!("CARGO_BIN_EXE_ioswitch"))
+        .arg("__shims")
+        .arg(root.join(r"cli\ssh"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let own = root.join(r"cli\code");
+    let run = |port: u16, args: &[&str]| {
+        let output = Command::new(own.join("code.exe"))
+            .args(args)
+            .env("PATH", std::env::join_paths([&own, &bin]).unwrap())
+            .env("USERPROFILE", &root)
+            .env("APPDATA", root.join("roaming"))
+            .env("LOCALAPPDATA", root.join("local"))
+            .env("http_proxy", format!("http://127.0.0.1:{port}"))
+            .env("IOSWITCH_NODE", "US01")
+            .creation_flags(NO_WINDOW)
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (
+            output.status.code(),
+            text(&output.stdout),
+            text(&output.stderr),
+        )
+    };
+    let data = root.join(r".ioswitch\vscode");
+    let (code, shown, error) = run(7890, &[".", "--wait"]);
+    assert_eq!(code, Some(3), "{error}");
+    let at = |part: &str| {
+        shown
+            .find(part)
+            .unwrap_or_else(|| panic!("没有 {part}：{shown}"))
+    };
+    assert!(at("--user-data-dir=") < at("--proxy-server=http://127.0.0.1:7890"));
+    assert!(at("--proxy-server") < at("--wait"));
+    let settings = std::fs::read_to_string(data.join(r"User\settings.json")).unwrap();
+    assert!(settings.contains("\"a\": 1 // 注释"), "{settings}");
+    assert!(settings.contains("\"US01 ${dirty}"), "{settings}");
+
+    // 指定了数据目录的原样启动
+    let (_, shown, _) = run(7890, &["--user-data-dir", "x"]);
+    assert_eq!(shown.trim(), "--user-data-dir x");
+
+    let mut opened = Command::new(&program)
+        .args(["/d", "/k"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .creation_flags(NO_WINDOW)
+        .spawn()
+        .unwrap();
+    std::fs::write(data.join("code.lock"), opened.id().to_string()).unwrap();
+    assert_eq!(run(7890, &["."]).0, Some(3), "同一条线路的交给已经开着的");
+    let (code, shown, error) = run(7891, &["."]);
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(error.contains("请先关掉它再试"), "{error}");
+    opened.kill().unwrap();
+    opened.wait().unwrap();
+    // 关掉以后留下的文件不算
+    assert_eq!(run(7891, &["."]).0, Some(3));
+    let _ = std::fs::remove_dir_all(root);
+}
