@@ -19,8 +19,11 @@ use crate::{
 const MAX_URL: usize = 16 * 1024;
 /// 弹窗标题里放得下的长度，多出来的界面也会省略
 const SHOWN_PATH: usize = 80;
-/// 有的程序没等到浏览器会马上再打开一次
+/// 正在问的网页，这么久内再打开不重新问，只把弹窗带到前面
 const REPEAT: Duration = Duration::from_secs(3);
+/// 有的程序会连着打开两次，拦浏览器的两处也可能都收到。选好或关掉弹窗后，
+/// 只忽略这么短时间内的，再长用户自己再点一次就没反应了
+const TWICE: Duration = Duration::from_secs(1);
 
 /// 等用户选账号的网页
 #[derive(Clone, Serialize)]
@@ -112,12 +115,18 @@ impl Core {
         {
             let mut inner = lock(&self.inner);
             let now = Instant::now();
+            let asking = (inner.links.pending.as_ref()).is_some_and(|link| link.url == url);
+            let limit = if asking { REPEAT } else { TWICE };
             let repeated = inner
                 .links
                 .last
                 .as_ref()
-                .is_some_and(|(last, at)| last == url && now.duration_since(*at) < REPEAT);
+                .is_some_and(|(last, at)| last == url && now.duration_since(*at) < limit);
             if repeated {
+                drop(inner);
+                if asking {
+                    self.show();
+                }
                 return Ok(());
             }
             inner.links.last = Some((url.into(), now));

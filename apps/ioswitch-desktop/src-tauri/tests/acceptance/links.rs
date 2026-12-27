@@ -286,8 +286,20 @@ fn links_always_ask_and_any_account_can_open_them() {
     core.open_link("https://github.com/login/device").unwrap();
     let other = core.snapshot().link.unwrap();
     assert!(other.kind.is_none());
+    // 弹窗还开着时又打开同一个，不重新问，只把它带到前面
+    core.open_link("https://github.com/login/device").unwrap();
+    assert_eq!(core.snapshot().link.unwrap().seq, other.seq);
+    assert_eq!(shown.load(Ordering::SeqCst), 4);
     core.dismiss_link(other.seq);
     assert!(core.snapshot().link.is_none());
+    // 程序连着打开两次的不再问，用户关掉后再点的要问
+    core.open_link("https://github.com/login/device").unwrap();
+    assert!(core.snapshot().link.is_none());
+    thread::sleep(Duration::from_millis(1100));
+    core.open_link("https://github.com/login/device").unwrap();
+    let again = core.snapshot().link.expect("再点一次没有反应");
+    assert!(again.seq > other.seq);
+    core.dismiss_link(again.seq);
     for bad in ["javascript:alert(1)", "https://", "report.html"] {
         assert!(core.open_link(bad).is_err(), "{bad}");
     }
