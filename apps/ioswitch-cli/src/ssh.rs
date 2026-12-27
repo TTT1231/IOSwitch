@@ -17,7 +17,7 @@ use std::{
 };
 
 use ioswitch_terminal::{
-    claude, codex, gemini,
+    agy, claude, codex,
     process::{Job, Process},
     ssh::{self, BASH_ENV, GIT, NAMES, PLAN, TUNNEL, Tools},
 };
@@ -40,7 +40,7 @@ pub fn invoked() -> Option<&'static str> {
 }
 
 /// 构建时生成 `cli/ssh`：每个程序一份 exe 给 Windows 程序用，一份脚本给 Git Bash 用。
-/// curl 和旁边的 `cli/claude`、`cli/codex`、`cli/gemini` 只要 exe
+/// curl 和旁边的 `cli/claude`、`cli/codex`、`cli/agy` 只要 exe
 pub fn install(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let own = std::env::current_exe()?;
@@ -52,7 +52,7 @@ pub fn install(dir: &Path) -> io::Result<()> {
     for (dir, name) in [
         (claude::dir(dir), claude::NAME),
         (codex::dir(dir), codex::NAME),
-        (gemini::dir(dir), gemini::NAME),
+        (agy::dir(dir), agy::NAME),
     ] {
         std::fs::create_dir_all(&dir)?;
         std::fs::copy(&own, dir.join(name).with_extension("exe"))?;
@@ -62,7 +62,7 @@ pub fn install(dir: &Path) -> io::Result<()> {
 
 /// 在构造好的环境上接上 `cli/ssh` 和旁边的几个。启动脚本靠 PATH 里的顺序认出它们
 pub fn attach(env: &mut Vec<(OsString, OsString)>, dir: &Path) {
-    gemini::attach(env, &gemini::dir(dir));
+    agy::attach(env, &agy::dir(dir));
     codex::attach(env, &codex::dir(dir));
     claude::attach(env, &claude::dir(dir));
     ssh::attach(env, dir);

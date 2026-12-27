@@ -19,6 +19,7 @@ const steps = [
     "pnpm test:rust windows_terminal -- --ignored",
     "pnpm test:rust chatgpt_real -- --ignored",
     "pnpm test:rust antigravity_real -- --ignored",
+    "pnpm test:rust agy_real -- --ignored",
     "cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored",
     "pnpm test:rust line_ -- --ignored",
     "pnpm test:e2e:web",
@@ -65,6 +66,13 @@ const rules: [RegExp, Step[]][] = [
     [
         new RegExp(`^${tauri}src/gemini\\.rs$|^${net}antigravity\\.rs$|^${tauri}tests/acceptance/antigravity\\.rs$`),
         ["pnpm test:rust antigravity_real -- --ignored"],
+    ],
+    // 真的 agy：参数还认不认，登录网页。CI 没有装，那里用脚本代替
+    [
+        new RegExp(
+            `^${tauri}src/gemini\\.rs$|^${net}antigravity\\.rs$|^${tauri}tests/acceptance/agy\\.rs$|^apps/ioswitch-cli/src/agy\\.rs$|^crates/ioswitch-terminal/src/agy\\.rs$`,
+        ),
+        ["pnpm test:rust agy_real -- --ignored"],
     ],
     // 核对对方权限
     [

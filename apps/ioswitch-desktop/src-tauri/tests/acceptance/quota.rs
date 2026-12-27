@@ -1,4 +1,4 @@
-//! 账号的额度和用量。`codex` 和 Antigravity 的后台程序用一段脚本代替，回的格式和真的一样。
+//! 账号的额度和用量。`codex`、`agy` 和 Antigravity 的后台程序用一段脚本代替，回的格式和真的一样。
 
 use ioswitch_desktop_lib::{accounts::Platform, app::Core, browser::Browser, quota::Window};
 use ioswitch_terminal::{fence, process::Process};
@@ -48,6 +48,13 @@ const dir = __dirname, args = process.argv.slice(2);
 const option = name => args.find(arg => arg.startsWith(`--${name}=`))?.split("=")[1];
 const { USERPROFILE, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: files, HTTPS_PROXY } = process.env;
 appendFileSync(dir + "/runs.txt", JSON.stringify({ pid: process.pid, USERPROFILE, files, HTTPS_PROXY, args }) + "\n");
+const { existsSync, mkdirSync, writeFileSync } = require("node:fs"), agy = option("gemini_dir")?.concat("/antigravity-cli");
+if (agy) {
+    const login = existsSync(agy + "/antigravity-oauth-token-unified");
+    appendFileSync(dir + "/lent.txt", login ? "x" : "没有");
+    if (!login || readFileSync(dir + "/mode.txt", "utf8") === "out") process.exit(1);
+}
+const secret = option("csrf_token") ?? "1234";
 const replies = {
     HasAuthToken: mode => mode === "out" ? { supportsUnifiedLogin: true } : { hasToken: true },
     GetUserStatus: mode => ({ userStatus: mode === "error" ? {} : { email: "a@b.test", userTier: { id: "g1-pro-tier", name: "Google AI Pro" } } }),
@@ -56,23 +63,29 @@ const replies = {
 };
 const server = require("node:http").createServer((request, response) => {
     const reply = replies[request.url.split("/").pop()];
-    const allowed = request.headers["x-codeium-csrf-token"] === option("csrf_token") && request.method === "POST";
+    const allowed = request.headers["x-codeium-csrf-token"] === secret && request.method === "POST";
     response.writeHead(allowed ? 200 : 403, { "content-type": "application/json" });
     response.end(JSON.stringify(allowed ? reply(readFileSync(dir + "/mode.txt", "utf8")) : {}));
 });
-setTimeout(() => server.listen(Number(option("http_server_port")), "127.0.0.1"), 1500);
+setTimeout(() => server.listen(Number(option("http_server_port") ?? 0), "127.0.0.1", () => {
+    if (!agy) return;
+    mkdirSync(agy + "/daemon", { recursive: true });
+    writeFileSync(agy + "/daemon/cli-server.json", JSON.stringify({ port: server.address().port, csrfToken: secret }));
+}), 1500);
 process.stdin.resume().on("end", () => { appendFileSync(dir + "/quit.txt", "x"); process.exit(); });
 "#;
 
-/// 只登录了终端里的 `gemini` 时只有邮箱；登录了 Antigravity 就让它自带的程序查，用账号自己的登录，
+/// 只登录了终端里的 `agy` 就让 `agy` 查，登录了 Antigravity 就让它自带的程序查。用的都是账号自己的登录，
 /// 但不用它的对话和配置。Antigravity 开着时不查，关了再查
 #[test]
-fn gemini_quota_comes_from_antigravity() {
+fn gemini_quota_comes_from_where_it_signed_in() {
     let mut world = World::new();
     let dir = world.dir.clone();
     fs::write(dir.join("service.js"), SERVICE).unwrap();
     fs::write(dir.join("mode.txt"), "ok").unwrap();
-    world.settings.antigravity_service = Some((node_exe(), vec![dir.join("service.js").into()]));
+    let service = Some((node_exe(), vec![dir.join("service.js").into()]));
+    world.settings.antigravity_service = service.clone();
+    world.settings.agy = service;
     world.settings.cli = Some(super::terminal_cli::cli(&world));
     world.settings.antigravity = super::antigravity::stand_in(&world);
     let core = world.open();
@@ -94,27 +107,51 @@ fn gemini_quota_comes_from_antigravity() {
     assert!(!shown().signed_in);
 
     // 只看在不在，不读内容
-    fs::write(home.join("oauth_creds.json"), "不是 JSON").unwrap();
-    fs::write(
-        home.join("google_accounts.json"),
-        r#"{"active":"cli@b.test","old":[]}"#,
-    )
-    .unwrap();
+    let agy = home.join("antigravity-cli");
+    let agy_login = agy.join("antigravity-oauth-token-unified");
+    fs::create_dir_all(&agy).unwrap();
+    fs::write(&agy_login, "不是 JSON").unwrap();
     core.activate(&profile).unwrap();
+    // 停在登录页的 Antigravity 不影响
+    core.open_desktop(&id).unwrap();
     core.look_quotas();
-    let cli = shown();
-    assert!(cli.signed_in && !cli.limited);
-    assert_eq!(cli.email.as_deref(), Some("cli@b.test"));
+    assert!(shown().signed_in);
     core.check_quotas();
-    assert!(core.check_quota(&id, true).is_err());
-    assert!(runs(&dir).is_empty(), "没登录 Antigravity 也查了");
+    let cli = shown();
+    assert_eq!(cli.problem, None);
+    assert_eq!(cli.email.as_deref(), Some("a@b.test"));
+    assert_eq!(cli.plan.as_deref(), Some("g1-pro-tier"));
+    assert_eq!((cli.windows[0].minutes, cli.windows[0].used), (300, 25));
+    let run = runs(&dir).remove(0);
+    let port = core.snapshot().manager.endpoint.unwrap().proxy_port;
+    assert_eq!(run["HTTPS_PROXY"], format!("http://127.0.0.1:{port}"));
+    assert_eq!(run["files"], "true");
+    let lent = home.join(r"ioswitch\agy");
+    let wanted = [&format!("--gemini_dir={}", lent.display()), "server", "run"];
+    assert_eq!(run["args"], serde_json::json!(wanted));
+    assert_eq!(fs::read_to_string(dir.join("lent.txt")).unwrap(), "x");
+    let name = agy_login.file_name().unwrap();
+    assert!(
+        !lent.join("antigravity-cli").join(name).exists(),
+        "登录没有收回"
+    );
+    let pid = run["pid"].as_u64().unwrap() as u32;
+    assert!(wait(|| !alive(pid)), "查完没有结束");
+    fs::write(dir.join("mode.txt"), "out").unwrap();
+    assert_eq!(core.check_quota(&id, true).unwrap_err(), "需要重新登录");
+    assert_eq!(shown().windows, cli.windows);
+    assert_eq!(fs::read_dir(&agy).unwrap().count(), 1, "动了账号的数据");
+    fs::write(dir.join("mode.txt"), "ok").unwrap();
+    core.close_desktop(&id);
+    fs::remove_file(home.with_file_name("running")).unwrap();
+    fs::remove_file(dir.join("runs.txt")).unwrap();
 
     // 现在的统一登录用这个名字，以前的没有 `-unified`
     let login = home.join("jetski-standalone-oauth-token-unified");
     fs::write(&login, "不是 JSON").unwrap();
     core.look_quotas();
     assert!(
-        shown().limited && shown().email.is_none(),
+        shown().signed_in && shown().email.is_none() && shown().windows.is_empty(),
         "两边可能不是同一个账号"
     );
     thread::scope(|scope| {
@@ -190,11 +227,14 @@ fn gemini_quota_comes_from_antigravity() {
     core.look_quotas();
     let quota = core.snapshot().quotas.remove(&id).unwrap();
     assert_eq!(quota.email, online.email);
+    // 退出了 Antigravity，还有 `agy` 的
     fs::remove_file(login).unwrap();
     core.look_quotas();
     let quota = core.snapshot().quotas.remove(&id).unwrap();
-    assert_eq!(quota.email.as_deref(), Some("cli@b.test"));
-    assert!(quota.windows.is_empty() && !quota.limited);
+    assert!(quota.signed_in && quota.email.is_none() && quota.windows.is_empty());
+    fs::remove_file(agy_login).unwrap();
+    core.look_quotas();
+    assert_eq!(core.snapshot().quotas.remove(&id), Some(Default::default()));
 }
 
 /// 先用本机的记录，旧了才查一次；查的时候用账号自己的数据，走档案代理，带断网标记。
@@ -349,11 +389,24 @@ fn usage_is_counted_for_each_account() {
         .dir
         .join("browsers")
         .join(&gemini)
-        .join(r".gemini\tmp\x\chats");
+        .join(r".gemini\antigravity-cli\conversations");
     fs::create_dir_all(&chats).unwrap();
-    let script = "console.log(JSON.stringify({ id: 'm', timestamp: new Date().toISOString(), type: 'gemini', model: 'gemini-x', tokens: { input: 30, cached: 20, output: 5, thoughts: 4 } }))";
-    let line = Command::new("node").args(["-e", script]).output().unwrap();
-    fs::write(chats.join("session-a.jsonl"), line.stdout).unwrap();
+    // 输入 10，缓存 20，输出 9，时间是现在
+    let script = r#"
+const { DatabaseSync } = require("node:sqlite");
+const time = [0x08];
+for (let left = Math.floor(Date.now() / 1000); left; left = Math.floor(left / 128)) time.push(left % 128 + (left > 127 ? 128 : 0));
+const db = new DatabaseSync(process.argv[1]);
+db.exec("CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob); CREATE TABLE steps (idx integer PRIMARY KEY, metadata blob)");
+db.prepare("INSERT INTO gen_metadata VALUES (0, ?)").run(Buffer.from("10010a0b2209100a180928145a016d", "hex"));
+db.prepare("INSERT INTO steps VALUES (1, ?)").run(Buffer.from([0x0a, time.length, ...time]));
+"#;
+    let made = Command::new("node")
+        .args(["-e", script])
+        .arg(chats.join("a.db"))
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
     core.look_usage();
     let today = |core: &Core| {
         let report = core.usage();

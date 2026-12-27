@@ -5905,8 +5905,8 @@ mod chatgpt;
 #[path = "acceptance/codex.rs"]
 mod codex;
 
-#[path = "acceptance/gemini.rs"]
-mod gemini;
+#[path = "acceptance/agy.rs"]
+mod agy;
 
 #[path = "acceptance/quota.rs"]
 mod quota;

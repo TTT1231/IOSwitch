@@ -28,7 +28,7 @@ const APPS: Partial<Record<Kind, string>> = { GPT: "ChatGPT", Gemini: "Antigravi
 export const appName = (kind: Kind) => APPS[kind] ?? "";
 
 /** 终端里用默认 CLI 账号的命令 */
-const COMMANDS: Partial<Record<Kind, string>> = { GPT: "codex", Gemini: "gemini" };
+const COMMANDS: Partial<Record<Kind, string>> = { GPT: "codex", Gemini: "agy" };
 const cliOf = (profile: Profile | undefined, kind: Kind) =>
     (kind === "GPT" ? profile?.cli : kind === "Gemini" ? profile?.gemini_cli : null) ?? null;
 
@@ -116,9 +116,7 @@ const accountsOf = (profile: Profile | undefined): Account[] =>
             // 过了恢复时间，在查到新的之前就是没用过
             item.reset !== null && item.reset <= Date.now() ? { ...item, used: 0, reset: null } : item,
         );
-        // 登录了却查不到额度的，整块不显示
-        const shown = signedIn && !quota.limited ? [] : [300, WEEK];
-        const unknown = shown.map(minutes => ({ minutes, used: signedIn ? null : 0, reset: null }));
+        const unknown = [300, WEEK].map(minutes => ({ minutes, used: signedIn ? null : 0, reset: null }));
         return {
             ...saved,
             signedIn,
@@ -131,7 +129,7 @@ const accountsOf = (profile: Profile | undefined): Account[] =>
 
 /** 额度是什么时候的，没查到时写明原因 */
 function quotaNote({ kind, quota, signedIn }: Account): string {
-    if (!quota?.limited || !signedIn) return "";
+    if (!quota || !signedIn) return "";
     if (quota.checking) return "正在查额度";
     const none = kind === "GPT" ? "还没有额度，用过一次就有了" : "还没查过额度";
     const at = quota.at === null ? none : `额度更新于 ${formatAgo(quota.at)}`;
@@ -142,7 +140,7 @@ function quotaNote({ kind, quota, signedIn }: Account): string {
 export function checkQuotas() {
     const snapshot = host?.snapshot();
     if (snapshot?.manager.status !== "running") return;
-    if (Object.values(snapshot.quotas).some(item => item.limited)) void invoke("check_quotas").catch(() => {});
+    if (Object.values(snapshot.quotas).some(item => item.signed_in)) void invoke("check_quotas").catch(() => {});
 }
 
 /** 刚点了刷新额度，快照里还没有 */
@@ -337,7 +335,7 @@ function card(
     const expired = account.quota?.problem === SIGN_IN;
     const who = account.signedIn ? (account.email ?? "已登录") : "未登录";
     const email = masked && account.email !== null ? "****@****" : esc(who);
-    const refreshable = account.kind !== "Claude" && (!account.signedIn || account.quota?.limited === true);
+    const refreshable = account.kind !== "Claude";
     const app = appName(account.kind);
     const act = running ? "停止" : "启动";
     const button = (action: string, label: string, tip: string, mark: string, busy: boolean, off = false, on = false) =>

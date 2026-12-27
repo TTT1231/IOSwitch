@@ -1,6 +1,6 @@
 //! 账号的邮箱、套餐和额度。GPT 的先看 Codex 自己写在对话记录里的，不用联网；
 //! 旧了或者用户点了刷新，才让官方的 `codex` 经档案线路查一次。Gemini 的没有写在本机，
-//! 每次都让 Antigravity 自带的程序查；终端里的 `gemini` 只有邮箱，查不到额度。
+//! 每次都让 Antigravity 自带的程序或者 `agy` 查。
 //!
 //! 不读登录凭据，只看登录文件在不在。
 
@@ -21,7 +21,8 @@ use tauri::State;
 use crate::{
     accounts::Platform,
     app::{Core, blocking, lock, now_ms},
-    codex, gemini,
+    codex,
+    gemini::{self, Login},
     network::Answers,
 };
 
@@ -37,6 +38,7 @@ const RECENT: usize = 5;
 const FILE: &str = "quota.json";
 pub(crate) const SIGN_IN: &str = "需要重新登录";
 
+const NO_LOGIN: &str = "还没有登录";
 const NO_LIMITS: &str = "没有查到额度，请稍后再试";
 const WEEK: u64 = 7 * 24 * 60;
 
@@ -54,9 +56,6 @@ pub struct Window {
 pub struct Quota {
     #[serde(skip_deserializing)]
     pub signed_in: bool,
-    /// 查得到额度。只登录了终端里的 `gemini` 就查不到
-    #[serde(skip_deserializing)]
-    pub limited: bool,
     pub email: Option<String>,
     /// 官方给的套餐代号，例如 `plus`、`g1-pro-tier`
     pub plan: Option<String>,
@@ -87,6 +86,8 @@ pub(crate) struct Quotas {
     asked: HashMap<String, u64>,
     /// 开着 Antigravity 的，关了要重新查
     used: HashSet<String>,
+    /// Gemini 账号显示的是在哪登录的
+    logins: HashMap<String, Login>,
 }
 
 /// Codex 记的时间，固定是 `2026-12-26T18:56:31.573Z`
@@ -296,34 +297,32 @@ impl Core {
     }
 
     /// 退出登录以后，可能换另一个账号登录
-    fn forget_quota(&self, id: &str, dir: &Path, left: Quota) {
+    fn forget_quota(&self, id: &str, dir: &Path) {
         let mut quotas = lock(&self.quotas);
-        quotas.shown.insert(id.into(), left);
+        quotas.shown.insert(id.into(), Quota::default());
         quotas.asked.remove(id);
         quotas.seen.remove(id);
         let _ = fs::remove_file(dir.join(FILE));
     }
 
     fn look_gemini(&self, id: String, dir: &Path) {
-        if !gemini::antigravity_signed_in(dir) {
-            let email = gemini::cli_signed_in(dir);
-            let left = Quota {
-                signed_in: email.is_some(),
-                email: email.flatten(),
-                ..Quota::default()
-            };
-            return self.forget_quota(&id, dir, left);
+        let Some(login) = gemini::login(dir) else {
+            return self.forget_quota(&id, dir);
+        };
+        let old = lock(&self.quotas).logins.insert(id.clone(), login);
+        // 两边可能不是同一个 Google 账号
+        if old.is_some_and(|old| old != login) {
+            self.forget_quota(&id, dir);
         }
-        let open = self.manager.has_desktop(&id);
+        let open = login == Login::Antigravity && self.manager.has_desktop(&id);
         let mut quotas = lock(&self.quotas);
         if open {
             quotas.used.insert(id.clone());
         }
         let quota = quotas.shown.entry(id).or_default();
-        if !quota.limited {
+        if !quota.signed_in {
             *quota = Quota::load(dir);
             quota.signed_in = true;
-            quota.limited = true;
         }
     }
 
@@ -341,7 +340,7 @@ impl Core {
             }
             let home = codex::home(&root, &id);
             if !home.join("auth.json").is_file() {
-                self.forget_quota(&id, &dir, Quota::default());
+                self.forget_quota(&id, &dir);
                 continue;
             }
             let mut files = sessions(&home);
@@ -369,7 +368,6 @@ impl Core {
             if !quota.signed_in {
                 *quota = saved;
                 quota.signed_in = true;
-                quota.limited = true;
             }
             if found.is_some_and(|found| quota.take(found)) {
                 quota.save(&dir);
@@ -398,13 +396,16 @@ impl Core {
         let Some(run) = self.manager.run() else {
             return Err("请先激活档案".into());
         };
-        let kind = {
+        let login = {
             let inner = lock(&self.inner);
             let mut accounts = inner.saved.find(&run.profile)?.accounts.iter();
             let account = accounts.find(|account| account.id == id);
-            account.ok_or("这个账号已经不存在")?.kind
+            let gemini = account.ok_or("这个账号已经不存在")?.kind == Platform::Gemini;
+            gemini
+                .then(|| gemini::login(&self.browsers_root(&inner.saved).join(id)).ok_or(NO_LOGIN))
+                .transpose()?
         };
-        if kind == Platform::Gemini && self.manager.has_desktop(id) {
+        if login == Some(Login::Antigravity) && self.manager.has_desktop(id) {
             return if force {
                 Err("请先停止 Antigravity，再刷新额度".into())
             } else {
@@ -416,8 +417,8 @@ impl Core {
             let mut quotas = lock(&self.quotas);
             let asked = quotas.asked.get(id).copied();
             let force = force || quotas.used.contains(id);
-            let Some(quota) = quotas.shown.get_mut(id).filter(|quota| quota.limited) else {
-                return Err("还没有登录".into());
+            let Some(quota) = quotas.shown.get_mut(id).filter(|quota| quota.signed_in) else {
+                return Err(NO_LOGIN.into());
             };
             let fresh = |at: Option<u64>| at.is_some_and(|at| now.saturating_sub(at) < STALE);
             if quota.checking
@@ -432,14 +433,12 @@ impl Core {
         // 查的时候不能换存放位置
         let _data = self.use_web_data();
         let root = self.browsers_root(&lock(&self.inner).saved);
-        let answer = match kind {
-            Platform::Gemini => {
-                let vars = gemini::desktop_vars(&root.join(id));
-                self.manager
-                    .ask_antigravity(&vars)
-                    .map(Answers::Antigravity)
-            }
-            _ => self
+        let answer = match login {
+            Some(login) => self
+                .manager
+                .ask_gemini(&root.join(id), login)
+                .map(Answers::Gemini),
+            None => self
                 .manager
                 .ask_codex(&codex::home(&root, id))
                 .map(Answers::Codex),
@@ -454,7 +453,7 @@ impl Core {
             .and_then(|answer| {
                 let answer = match answer {
                     Answers::Codex(answer) => answer,
-                    Answers::Antigravity(answer) => {
+                    Answers::Gemini(answer) => {
                         quota.email = Some(answer.email);
                         quota.plan = answer.plan;
                         let windows = gemini_windows(&answer.limits.unwrap_or_default());

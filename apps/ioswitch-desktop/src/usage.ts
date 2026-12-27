@@ -349,7 +349,7 @@ export function usagePage(snapshot: Snapshot): string {
     const known = accounts.filter(({ value }) => books[value]?.days.length).map(item => item.value);
     if (!known.length)
         return wrap(
-            `<div class="empty" data-key="empty">还没有用量，用 ${kind} 账号的 ${kind === "GPT" ? "ChatGPT 或 codex" : "Antigravity 或 gemini"} 聊过就有了</div>`,
+            `<div class="empty" data-key="empty">还没有用量，用 ${kind} 账号的 ${kind === "GPT" ? "ChatGPT 或 codex" : "Antigravity 或 agy"} 聊过就有了</div>`,
         );
 
     const people = accounts.map(({ value, name }): Person => {

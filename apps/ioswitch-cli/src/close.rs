@@ -47,7 +47,7 @@ const INSTALLED: [&str; 10] = [
     r"cli\ssh\curl.exe",
     r"cli\claude\claude.exe",
     r"cli\codex\codex.exe",
-    r"cli\gemini\gemini.exe",
+    r"cli\agy\agy.exe",
 ];
 
 #[derive(Default)]

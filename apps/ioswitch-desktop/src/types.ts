@@ -191,7 +191,7 @@ export interface Profile {
     accounts: SavedAccount[];
     /** 默认 CLI 账号的编号，终端里的 `codex` 用它 */
     cli: string | null;
-    /** 同上，`gemini` 用的 */
+    /** 同上，`agy` 用的 */
     gemini_cli: string | null;
 }
 
@@ -299,8 +299,6 @@ export interface Snapshot {
 
 export interface Quota {
     signed_in: boolean;
-    /** 查得到额度。只登录了终端里的 gemini 就查不到 */
-    limited: boolean;
     /** 联网查过一次才有 */
     email: string | null;
     /** 官方给的套餐代号 */

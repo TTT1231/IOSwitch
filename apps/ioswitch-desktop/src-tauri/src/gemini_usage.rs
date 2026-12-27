@@ -1,132 +1,17 @@
-//! Gemini 账号用了多少 Token。终端里的 `gemini` 把对话记成一行一条的 JSON，
-//! Antigravity 每个对话一个 SQLite，里面是 protobuf。两边加在一起。
+//! Gemini 账号用了多少 Token。Antigravity 和终端里的 `agy` 每个对话一个 SQLite，里面是 protobuf，
+//! 格式一样，各放各的。两边加在一起。
 
 use std::{
     fs,
     hash::{DefaultHasher, Hash as _, Hasher as _},
-    io::{self, BufRead, BufReader, Seek as _, SeekFrom},
-    path::{Path, PathBuf},
+    path::Path,
 };
-
-use serde::Deserialize;
 
 use crate::{
     gemini,
-    quota::millis,
     sqlite::Reader,
     usage::{Place, Places, Record, plain, short_id},
 };
-
-/// 对话记录里用得上的部分，别的都跳过
-#[derive(Deserialize)]
-struct Message {
-    id: String,
-    timestamp: String,
-    #[serde(rename = "type")]
-    kind: String,
-    model: Option<String>,
-    tokens: Option<Tokens>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Tokens {
-    /// 含缓存
-    input: u64,
-    cached: u64,
-    /// 不含思考
-    output: u64,
-    thoughts: u64,
-    tool: u64,
-}
-
-impl Message {
-    /// 调用工具时同一条会再写几遍，编号不变
-    fn count(self, place: &mut Place, found: &mut Vec<Record>) {
-        let Some(at) = millis(&self.timestamp) else {
-            return;
-        };
-        match (self.kind.as_str(), self.tokens) {
-            // 用户说的，或者工具的结果
-            ("user", _) => place.began = Some(at),
-            ("gemini", Some(tokens)) => found.push(Record {
-                id: short_id(&self.id),
-                at,
-                model: plain(&self.model.unwrap_or_default()),
-                fresh: tokens.input.saturating_sub(tokens.cached) + tokens.tool,
-                cached: tokens.cached,
-                output: tokens.output + tokens.thoughts,
-                took: place
-                    .began
-                    .take()
-                    .map_or(0, |began| at.saturating_sub(began)),
-            }),
-            _ => {}
-        }
-    }
-}
-
-/// 老版本整个对话是一个 JSON
-#[derive(Deserialize)]
-struct Chat {
-    messages: Vec<Message>,
-}
-
-/// 每个项目一个文件夹，子代理的在下一层
-fn chats(home: &Path) -> Vec<(PathBuf, fs::Metadata)> {
-    let mut found = vec![];
-    let projects = fs::read_dir(home.join("tmp"));
-    let mut rest: Vec<_> = projects
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path().join("chats"))
-        .collect();
-    while let Some(dir) = rest.pop() {
-        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-            let (path, Ok(info)) = (entry.path(), entry.metadata()) else {
-                continue;
-            };
-            if info.is_dir() {
-                rest.push(path);
-            } else if path
-                .extension()
-                .is_some_and(|ext| ext == "jsonl" || ext == "json")
-            {
-                found.push((path, info));
-            }
-        }
-    }
-    found
-}
-
-/// 接着往下读。最后一行可能还没写完，留到下次
-fn read_chat(path: &Path, place: &mut Place, found: &mut Vec<Record>) -> io::Result<()> {
-    let mut file = fs::File::open(path)?;
-    if path.extension().is_some_and(|ext| ext == "json") {
-        let size = file.metadata()?.len();
-        let chat: Chat = serde_json::from_reader(BufReader::new(file))?;
-        for message in chat.messages {
-            message.count(place, found);
-        }
-        place.offset = size;
-        return Ok(());
-    }
-    file.seek(SeekFrom::Start(place.offset))?;
-    let mut file = BufReader::new(file);
-    let mut line = vec![];
-    loop {
-        line.clear();
-        let size = file.read_until(b'\n', &mut line)?;
-        if line.last() != Some(&b'\n') {
-            return Ok(());
-        }
-        place.offset += size as u64;
-        if let Ok(message) = serde_json::from_slice::<Message>(&line) {
-            message.count(place, found);
-        }
-    }
-}
 
 enum Field<'a> {
     Number(u64),
@@ -192,7 +77,7 @@ fn time(data: &[u8]) -> u64 {
 }
 
 /// `gen_metadata` 里的一行，是一次请求。时间要到第几步里找。
-/// 编号是 Antigravity 2.40.1 里 `CortexStepGeneratorMetadata` 的
+/// 编号是 Antigravity 2.40.1 里 `CortexStepGeneratorMetadata` 的，`agy` 1.6.4 一样
 fn request(data: &[u8]) -> Option<(Record, i64)> {
     let chat = bytes(data, 1)?;
     let usage = bytes(chat, 4)?;
@@ -280,25 +165,9 @@ pub(crate) fn look(account: &Path, places: &mut Places, found: &mut Vec<Record>)
         path.to_string_lossy().into_owned()
     };
     let mut changed = false;
-    for (path, info) in chats(&home) {
-        let known = places.get(&name(&path)).cloned().unwrap_or_default();
-        if known.offset == info.len() {
-            continue;
-        }
-        // 变短了是重写过
-        let mut place =
-            if known.offset > info.len() || path.extension().is_some_and(|ext| ext == "json") {
-                Place::default()
-            } else {
-                known.clone()
-            };
-        if read_chat(&path, &mut place, found).is_ok() && place != known {
-            changed = true;
-            places.insert(name(&path), place);
-        }
-    }
-    let conversations = fs::read_dir(home.join(r"antigravity\conversations"));
-    for entry in conversations.into_iter().flatten().flatten() {
+    let conversations = ["antigravity", gemini::AGY]
+        .map(|name| fs::read_dir(home.join(name).join("conversations")));
+    for entry in conversations.into_iter().flatten().flatten().flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|ext| ext != "db") {
             continue;
@@ -435,69 +304,14 @@ mod tests {
         assert_eq!(ids(&mut places), [short_id("r0")]);
         sqlite::run(&file, &turn(1, "r3")).unwrap();
         assert_eq!(ids(&mut places), [short_id("r3")]);
-        fs::remove_dir_all(account).unwrap();
-    }
 
-    #[test]
-    fn gemini_chats_are_counted_without_waiting_for_tools() {
-        let account = std::env::temp_dir().join(format!("ioswitch-gemini-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&account);
-        let chats = account.join(r".gemini\tmp\work\chats");
-        fs::create_dir_all(chats.join("parent")).unwrap();
-        let line = |id: &str, time: &str, rest: &str| {
-            format!("{{\"id\":\"{id}\",\"timestamp\":\"2026-12-27T{time}Z\",{rest}}}")
-        };
-        let reply = |id: &str, time: &str, rest: &str| {
-            let tokens = r#""tokens":{"input":1000,"output":50,"cached":600,"thoughts":30,"tool":0,"total":1080}"#;
-            line(
-                id,
-                time,
-                &format!(r#""type":"gemini","model":"gemini-2.5-flash",{tokens}{rest}"#),
-            )
-        };
-        let user =
-            |id: &str, time: &str| line(id, time, r#""type":"user","content":[{"text":"保密"}]"#);
-        let text = [
-            r#"{"sessionId":"s","projectHash":"h","kind":"main"}"#.into(),
-            user("u1", "10:00:00.000"),
-            r#"{"$set":{"lastUpdated":"2026-12-27T10:00:00.000Z"}}"#.into(),
-            reply("g1", "10:00:03.000", ""),
-            // 工具跑了一分钟，跑完把同一条再写一遍
-            reply("g1", "10:00:03.000", r#","toolCalls":[{"id":"x"}]"#),
-            user("u2", "10:01:03.000"),
-            reply("g2", "10:01:05.000", ""),
-        ]
-        .join("\n");
-        let file = chats.join("session-a.jsonl");
-        // 最后一行还没写完
-        fs::write(&file, &text).unwrap();
-        let (mut places, mut found) = (Places::new(), vec![]);
-        assert!(look(&account, &mut places, &mut found));
-        found.dedup_by_key(|record| record.id);
-        assert_eq!(found.len(), 1);
-        fs::write(&file, text + "\n").unwrap();
-        assert!(look(&account, &mut places, &mut found));
-        let took: Vec<_> = found.iter().map(|record| record.took).collect();
-        assert_eq!(took, [3000, 2000]);
-        assert_eq!(
-            (found[1].fresh, found[1].cached, found[1].output),
-            (400, 600, 80)
-        );
-        assert!(!look(&account, &mut places, &mut found));
+        look(&account, &mut places, &mut found);
 
-        // 子代理的，和老版本的
-        fs::write(
-            chats.join(r"parent\b.jsonl"),
-            reply("g3", "10:02:00.000", "") + "\n",
-        )
-        .unwrap();
-        let old = format!(
-            r#"{{"sessionId":"s","messages":[{}]}}"#,
-            reply("g4", "10:03:00.000", "")
-        );
-        fs::write(chats.join("session-old.json"), old).unwrap();
-        assert!(look(&account, &mut places, &mut found));
-        assert_eq!(found.len(), 4);
+        // `agy` 的在另一个目录里，名字一样也不会混
+        let dir = account.join(r".gemini\antigravity-cli\conversations");
+        fs::create_dir_all(&dir).unwrap();
+        sqlite::run(&dir.join("a.db"), &format!("{tables}{}", turn(0, "c0"))).unwrap();
+        assert_eq!(ids(&mut places), [short_id("c0")]);
         fs::remove_dir_all(account).unwrap();
     }
 }
