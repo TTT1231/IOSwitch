@@ -45,6 +45,17 @@ sub-rules:
         - 'DOMAIN-REGEX,^([a-z0-9-]+\.)?browser-intake(-[a-z0-9]+)?-(datadoghq\.(com|eu)|ddog-gov\.com)$,REJECT'
         - 'DOMAIN-REGEX,^o[0-9]+\.ingest\.([a-z][a-z]\.)?sentry\.io$,REJECT'
         - "DOMAIN-SUFFIX,cloudflareinsights.com,REJECT"
+        # Statsig，除第一个外来自 https://docs.statsig.com/infrastructure/statsig_domains 。
+        # 不要加 ab.chatgpt.com：它也下发功能开关，连不上时 ChatGPT 会变回英文、浏览器操作卡住
+        - "DOMAIN-SUFFIX,statsig.anthropic.com,REJECT"
+        - "DOMAIN-SUFFIX,api.statsig.com,REJECT"
+        - "DOMAIN-SUFFIX,statsigapi.net,REJECT"
+        - "DOMAIN-SUFFIX,api.statsigcdn.com,REJECT"
+        - "DOMAIN-SUFFIX,featuregates.org,REJECT"
+        - "DOMAIN-SUFFIX,featureassets.org,REJECT"
+        - "DOMAIN-SUFFIX,assetsconfigcdn.org,REJECT"
+        - "DOMAIN-SUFFIX,prodregistryv2.org,REJECT"
+        - "DOMAIN-SUFFIX,beyondwickedmapping.org,REJECT"
 
         # 放行本机
         - "DOMAIN,localhost,DIRECT"
