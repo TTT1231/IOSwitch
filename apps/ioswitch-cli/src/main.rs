@@ -17,6 +17,7 @@ mod open;
 mod path;
 mod ssh;
 mod status;
+mod vscode;
 
 use std::{ffi::OsString, process::ExitCode, time::Duration};
 
@@ -45,6 +46,9 @@ fn main() -> ExitCode {
     if agy::invoked() {
         return agy::run(args);
     }
+    if vscode::invoked() {
+        return vscode::run(args);
+    }
     if curl::invoked() {
         return curl::run(args);
     }
@@ -55,7 +59,7 @@ fn main() -> ExitCode {
         Some(fence::COMMAND) => return fence_run(&args[1..]),
         Some("__path") => return path::run(&args[1..]),
         Some("__close") => return close::run(&args[1..]),
-        // 构建时生成 cli/ssh 和旁边的 cli/claude、cli/codex、cli/agy
+        // 构建时生成 cli/ssh 和旁边的 cli/claude、cli/codex、cli/agy、cli/code
         Some("__shims") if args.len() == 2 => {
             return match ssh::install(std::path::Path::new(&args[1])) {
                 Ok(()) => ExitCode::SUCCESS,

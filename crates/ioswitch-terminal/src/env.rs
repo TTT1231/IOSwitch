@@ -7,7 +7,7 @@ use std::ffi::{OsStr, OsString};
 
 use serde::{Deserialize, Serialize};
 
-use crate::agy;
+use crate::{agy, vscode};
 
 /// 新环境里由 IOSwitch 设定的变量
 pub const SET: [&str; 12] = [
@@ -180,6 +180,7 @@ where
             && !key.eq_ignore_ascii_case(CARGO_REVOCATION)
             && !key.eq_ignore_ascii_case(CODEX_SQLITE)
             && !key.eq_ignore_ascii_case(agy::HOME)
+            && !key.eq_ignore_ascii_case(vscode::NODE)
     });
     env.extend(git);
     env.push((CARGO_REVOCATION.into(), "false".into()));

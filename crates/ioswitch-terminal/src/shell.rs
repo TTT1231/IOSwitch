@@ -15,7 +15,7 @@ use crate::{
     agy, claude, codex,
     env::{self, CLEARED, CODEX_HOME, CODEX_SQLITE, INTERNAL},
     protocol::Shell,
-    ssh,
+    ssh, vscode,
 };
 
 /// PowerShell 原生加载用户配置的顺序
@@ -283,6 +283,10 @@ pub fn launch(shell: Shell, context: &Context) -> Launch {
         extra.push((CODEX_HOME.into(), codex.clone()));
         extra.push(("IOSWITCH_CODEX".into(), codex));
     }
+    if !context.badge.is_empty() {
+        // 提示符用的那个会删掉，这个一直留着
+        extra.push((vscode::NODE.into(), context.badge.into()));
+    }
     if let Some(home) = context.agy {
         extra.push((agy::HOME.into(), home.to_string_lossy().into_owned()));
     }
@@ -331,7 +335,7 @@ pub fn finish_env(
         .into_iter()
         .flat_map(|(_, path)| std::env::split_paths(path).skip(1))
         .take_while(|dir| {
-            [claude::NAME, codex::NAME, agy::NAME]
+            [claude::NAME, codex::NAME, agy::NAME, vscode::NAME]
                 .iter()
                 .any(|name| dir.ends_with(name))
         })
@@ -460,10 +464,10 @@ mod tests {
         assert_eq!(env(path, Shell::PowerShell), r"S;C:\cli\claude");
         assert_eq!(env(path, Shell::Bash), "S:/c/cli/claude");
         assert_eq!(env(r"C:\cli\ssh;C:\bin", Shell::Bash), "S");
-        let all = r"C:\cli\ssh;C:\cli\claude;C:\cli\codex;C:\cli\agy;C:\bin";
+        let all = r"C:\cli\ssh;C:\cli\claude;C:\cli\codex;C:\cli\agy;C:\cli\code;C:\bin";
         assert_eq!(
             env(all, Shell::Cmd),
-            r"S;C:\cli\claude;C:\cli\codex;C:\cli\agy"
+            r"S;C:\cli\claude;C:\cli\codex;C:\cli\agy;C:\cli\code"
         );
         assert_eq!(
             env(r"C:\cli\ssh;C:\cli\codex;C:\bin", Shell::Bash),

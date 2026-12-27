@@ -9,7 +9,8 @@
             "target/release/cli/ssh/": "cli/ssh/",
             "target/release/cli/claude/": "cli/claude/",
             "target/release/cli/codex/": "cli/codex/",
-            "target/release/cli/agy/": "cli/agy/"
+            "target/release/cli/agy/": "cli/agy/",
+            "target/release/cli/code/": "cli/code/"
         },
         "windows": { "nsis": { "installerHooks": "windows/hooks.nsh" } }
     }
