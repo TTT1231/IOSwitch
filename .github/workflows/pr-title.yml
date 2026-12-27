@@ -8,6 +8,8 @@ permissions: { contents: read }
 
 jobs:
     title:
+        # 合并后再改描述也会触发，那时分支已经删了，核对会误报
+        if: ${{ github.event.pull_request.state == 'open' }}
         runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@v7
@@ -19,6 +21,7 @@ jobs:
                   PR_TITLE: ${{ github.event.pull_request.title }}
 
     body:
+        if: ${{ github.event.pull_request.state == 'open' }}
         runs-on: ubuntu-latest
         steps:
             # 按 PR 两端的差异核对该跑的测试，需要完整历史
