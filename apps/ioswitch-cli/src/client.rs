@@ -37,8 +37,8 @@ impl Unavailable {
     }
 }
 
-/// 测试构建可以指定桌面端的管道和程序，正式版只连默认位置
-fn overridden(key: &str) -> Option<String> {
+/// 测试构建可以指定桌面端的管道和程序、断网保护的试连间隔，正式版只用默认的
+pub fn overridden(key: &str) -> Option<String> {
     if cfg!(debug_assertions) {
         std::env::var(key).ok().filter(|value| !value.is_empty())
     } else {

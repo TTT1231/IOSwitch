@@ -442,6 +442,56 @@ fn fence_removed_midway_closes_the_plain_connection() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// 规则都在，但试连真的连了出去：子 Shell 开着时自己发现、自己关掉
+#[test]
+#[ignore = "会给这台电脑加 IP 地址，要管理员，只在用完就销毁的机器上跑"]
+fn fence_that_lets_through_closes_the_plain_connection() {
+    use ioswitch_terminal::fence;
+    let _alone = FENCE.lock().unwrap_or_else(|error| error.into_inner());
+    fence::install().unwrap();
+    // 试连的目标配成这台电脑自己的地址，规则按访问本机放行，就等于没拦住
+    let address = |command: &str| {
+        let script = format!(
+            "{command} -InterfaceIndex 1 -PolicyStore ActiveStore -IPAddress 192.0.2.1 -ErrorAction Stop"
+        );
+        let output = quiet("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+    };
+    let desktop = plain_desktop();
+    let dir = temp_dir("leak");
+    let marker = dir.join("ready.txt");
+    let input = format!(
+        "echo x > \"{}\"\r\nping -n 60 127.0.0.1 > nul\r\n",
+        marker.display()
+    );
+    let env = [("IOSWITCH_PROBE_EVERY", "500")];
+    let output = thread::scope(|scope| {
+        let running = scope.spawn(|| run(&["-c"], Some(&desktop.name), &input, &env));
+        let end = Instant::now() + Duration::from_secs(20);
+        while !marker.exists() {
+            assert!(Instant::now() < end, "没有进入子 Shell");
+            thread::sleep(Duration::from_millis(50));
+        }
+        // 拦得住时试连几次都不关
+        thread::sleep(Duration::from_secs(4));
+        assert!(!running.is_finished(), "拦得住却关掉了");
+        address("New-NetIPAddress -PrefixLength 32");
+        running.join().unwrap()
+    });
+    address("Remove-NetIPAddress -Confirm:$false");
+    let err = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("断网保护失效，已关闭代理环境：断网保护没有生效"),
+        "{err}"
+    );
+    assert!(fence::installed().unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn plain_connection_fails_cleanly_when_profile_changes_before_commit() {
     let desktop = Desktop::new(|request| match request {

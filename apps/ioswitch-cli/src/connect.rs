@@ -150,7 +150,11 @@ fn start(
     cwd: &Path,
 ) -> Result<u32, String> {
     let check = std::env::current_exe().map_err(|error| error.to_string())?;
-    let fence = Fence::new(&check);
+    let mut fence = Fence::new(&check);
+    let pace = client::overridden("IOSWITCH_PROBE_EVERY").and_then(|text| text.parse().ok());
+    if let Some(pace) = pace.map(Duration::from_millis) {
+        fence = fence.paced(pace, pace);
+    }
     fence
         .verify()
         .map_err(|problem| format!("没有连接：{}", problem.message()))?;

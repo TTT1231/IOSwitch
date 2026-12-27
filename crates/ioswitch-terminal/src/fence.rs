@@ -12,7 +12,10 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::Path,
     ptr,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        mpsc::{self, Receiver, TryRecvError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -96,6 +99,10 @@ const ATTEMPT: Duration = Duration::from_millis(800);
 /// 试连的程序从启动到退出。机器忙时启动本身就要一两秒
 const PROBE: Duration = Duration::from_secs(5);
 const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// 开着的时候隔多久真的试连一次
+const PROBE_EVERY: Duration = Duration::from_secs(5 * 60);
+/// 试连没做完时隔多久再试
+const PROBE_RETRY: Duration = Duration::from_secs(60);
 
 /// 内部入口：`ioswitch __fence install|probe|claude`
 pub const COMMAND: &str = "__fence";
@@ -702,8 +709,9 @@ impl Answer {
     pub fn code(self) -> u8 {
         match self {
             Self::Blocked => 0,
-            Self::Open => 1,
-            Self::Offline => 2,
+            // 不用 1：程序出错或被别人结束时常常就是 1，会把没做完当成没拦住
+            Self::Open => 40,
+            Self::Offline => 41,
         }
     }
 
@@ -781,16 +789,16 @@ pub struct Fence {
     look: Check,
     /// 真的连一次
     probe: Check,
+    /// 开着的时候隔多久试连，没做完时隔多久再试
+    every: Duration,
+    retry: Duration,
 }
 
 impl Fence {
     /// `cli` 是同版的 ioswitch.exe，试连时由它带着标记去连
     pub fn new(cli: &Path) -> Self {
         let cli = cli.to_path_buf();
-        Self {
-            look: Arc::new(look),
-            probe: Arc::new(move || probe(&cli)),
-        }
+        Self::testing(look, move || probe(&cli))
     }
 
     /// 测试用：模拟规则没装，或者规则在却拦不住
@@ -801,6 +809,17 @@ impl Fence {
         Self {
             look: Arc::new(look),
             probe: Arc::new(probe),
+            every: PROBE_EVERY,
+            retry: PROBE_RETRY,
+        }
+    }
+
+    /// 测试用：缩短试连的间隔
+    pub fn paced(self, every: Duration, retry: Duration) -> Self {
+        Self {
+            every,
+            retry,
+            ..self
         }
     }
 
@@ -811,25 +830,39 @@ impl Fence {
     }
 }
 
-/// 开着的时候每秒查规则在不在。真的试连只在打开时做
+/// 开着的时候每秒查规则在不在，隔几分钟真的试连一次
 pub struct Watch {
     fence: Fence,
     look: Instant,
     failed: bool,
+    probe: Instant,
+    /// 正在后台试连。它可能要好几秒，不能耽误查规则
+    probing: Option<Receiver<Result<(), Problem>>>,
+    /// 上次有结果的试连没拦住
+    leaked: bool,
 }
 
 impl Watch {
     pub fn new(fence: Fence) -> Self {
+        let now = Instant::now();
         Self {
+            // 打开前刚试连过
+            probe: now + fence.every,
             fence,
-            look: Instant::now(),
+            look: now,
             failed: false,
+            probing: None,
+            leaked: false,
         }
     }
 
     /// 随时可以调用，没到时间什么也不做。连续两次都不对才返回原因：
     /// 关掉终端会丢没保存的内容，要确定失效了才关
     pub fn poll(&mut self) -> Option<Problem> {
+        self.look_again().or_else(|| self.probe_again())
+    }
+
+    fn look_again(&mut self) -> Option<Problem> {
         let now = Instant::now();
         if now < self.look {
             return None;
@@ -838,6 +871,42 @@ impl Watch {
         let result = (self.fence.look)();
         let before = std::mem::replace(&mut self.failed, result.is_err());
         result.err().filter(|_| before)
+    }
+
+    fn probe_again(&mut self) -> Option<Problem> {
+        let now = Instant::now();
+        let Some(probing) = &self.probing else {
+            if now >= self.probe {
+                let (done, probing) = mpsc::channel();
+                let probe = self.fence.probe.clone();
+                // 线程没起来时 done 直接丢掉，下次来看就是没做完
+                let _ = thread::Builder::new().spawn(move || done.send(probe()));
+                self.probing = Some(probing);
+            }
+            return None;
+        };
+        let result = match probing.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(Problem::Unfinished),
+        };
+        self.probing = None;
+        let wait = match result {
+            Ok(()) => {
+                self.leaked = false;
+                self.fence.every
+            }
+            Err(Problem::Open) if self.leaked => return Some(Problem::Open),
+            // 可能是碰巧，马上再试一次
+            Err(Problem::Open) => {
+                self.leaked = true;
+                LOOK_EVERY.min(self.fence.every)
+            }
+            // 不知道拦没拦住，之前没拦住的那次仍然算数
+            Err(_) => self.fence.retry,
+        };
+        self.probe = now + wait;
+        None
     }
 }
 
@@ -951,7 +1020,7 @@ mod tests {
         }
     }
 
-    /// 失效一次可能是碰巧，连续两次才算，恢复后重新计。开着的时候不试连
+    /// 失效一次可能是碰巧，连续两次才算，恢复后重新计
     #[test]
     fn watch_needs_two_failures_in_a_row() {
         let missing = || Err(Problem::Missing);
@@ -960,12 +1029,105 @@ mod tests {
         let left = Mutex::new(answers.into_iter());
         let mut watch = Watch::new(Fence::testing(
             move || left.lock().unwrap().next().unwrap(),
-            || panic!("开着的时候试连了"),
+            || panic!("刚打开就又试连了"),
         ));
         for (at, expected) in expected.into_iter().enumerate() {
             watch.look = Instant::now();
             assert_eq!(watch.poll().is_some(), expected, "第 {at} 次");
             assert!(watch.poll().is_none(), "没到时间不查");
         }
+    }
+
+    /// 按顺序给出试连结果，返回第几次试连后要关掉应用，和每次试连后隔多久再试
+    fn probes(answers: Vec<Result<(), Problem>>) -> (Option<usize>, Vec<Duration>) {
+        let count = answers.len();
+        let left = Mutex::new(answers.into_iter());
+        let mut watch = Watch::new(Fence::testing(
+            || Ok(()),
+            move || left.lock().unwrap().next().unwrap(),
+        ));
+        assert!(watch.probe > Instant::now() + PROBE_EVERY - Duration::from_secs(5));
+        let mut waits = vec![];
+        for at in 1..=count {
+            assert!(
+                watch.poll().is_none() && watch.probing.is_none(),
+                "没到时间不试"
+            );
+            watch.probe = Instant::now();
+            assert!(watch.poll().is_none());
+            let end = Instant::now() + Duration::from_secs(10);
+            while watch.probing.is_some() {
+                if let Some(problem) = watch.poll() {
+                    assert!(matches!(problem, Problem::Open));
+                    return (Some(at), waits);
+                }
+                assert!(Instant::now() < end, "试连没有结果");
+                thread::sleep(Duration::from_millis(1));
+            }
+            let wait = watch.probe.saturating_duration_since(Instant::now());
+            waits.push(Duration::from_secs(wait.as_secs_f64().ceil() as u64));
+        }
+        (None, waits)
+    }
+
+    /// 连续两次没拦住才算。没做完的不算失效，也不抵消之前没拦住的那次
+    #[test]
+    fn watch_probes_again_and_needs_two_leaks_in_a_row() {
+        let open = || Err(Problem::Open);
+        let unfinished = || Err(Problem::Unfinished);
+        assert_eq!(
+            probes(vec![Ok(()), open(), Ok(()), open(), open()]),
+            (
+                Some(5),
+                vec![PROBE_EVERY, LOOK_EVERY, PROBE_EVERY, LOOK_EVERY]
+            )
+        );
+        assert_eq!(
+            probes(vec![unfinished(), unfinished(), unfinished(), Ok(())]),
+            (
+                None,
+                vec![PROBE_RETRY, PROBE_RETRY, PROBE_RETRY, PROBE_EVERY]
+            )
+        );
+        assert_eq!(
+            probes(vec![open(), unfinished(), open()]),
+            (Some(3), vec![LOOK_EVERY, PROBE_RETRY])
+        );
+    }
+
+    /// 试连卡住时照样每秒查规则
+    #[test]
+    fn a_slow_probe_does_not_hold_up_the_look() {
+        let (_hold, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let up = Arc::new(Mutex::new(true));
+        let state = up.clone();
+        let mut watch = Watch::new(Fence::testing(
+            move || match *state.lock().unwrap() {
+                true => Ok(()),
+                false => Err(Problem::Missing),
+            },
+            move || {
+                let _ = held.lock().unwrap().recv();
+                Ok(())
+            },
+        ));
+        watch.probe = Instant::now();
+        assert!(watch.poll().is_none() && watch.probing.is_some());
+        *up.lock().unwrap() = false;
+        watch.look = Instant::now();
+        assert!(watch.poll().is_none());
+        watch.look = Instant::now();
+        assert!(matches!(watch.poll(), Some(Problem::Missing)));
+    }
+
+    /// 试连的程序出错或被别人结束时退出码常常是 1，不能当成没拦住
+    #[test]
+    fn a_killed_probe_is_not_an_answer() {
+        for answer in [Answer::Blocked, Answer::Open, Answer::Offline] {
+            assert_eq!(Answer::from_code(answer.code().into()), Some(answer));
+        }
+        assert_eq!(Answer::from_code(1), None);
+        assert_eq!(Answer::from_code(101), None);
     }
 }
