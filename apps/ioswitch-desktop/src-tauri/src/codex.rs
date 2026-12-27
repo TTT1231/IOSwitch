@@ -427,10 +427,6 @@ impl SavedProfile {
             .find(|account| account.id == id && account.kind == kind)
             .ok_or_else(|| "这个账号已经不存在".into())
     }
-
-    pub(crate) fn gpt(&self, id: &str) -> Result<&Account, String> {
-        self.of_kind(id, Platform::Gpt)
-    }
 }
 
 impl Core {

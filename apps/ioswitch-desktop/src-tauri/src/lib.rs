@@ -5,6 +5,7 @@ pub mod browser;
 mod codex;
 mod desktop;
 mod gemini;
+mod gemini_usage;
 pub mod ipc;
 pub mod links;
 mod map;

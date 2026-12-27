@@ -46,7 +46,15 @@ const PLANS: [code: string, name: string][] = [
     ["ent", "Enterprise"],
     ["edu", "Edu"],
 ];
-const planName = (code: string | null) => PLANS.find(([start]) => code?.startsWith(start))?.[1] ?? "";
+/** Google 给的，和上面的一样按开头认 */
+const GEMINI_PLANS: [code: string, name: string][] = [
+    ["free", "Free"],
+    ["g1-plus", "Plus"],
+    ["g1-pro", "Pro"],
+    ["g1-ultra", "Ultra"],
+];
+const planName = (kind: Kind, code: string | null) =>
+    (kind === "Gemini" ? GEMINI_PLANS : PLANS).find(([start]) => code?.startsWith(start))?.[1] ?? "";
 
 /** 字体和底色跟随各家官网，高低由文字说明，不另外配色 */
 const planBadge = (kind: Kind, plan: string) =>
@@ -99,7 +107,7 @@ let tab: Kind = "GPT";
 let forward = false;
 let masked = false;
 
-/** Claude 和 Gemini 的登录和额度还没接上，按没登录显示 */
+/** Claude 的登录和额度还没接上，按没登录显示 */
 const accountsOf = (profile: Profile | undefined): Account[] =>
     (profile?.accounts ?? []).map(saved => {
         const quota = host?.snapshot()?.quotas[saved.id];
@@ -108,22 +116,25 @@ const accountsOf = (profile: Profile | undefined): Account[] =>
             // 过了恢复时间，在查到新的之前就是没用过
             item.reset !== null && item.reset <= Date.now() ? { ...item, used: 0, reset: null } : item,
         );
-        const unknown = [300, WEEK].map(minutes => ({ minutes, used: signedIn ? null : 0, reset: null }));
+        // 登录了却查不到额度的，整块不显示
+        const shown = signedIn && !quota.limited ? [] : [300, WEEK];
+        const unknown = shown.map(minutes => ({ minutes, used: signedIn ? null : 0, reset: null }));
         return {
             ...saved,
             signedIn,
             email: quota?.email ?? null,
-            plan: signedIn ? planName(quota.plan) : "Free",
+            plan: signedIn ? planName(saved.kind, quota.plan) : "Free",
             windows: known.length ? known : unknown,
             quota,
         };
     });
 
 /** 额度是什么时候的，没查到时写明原因 */
-function quotaNote({ quota, signedIn }: Account): string {
-    if (!quota || !signedIn) return "";
+function quotaNote({ kind, quota, signedIn }: Account): string {
+    if (!quota?.limited || !signedIn) return "";
     if (quota.checking) return "正在查额度";
-    const at = quota.at === null ? "还没有额度，用过一次就有了" : `额度更新于 ${formatAgo(quota.at)}`;
+    const none = kind === "GPT" ? "还没有额度，用过一次就有了" : "还没查过额度";
+    const at = quota.at === null ? none : `额度更新于 ${formatAgo(quota.at)}`;
     return quota.problem ? `${quota.problem} · ${at}` : at;
 }
 
@@ -131,7 +142,7 @@ function quotaNote({ quota, signedIn }: Account): string {
 export function checkQuotas() {
     const snapshot = host?.snapshot();
     if (snapshot?.manager.status !== "running") return;
-    if (Object.values(snapshot.quotas).some(item => item.signed_in)) void invoke("check_quotas").catch(() => {});
+    if (Object.values(snapshot.quotas).some(item => item.limited)) void invoke("check_quotas").catch(() => {});
 }
 
 /** 刚点了刷新额度，快照里还没有 */
@@ -326,7 +337,7 @@ function card(
     const expired = account.quota?.problem === SIGN_IN;
     const who = account.signedIn ? (account.email ?? "已登录") : "未登录";
     const email = masked && account.email !== null ? "****@****" : esc(who);
-    const isGpt = account.kind === "GPT";
+    const refreshable = account.kind !== "Claude" && (!account.signedIn || account.quota?.limited === true);
     const app = appName(account.kind);
     const act = running ? "停止" : "启动";
     const button = (action: string, label: string, tip: string, mark: string, busy: boolean, off = false, on = false) =>
@@ -339,7 +350,7 @@ function card(
         </div>
         <div class="quota">
             <div class="usage" ${note ? `data-tip="${esc(note)}"` : ""}>${account.windows.map(meter).join("")}</div>
-            ${isGpt ? `<button class="icon ${account.signedIn ? "" : "unused"}" data-key="refresh" data-action="account-quota" data-id="${id}" data-tip="${checking ? "正在刷新" : "刷新额度"}" aria-label="刷新 ${esc(name)} 的额度" ${checking ? 'aria-busy="true"' : ""} ${checking || host?.snapshot()?.manager.status !== "running" ? "disabled" : ""}>${icon("sync", checking ? "spin" : "")}</button>` : ""}
+            ${refreshable ? `<button class="icon ${account.signedIn ? "" : "unused"}" data-key="refresh" data-action="account-quota" data-id="${id}" data-tip="${checking ? "正在刷新" : "刷新额度"}" aria-label="刷新 ${esc(name)} 的额度" ${checking ? 'aria-busy="true"' : ""} ${checking || host?.snapshot()?.manager.status !== "running" ? "disabled" : ""}>${icon("sync", checking ? "spin" : "")}</button>` : ""}
         </div>
         <div class="acts">
             ${button("account-run", `${act} ${name}${app && ` 的 ${app}`}`, moving ? `正在${act}` : `${act}${app && ` ${app}`}`, running ? "stop" : "play", moving, offline && !running)}

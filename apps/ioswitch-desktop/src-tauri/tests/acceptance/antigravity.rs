@@ -102,7 +102,7 @@ fn roots(mine: impl Fn(&str) -> bool) -> Vec<u32> {
 }
 
 /// 第一次启动后一直开着；再启动只记下链接就退出，和真的一样。放了 `update` 就先启动安装程序再退出
-fn stand_in(world: &World) -> DesktopOptions {
+pub(super) fn stand_in(world: &World) -> DesktopOptions {
     let app = world.dir.join("app.cmd");
     let updater = world.dir.join("antigravity-updater");
     fs::create_dir_all(&updater).unwrap();
@@ -322,6 +322,34 @@ fn antigravity_opened_outside_is_stopped() {
     core.set_guard_app(Platform::Gemini, false).unwrap();
     thread::sleep(Duration::from_millis(200));
     survives("关掉开关还在拦");
+}
+
+/// 真的后台程序，登录文件是坏的：能单独启动、问得到话，答没有登录，然后自己退出。
+/// 只用自己那份数据，不启动用户配的 MCP 程序
+#[test]
+#[ignore = "要装 Antigravity"]
+fn antigravity_real_service_answers_alone() {
+    let apps = Apps::new(|_| DesktopOptions::default());
+    let core = &apps.core;
+    let id = apps.add(Platform::Gemini, "一号");
+    let home = apps.dir(&id).join(".gemini");
+    let started = apps.dir(&id).join("mcp.txt");
+    fs::create_dir_all(home.join("config")).unwrap();
+    fs::write(home.join("jetski-standalone-oauth-token"), "坏的").unwrap();
+    let server = serde_json::json!({ "command": "cmd.exe", "args": ["/c", format!("echo x> {}", started.display())] });
+    let config = serde_json::json!({ "mcpServers": { "probe": server } });
+    fs::write(home.join(r"config\mcp_config.json"), config.to_string()).unwrap();
+    core.look_quotas();
+    let error = core.check_quota(&id, true).unwrap_err();
+    assert_eq!(error, "需要重新登录");
+    assert!(home.join(r"ioswitch\installation_id").is_file());
+    let left = fs::read_dir(home.join(r"ioswitch\daemon")).unwrap().count();
+    assert_eq!(left, 0, "没有自己退出");
+    assert!(
+        !home.join("antigravity").exists(),
+        "动了 Antigravity 的数据"
+    );
+    assert!(!started.exists(), "启动了用户配的 MCP 程序");
 }
 
 /// 真的 Antigravity，没登录：同时开两个，都带断网标记，登录页用账号自己的浏览器经档案打开，后台服务的数据各在各的账号目录；

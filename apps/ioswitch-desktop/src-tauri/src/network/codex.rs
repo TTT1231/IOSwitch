@@ -14,7 +14,7 @@ use std::{
 use ioswitch_terminal::{env, process::spawn_piped};
 use serde_json::{Value, json};
 
-use super::{Error, Shared, Status, lock, not_active, process::Job, profile_env};
+use super::{Endpoint, Error, Shared, Status, lock, not_active, process::Job, profile_env};
 use crate::accounts::Platform;
 
 /// 第一次要迁移数据库，网络慢时也更久
@@ -57,6 +57,15 @@ fn find() -> Option<(PathBuf, Vec<OsString>)> {
 }
 
 impl Shared {
+    /// 正在运行的线路
+    pub(super) fn endpoint(&self) -> Option<Endpoint> {
+        let inner = lock(&self.inner);
+        let session = inner.session.as_ref();
+        session
+            .filter(|_| inner.state.status == Status::Running)
+            .map(|session| session.endpoint)
+    }
+
     pub(super) fn ask_codex(&self, home: &Path) -> Result<Answer, Error> {
         let (program, mut args) = self
             .settings
@@ -67,13 +76,7 @@ impl Shared {
         args.push("app-server".into());
         self.check_fence()?;
         self.confirm_exit()?;
-        let running = || {
-            let inner = lock(&self.inner);
-            let session = inner.session.as_ref();
-            session
-                .filter(|_| inner.state.status == Status::Running)
-                .map(|session| session.endpoint)
-        };
+        let running = || self.endpoint();
         self.check_node(Platform::Gpt, &|| running().is_some())?;
         let at = running().ok_or_else(not_active)?;
         let mut vars = profile_env(at, self.settings.cli.as_deref());

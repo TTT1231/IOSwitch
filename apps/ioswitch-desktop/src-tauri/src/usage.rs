@@ -1,4 +1,5 @@
-//! GPT 账号用了多少 Token。从 Codex 写在本机的对话记录里统计，只取数字、模型名和时间，不存对话内容。
+//! GPT 和 Gemini 账号用了多少 Token。从它们写在本机的对话记录里统计，只取数字、模型名和时间，不存对话内容。
+//! 这里读 Codex 的，Gemini 的在 `gemini_usage.rs`。
 //!
 //! 每次请求有自己的编号，接着聊、分出来的对话和压缩过的旧记录里会再出现一次，按编号去重。
 //! 统计好的另外存一份，删了对话也不会变少。
@@ -19,8 +20,9 @@ use sha2::{Digest as _, Sha256};
 use tauri::State;
 
 use crate::{
+    accounts::Platform,
     app::{Core, blocking, lock, now_ms},
-    codex,
+    codex, gemini_usage,
     quota::{millis, sessions},
 };
 
@@ -36,17 +38,17 @@ const PLACES: &str = "usage.json";
 
 /// 一次请求
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Record {
-    id: u64,
+pub(crate) struct Record {
+    pub id: u64,
     /// 毫秒
-    at: u64,
-    model: String,
+    pub at: u64,
+    pub model: String,
     /// 不算缓存的输入
-    fresh: u64,
-    cached: u64,
-    output: u64,
+    pub fresh: u64,
+    pub cached: u64,
+    pub output: u64,
     /// 模型回复用了多久，毫秒。不含执行命令和等用户确认
-    took: u64,
+    pub took: u64,
 }
 
 impl Record {
@@ -82,12 +84,17 @@ impl Record {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Place {
-    /// 读到第几个字节，压缩过的是整个文件的大小
-    offset: u64,
+#[serde(default)]
+pub(crate) struct Place {
+    /// 读到第几个字节，压缩过的是整个文件的大小，数据库是第几行
+    pub offset: u64,
     /// 正在等模型回复，从什么时候开始的
-    began: Option<u64>,
+    pub began: Option<u64>,
+    /// 数据库上次读的是哪个版本
+    pub stamp: u64,
 }
+
+pub(crate) type Places = HashMap<String, Place>;
 
 /// 对话记录里用得上的部分，别的都跳过
 #[derive(Deserialize)]
@@ -118,9 +125,14 @@ struct Tokens {
     output_tokens: u64,
 }
 
-fn short_id(id: &str) -> u64 {
+pub(crate) fn short_id(id: &str) -> u64 {
     let hash = Sha256::digest(id);
     u64::from_be_bytes(std::array::from_fn(|at| hash[at]))
+}
+
+/// 存成一行，不能带逗号和换行
+pub(crate) fn plain(model: &str) -> String {
+    model.replace([',', '\n', '\r'], " ")
 }
 
 /// 模型开始回复之前的最后一件事：用户发话，或者命令、工具有了结果
@@ -172,7 +184,7 @@ fn read(from: impl BufRead, place: &mut Place, found: &mut Vec<Record>) -> io::R
         found.push(Record {
             id: short_id(&id),
             at,
-            model: model.replace([',', '\n', '\r'], " "),
+            model: plain(&model),
             fresh: usage.input_tokens.saturating_sub(usage.cached_input_tokens),
             cached: usage.cached_input_tokens,
             output: usage.output_tokens,
@@ -190,7 +202,53 @@ struct Book {
     dir: PathBuf,
     records: Vec<Record>,
     ids: HashSet<u64>,
-    places: HashMap<String, Place>,
+    places: Places,
+}
+
+/// 读新写的，返回有没有往下读
+fn look(account: &Path, places: &mut Places, found: &mut Vec<Record>) -> bool {
+    let mut changed = false;
+    for (path, info) in sessions(&account.join(codex::FOLDER)) {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let known = places.get(&name).cloned().unwrap_or_default();
+        if known.offset == info.len() {
+            continue;
+        }
+        let packed = name.ends_with(".zst");
+        // 变短了是重写过
+        let mut place = if packed || known.offset > info.len() {
+            Place::default()
+        } else {
+            known.clone()
+        };
+        let read = fs::File::open(&path).and_then(|mut file| {
+            if packed {
+                let unpacked = ruzstd::decoding::StreamingDecoder::new(BufReader::new(file))
+                    .map_err(io::Error::other)?;
+                return read(BufReader::new(unpacked), &mut place, found);
+            }
+            file.seek(SeekFrom::Start(place.offset))?;
+            read(BufReader::new(file), &mut place, found)
+        });
+        if packed {
+            // 坏了的也不再读
+            place = Place {
+                offset: info.len(),
+                ..Place::default()
+            };
+        } else if read.is_err() {
+            continue;
+        }
+        if place != known {
+            changed = true;
+            places.insert(name, place);
+        }
+    }
+    changed
 }
 
 impl Book {
@@ -221,49 +279,12 @@ impl Book {
     }
 
     /// 读新写的。先存数字再存读到哪，中间断了只是下次重读，编号会去重
-    fn look(&mut self) -> io::Result<()> {
+    fn look(&mut self, kind: Platform) -> io::Result<()> {
         let mut found = vec![];
-        let mut changed = false;
-        for (path, info) in sessions(&self.dir.join(codex::FOLDER)) {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            let known = self.places.get(&name).cloned().unwrap_or_default();
-            if known.offset == info.len() {
-                continue;
-            }
-            let packed = name.ends_with(".zst");
-            // 变短了是重写过
-            let mut place = if packed || known.offset > info.len() {
-                Place::default()
-            } else {
-                known.clone()
-            };
-            let read = fs::File::open(&path).and_then(|mut file| {
-                if packed {
-                    let unpacked = ruzstd::decoding::StreamingDecoder::new(BufReader::new(file))
-                        .map_err(io::Error::other)?;
-                    return read(BufReader::new(unpacked), &mut place, &mut found);
-                }
-                file.seek(SeekFrom::Start(place.offset))?;
-                read(BufReader::new(file), &mut place, &mut found)
-            });
-            if packed {
-                // 坏了的也不再读
-                place = Place {
-                    offset: info.len(),
-                    began: None,
-                };
-            } else if read.is_err() {
-                continue;
-            }
-            if place != known {
-                changed = true;
-                self.places.insert(name, place);
-            }
-        }
+        let changed = match kind {
+            Platform::Gemini => gemini_usage::look(&self.dir, &mut self.places, &mut found),
+            _ => look(&self.dir, &mut self.places, &mut found),
+        };
         found.retain(|record| self.ids.insert(record.id));
         if !found.is_empty() {
             let text: String = found.iter().map(Record::line).collect();
@@ -384,11 +405,13 @@ impl Core {
     pub fn look_usage(&self) {
         // 读的时候不能换存放位置
         let _data = self.use_web_data();
-        let (root, ids) = self.gpt_accounts();
+        let (root, all) = self.counted_accounts();
         let now = now_ms();
         let mut books = lock(&self.usage);
-        books.all.retain(|id, _| ids.contains(id));
-        for id in ids {
+        books
+            .all
+            .retain(|id, _| all.iter().any(|(own, _)| own == id));
+        for (id, kind) in all {
             let dir = root.join(&id);
             if !dir.is_dir() {
                 continue;
@@ -398,11 +421,11 @@ impl Core {
                 *book = Book::open(&dir, now);
             }
             // 存不下来时下次再读一遍
-            let _ = book.look();
+            let _ = book.look(kind);
         }
     }
 
-    /// 全部 GPT 账号的用量
+    /// 全部 GPT 和 Gemini 账号的用量
     pub fn usage(&self) -> Report {
         let (local, now) = (self.local_zone(), now_ms());
         let (today, hour) = local.day_and_hour(now);
@@ -488,7 +511,7 @@ mod tests {
         fs::write(&first, format!("{start}{{\"timestamp\"")).unwrap();
         let now = at("12:00:00.000");
         let mut book = Book::open(&dir, now);
-        book.look().unwrap();
+        book.look(Platform::Gpt).unwrap();
         let took: Vec<_> = book.records.iter().map(|record| record.took).collect();
         assert_eq!(took, [4000, 1000]);
 
@@ -497,7 +520,7 @@ mod tests {
         // 分出来的对话带着原来的记录
         let forked = start + &reply("11:00:00.000", "r4", "gpt-a", [1, 0, 1]);
         fs::write(chats.join("rollout-b.jsonl"), &forked).unwrap();
-        book.look().unwrap();
+        book.look(Platform::Gpt).unwrap();
         assert_eq!(book.records.len(), 4);
 
         // 压缩过的旧记录，和原来的一样，多一条没读过的
@@ -507,12 +530,12 @@ mod tests {
         fs::write(chats.join("rollout-b.jsonl.zst"), packed).unwrap();
         fs::write(chats.join("rollout-c.jsonl.zst"), "坏的").unwrap();
         fs::remove_file(chats.join("rollout-b.jsonl")).unwrap();
-        book.look().unwrap();
+        book.look(Platform::Gpt).unwrap();
 
         // 重新打开，对话全删了，数字还在
         fs::remove_dir_all(dir.join(codex::FOLDER)).unwrap();
         let mut book = Book::open(&dir, now);
-        book.look().unwrap();
+        book.look(Platform::Gpt).unwrap();
         let local = Local::utc();
         let usage = book.count(&local, now);
         let day = i64::try_from(now).unwrap() / DAY;

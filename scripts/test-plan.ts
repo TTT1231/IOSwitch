@@ -63,7 +63,7 @@ const rules: [RegExp, Step[]][] = [
     ],
     [new RegExp(`^${tauri}tests/acceptance/chatgpt\\.rs$`), ["pnpm test:rust chatgpt_real -- --ignored"]],
     [
-        new RegExp(`^${tauri}src/gemini\\.rs$|^${tauri}tests/acceptance/antigravity\\.rs$`),
+        new RegExp(`^${tauri}src/gemini\\.rs$|^${net}antigravity\\.rs$|^${tauri}tests/acceptance/antigravity\\.rs$`),
         ["pnpm test:rust antigravity_real -- --ignored"],
     ],
     // 核对对方权限
