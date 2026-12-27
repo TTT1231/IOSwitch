@@ -24,7 +24,7 @@ mod fixture;
 use clean_env as _;
 use std::sync::{Arc, Mutex};
 
-use tauri::Manager as _;
+use tauri::{Emitter as _, Manager as _};
 
 /// 本地管道的句柄，退出时先停它接单，再停档
 struct Pipe(Mutex<Option<ipc::Server>>);
@@ -55,7 +55,11 @@ pub fn run() {
             map::open_window(app, &core)?;
             tray::setup(app)?;
             let handle = app.handle().clone();
-            core.set_show(move || tray::show(&handle));
+            core.set_show(move || {
+                // 界面隔一阵才读一次状态，让它马上读，弹窗和窗口一起出来
+                let _ = handle.emit_to("main", "refresh", ());
+                tray::show(&handle);
+            });
             core.watch_outside();
             core.watch_quotas();
             core.watch_usage();

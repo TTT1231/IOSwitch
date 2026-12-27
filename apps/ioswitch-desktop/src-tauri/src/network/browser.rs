@@ -469,7 +469,12 @@ impl Shared {
                 ticket,
                 launch,
                 args,
-                ["--headless=new".into(), page.url().into()],
+                [
+                    "--headless=new".into(),
+                    // 核对没有画面。不加的话，页面第一次用 WebRTC 要先找显卡的视频编码器，卡住约 1 秒
+                    "--disable-gpu".into(),
+                    page.url().into(),
+                ],
             )
             .ok_or_else(|| problem(CHANGED))?;
         // 在锁里启动：停档已经结束作业时，不会再往里放进程
