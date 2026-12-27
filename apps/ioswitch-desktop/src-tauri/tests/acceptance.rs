@@ -5326,6 +5326,17 @@ fn ordinary_children_fail_when_profile_upstream_closes() {
             ],
         ),
     ];
+    // CI 上第一次启动偶尔要好几秒，会占满下面的 10 秒，先各启动一次。还卡的话就不是启动慢
+    let started = [
+        ("python", ["-c", "import urllib.request"]),
+        ("node", ["-e", "fetch"]),
+    ]
+    .map(|(program, args)| {
+        let begin = Instant::now();
+        let out = Command::new(program).args(args).output().unwrap();
+        assert!(out.status.success(), "{program} 启动不了");
+        (program, begin.elapsed())
+    });
     for online in [true, false] {
         if !online {
             world.control("socks=off");
@@ -5338,7 +5349,7 @@ fn ordinary_children_fail_when_profile_upstream_closes() {
                 // CI 上偶尔有一个卡满 10 秒，写明是哪个、请求到没到内核
                 .unwrap_or_else(|error| {
                     let log = manager.log_since(offset);
-                    panic!("{program} {args:?} 上游在线 {online}：{error:?}\n内核日志：{log}")
+                    panic!("{program} {args:?} 上游在线 {online}：{error:?}\n第一次启动用时：{started:?}\n内核日志：{log}")
                 });
             if online {
                 assert_eq!(out.code, Some(0), "{program} {}", out.stderr);
