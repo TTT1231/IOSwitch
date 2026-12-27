@@ -25,6 +25,12 @@ exports.activate = async () => {
         await vscode.commands.executeCommand("workbench.action.terminal.newWithProfile", { profileName });
         (await opened).sendText(line);
     }
+    const fs = require("fs");
+    setInterval(() => {
+        if (!fs.existsSync(`${dir}/quit.txt`)) return;
+        fs.unlinkSync(`${dir}/quit.txt`);
+        vscode.commands.executeCommand("workbench.action.quit");
+    }, 200);
 };
 "#;
 
@@ -172,6 +178,20 @@ fn vscode_real_opens_apart_from_the_users_own() {
     assert_eq!(opened().unwrap().id(), first.id(), "又开了一个");
     assert!(first.alive());
 
+    // 正常退出再打开：上次的终端带着旧的代理和编号，不能恢复
+    fs::write(world.dir.join("quit.txt"), "").unwrap();
+    assert!(wait_long(|| !first.alive()), "没有退出");
+    fs::remove_file(world.dir.join("cmd.txt")).unwrap();
+    type_into(pid, "code one");
+    prompt("cmd");
+    let shown = logs(&data);
+    assert!(
+        !shown.contains("Revived process"),
+        "恢复了上次的终端：{shown}"
+    );
+    let second = opened().unwrap();
+    assert_ne!(second.id(), first.id());
+
     network.stop().unwrap();
-    assert!(wait_long(|| !first.alive()), "停止档案后还开着");
+    assert!(wait_long(|| !second.alive()), "停止档案后还开着");
 }

@@ -222,6 +222,12 @@ pub fn prepare(
     };
     let new = adjust(&old, &record(data).node, node, port);
     let new = profiles(&new, integration);
+    // 恢复的终端照上次的环境变量启动，换过线路就还是旧的代理和节点标识
+    let new = set(
+        &new,
+        "terminal.integrated.persistentSessionReviveProcess",
+        "\"never\"",
+    );
     if new != old {
         fs::write(&settings, new)?;
     }
@@ -556,6 +562,11 @@ mod tests {
             "{\"editor.fontSize\": 15}",
             "平时用的不能改"
         );
+        let revive = get(
+            &read(),
+            "terminal.integrated.persistentSessionReviveProcess",
+        );
+        assert_eq!(revive.as_deref(), Some("never"));
         assert!(same_line(&data, 7890) && !same_line(&data, 7891));
 
         fs::write(&settings, read().replace("15", "20")).unwrap();
