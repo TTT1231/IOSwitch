@@ -5293,18 +5293,6 @@ fn upstream_down_never_direct() {
     );
 }
 
-fn note(line: &str) {
-    use std::io::Write as _;
-    if let Ok(path) = std::env::var("PROBE_FILE") {
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .unwrap();
-        writeln!(file, "{line}").unwrap();
-    }
-}
-
 #[test]
 fn ordinary_children_fail_when_profile_upstream_closes() {
     let world = World::new();
@@ -5338,63 +5326,21 @@ fn ordinary_children_fail_when_profile_upstream_closes() {
             ],
         ),
     ];
-    // CI 上第一次启动偶尔要好几秒，会占满下面的 10 秒，先各启动一次。还卡的话就不是启动慢
-    let started = [
-        ("python", ["-c", "import urllib.request"]),
-        ("node", ["-e", "fetch"]),
-    ]
-    .map(|(program, args)| {
-        if program == "python" {
-            let begin = Instant::now();
-            Command::new(program).args(["-c", "pass"]).output().unwrap();
-            note(&format!("cold bare python {:?}", begin.elapsed()));
-        }
-        let begin = Instant::now();
-        let extra: &[&str] = if program == "python" {
-            &["-X", "importtime"]
-        } else {
-            &[]
-        };
-        let out = Command::new(program)
-            .args(extra)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{program} 启动不了");
-        note(&format!("cold {program} {:?}", begin.elapsed()));
-        let mut slow = String::from_utf8_lossy(&out.stderr)
-            .lines()
-            .filter_map(|l| {
-                let us = l
-                    .strip_prefix("import time:")?
-                    .split('|')
-                    .next()?
-                    .trim()
-                    .parse::<u64>()
-                    .ok()?;
-                Some((us, l.rsplit('|').next()?.trim().to_owned()))
-            })
-            .collect::<Vec<_>>();
-        slow.sort_by(|a, b| b.cmp(a));
-        slow.truncate(8);
-        note(&format!("  slowest imports us {slow:?}"));
-        (program, begin.elapsed())
-    });
     for online in [true, false] {
         if !online {
             world.control("socks=off");
         }
+        // 整套测试里只有这里用 Python，CI 上第一次启动量到过 16 秒，算在线路通的这一轮里
+        let limit = Duration::from_secs(if online { 60 } else { 10 });
         for (program, args) in &clients {
             let offset = manager.log_offset();
             let args = args.iter().map(|v| v.to_string()).collect::<Vec<_>>();
-            let begin = Instant::now();
             let out = manager
-                .run_command(program, &args, Duration::from_secs(10))
-                .inspect(|_| note(&format!("run {program} online={online} {:?}", begin.elapsed())))
-                // CI 上偶尔有一个卡满 10 秒，写明是哪个、请求到没到内核
+                .run_command(program, &args, limit)
+                // 写明是哪个超时、请求到没到内核
                 .unwrap_or_else(|error| {
                     let log = manager.log_since(offset);
-                    panic!("{program} {args:?} 上游在线 {online}：{error:?}\n第一次启动用时：{started:?}\n内核日志：{log}")
+                    panic!("{program} {args:?} 上游在线 {online}：{error:?}\n内核日志：{log}")
                 });
             if online {
                 assert_eq!(out.code, Some(0), "{program} {}", out.stderr);

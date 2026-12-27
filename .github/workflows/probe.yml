@@ -11,7 +11,7 @@ jobs:
         # 用例把一台机器占满了，分到两台上跑。不再多分：每台都要先花一两分钟准备环境和编译
         strategy:
             fail-fast: false
-            matrix: { n: [1,2,3,4,5,6,7,8,9,10,11,12] }
+            matrix: { n: [1,2,3,4,5,6,7,8,9] }
         steps:
             - uses: actions/checkout@v7
               with: { persist-credentials: false }
@@ -39,10 +39,25 @@ jobs:
                   if ((Get-FileHash mihomo.zip).Hash -ne $env:SHA256) { throw 'Mihomo 校验失败' }
                   Expand-Archive mihomo.zip .
                   Move-Item mihomo-windows-amd64-v1.exe mihomo-x86_64-pc-windows-msvc.exe
-            # test-rust.ts 先构建本轮的 ioswitch.exe 并装上断网保护，这台机器本来就是管理员，不用确认
-            - name: Desktop Rust tests
-              env: { IOSWITCH_SKIP_CRATES: "1", PROBE_FILE: "${{ github.workspace }}/probe.txt" }
+            - name: Full slice
+              if: ${{ matrix.n != 1 }}
+              env: { IOSWITCH_SKIP_CRATES: "1" }
               run: node scripts/run-tests.ts rust --profile ci --partition=slice:2/2
-            - name: Show probe
-              if: ${{ !cancelled() }}
-              run: Get-Content probe.txt
+            - name: Slow first Python, old and new limit
+              if: ${{ matrix.n == 1 }}
+              env: { IOSWITCH_SKIP_CRATES: "1" }
+              run: |
+                  $dir = "$env:RUNNER_TEMP\slow"; mkdir $dir | Out-Null
+                  $flag = "$dir\started" -replace '\\', '/'
+                  Set-Content "$dir\sitecustomize.py" "import os,time`nif not os.path.exists('$flag'):`n    open('$flag','w').close()`n    time.sleep(15)"
+                  $env:PYTHONPATH = $dir
+                  $test = 'apps/ioswitch-desktop/src-tauri/tests/acceptance.rs'
+                  $new = Get-Content -Raw $test
+                  Set-Content -NoNewline $test ($new.Replace('if online { 60 } else { 10 }', 'if online { 10 } else { 10 }'))
+                  node scripts/run-tests.ts rust --profile ci ordinary_children
+                  "PROOF old limit exit=$LASTEXITCODE slept=$(Test-Path $flag)"
+                  Remove-Item $flag
+                  Set-Content -NoNewline $test $new
+                  node scripts/run-tests.ts rust --profile ci ordinary_children
+                  "PROOF new limit exit=$LASTEXITCODE slept=$(Test-Path $flag)"
+                  exit $LASTEXITCODE
