@@ -147,7 +147,7 @@ IP 一致后，再看节点符不符合账号所属平台的条件，有一项�
 | 本机和局域网地址 | 直接连 |
 | 局域网里的 DNS、经代理访问 `.local` | 被拒绝 |
 | IPv6、本机其他代理软件的端口 | 被拒绝 |
-| Datadog、Sentry、Cloudflare Insights 的上报 | 被拒绝 |
+| Datadog、Sentry、Cloudflare Insights、Statsig 的上报 | 被拒绝 |
 | 不按代理设置联网的程序、程序自己发的 UDP 和 QUIC | 连不上外网，不会直连 |
 
 各种工具：
