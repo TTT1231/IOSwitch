@@ -146,6 +146,10 @@ pub struct Settings {
     pub latency_timeout: Duration,
     /// 激活后检查出口和 DNS 地区访问的地址。为空时不检查
     pub ip_check: Option<ipcheck::Plan>,
+    /// 这么久没查过就在后台重查。平时订阅每天更新成功时会跟着查，这里兜底
+    pub check_age: Duration,
+    /// 后台重查时有没查到的，隔多久再查
+    pub check_retry: Duration,
     /// 打开网页版和受管终端前看节点符不符合条件。真实验收没有 ipapi.is 密钥，只在那里关掉
     pub node_rules: bool,
     /// 同版的 ioswitch.exe：受管终端的窗口助手和启动脚本里的检查程序
@@ -198,6 +202,8 @@ impl Settings {
             latency_url: "http://cp.cloudflare.com/generate_204".into(),
             latency_timeout: Duration::from_secs(5),
             ip_check: Some(ipcheck::Plan::default()),
+            check_age: Duration::from_secs(72 * 60 * 60),
+            check_retry: Duration::from_secs(60 * 60),
             node_rules: true,
             cli: None,
             fence: None,
@@ -416,6 +422,8 @@ struct Inner {
     state: State,
     /// 第几次出口检查。重新检查或换了会话后，旧的检查结果不再写入
     check_run: u64,
+    /// 什么时候在后台重查。正在查时为空
+    check_due: Option<Instant>,
     /// 单独补查的 ipapi.is 结果，整轮检查之后再写回时用它覆盖
     security: Option<ipcheck::SecurityPart>,
     /// 单独补查的次数。密钥再次更换后旧结果丢弃
@@ -423,6 +431,21 @@ struct Inner {
     /// 线路每恢复一次加一，用来丢弃过期的提前更新结果
     outage: u64,
     probe: Probe,
+}
+
+impl Inner {
+    /// 还是这个会话的第 `run` 次检查
+    fn checking(&self, endpoint: Endpoint, run: u64) -> bool {
+        let session = self.session.as_ref();
+        self.check_run == run && session.is_some_and(|session| session.endpoint == endpoint)
+    }
+
+    /// 订阅更新成功，跟着重查一次节点。正在查的不用再查
+    fn check_soon(&mut self) {
+        if self.check_due.is_some() {
+            self.check_due = Some(Instant::now());
+        }
+    }
 }
 
 /// 打开终端或网页版时请运行监视立即重查一次出口。`done` 追上 `asked` 就是查完了
@@ -592,6 +615,7 @@ impl Manager {
             last_ports: vec![],
             state: State::empty(Status::Stopped),
             check_run: 0,
+            check_due: None,
             security: None,
             security_run: 0,
             outage: 0,
@@ -1027,6 +1051,7 @@ impl Manager {
         if moved {
             store::write_base(&dir, &chain)?;
         }
+        lock(&self.0.inner).check_soon();
         Ok(Applied::Updated)
     }
 
@@ -1638,19 +1663,14 @@ impl Shared {
                 return;
             }
             inner.check_run += 1;
+            inner.check_due = None;
             inner.security = None;
             inner.state.ip_check = Some(ipcheck::IpCheck::checking(&plan, exit));
             inner.check_run
         };
         let shared = Arc::downgrade(self);
         thread::spawn(move || {
-            let current = |inner: &Inner| {
-                inner.check_run == run
-                    && inner
-                        .session
-                        .as_ref()
-                        .is_some_and(|session| session.endpoint == endpoint)
-            };
+            let current = |inner: &Inner| inner.checking(endpoint, run);
             let agent = match shared.upgrade() {
                 Some(shared) => agent(&shared.settings, endpoint.proxy_port, true).ok(),
                 None => return,
@@ -1676,7 +1696,76 @@ impl Shared {
                     shared.follow_zone();
                 }
             };
-            ipcheck::run(&plan, exit, &get, &stop, &report);
+            let found = ipcheck::run(&plan, exit, &get, &stop, &report);
+            if let Some(shared) = shared.upgrade() {
+                let mut inner = lock(&shared.inner);
+                if current(&inner) {
+                    inner.check_due = Some(shared.next_check(&found));
+                }
+            }
+        });
+    }
+
+    fn next_check(&self, found: &ipcheck::IpCheck) -> Instant {
+        Instant::now()
+            + if found.complete() {
+                self.settings.check_age
+            } else {
+                self.settings.check_retry
+            }
+    }
+
+    /// 在后台重查，查完才换上新结果，打开应用不用等。没查到的沿用上次的
+    fn refresh_check(self: &Arc<Self>, endpoint: Endpoint) {
+        let Some(mut plan) = self.settings.ip_check.clone() else {
+            return;
+        };
+        plan.ipapi_key = lock(&self.ipapi_key).clone().or(plan.ipapi_key);
+        let (exit, run, security_run) = {
+            let mut inner = lock(&self.inner);
+            let run = inner.check_run;
+            let Some(exit) = inner.state.ip_check.as_ref().map(|check| check.exit) else {
+                return;
+            };
+            if !inner.checking(endpoint, run) {
+                return;
+            }
+            inner.check_due = None;
+            (exit, run, inner.security_run)
+        };
+        let shared = Arc::downgrade(self);
+        thread::spawn(move || {
+            let agent = match shared.upgrade() {
+                Some(shared) => agent(&shared.settings, endpoint.proxy_port, true).ok(),
+                None => return,
+            };
+            let get = check_get(agent);
+            let stop = || {
+                shared
+                    .upgrade()
+                    .is_none_or(|shared| !lock(&shared.inner).checking(endpoint, run))
+            };
+            let found = ipcheck::run(&plan, exit, &get, &stop, &|_| {});
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let mut inner = lock(&shared.inner);
+            if !inner.checking(endpoint, run) {
+                return;
+            }
+            inner.check_due = Some(shared.next_check(&found));
+            if let Some(last) = inner.state.ip_check.take() {
+                let mut check = found.or_last(&last);
+                // 查的时候换了密钥，以单独补查的为准
+                if inner.security_run != security_run
+                    && let Some(part) = &inner.security
+                {
+                    check = check.with_security(part);
+                }
+                inner.state.ip_check = Some(check);
+            }
+            drop(inner);
+            shared.follow_zone();
         });
     }
 
@@ -2403,11 +2492,13 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                     } = session;
                     // 内核下载的线路节点没了或换了参数，旧连接多半已经不通
                     let mut close = false;
+                    let mut updated = false;
                     for sub in subscriptions {
                         if sub.poll(dir, recorder) && controller_error.is_none() {
                             close |= sub.check(at, &secret);
                         }
                         close |= sub.take_moved();
+                        updated |= sub.take_fresh();
                     }
                     if close && controller_error.is_none() {
                         close_line(at, &secret);
@@ -2416,12 +2507,16 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                         session.exit_print = print.clone();
                     }
                     let tampered = session.tampered().then(|| "节点配置被改动".to_string());
-                    session
+                    let problem = session
                         .healthy()
                         .err()
                         .or(controller_error)
                         .or(tampered)
-                        .or(changed)
+                        .or(changed);
+                    if updated {
+                        inner.check_soon();
+                    }
+                    problem
                 }
                 _ => return,
             };
@@ -2469,9 +2564,14 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                 inner.probe.done = asked.asked;
                 inner.probe.ok = ok;
             }
+            // 线路不通时查了也没有结果，等恢复了再查
+            let due =
+                exit_failures == 0 && inner.check_due.is_some_and(|due| Instant::now() >= due);
             drop(inner);
             if let Some(exit) = moved.filter(|_| problem.is_none()) {
                 shared.check(endpoint, exit);
+            } else if due && problem.is_none() {
+                shared.refresh_check(endpoint);
             }
             if let Some((index, outage)) = early.filter(|_| problem.is_none()) {
                 shared.update_early(endpoint, run.clone(), index, outage);

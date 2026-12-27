@@ -93,6 +93,8 @@ pub(super) struct Tracked {
     print: Option<String>,
     /// 内核下载的新节点换了参数，等它换上后断开旧连接
     moved: bool,
+    /// 内核刚下载成功，还没告诉外面
+    fresh: bool,
 }
 
 pub(super) fn track(profile: &Profile) -> Result<Vec<Tracked>, super::Error> {
@@ -121,6 +123,7 @@ pub(super) fn track(profile: &Profile) -> Result<Vec<Tracked>, super::Error> {
             stamp: None,
             print: None,
             moved: false,
+            fresh: false,
         });
     }
     Ok(all)
@@ -149,6 +152,7 @@ impl Tracked {
         if modified > self.seen {
             self.seen = modified;
             self.recheck = 3;
+            self.fresh = true;
             recorder.success(self.index, modified.map_or(0, millis));
             // 节点不在了由核对固定节点处理，这里只看参数
             let print = config::provider_node_print(dir, self.index, &self.name);
@@ -169,6 +173,15 @@ impl Tracked {
             self.moved = false;
         }
         moved
+    }
+
+    /// 内核下载成功，并且已经换上。只返回一次
+    pub fn take_fresh(&mut self) -> bool {
+        let fresh = self.fresh && self.recheck == 0;
+        if fresh {
+            self.fresh = false;
+        }
+        fresh
     }
 
     /// 核对固定节点还在不在，返回是不是刚刚没了
