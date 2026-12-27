@@ -325,7 +325,11 @@ mod tests {
 
     fn private(path: &Path) {
         let text = sddl(path);
-        let user = process::user_sid().unwrap();
+        let mut user = process::user_sid().unwrap();
+        // 内置管理员在 SDDL 里写成缩写，GitHub 的机器用的就是它
+        if user.ends_with("-500") {
+            user = "LA".into();
+        }
         assert!(text.contains(&format!(";{user})")), "自己不能访问：{text}");
         for ace in text.split('(').skip(1) {
             let sid = ace.trim_end_matches(')').rsplit(';').next().unwrap();
