@@ -3437,7 +3437,9 @@ fn subscription_expired_cache_prefers_refresh_then_falls_back() {
 
 #[test]
 fn subscription_expired_cache_still_rejects_invalid_lines() {
-    let world = World::new();
+    let mut world = World::new();
+    // 时限太短的话，刷新没赶上会沿用旧缓存，档案照样激活
+    world.settings.timeout = SLOW_TIMEOUT;
     let manager = Manager::new(world.settings.clone());
     let profile = expired_profile(&world);
     // 刷新成功但固定中转已消失或变成直连，或者下载失败且旧中转也不可用

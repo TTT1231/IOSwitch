@@ -282,7 +282,7 @@ impl Core {
     }
 
     /// 每一类分开显示，各自不重名就行。大小写不同也算重名。
-    /// 档案里第一个 GPT、Gemini 账号自动成为默认 CLI 账号，加完就能用 `codex`、`gemini`
+    /// 档案里第一个 GPT、Gemini 账号自动成为默认 CLI 账号，加完就能用 `codex`、`agy`
     pub fn add_account(
         &self,
         profile: &str,
