@@ -150,7 +150,14 @@ fn start(
     cwd: &Path,
 ) -> Result<u32, String> {
     let check = std::env::current_exe().map_err(|error| error.to_string())?;
-    let fence = Fence::new(&check);
+    let mut fence = Fence::new(&check);
+    // 测试构建可以缩短试连的间隔，单位毫秒
+    if cfg!(debug_assertions)
+        && let Ok(text) = std::env::var("IOSWITCH_PROBE_EVERY")
+        && let Ok(pace) = text.parse().map(Duration::from_millis)
+    {
+        fence = fence.paced(pace, pace);
+    }
     fence
         .verify()
         .map_err(|problem| format!("没有连接：{}", problem.message()))?;

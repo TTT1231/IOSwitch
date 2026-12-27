@@ -1529,8 +1529,8 @@ impl Shared {
         self.settings.fence.clone().or_else(own)
     }
 
-    /// 断网保护没装或拦不住，就不打开受管终端和网页版。拦不住时已经开着的也关掉：
-    /// 真的试连只在这里做，别处发现不了
+    /// 断网保护没装或拦不住，就不打开受管终端和网页版。拦不住时已经开着的也关掉，
+    /// 不等 [`watch_fence`] 下次试连
     fn check_fence(&self) -> Result<(), Error> {
         let fence = self
             .fence()

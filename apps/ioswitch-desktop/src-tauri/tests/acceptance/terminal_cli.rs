@@ -2288,6 +2288,64 @@ fn terminal_cli_opening_finds_a_fence_that_lets_through() {
     assert!(error.contains("断网保护失效"), "{error}");
 }
 
+/// 规则还在却拦不住，不用等下次打开：开着的时候会定期试连。没做完的、碰巧一次的都不关
+#[test]
+fn terminal_cli_keeps_probing_the_fence_while_open() {
+    const BLOCKED: usize = 0;
+    const UNFINISHED: usize = 1;
+    const ONCE: usize = 2;
+    const OPEN: usize = 3;
+    let mut world = World::new();
+    let state = Arc::new(AtomicUsize::new(BLOCKED));
+    let tries = Arc::new(AtomicUsize::new(0));
+    let (now, count) = (state.clone(), tries.clone());
+    let pace = Duration::from_millis(200);
+    world.settings.fence = Some(
+        Fence::testing(
+            || Ok(()),
+            move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                match now.load(Ordering::Relaxed) {
+                    UNFINISHED => Err(Problem::Unfinished),
+                    ONCE => {
+                        now.store(BLOCKED, Ordering::Relaxed);
+                        Err(Problem::Open)
+                    }
+                    OPEN => Err(Problem::Open),
+                    _ => Ok(()),
+                }
+            },
+        )
+        .paced(pace, pace),
+    );
+    let (desktop, _a, _b) = desktop(&mut world);
+    let shell = desktop
+        .core
+        .network()
+        .launch_terminal(&shell_app("Cmd", cmd(), &world.dir), Shell::Cmd, None, None)
+        .unwrap();
+    for harmless in [BLOCKED, UNFINISHED, ONCE] {
+        state.store(harmless, Ordering::Relaxed);
+        let before = tries.load(Ordering::Relaxed);
+        assert!(
+            wait(|| tries.load(Ordering::Relaxed) >= before + 2),
+            "开着的时候没有试连"
+        );
+        assert!(alive(shell), "{harmless} 不该关掉终端");
+    }
+    assert_eq!(desktop.core.snapshot().manager.status, Status::Running);
+
+    state.store(OPEN, Ordering::Relaxed);
+    assert!(wait(|| !alive(shell)), "拦不住了终端还开着");
+    let mut error = None;
+    assert!(wait(|| {
+        error = desktop.core.snapshot().manager.error;
+        error.is_some()
+    }));
+    let error = error.unwrap();
+    assert!(error.contains("断网保护失效"), "{error}");
+}
+
 /// 打开前真的查一次出口。查不到就不打开，已经开着的不受影响；出口变了，开着的也一起关掉
 #[test]
 fn terminal_cli_opens_only_when_the_exit_is_unchanged() {
