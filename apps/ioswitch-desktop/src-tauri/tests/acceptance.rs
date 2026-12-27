@@ -5891,6 +5891,9 @@ fn node_change_rebuilds_core() {
     assert!(second.saw("socks", "exit.test:443"));
 }
 
+#[path = "acceptance/antigravity.rs"]
+mod antigravity;
+
 #[path = "acceptance/browser.rs"]
 mod browser;
 
@@ -5899,6 +5902,9 @@ mod chatgpt;
 
 #[path = "acceptance/codex.rs"]
 mod codex;
+
+#[path = "acceptance/gemini.rs"]
+mod gemini;
 
 #[path = "acceptance/quota.rs"]
 mod quota;

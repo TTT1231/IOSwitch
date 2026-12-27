@@ -273,11 +273,11 @@ fn chatgpt_opened_outside_is_stopped() {
     }
     assert!(told().is_some());
 
-    core.set_guard_chatgpt(false).unwrap();
+    core.set_guard_app(Platform::Gpt, false).unwrap();
     let mut free = start();
     thread::sleep(Duration::from_millis(600));
     assert!(free.try_wait().unwrap().is_none(), "关掉开关还在拦");
-    core.set_guard_chatgpt(true).unwrap();
+    core.set_guard_app(Platform::Gpt, true).unwrap();
     thread::sleep(Duration::from_millis(600));
     assert!(free.try_wait().unwrap().is_none(), "打开开关时关了正在用的");
     free.kill().unwrap();
@@ -286,7 +286,7 @@ fn chatgpt_opened_outside_is_stopped() {
 }
 
 /// 点没登录的窗口里的登录按钮
-const SIGN_IN: &str = r#"
+pub const SIGN_IN: &str = r#"
 param([int]$Id)
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $A=[Windows.Automation.AutomationElement]; $T=[Windows.Automation.TreeScope]
@@ -353,7 +353,7 @@ fn chatgpt_real_signs_in_through_the_account_browser() {
 
     // 像从开始菜单打开一样，没有登录过的新目录，也不联网
     let dir = apps.world.dir.join("outside");
-    let program = DesktopOptions::default().find().unwrap();
+    let program = DesktopOptions::default().find(Platform::Gpt).unwrap();
     let begin = Instant::now();
     let mut outside = Command::new(program)
         .arg(format!("--user-data-dir={}", dir.display()))

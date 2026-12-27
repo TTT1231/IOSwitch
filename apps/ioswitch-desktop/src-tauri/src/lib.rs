@@ -2,8 +2,9 @@ pub mod accounts;
 pub mod app;
 mod badge;
 pub mod browser;
-mod chatgpt;
 mod codex;
+mod desktop;
+mod gemini;
 pub mod ipc;
 pub mod links;
 mod map;
@@ -109,9 +110,9 @@ pub fn run() {
             accounts::open_web,
             accounts::used_browsers,
             codex::set_cli_account,
-            chatgpt::open_desktop,
-            chatgpt::close_desktop,
-            outside::set_guard_chatgpt,
+            desktop::open_desktop,
+            desktop::close_desktop,
+            outside::set_guard_app,
             quota::check_quotas,
             quota::refresh_quota,
             usage::usage,

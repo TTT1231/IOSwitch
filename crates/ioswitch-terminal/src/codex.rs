@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{env::value, ssh::other_dirs};
+use crate::{env::value, npm};
 
 pub const NAME: &str = "codex";
 /// ChatGPT 桌面应用自带的，在用户目录下
@@ -20,28 +20,9 @@ pub fn dir(cli: &Path) -> PathBuf {
     cli.with_file_name(NAME)
 }
 
-/// 用户自己的 codex：PATH 里除了 `skip` 之外的第一个，和要加在前面的参数。
-/// npm 装的直接用 node 启动，经过 cmd 会改坏带换行和引号的参数
+/// 用户自己的 codex 和要加在前面的参数
 pub fn find(path: &OsStr, skip: &Path) -> Option<(PathBuf, Vec<OsString>)> {
-    let node = |dir: &Path| {
-        let own = Some(dir.join("node.exe")).filter(|file| file.is_file());
-        own.or_else(|| crate::ssh::find("node", path, skip))
-    };
-    other_dirs(path, skip).find_map(|dir| {
-        let program = dir.join("codex.exe");
-        if program.is_file() {
-            return Some((program, vec![]));
-        }
-        let script = dir.join("codex.cmd");
-        if !script.is_file() {
-            return None;
-        }
-        let main = dir.join(r"node_modules\@openai\codex\bin\codex.js");
-        match node(&dir).filter(|_| main.is_file()) {
-            Some(node) => Some((node, vec![main.into()])),
-            None => Some((script, vec![])),
-        }
-    })
+    npm::find(NAME, r"node_modules\@openai\codex\bin\codex.js", path, skip)
 }
 
 /// 微软商店装的程序放在这里，里面是一种特殊的链接，不能用 `is_file` 查
@@ -81,19 +62,12 @@ pub fn path(env: &[(OsString, OsString)]) -> Option<OsString> {
 
 /// 装了 Codex，又会用到商店版时，才把 `cli/codex` 放到 PATH 最前
 pub fn attach(env: &mut Vec<(OsString, OsString)>, dir: &Path) {
-    let old = value(env, "PATH").to_owned();
-    if !dir.join("codex.exe").is_file()
-        || std::env::split_paths(&old).any(|item| item == dir)
-        || path(env).is_none()
-        || find(&old, dir).is_none()
+    if dir.join("codex.exe").is_file()
+        && path(env).is_some()
+        && find(value(env, "PATH"), dir).is_some()
     {
-        return;
+        npm::front(env, dir);
     }
-    let mut front = dir.as_os_str().to_owned();
-    front.push(";");
-    front.push(old);
-    env.retain(|(key, _)| !key.eq_ignore_ascii_case("PATH"));
-    env.push(("PATH".into(), front));
 }
 
 #[cfg(test)]

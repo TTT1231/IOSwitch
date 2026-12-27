@@ -23,7 +23,7 @@ use tauri_plugin_dialog::DialogExt;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::{
-    accounts::{Account, BrowserEntry, Reopen, WebFailure, check_folder},
+    accounts::{Account, BrowserEntry, Platform, Reopen, WebFailure, check_folder},
     badge,
     browser::Browser,
     browser::files,
@@ -31,6 +31,7 @@ use crate::{
     network::{
         self, App, Manager, Profile, Settings, State as NetworkState, Status, clash, latency,
     },
+    outside::Outside,
     proxies::{Importable, Loaded, Proxy, ProxyInfo, Verge},
     quota::{Quota, Quotas},
     terminals::{self, Finder, Found, Window},
@@ -61,6 +62,9 @@ pub struct SavedProfile {
     /// 默认 CLI 账号的编号，终端里的 `codex` 用它的数据
     #[serde(default)]
     pub cli: Option<String>,
+    /// 同上，`gemini` 用的
+    #[serde(default)]
+    pub gemini_cli: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -102,9 +106,10 @@ pub struct Snapshot {
     pub web_failures: Vec<WebFailure>,
     /// 终端里打开的网页，等用户选账号
     pub link: Option<links::Pending>,
-    /// 最近一次拦下从外面打开的 ChatGPT，是递增的编号，界面凭它判断提示过没有
-    pub outside: Option<u64>,
+    /// 最近一次拦下从外面打开的桌面应用
+    pub outside: Option<Outside>,
     pub guard_chatgpt: bool,
+    pub guard_antigravity: bool,
     /// GPT 账号的邮箱、套餐和额度
     pub quotas: HashMap<String, Quota>,
 }
@@ -191,7 +196,7 @@ pub(crate) struct Inner {
     pub web_failures: Vec<WebFailure>,
     pub web_seq: u64,
     pub links: links::Links,
-    pub outside: Option<u64>,
+    pub outside: Option<Outside>,
 }
 
 /// `all` 为假时只在测档案正在用的那个节点
@@ -266,6 +271,9 @@ pub(crate) struct Saved {
     /// 不拦从外面打开的 ChatGPT
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chatgpt_free: bool,
+    /// 不拦从外面打开的 Antigravity
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub antigravity_free: bool,
     /// 用户选的浏览器数据位置，没选过时放在 IOSwitch 自己的目录里
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browsers_dir: Option<PathBuf>,
@@ -392,6 +400,15 @@ pub struct ShellPatch {
 }
 
 impl Saved {
+    /// 拦不拦从外面打开的这个平台的应用
+    pub(crate) fn guards(&self, kind: Platform) -> bool {
+        match kind {
+            Platform::Gpt => !self.chatgpt_free,
+            Platform::Gemini => !self.antigravity_free,
+            Platform::Claude => false,
+        }
+    }
+
     /// 文件损坏时另存一份再从空白开始，避免后续保存覆盖原有档案
     fn load(file: &Path) -> Self {
         let Ok(text) = fs::read_to_string(file) else {
@@ -529,6 +546,7 @@ impl Core {
                 std::env::current_exe().ok(),
             )));
             settings.desktop.guard = network::Guard::Store;
+            settings.antigravity.guard = network::Guard::Antigravity;
             // 和 GPT 的 `.codex` 一样放在用户目录下，路径短。
             // 不能用 AppData\Local\IOSwitch，那是安装目录
             settings.accounts_dir = app.path().home_dir().ok().map(|dir| dir.join(".ioswitch"));
@@ -550,7 +568,8 @@ impl Core {
         };
         core.update_early();
         core.take_links();
-        core.serve_codex();
+        core.serve_homes();
+        core.take_app_links();
         core.stop_services_too();
         Ok(core)
     }
@@ -565,7 +584,8 @@ impl Core {
         let core = Self::build(data_dir, default, clash_dir, settings);
         core.update_early();
         core.take_links();
-        core.serve_codex();
+        core.serve_homes();
+        core.take_app_links();
         core.stop_services_too();
         Ok(core)
     }
@@ -732,7 +752,8 @@ impl Core {
             web_failures: inner.web_failures.clone(),
             link: inner.links.pending.clone(),
             outside: inner.outside,
-            guard_chatgpt: !inner.saved.chatgpt_free,
+            guard_chatgpt: inner.saved.guards(Platform::Gpt),
+            guard_antigravity: inner.saved.guards(Platform::Gemini),
             quotas: lock(&self.quotas).shown.clone(),
         }
     }
@@ -1018,6 +1039,7 @@ impl Core {
                     activated: false,
                     accounts: vec![],
                     cli: None,
+                    gemini_cli: None,
                 });
                 if !running {
                     saved.current = Some(id.clone());
@@ -1065,7 +1087,7 @@ impl Core {
         self.manager.forget(id);
         for dir in gone {
             // 没删完的下次打开软件时接着删
-            let _ = fs::remove_dir_all(dir);
+            let _ = files::delete(&dir);
         }
         Ok(())
     }

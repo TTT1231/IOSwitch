@@ -40,7 +40,7 @@ pub const NO_PROXY: &str = "localhost,127.0.0.1";
 /// 普通连接留在子 Shell 里的来源标记，只用于显示和避免重复嵌套，不代表受管
 pub const CONNECTION: &str = "IOSWITCH_CONNECTION";
 /// 启动脚本用的内部变量。脚本用完就删，新环境构造时也清掉，不让子进程继承
-pub const INTERNAL: [&str; 9] = [
+pub const INTERNAL: [&str; 10] = [
     "IOSWITCH_CHECK",
     "IOSWITCH_REPORT",
     "IOSWITCH_TICKET",
@@ -50,6 +50,7 @@ pub const INTERNAL: [&str; 9] = [
     "IOSWITCH_SSH",
     "IOSWITCH_TZ",
     "IOSWITCH_CODEX",
+    "IOSWITCH_GEMINI",
 ];
 
 pub fn proxy_url(port: u16) -> String {

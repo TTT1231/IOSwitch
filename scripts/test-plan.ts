@@ -18,6 +18,7 @@ const steps = [
     "pnpm test:rust store_powershell -- --ignored",
     "pnpm test:rust windows_terminal -- --ignored",
     "pnpm test:rust chatgpt_real -- --ignored",
+    "pnpm test:rust antigravity_real -- --ignored",
     "cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored",
     "pnpm test:rust line_ -- --ignored",
     "pnpm test:e2e:web",
@@ -55,12 +56,15 @@ const rules: [RegExp, Step[]][] = [
         ),
         ["pnpm test:rust store_powershell -- --ignored"],
     ],
-    // 真的 ChatGPT：登录页、停止和外面打开的。CI 没有装，那里用 Edge 代替测流程
+    // 真的 ChatGPT 和 Antigravity：登录页、停止和外面打开的。CI 没有装，那里用 Edge 代替测流程
     [
-        new RegExp(
-            `^${net}desktop\\.rs$|^${tauri}src/(?:chatgpt|outside)\\.rs$|^${tauri}tests/acceptance/chatgpt\\.rs$`,
-        ),
-        ["pnpm test:rust chatgpt_real -- --ignored"],
+        new RegExp(`^${net}desktop\\.rs$|^${tauri}src/(?:desktop|outside)\\.rs$`),
+        ["pnpm test:rust chatgpt_real -- --ignored", "pnpm test:rust antigravity_real -- --ignored"],
+    ],
+    [new RegExp(`^${tauri}tests/acceptance/chatgpt\\.rs$`), ["pnpm test:rust chatgpt_real -- --ignored"]],
+    [
+        new RegExp(`^${tauri}src/gemini\\.rs$|^${tauri}tests/acceptance/antigravity\\.rs$`),
+        ["pnpm test:rust antigravity_real -- --ignored"],
     ],
     // 核对对方权限
     [

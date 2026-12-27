@@ -1,4 +1,4 @@
-// 账号列表：添加、换浏览器、打开网页版和 ChatGPT
+// 账号列表：添加、换浏览器、打开网页版和桌面应用
 import { invoke } from "@tauri-apps/api/core";
 
 import { browserLogo, browserName, browserPicker, defaultBrowser } from "./browsers";
@@ -22,6 +22,15 @@ import {
 type Kind = Platform;
 
 export const KINDS: readonly Kind[] = ["GPT", "Claude", "Gemini"];
+
+/** 三角打开的桌面应用。Claude 的还没接上 */
+const APPS: Partial<Record<Kind, string>> = { GPT: "ChatGPT", Gemini: "Antigravity" };
+export const appName = (kind: Kind) => APPS[kind] ?? "";
+
+/** 终端里用默认 CLI 账号的命令 */
+const COMMANDS: Partial<Record<Kind, string>> = { GPT: "codex", Gemini: "gemini" };
+const cliOf = (profile: Profile | undefined, kind: Kind) =>
+    (kind === "GPT" ? profile?.cli : kind === "Gemini" ? profile?.gemini_cli : null) ?? null;
 
 /** Codex 给的套餐代号对应的名字。企业和教育版有好几种代号，按开头认 */
 const PLANS: [code: string, name: string][] = [
@@ -79,9 +88,9 @@ const windowName = (minutes: number) =>
 /** 登录失效时后端给的原因，直接写在卡片上 */
 const SIGN_IN = "需要重新登录";
 
-/** 刚点了启动或停止 ChatGPT，还没做完 */
+/** 刚点了启动或停止桌面应用，还没做完 */
 const switching = new Set<string>();
-/** 刚点了回到 ChatGPT 的窗口，还没出来 */
+/** 刚点了回到桌面应用的窗口，还没出来 */
 const returning = new Set<string>();
 /** 刚点了打开网页版，快照里还没有 */
 const opening = new Set<string>();
@@ -90,7 +99,7 @@ let tab: Kind = "GPT";
 let forward = false;
 let masked = false;
 
-/** Claude 和 Gemini 的还没接上，按没登录显示 */
+/** Claude 和 Gemini 的登录和额度还没接上，按没登录显示 */
 const accountsOf = (profile: Profile | undefined): Account[] =>
     (profile?.accounts ?? []).map(saved => {
         const quota = host?.snapshot()?.quotas[saved.id];
@@ -149,9 +158,9 @@ const findAccount = (profile: Profile | undefined, id: string) => accountsOf(pro
 const sameKind = (profile: Profile, account: Account) =>
     accountsOf(profile).filter(item => item.id !== account.id && item.kind === account.kind);
 
-/** 启动 ChatGPT，已经打开时回到原来的窗口。停止时等它自己退出 */
+/** 启动桌面应用，已经打开时回到原来的窗口。停止时等它自己退出 */
 async function runDesktop(account: Account, stop: boolean) {
-    if (account.kind !== "GPT") return toast("暂未支持");
+    if (!appName(account.kind)) return toast("暂未支持");
     if (switching.has(account.id) || (!stop && returning.has(account.id))) return;
     const pending = !stop && isRunning(account.id) ? returning : switching;
     pending.add(account.id);
@@ -202,7 +211,8 @@ export function reportFailures(snapshot: Snapshot) {
     const accounts = snapshot.profiles.flatMap(profile => profile.accounts);
     const lines = fresh.map(item => {
         const account = accounts.find(found => found.id === item.account);
-        const what = { web: "没有重新打开", desktop: "的 ChatGPT 没有重新打开", link: "的网页没有打开" }[item.what];
+        const app = account ? ` ${appName(account.kind)} ` : "应用";
+        const what = { web: "没有重新打开", desktop: `的${app}没有打开`, link: "的网页没有打开" }[item.what];
         return `${account ? `${account.kind} · ${masked ? "****" : account.name}` : "账号"} ${what}，${item.message}`;
     });
     toast(lines.join("；"), true);
@@ -233,7 +243,7 @@ function drawLink() {
     if (!asking) return;
     const all = accountsOf(currentProfile());
     // 默认 CLI 账号排第一，多半是在给它登录
-    const cli = currentProfile()?.cli;
+    const cli = cliOf(currentProfile(), linkTab);
     const list = all.filter(item => item.kind === linkTab).sort((a, b) => Number(b.id === cli) - Number(a.id === cli));
     // 焦点放在列表上，不放在第一个账号上：弹窗是自己冒出来的，正在打字的人按回车会误开
     // 按最多的一类留出高度，切换时弹窗不跳动
@@ -255,13 +265,13 @@ function drawLink() {
     );
 }
 
-/** 从外面打开的 ChatGPT 已经拦下，说一声 */
+/** 从外面打开的桌面应用已经拦下，说一声 */
 let outsideSeen = 0;
 
 export function reportOutside({ outside }: Snapshot) {
-    if (outside === null || outside <= outsideSeen) return;
-    outsideSeen = outside;
-    toast("已拦下外面打开的 ChatGPT，请从这里打开", true);
+    if (outside === null || outside.seq <= outsideSeen) return;
+    outsideSeen = outside.seq;
+    toast(`已拦下外面打开的 ${appName(outside.kind)}，请从这里打开`, true);
 }
 
 async function openLink(link: NonNullable<Snapshot["link"]>, id: string) {
@@ -282,13 +292,13 @@ async function openLink(link: NonNullable<Snapshot["link"]>, id: string) {
     opened(problem, wrote);
 }
 
-/** 点 × 只是收到托盘，点它回到窗口 */
-function runningTag(id: string, name: string): string {
+/** 窗口可能收在托盘里，点它回到窗口 */
+function runningTag(id: string, name: string, app: string): string {
     const busy = returning.has(id);
-    return `<button class="tag on enter" data-key="on" data-action="account-show" data-id="${id}" data-tip="查看 ChatGPT" aria-label="运行中，查看 ${esc(name)} 的 ChatGPT" ${busy ? 'aria-busy="true" disabled' : ""}>${busy ? icon("run", "spin") : '<i class="dot"></i>'}运行中</button>`;
+    return `<button class="tag on enter" data-key="on" data-action="account-show" data-id="${id}" data-tip="查看 ${app}" aria-label="运行中，查看 ${esc(name)} 的 ${app}" ${busy ? 'aria-busy="true" disabled' : ""}>${busy ? icon("run", "spin") : '<i class="dot"></i>'}运行中</button>`;
 }
 
-/** `desktop` 是它的 ChatGPT，没打开时为空。断网时不能启动，只能停止或回到原来的窗口 */
+/** `desktop` 是它的桌面应用，没打开时为空。断网时不能启动，只能停止或回到原来的窗口 */
 function card(
     account: Account,
     web: WebState | undefined,
@@ -317,13 +327,14 @@ function card(
     const who = account.signedIn ? (account.email ?? "已登录") : "未登录";
     const email = masked && account.email !== null ? "****@****" : esc(who);
     const isGpt = account.kind === "GPT";
+    const app = appName(account.kind);
     const act = running ? "停止" : "启动";
     const button = (action: string, label: string, tip: string, mark: string, busy: boolean, off = false, on = false) =>
         `<button class="btn open ${on ? "on" : ""}" data-key="${action}" data-action="${action}" data-id="${id}" data-tip="${tip}" aria-label="${esc(label)}" ${busy ? 'aria-busy="true"' : ""} ${busy || off ? "disabled" : ""}>${busy ? icon("run", "spin") : icon(mark)}</button>`;
     return `<article class="card account ${running && !offline ? "live" : ""}" data-key="${id}">
         <div class="logo">${LOGO[account.kind]}</div>
         <div class="who">
-            <div class="row"><h2 class="cut" data-tip="${esc(name)}" data-tip-cut>${esc(name)}</h2>${account.plan ? planBadge(account.kind, account.plan) : ""}${cli ? '<span class="tag" data-key="cli" data-tip="终端里的 codex 用这个账号">CLI</span>' : ""}${account.ticket === undefined ? "" : `<span class="tag" data-key="ticket">${icon("ticket")}${account.ticket}</span>`}${running ? (offline ? '<span class="tag bad enter" data-key="lost">已断网</span>' : runningTag(id, name)) : ""}</div>
+            <div class="row"><h2 class="cut" data-tip="${esc(name)}" data-tip-cut>${esc(name)}</h2>${account.plan ? planBadge(account.kind, account.plan) : ""}${cli ? `<span class="tag" data-key="cli" data-tip="终端里的 ${COMMANDS[account.kind]} 用这个账号">CLI</span>` : ""}${account.ticket === undefined ? "" : `<span class="tag" data-key="ticket">${icon("ticket")}${account.ticket}</span>`}${running ? (offline ? '<span class="tag bad enter" data-key="lost">已断网</span>' : runningTag(id, name, app)) : ""}</div>
             <div class="small muted cut">${expired ? `<span class="s-warn" data-key="expired">${SIGN_IN}</span>` : email}</div>
         </div>
         <div class="quota">
@@ -331,7 +342,7 @@ function card(
             ${isGpt ? `<button class="icon ${account.signedIn ? "" : "unused"}" data-key="refresh" data-action="account-quota" data-id="${id}" data-tip="${checking ? "正在刷新" : "刷新额度"}" aria-label="刷新 ${esc(name)} 的额度" ${checking ? 'aria-busy="true"' : ""} ${checking || host?.snapshot()?.manager.status !== "running" ? "disabled" : ""}>${icon("sync", checking ? "spin" : "")}</button>` : ""}
         </div>
         <div class="acts">
-            ${button("account-run", `${act} ${name}${isGpt ? " 的 ChatGPT" : ""}`, moving ? `正在${act}` : `${act}${isGpt ? " ChatGPT" : ""}`, running ? "stop" : "play", moving, offline && !running)}
+            ${button("account-run", `${act} ${name}${app && ` 的 ${app}`}`, moving ? `正在${act}` : `${act}${app && ` ${app}`}`, running ? "stop" : "play", moving, offline && !running)}
             ${button("account-web", `${shown ? "查看" : "打开"} ${name} 网页版`, busy ? "正在打开" : `${shown ? "查看" : "打开"}网页版 · ${browser}`, "globe", busy, offline && !shown, shown)}
             <button class="icon" data-action="pick-account" data-id="${id}" data-tip="更多" aria-label="${esc(name)} 更多操作" aria-haspopup="listbox" aria-expanded="${menuOpen}">${icon("more")}</button>
         </div>
@@ -359,7 +370,7 @@ export function accountsSection(
             web.find(found => found.account === item.id),
             desktop.find(found => found.account === item.id),
             item.id === menu,
-            item.id === profile.cli,
+            item.id === cliOf(profile, item.kind),
             offline,
         ),
     );
@@ -382,9 +393,11 @@ export function accountMenu(profile: Profile, id: string) {
     const account = findAccount(profile, id);
     if (!account) return [];
     return [
-        ...(isRunning(id) ? [{ value: "show", name: "查看 ChatGPT", icon: "window", used: false }] : []),
+        ...(isRunning(id)
+            ? [{ value: "show", name: `查看 ${appName(account.kind)}`, icon: "window", used: false }]
+            : []),
         { value: "browser", name: "浏览器设置", icon: "gear", note: browserName(account.browser), used: false },
-        ...(account.kind === "GPT" && id !== profile.cli
+        ...(COMMANDS[account.kind] && id !== cliOf(profile, account.kind)
             ? [{ value: "cli", name: "设为默认 CLI 账号", icon: "term", used: false }]
             : []),
         { value: "remove", name: "删除", icon: "trash", used: false, divided: true },
@@ -398,8 +411,11 @@ export function pickAccountMenu(profile: Profile | undefined, id: string, value:
     if (value === "browser") return void openBrowser(account);
     if (value === "cli") return void setCli(profile, account);
     if (value !== "remove") return;
-    const what =
-        account.kind === "GPT" ? "登录、对话、网页版的数据和在 ChatGPT 里新建的项目都会删除" : "登录状态也会清除";
+    const what = {
+        GPT: "登录、对话、网页版的数据和在 ChatGPT 里新建的项目都会删除",
+        Claude: "登录状态也会清除",
+        Gemini: "登录、对话和网页版的数据都会删除",
+    }[account.kind];
     openDialog(
         `删除账号 ${account.name}`,
         `<div class="dbody"><p>${what}，<strong>无法恢复</strong></p></div>${heirs(profile, account)}`,
@@ -407,10 +423,10 @@ export function pickAccountMenu(profile: Profile | undefined, id: string, value:
     );
 }
 
-/** 删的是默认 CLI 账号，又有别的 GPT 账号时，问由谁接替 */
+/** 删的是默认 CLI 账号，又有别的同类账号时，问由谁接替 */
 function heirs(profile: Profile, account: Account): string {
     const others = sameKind(profile, account);
-    if (account.id !== profile.cli || !others.length) return "";
+    if (account.id !== cliOf(profile, account.kind) || !others.length) return "";
     const row = (id: string, name: string) =>
         `<label class="choice" data-key="${id}"><input type="radio" name="heir" value="${id}" ${id ? "" : "checked"} /><span class="grow cut">${esc(name)}</span></label>`;
     const rows = [row("", "暂不设置"), ...others.map(item => row(item.id, item.name))];
@@ -420,7 +436,7 @@ function heirs(profile: Profile, account: Account): string {
 async function setCli(profile: Profile, account: Account) {
     if (saving) return;
     const problem = await call("set_cli_account", { profile: profile.id, id: account.id });
-    toast(problem || `新打开的终端里，codex 用 ${account.name}`, Boolean(problem));
+    toast(problem || `新打开的终端里，${COMMANDS[account.kind]} 用 ${account.name}`, Boolean(problem));
 }
 
 /** 弹窗里正在选的浏览器。`used` 是这个账号用过的，换到没用过的要重新登录 */

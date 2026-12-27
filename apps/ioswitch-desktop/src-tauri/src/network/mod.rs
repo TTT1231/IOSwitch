@@ -155,6 +155,8 @@ pub struct Settings {
     pub browser: crate::browser::Options,
     /// ChatGPT 桌面应用
     pub desktop: DesktopOptions,
+    /// Antigravity 桌面应用
+    pub antigravity: DesktopOptions,
     /// 账号数据默认放哪。为空时放在 IOSwitch 自己的数据目录里，测试用
     pub accounts_dir: Option<PathBuf>,
     /// 测试用：代替 `codex` 的程序和参数。为空时用电脑上装的
@@ -196,9 +198,20 @@ impl Settings {
             fence: None,
             browser: crate::browser::Options::default(),
             desktop: DesktopOptions::default(),
+            antigravity: DesktopOptions::default(),
             accounts_dir: None,
             codex: None,
             zone: None,
+        }
+    }
+}
+
+impl Settings {
+    /// 这个平台的桌面应用
+    pub fn desktop_of(&self, platform: Platform) -> &DesktopOptions {
+        match platform {
+            Platform::Gemini => &self.antigravity,
+            _ => &self.desktop,
         }
     }
 }
@@ -253,7 +266,7 @@ pub struct State {
     pub apps: Vec<String>,
     /// 正在核对或已经打开的账号网页版
     pub web: Vec<WebState>,
-    /// 打开的和正在打开的 ChatGPT 桌面应用
+    /// 打开的和正在打开的桌面应用
     pub desktop: Vec<DesktopState>,
     /// 当前线路依赖的订阅。没有自动更新时为空
     pub subscriptions: Vec<SubscriptionStatus>,
@@ -278,8 +291,18 @@ pub type Updater = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// 接住受管终端里打开的外部网页
 pub type Linker = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// 档案的终端用哪个 Codex 数据目录。参数是档案编号
-pub type CodexHome = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+/// 终端里的 `codex` 和 `gemini` 用哪个目录
+#[derive(Clone)]
+pub struct Homes {
+    pub codex: PathBuf,
+    pub gemini: PathBuf,
+}
+
+/// 参数是档案编号
+pub type FindHomes = Arc<dyn Fn(&str) -> Option<Homes> + Send + Sync>;
+
+/// 账号的网页版里点了「打开 Antigravity」。参数是账号编号和链接
+pub type AppLinker = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// 正在使用的出口，供调用方保存
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -364,7 +387,8 @@ struct Shared {
     /// 线路连不上时提前更新订阅。没有设置时只提示
     updater: Mutex<Option<Updater>>,
     linker: Mutex<Option<Linker>>,
-    codex: Mutex<Option<CodexHome>>,
+    homes: Mutex<Option<FindHomes>>,
+    app_linker: Mutex<Option<AppLinker>>,
     /// 应用都关掉以后再做的事
     after: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// 给 Chrome 写了 WebRTC 策略，还没告诉用户
@@ -434,7 +458,7 @@ struct RunningApp {
     window: Option<window::Guard>,
     /// 账号网页版才有
     web: Option<browser::Web>,
-    /// ChatGPT 桌面应用才有
+    /// 桌面应用才有
     desktop: Option<desktop::Desktop>,
 }
 
@@ -570,7 +594,8 @@ impl Manager {
             inner: Mutex::new(inner),
             updater: Mutex::new(None),
             linker: Mutex::new(None),
-            codex: Mutex::new(None),
+            homes: Mutex::new(None),
+            app_linker: Mutex::new(None),
             after: Mutex::new(None),
             chrome_policy: AtomicBool::new(false),
             zone: Mutex::new(zone::Zone::default()),
@@ -587,9 +612,13 @@ impl Manager {
         *lock(&self.0.linker) = Some(linker);
     }
 
-    /// 受管终端里的 `codex` 用哪个数据目录。没设时不动用户的 `CODEX_HOME`
-    pub fn set_codex(&self, home: CodexHome) {
-        *lock(&self.0.codex) = Some(home);
+    /// 受管终端里的 `codex` 和 `gemini` 用哪个数据目录。没设时不动用户的变量
+    pub fn set_homes(&self, homes: FindHomes) {
+        *lock(&self.0.homes) = Some(homes);
+    }
+
+    pub fn set_app_linker(&self, linker: AppLinker) {
+        *lock(&self.0.app_linker) = Some(linker);
     }
 
     /// 档案停下、换线路、出问题全部关闭时，应用都关掉以后调用
@@ -756,7 +785,7 @@ impl Manager {
         self.0.close_browser(account);
     }
 
-    /// 打开账号的 ChatGPT 桌面应用。已经打开时回到原来的窗口
+    /// 打开账号的桌面应用。已经打开时回到原来的窗口
     pub fn open_desktop(&self, launch: &DesktopLaunch) -> Result<(), Error> {
         self.0.open_desktop(launch)
     }
@@ -766,7 +795,7 @@ impl Manager {
         self.0.ask_codex(home)
     }
 
-    /// 让一个账号的 ChatGPT 正常退出，没打开时什么也不做
+    /// 让一个账号的桌面应用正常退出，没打开时什么也不做
     pub fn close_desktop(&self, account: &str) {
         self.0.close_desktop(account);
     }
@@ -2063,6 +2092,7 @@ fn profile_env(at: Endpoint, cli: Option<&Path>) -> Vec<(OsString, OsString)> {
     let mut env = ioswitch_terminal::env::build(std::env::vars_os(), at.proxy_port);
     let ssh = cli.map(ioswitch_terminal::ssh::dir);
     if let Some(ssh) = ssh.filter(|dir| dir.join("ssh.exe").is_file()) {
+        ioswitch_terminal::gemini::attach(&mut env, &ioswitch_terminal::gemini::dir(&ssh));
         ioswitch_terminal::codex::attach(&mut env, &ioswitch_terminal::codex::dir(&ssh));
         ioswitch_terminal::claude::attach(&mut env, &ioswitch_terminal::claude::dir(&ssh));
         ioswitch_terminal::ssh::attach(&mut env, &ssh);

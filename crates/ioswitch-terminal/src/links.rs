@@ -14,7 +14,7 @@ use std::{
         ffi::OsStringExt,
         io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     },
-    path::Path,
+    path::{Path, PathBuf},
     ptr,
     sync::Arc,
     thread,
@@ -136,7 +136,12 @@ fn page<'a>(args: &'a [String], browser: &str) -> Option<&'a str> {
 
 /// 系统打开 http 网址用的程序的文件名，小写
 pub fn default_browser() -> Option<String> {
-    let scheme: Vec<u16> = "http\0".encode_utf16().collect();
+    handler("http").map(|path| file_name(&path))
+}
+
+/// 系统打开这种链接用的程序。`scheme` 例如 `http`
+pub fn handler(scheme: &str) -> Option<PathBuf> {
+    let scheme: Vec<u16> = scheme.encode_utf16().chain([0]).collect();
     let mut buffer = [0u16; 1024];
     let mut size = buffer.len() as u32;
     // SAFETY: 字符串以 0 结尾，缓冲区长度如实传入
@@ -151,7 +156,7 @@ pub fn default_browser() -> Option<String> {
         )
     };
     let text = &buffer[..(size as usize).saturating_sub(1).min(buffer.len())];
-    (status == 0 && !text.is_empty()).then(|| file_name(Path::new(&OsString::from_wide(text))))
+    (status == 0 && !text.is_empty()).then(|| OsString::from_wide(text).into())
 }
 
 fn file_name(path: &Path) -> String {
@@ -208,15 +213,34 @@ pub fn intercept(pid: u32, default: Option<&str>) -> Option<String> {
     if !BROWSERS.contains(&name.as_str()) && default != Some(name.as_str()) {
         return None;
     }
-    let args = (0..20).find_map(|_| {
-        arguments(&process).or_else(|| {
+    let url = page(&first_arguments(&process)?, &name)?.to_string();
+    stop_new(process);
+    Some(url)
+}
+
+/// 新进程是 `program` 认的应用，又带着 `prefix` 开头的链接时，结束它并返回链接。
+/// 网页里点「打开应用」时，浏览器这样启动它
+pub fn intercept_app(pid: u32, program: impl Fn(&Path) -> bool, prefix: &str) -> Option<String> {
+    let process = open_new(pid).ok()?;
+    if !program(&process.image().ok()?) {
+        return None;
+    }
+    let link = first_arguments(&process)?.into_iter().find(|arg| {
+        arg.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    })?;
+    stop_new(process);
+    Some(link)
+}
+
+/// 刚创建的进程的启动参数，可能还没写好，等一会儿
+pub fn first_arguments(process: &Process) -> Option<Vec<String>> {
+    (0..20).find_map(|_| {
+        arguments(process).or_else(|| {
             thread::sleep(Duration::from_millis(1));
             None
         })
-    })?;
-    let url = page(&args, &name)?.to_string();
-    stop_new(process);
-    Some(url)
+    })
 }
 
 /// 打开刚启动的程序，之后交给 [`stop_new`]
@@ -255,6 +279,16 @@ impl Drop for Watch {
 
 /// 拦下作业里打开的日常浏览器，网址交给 `open`。要在作业里有进程之前调用
 pub fn watch(job: impl AsHandle, open: impl Fn(String) + Send + 'static) -> io::Result<Watch> {
+    let default = default_browser();
+    watch_new(job, move |pid| {
+        if let Some(url) = intercept(pid, default.as_deref()) {
+            open(url);
+        }
+    })
+}
+
+/// 作业里每出现一个新进程就告诉 `found`。要在作业里有进程之前调用，一个作业只能有一个
+pub fn watch_new(job: impl AsHandle, found: impl Fn(u32) + Send + 'static) -> io::Result<Watch> {
     // SAFETY: 返回值检查后交给 OwnedHandle；结构体按要求填写，长度如实传入
     let port = unsafe {
         let handle = CreateIoCompletionPort(INVALID_HANDLE_VALUE, ptr::null_mut(), 0, 1);
@@ -281,7 +315,6 @@ pub fn watch(job: impl AsHandle, open: impl Fn(String) + Send + 'static) -> io::
     thread::Builder::new()
         .name("ioswitch-links".into())
         .spawn(move || {
-            let default = default_browser();
             loop {
                 let (mut message, mut key, mut pid) = (0, 0, ptr::null_mut());
                 // SAFETY: 输出参数都是有效的局部变量
@@ -297,10 +330,8 @@ pub fn watch(job: impl AsHandle, open: impl Fn(String) + Send + 'static) -> io::
                 if ok == 0 || key == QUIT {
                     return;
                 }
-                if message == JOB_OBJECT_MSG_NEW_PROCESS
-                    && let Some(url) = intercept(pid as usize as u32, default.as_deref())
-                {
-                    open(url);
+                if message == JOB_OBJECT_MSG_NEW_PROCESS {
+                    found(pid as usize as u32);
                 }
             }
         })?;

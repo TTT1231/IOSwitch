@@ -18,6 +18,7 @@ use toml_edit::{DocumentMut, Item, TableLike};
 use crate::{
     accounts::{Account, Platform},
     app::{Core, SavedProfile, blocking, lock},
+    network::Homes,
     quota::sessions,
     sqlite,
 };
@@ -398,20 +399,37 @@ fn real(path: &Path) -> Option<PathBuf> {
 }
 
 impl SavedProfile {
-    /// 默认 CLI 账号
-    pub(crate) fn cli_account(&self) -> Option<&Account> {
-        let id = self.cli.as_deref()?;
-        self.accounts
-            .iter()
-            .find(|account| account.id == id && account.kind == Platform::Gpt)
+    /// 这个平台的默认 CLI 账号记在哪。Claude Code 还没接上
+    pub(crate) fn cli_slot(&mut self, kind: Platform) -> Option<&mut Option<String>> {
+        match kind {
+            Platform::Gpt => Some(&mut self.cli),
+            Platform::Gemini => Some(&mut self.gemini_cli),
+            Platform::Claude => None,
+        }
     }
 
-    /// 可以当默认 CLI 账号的
-    pub(crate) fn gpt(&self, id: &str) -> Result<&Account, String> {
+    pub(crate) fn cli_id(&self, kind: Platform) -> Option<&str> {
+        match kind {
+            Platform::Gpt => self.cli.as_deref(),
+            Platform::Gemini => self.gemini_cli.as_deref(),
+            Platform::Claude => None,
+        }
+    }
+
+    /// 这个平台的默认 CLI 账号
+    pub(crate) fn cli_account(&self, kind: Platform) -> Option<&Account> {
+        self.of_kind(self.cli_id(kind)?, kind).ok()
+    }
+
+    pub(crate) fn of_kind(&self, id: &str, kind: Platform) -> Result<&Account, String> {
         self.accounts
             .iter()
-            .find(|account| account.id == id && account.kind == Platform::Gpt)
+            .find(|account| account.id == id && account.kind == kind)
             .ok_or_else(|| "这个账号已经不存在".into())
+    }
+
+    pub(crate) fn gpt(&self, id: &str) -> Result<&Account, String> {
+        self.of_kind(id, Platform::Gpt)
     }
 }
 
@@ -431,7 +449,7 @@ impl Core {
                 .saved
                 .find(profile)
                 .ok()
-                .and_then(SavedProfile::cli_account);
+                .and_then(|profile| profile.cli_account(Platform::Gpt));
             let Some(account) = account else {
                 return self.data_dir.join(NOWHERE);
             };
@@ -444,12 +462,14 @@ impl Core {
         home(&root, &id)
     }
 
-    /// 换档案的默认 CLI 账号。之后新开的终端用它，已经开着的不变
+    /// 换档案里这个账号所属平台的默认 CLI 账号。之后新开的终端用它，已经开着的不变
     pub fn set_cli_account(&self, profile: &str, id: &str) -> Result<(), String> {
-        let mut inner = lock(&self.inner);
-        inner.saved.find(profile)?.gpt(id)?;
-        inner.edit(&self.profiles_file, |saved| {
-            saved.find_mut(profile)?.cli = Some(id.into());
+        const GONE: &str = "这个账号已经不存在";
+        lock(&self.inner).edit(&self.profiles_file, |saved| {
+            let saved = saved.find_mut(profile)?;
+            let mut accounts = saved.accounts.iter();
+            let kind = accounts.find(|account| account.id == id).ok_or(GONE)?.kind;
+            *saved.cli_slot(kind).ok_or(GONE)? = Some(id.into());
             Ok(())
         })
     }
@@ -481,11 +501,15 @@ impl Core {
         });
     }
 
-    /// 终端打开时从这里问用哪个目录
-    pub(crate) fn serve_codex(self: &Arc<Self>) {
+    /// 终端打开时从这里问 `codex` 和 `gemini` 用哪个目录
+    pub(crate) fn serve_homes(self: &Arc<Self>) {
         let core = Arc::downgrade(self);
-        self.manager.set_codex(Arc::new(move |profile: &str| {
-            core.upgrade().map(|core| core.codex_home(profile))
+        self.manager.set_homes(Arc::new(move |profile: &str| {
+            let core = core.upgrade()?;
+            Some(Homes {
+                codex: core.codex_home(profile),
+                gemini: core.gemini_home(profile),
+            })
         }));
     }
 }

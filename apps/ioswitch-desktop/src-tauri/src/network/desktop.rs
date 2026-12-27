@@ -1,9 +1,9 @@
-//! 账号的 ChatGPT 桌面应用。
+//! 账号的桌面应用：ChatGPT 和 Antigravity。
 //!
-//! 每个账号用自己的窗口数据和 Codex 数据，各有一个作业，可以同时开。打开前的检查和网页版一样，
+//! 每个账号用自己的窗口数据和登录、对话，各有一个作业，可以同时开。打开前的检查和网页版一样，
 //! 只能经档案代理联网。它点开的外部网页由 `link` 接住，不会落到日常浏览器。
 //!
-//! 点 × 只是收到托盘，主进程还在就算在运行。
+//! ChatGPT 点 × 只是收到托盘，主进程还在就算在运行。Antigravity 默认点 × 就退出。
 
 use std::{
     ffi::OsString,
@@ -18,7 +18,7 @@ use std::{
 
 use ioswitch_terminal::{
     env, links,
-    process::{Suspended, same_file, spawn_app},
+    process::{Process, Suspended, same_file, spawn_app},
     webrtc,
 };
 use serde::Serialize;
@@ -29,20 +29,25 @@ use super::{
 };
 use crate::{accounts::Platform, browser::window};
 
-const CHANGED: &str = "档案已停止或切换，ChatGPT 没有打开";
-const BROKEN: &str = "ChatGPT 没能打开，请重试";
 /// 第一次打开要解压组件，机器忙时更久
 const WINDOW: Duration = Duration::from_secs(60);
 /// 再启动一次，原来的窗口出来后它自己马上退出
 const SHOW: Duration = Duration::from_secs(10);
 const WATCH: Duration = Duration::from_millis(250);
+/// Antigravity 的安装程序最多等多久
+const UPDATE: Duration = Duration::from_secs(5 * 60);
 
 /// 商店里的 ChatGPT 注册的启动别名。包目录里的程序不能直接启动
 const ALIAS: &str = r"Microsoft\WindowsApps\OpenAI.Codex_2p2nqsd0c76g0\chatgpt-desktop.exe";
+/// Antigravity 默认装在这里，它点开的链接也以这个开头
+const ANTIGRAVITY: &str = r"Programs\antigravity\Antigravity.exe";
+pub(super) const ANTIGRAVITY_LINK: &str = "antigravity:";
+/// Antigravity 把下载好的新版本放在这个文件夹里
+const UPDATER: &str = r"\antigravity-updater\";
 
 #[derive(Clone)]
 pub struct Options {
-    /// 测试用别的程序代替。为空时用电脑上装的 ChatGPT
+    /// 测试用别的程序代替。为空时用电脑上装的
     pub program: Option<PathBuf>,
     /// 额外的启动参数，只用于测试
     pub args: Vec<OsString>,
@@ -57,6 +62,7 @@ pub enum Guard {
     Off,
     /// 商店里的 ChatGPT
     Store,
+    Antigravity,
     /// 测试用：只认这个程序
     Program(PathBuf),
 }
@@ -70,9 +76,17 @@ impl Guard {
                 let path = image.to_string_lossy().to_lowercase();
                 path.contains(r"\windowsapps\openai.codex_") && path.ends_with(r"\app\chatgpt.exe")
             }
+            Self::Antigravity => is_antigravity(image),
             Self::Program(own) => same_file(image, own),
         }
     }
+}
+
+/// 用户可能装在别处，按文件名认
+pub(super) fn is_antigravity(image: &Path) -> bool {
+    image
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("Antigravity.exe"))
 }
 
 impl Default for Options {
@@ -88,26 +102,41 @@ impl Default for Options {
 
 impl Options {
     /// 没装时为空。别名是一种链接，不能用 `is_file` 查
-    pub fn find(&self) -> Option<PathBuf> {
-        let installed = || {
-            let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(ALIAS);
+    pub fn find(&self, platform: Platform) -> Option<PathBuf> {
+        let usual = |path: &str| {
+            let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(path);
             path.symlink_metadata().is_ok().then_some(path)
+        };
+        let installed = || match platform {
+            Platform::Gpt => usual(ALIAS),
+            // 装在别处时，看系统里登记它的链接用哪个程序打开
+            Platform::Gemini => usual(ANTIGRAVITY).or_else(|| {
+                links::handler(ANTIGRAVITY_LINK.trim_end_matches(':'))
+                    .filter(|path| is_antigravity(path) && path.is_file())
+            }),
+            Platform::Claude => None,
         };
         self.program.clone().or_else(installed)
     }
 }
 
-/// 要打开的 ChatGPT
+/// 要打开的桌面应用
 pub struct Launch {
     /// 账号编号，同一个账号只开一个
     pub account: String,
     /// 例如「GPT · 主账号」
     pub label: String,
+    /// 按哪个平台的条件看节点
+    pub platform: Platform,
+    /// 应用的名字，例如「ChatGPT」
+    pub app: &'static str,
     pub program: PathBuf,
-    /// 和终端里的 `codex` 共用的数据目录
-    pub home: PathBuf,
     /// 窗口自己的数据目录
     pub data: PathBuf,
+    /// 让它用这个账号的数据要设的变量
+    pub vars: Vec<(String, String)>,
+    /// 从网页里点开它时带的链接
+    pub url: Option<String>,
     /// 接住它点开的外部网页
     pub link: Linker,
 }
@@ -119,7 +148,7 @@ pub(super) struct Desktop {
     links: Option<links::Watch>,
 }
 
-/// 界面上看到的一个 ChatGPT。`open` 为假时还在打开
+/// 界面上看到的一个桌面应用。`open` 为假时还在打开
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DesktopState {
     pub account: String,
@@ -137,7 +166,17 @@ fn problem(message: &str) -> Error {
     Error::Command(message.into())
 }
 
-/// 界面的请求不读代理变量，要用参数。入口和它里面的 `codex` 一样，能访问局域网
+impl Launch {
+    fn changed(&self) -> Error {
+        problem(&format!("档案已停止或切换，{} 没有打开", self.app))
+    }
+
+    fn broken(&self) -> Error {
+        problem(&format!("{} 没能打开，请重试", self.app))
+    }
+}
+
+/// 界面的请求不读代理变量，要用参数。入口和它启动的程序一样，能访问局域网
 fn args(launch: &Launch, proxy_port: u16) -> Vec<OsString> {
     let mut data = OsString::from("--user-data-dir=");
     data.push(&launch.data);
@@ -158,13 +197,13 @@ impl Shared {
         };
         self.check_fence()?;
         self.confirm_exit()?;
-        self.check_node(Platform::Gpt, &|| ticket.current())?;
+        self.check_node(launch.platform, &|| ticket.current())?;
         // 它启动时读 Windows 的时区，要先改好
         self.follow_zone();
         let link = launch.link.clone();
         // 要在作业里有进程之前看着
         let watch = links::watch(ticket.job().as_handle(), move |url| link(&url))
-            .map_err(|_| problem(BROKEN))?;
+            .map_err(|_| launch.broken())?;
         let command = self.desktop_command(launch, at);
         // 在锁里启动：停档已经结束作业时，不会再往里放进程
         let child = ticket
@@ -174,21 +213,21 @@ impl Shared {
                 }
                 ticket.job().start(command)
             })
-            .ok_or_else(|| problem(CHANGED))?
-            .map_err(|_| problem(BROKEN))?;
+            .ok_or_else(|| launch.changed())?
+            .map_err(|_| launch.broken())?;
         let end = Instant::now() + WINDOW;
         while !window::open(&ticket.job().pids()) {
             if !ticket.current() {
-                return Err(problem(CHANGED));
+                return Err(launch.changed());
             }
             if !child.alive() || Instant::now() >= end {
-                return Err(problem(BROKEN));
+                return Err(launch.broken());
             }
             thread::sleep(Duration::from_millis(50));
         }
         ticket.set_root(child);
         if !ticket.commit() {
-            return Err(problem(CHANGED));
+            return Err(launch.changed());
         }
         self.watch_desktop(&ticket);
         Ok(())
@@ -218,12 +257,12 @@ impl Shared {
                 Reserved::Busy
             });
         }
-        let job = session.apps.reserve().map_err(|_| problem(BROKEN))?;
+        let job = session.apps.reserve().map_err(|_| launch.broken())?;
         let id = next_instance();
         session.fenced = true;
         session.children.push(RunningApp {
             id,
-            name: format!("{} ChatGPT", launch.label),
+            name: format!("{} {}", launch.label, launch.app),
             kind: Kind::Desktop,
             stage: Stage::Starting,
             child: None,
@@ -246,41 +285,37 @@ impl Shared {
         at: Endpoint,
     ) -> impl FnOnce() -> io::Result<Suspended> + use<> {
         let mut vars = browser::without_compat(profile_env(at, self.settings.cli.as_deref()));
-        let text = |path: &PathBuf| path.to_string_lossy().into_owned();
-        env::overlay(
-            &mut vars,
-            &[
-                (env::CODEX_HOME.into(), text(&launch.home)),
-                ("CODEX_ELECTRON_USER_DATA_PATH".into(), text(&launch.data)),
-            ],
-        );
+        env::overlay(&mut vars, &launch.vars);
         let program = launch.program.clone();
         let mut args = args(launch, at.proxy_port);
-        args.extend(self.settings.desktop.args.iter().cloned());
+        let own = &self.settings.desktop_of(launch.platform).args;
+        args.extend(own.iter().cloned());
+        args.extend(launch.url.iter().map(OsString::from));
         move || spawn_app(&program, &args, &vars)
     }
 
     /// 已经开着的，再启动一次就会回到原来的窗口，收在托盘里的也会出来。
     /// 原来的恰好退出时，新启动的会变成主进程，放在单独的作业里结束掉
     fn show_desktop(&self, launch: &Launch, job: &Job, at: Endpoint) -> Result<(), Error> {
-        let again = Job::new().map_err(|_| problem(BROKEN))?;
+        let again = Job::new().map_err(|_| launch.broken())?;
         let child = again
             .start(self.desktop_command(launch, at))
-            .map_err(|_| problem(BROKEN))?;
+            .map_err(|_| launch.broken())?;
         let done = child.wait(Some(SHOW));
         again.stop();
         window::focus(&job.pids());
         match done {
             Ok(Some(_)) => Ok(()),
-            _ => Err(problem(BROKEN)),
+            _ => Err(launch.broken()),
         }
     }
 
     /// 主进程退出后，把它留下的也结束掉
     fn watch_desktop(self: &Arc<Self>, ticket: &Ticket<'_>) {
         let shared: Weak<Self> = Arc::downgrade(self);
-        let (run, id) = (ticket.run.clone(), ticket.id);
+        let (run, id, job) = (ticket.run.clone(), ticket.id, ticket.job());
         thread::spawn(move || {
+            let mut update: Option<Instant> = None;
             loop {
                 thread::sleep(WATCH);
                 let Some(shared) = shared.upgrade() else {
@@ -301,7 +336,12 @@ impl Shared {
                         .as_mut()
                         .is_some_and(super::ManagedChild::is_running)
                 };
-                if !alive {
+                if alive {
+                    continue;
+                }
+                // 用户点了更新：它先启动安装程序再退出。装到一半结束掉，它就打不开了
+                let end = *update.get_or_insert_with(|| Instant::now() + UPDATE);
+                if !updating(&job) || Instant::now() >= end {
                     return shared.forget_app(&run, id);
                 }
             }
@@ -331,6 +371,15 @@ impl Shared {
     }
 }
 
+/// 作业里有 Antigravity 的安装程序在运行
+fn updating(job: &Job) -> bool {
+    job.pids().into_iter().any(|pid| {
+        Process::open_query(pid)
+            .and_then(|process| process.image())
+            .is_ok_and(|image| image.to_string_lossy().to_lowercase().contains(UPDATER))
+    })
+}
+
 /// 请作业里的程序自己退出，到时间还没退的直接结束
 pub(super) fn quit(jobs: &[Arc<Job>], limit: Duration) {
     for job in jobs {
@@ -357,5 +406,15 @@ mod tests {
             assert!(!guarded(other), "{other}");
         }
         assert!(!Guard::Store.matches(Path::new(r"D:\tools\app\ChatGPT.exe")));
+
+        let guarded = |path: &str| Guard::Antigravity.matches(Path::new(path));
+        assert!(guarded(r"D:\soft\antigravity\Antigravity.exe"));
+        for other in [
+            r"D:\soft\antigravity\Uninstall Antigravity.exe",
+            r"D:\soft\antigravity\resources\bin\language_server.exe",
+            r"D:\soft\Antigravity IDE\Antigravity IDE.exe",
+        ] {
+            assert!(!guarded(other), "{other}");
+        }
     }
 }
