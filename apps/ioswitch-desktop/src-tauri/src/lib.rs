@@ -105,6 +105,7 @@ pub fn run() {
             accounts::remove_account,
             accounts::set_account_browser,
             accounts::set_follow_language,
+            accounts::set_block_trackers,
             accounts::set_browsers_dir,
             accounts::set_browser_program,
             accounts::set_webrtc_guard,

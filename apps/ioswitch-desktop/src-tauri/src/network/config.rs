@@ -10,7 +10,7 @@ use serde_json::json;
 use serde_yaml_ng::{Mapping, Value};
 use sha2::{Digest, Sha256};
 
-use super::{Error, Profile, Settings, clash::Hop, store};
+use super::{Error, Profile, Settings, clash::Hop, store, trackers};
 
 const TEMPLATE: &str = include_str!("base.yaml");
 /// 放行开关插在局域网的规则前面
@@ -25,12 +25,15 @@ const LAN: [&str; 5] = [
 ];
 /// 网页版单独一个入口，端口和终端的一样，只是换了本机地址
 pub(crate) const WEB_HOST: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
-const WEB_RULES: &str = "ioswitch-web";
+pub(super) const WEB_RULES: &str = "ioswitch-web";
 /// 内核一条规则最多收这么多个端口，超了整份配置都不接受
 const RULE_PORTS: usize = 28;
 /// 放行开关的规则集。出口核对通过前里面没有能匹配的规则，业务请求都被拒绝
 pub(super) const GATE: &str = "ioswitch-gate";
 const GATE_PATH: &str = "./providers/ioswitch-gate.yaml";
+/// 防广告跟踪的规则集，只有网页版的入口用。关闭时里面没有能匹配的规则
+pub(super) const TRACKERS: &str = "ioswitch-trackers";
+const TRACKERS_PATH: &str = "./providers/ioswitch-trackers.yaml";
 
 pub fn render(
     settings: &Settings,
@@ -72,7 +75,7 @@ pub fn render(
         json!(
             [
                 ("ioswitch", Ipv4Addr::LOCALHOST, "ioswitch-profile"),
-                ("ioswitch-web", WEB_HOST, WEB_RULES),
+                (WEB_RULES, WEB_HOST, WEB_RULES),
             ]
             .map(|(name, listen, rule)| {
                 json!({
@@ -91,6 +94,7 @@ pub fn render(
         "rule-providers",
         json!({
             GATE: { "type": "file", "behavior": "classical", "format": "yaml", "path": GATE_PATH },
+            TRACKERS: { "type": "file", "behavior": "classical", "format": "yaml", "path": TRACKERS_PATH },
         }),
     )?;
     bind_chain(&mut config, &profile.chain)?;
@@ -151,7 +155,8 @@ pub fn render(
     rules.splice(1..1, deny);
 
     // 网页版照上面的规则，网页访问不了局域网。终端和 ChatGPT 可以，除了 DNS：路由器会把查询转到外网
-    let web = rules.clone();
+    let mut web = rules.clone();
+    web.insert(1, format!("RULE-SET,{TRACKERS},REJECT").into());
     for net in LAN {
         let deny = format!("IP-CIDR,{net},REJECT,no-resolve");
         let at = rules
@@ -219,14 +224,32 @@ pub(super) fn write_gate(dir: &Path, open: bool) -> Result<(), Error> {
     } else {
         &["DOMAIN,closed.invalid"]
     };
-    let text = serde_yaml_ng::to_string(&json!({ "payload": rules })).map_err(yaml)?;
-    fs::create_dir_all(dir.join("providers"))
-        .map_err(|_| Error::Config("无法写入放行开关".into()))?;
-    store::replace(&dir.join(GATE_PATH), &text)
+    write_rules(dir, GATE_PATH, rules)
 }
 
 /// 放行开关打开时的规则条数
-pub(super) const GATE_OPEN_COUNT: u64 = 2;
+pub(super) const GATE_OPEN_COUNT: usize = 2;
+
+/// 写入防广告跟踪的规则，返回条数。开和关的条数不同，切换后据此确认内核已经换上
+pub(super) fn write_trackers(dir: &Path, block: bool) -> Result<usize, Error> {
+    let rules: Vec<String> = if block {
+        trackers::DOMAINS
+            .iter()
+            .map(|domain| format!("DOMAIN-SUFFIX,{domain}"))
+            .collect()
+    } else {
+        vec!["DOMAIN,allowed.invalid".into()]
+    };
+    write_rules(dir, TRACKERS_PATH, &rules)?;
+    Ok(rules.len())
+}
+
+fn write_rules(dir: &Path, path: &str, rules: &[impl serde::Serialize]) -> Result<(), Error> {
+    let text = serde_yaml_ng::to_string(&json!({ "payload": rules })).map_err(yaml)?;
+    fs::create_dir_all(dir.join("providers"))
+        .map_err(|_| Error::Config("无法写入内核规则".into()))?;
+    store::replace(&dir.join(path), &text)
+}
 
 /// 写入只含一个节点的订阅文件，返回写入内容的指纹。内核会监视它，所以先写临时文件再替换
 pub(super) fn write_provider(dir: &Path, index: usize, node: &Value) -> Result<String, Error> {
