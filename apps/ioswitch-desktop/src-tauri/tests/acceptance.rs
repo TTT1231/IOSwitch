@@ -5071,7 +5071,7 @@ fn trackers_are_rejected_only_for_the_web() {
     let manager = Manager::new(world.settings.clone());
     let at = activate(&manager, &world.profile("A"), &[]);
     let domains = tracker_domains(&world);
-    assert_eq!(domains.len(), 47);
+    assert_eq!(domains.len(), 58);
     for domain in ["google-analytics.com", "clarity.ms", "doubleclick.net"] {
         assert!(domains.iter().any(|item| item == domain), "{domain}");
     }
@@ -5093,6 +5093,10 @@ fn trackers_are_rejected_only_for_the_web() {
         "connect.facebook.net",
         "www.googletagmanager.com",
         "notclarity.ms",
+        "js.hs-scripts.com",
+        "forms.hubspot.com",
+        "js.hsforms.net",
+        "app.usefathom.com",
     ] {
         let url = format!("https://{host}/");
         assert_eq!(via_host(WEB, at, &url).1, "via-upstream", "{host}");

@@ -995,8 +995,54 @@ fn fence_is_only_removed_after_everything_is_closed() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// 让 `program` 连这些地址，TCP 和 UDP 都试，返回 TCP 报的错误：0 是连上了，-1 是没有回应。
+/// `program` 是 PowerShell 的副本，名字随便取。`parent` 是由哪个副本启动它
+fn tries(program: &Path, parent: Option<&Path>, at: &[std::net::SocketAddr]) -> Vec<i32> {
+    let list: Vec<_> = at
+        .iter()
+        .map(|at| format!("@('{}', {})", at.ip(), at.port()))
+        .collect();
+    let script = format!(
+        "foreach ($at in @({})) {{ $ip = [Net.IPAddress]$at[0]; \
+         $udp = New-Object Net.Sockets.Socket $ip.AddressFamily, Dgram, Udp; \
+         $udp.Connect($ip, $at[1]); try {{ [void]$udp.Send([byte[]]1) }} catch {{ }}; \
+         $tcp = New-Object Net.Sockets.Socket $ip.AddressFamily, Stream, Tcp; \
+         try {{ $wait = $tcp.BeginConnect($ip, $at[1], $null, $null); \
+         if ($wait.AsyncWaitHandle.WaitOne(800)) {{ $tcp.EndConnect($wait); 0 }} else {{ -1 }} }} \
+         catch {{ $_.Exception.GetBaseException().NativeErrorCode }} }}",
+        list.join(", ")
+    );
+    let mut command = quiet(parent.unwrap_or(program));
+    command.args(["-NoProfile", "-Command"]);
+    match parent {
+        Some(_) => command
+            .arg("& $env:INNER -NoProfile -Command $env:SCRIPT")
+            .env("INNER", program)
+            .env("SCRIPT", &script),
+        None => command.arg(&script),
+    };
+    let output = command.output().unwrap();
+    let shown = text(&output.stdout);
+    let found: Vec<_> = shown.lines().map(|line| line.parse().unwrap()).collect();
+    assert_eq!(found.len(), at.len(), "{shown}{}", text(&output.stderr));
+    found
+}
+
+/// Windows 记下的、发往这个端口时被拦的 UDP 有几个。被拦时发送的程序不报错，只能看这里
+fn udp_dropped(dir: &Path, port: u16) -> usize {
+    let file = dir.join(format!("{port}.xml"));
+    let done = quiet("netsh")
+        .args(["wfp", "show", "netevents", "protocol=17"])
+        .arg(format!("remoteport={port}"))
+        .arg(format!("file={}", file.display()))
+        .output()
+        .unwrap();
+    let events = std::fs::read(&file).unwrap_or_else(|_| panic!("{}", text(&done.stdout)));
+    text(&events).matches("CLASSIFY_DROP</type>").count()
+}
+
 /// 没有标记的普通程序也连不上 Claude 的官方地址，TCP、UDP 和 IPv6 都一样，别的地址照常。
-/// 关掉后更新 IOSwitch 不会又打开。只建立连接，不发送内容
+/// Claude 自己的程序哪里都连不上，只能走本机代理，它启动的程序照常。关掉后更新 IOSwitch 不会又打开。只建立连接，不发送内容
 #[test]
 #[ignore = "会真的去连 Claude、改这台电脑的断网保护和路由，要管理员，只在用完就销毁的机器上跑"]
 fn fence_stops_every_program_from_reaching_claude_directly() {
@@ -1062,6 +1108,33 @@ fn fence_stops_every_program_from_reaching_claude_directly() {
         "2607:6bc0:1::2",
     ];
 
+    // 名字和位置照着真的来：官方命令装的、npm 装的、两种桌面应用、Cowork
+    let dir = temp_dir("claude");
+    let copy = |name: &str| {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy(windows_powershell(), &path).unwrap();
+        path
+    };
+    let programs = [
+        r".local\bin\claude.exe",
+        r"node_modules\@anthropic-ai\claude-code\bin\claude.exe",
+        r"AnthropicClaude\Update.exe",
+        r"Claude_1.2.3.0_x64__pzs8sxrjxfjjc\app\Claude.exe",
+        r"Claude_1.2.3.0_x64__pzs8sxrjxfjjc\app\resources\cowork-svc.exe",
+    ]
+    .map(copy);
+    let git = copy("git.exe");
+    let alike = copy("notclaude.exe");
+    // 每次用不同的端口，拦截记录才分得开
+    let away = |port| outside.map(|ip| SocketAddr::new(ip.parse().unwrap(), port));
+    let free = |program: &Path, parent: Option<&Path>, port| {
+        let found = tries(program, parent, &away(port));
+        !found.contains(&10013) && udp_dropped(&dir, port) == 0
+    };
+    let local = ["127.0.0.1:0", "[::1]:0"].map(|at| std::net::TcpListener::bind(at).unwrap());
+    let local = local.each_ref().map(|it| it.local_addr().unwrap());
+
     fence::remove().unwrap();
     // GitHub 的机器没有 IPv6，直接连报的是没有路由，看不出规则管不管用。加一条走不通的路由。
     // 机器可能有几块网卡，有的没有绑定 TCP/IP，加不了地址，所以取默认路由用的那块
@@ -1096,6 +1169,7 @@ fn fence_stops_every_program_from_reaching_claude_directly() {
     }
     run(&["install"]);
     assert_eq!(fence::claude_blocked(), None, "没说要拦也拦了");
+    assert!(free(&programs[0], None, 40001), "没装就连不上");
 
     run(&["install", "claude"]);
     assert_eq!(fence::claude_blocked(), Some(true));
@@ -1112,12 +1186,26 @@ fn fence_stops_every_program_from_reaching_claude_directly() {
     for ip in others {
         assert!(udp(ip), "UDP 误伤了 {ip}");
     }
+    for (program, port) in programs.iter().zip(40002..) {
+        let shown = program.display();
+        assert_eq!(tries(program, None, &away(port)), [10013; 4], "{shown}");
+        let end = Instant::now() + Duration::from_secs(5);
+        while udp_dropped(&dir, port) < outside.len() {
+            assert!(Instant::now() < end, "{shown} 的 UDP 没有拦住");
+            thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(tries(program, None, &local), [0; 2], "{shown} 连不上本机");
+    }
+    assert!(free(&alike, None, 40010), "误伤了名字像的");
+    let parent = Some(&*programs[0]);
+    assert!(free(&git, parent, 40011), "误伤了 Claude 启动的程序");
 
     run(&["claude", "off"]);
     run(&["install", "claude"]);
     assert_eq!(fence::claude_blocked(), Some(false), "用户关掉了又被打开");
     assert_ne!(tcp("160.79.104.0"), REFUSED);
     assert!(udp("160.79.104.10"));
+    assert!(free(&programs[0], None, 40012), "关掉后还拦着");
     assert!(fence::installed().unwrap(), "断网保护也被关掉了");
 
     run(&["claude", "on"]);
@@ -1126,6 +1214,7 @@ fn fence_stops_every_program_from_reaching_claude_directly() {
     fence::remove().unwrap();
     assert!(!fence::present() && fence::claude_blocked().is_none());
     fence::install().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// 扮演等待方：收检查程序的两次报告，按共用规则回复。返回收到的阶段和提醒

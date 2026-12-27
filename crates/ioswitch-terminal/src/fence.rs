@@ -3,7 +3,8 @@
 //!
 //! 标记是把令牌里的一个组设成「只用于拒绝」，子进程自动继承，自己去不掉。
 //!
-//! 另有一组不看标记的规则，拦下整台电脑直连 Claude 的，防止忘了从 IOSwitch 打开。
+//! 另有一组不看标记的规则，拦下整台电脑直连 Claude 的，以及 Claude 自己的程序的全部直连，
+//! 防止忘了从 IOSwitch 打开。
 
 use std::{
     io,
@@ -24,11 +25,12 @@ use windows_sys::{
             FWP_E_SUBLAYER_NOT_FOUND, HANDLE, LocalFree,
         },
         NetworkManagement::WindowsFilteringPlatform::{
-            FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_CONDITION_FLAG_IS_LOOPBACK,
-            FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT8,
+            FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
+            FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET,
+            FWP_MATCH_FLAGS_NONE_SET, FWP_MATCH_PREFIX, FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT8,
             FWP_UINT16, FWP_UINT32, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK,
-            FWP_V6_ADDR_MASK, FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_FLAGS,
-            FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
+            FWP_V6_ADDR_MASK, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_ALE_USER_ID,
+            FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
             FWPM_FILTER_CONDITION0, FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT, FWPM_FILTER_FLAG_DISABLED,
             FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_PROVIDER0,
@@ -143,6 +145,9 @@ enum When {
     /// 令牌通过这份访问控制
     User(String),
     Loopback,
+    NotLoopback,
+    /// 程序的完整路径以它结尾，要小写
+    Program(&'static str),
     Port(u16),
     V4(Ipv4Addr, u32),
     V6(Ipv6Addr, u8),
@@ -227,7 +232,7 @@ fn rules() -> Vec<Rule> {
 /// Claude 的服务器地址，不管哪个程序、什么协议。来自官方公布的 Inbound IP addresses：
 /// <https://platform.claude.com/docs/en/api/ip-addresses>。
 /// 下载和静态文件用的是 Google 的公用地址，拦了会误伤别的网站
-fn claude_rules() -> [Rule; 2] {
+fn claude_rules() -> [Rule; 4] {
     let rule = |v6, when| Rule {
         name: CLAUDE.name,
         v6,
@@ -250,6 +255,22 @@ fn claude_rules() -> [Rule; 2] {
                 48,
             )],
         ),
+        rule(false, claude_programs()),
+        rule(true, claude_programs()),
+    ]
+}
+
+/// Claude 自己的程序，连的不是本机。桌面应用、官方命令装的 Claude Code、npm 装的和 VS Code
+/// 扩展里带的都叫 claude.exe，更新后位置会变，名字不变。不看安装包身份：它启动的 git、npm
+/// 和点链接打开的浏览器都会继承
+fn claude_programs() -> Vec<When> {
+    vec![
+        When::Program(r"\claude.exe"),
+        // exe 安装的桌面应用由它下载更新
+        When::Program(r"\anthropicclaude\update.exe"),
+        // Cowork 里的程序由它代为联网
+        When::Program(r"\cowork-svc.exe"),
+        When::NotLoopback,
     ]
 }
 
@@ -411,6 +432,7 @@ impl Engine {
         // 条件里的指针指向这几个列表，要活到添加完
         let mut descriptors = vec![];
         let mut blobs = vec![];
+        let mut paths = vec![];
         let mut v4 = vec![];
         let mut v6 = vec![];
         let mut conditions = vec![];
@@ -439,6 +461,27 @@ impl Engine {
                     value.Anonymous.uint32 = FWP_CONDITION_FLAG_IS_LOOPBACK;
                     condition.fieldKey = FWPM_CONDITION_FLAGS;
                     condition.matchType = FWP_MATCH_FLAGS_ALL_SET;
+                }
+                When::NotLoopback => {
+                    value.r#type = FWP_UINT32;
+                    value.Anonymous.uint32 = FWP_CONDITION_FLAG_IS_LOOPBACK;
+                    condition.fieldKey = FWPM_CONDITION_FLAGS;
+                    condition.matchType = FWP_MATCH_FLAGS_NONE_SET;
+                }
+                When::Program(end) => {
+                    // 系统记的路径带着结尾的 0
+                    let mut path = wide(end);
+                    let mut blob = Box::new(FWP_BYTE_BLOB {
+                        size: size_of_val(&path[..]) as u32,
+                        data: path.as_mut_ptr().cast(),
+                    });
+                    value.r#type = FWP_BYTE_BLOB_TYPE;
+                    value.Anonymous.byteBlob = &mut *blob;
+                    condition.fieldKey = FWPM_CONDITION_ALE_APP_ID;
+                    // 名字是前缀，实际比的是结尾，微软的文档也这样写
+                    condition.matchType = FWP_MATCH_PREFIX;
+                    paths.push(path);
+                    blobs.push(blob);
                 }
                 When::Port(port) => {
                     value.r#type = FWP_UINT16;
@@ -897,7 +940,7 @@ mod tests {
         let count = keys.len();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!((keys.len(), count), (14, 14));
+        assert_eq!((keys.len(), count), (16, 16));
     }
 
     /// 不要管理员就能打标记，子进程再启动的程序也带着
