@@ -2321,6 +2321,7 @@ fn terminal_cli_opens_only_when_the_exit_is_unchanged() {
     // 只失败一次会重试，不挡住打开
     world.control(&format!("exit={EXIT}&exit_failures=1"));
     let second = open().unwrap();
+    assert!(alive(second));
     let (code, shown) = connect(&["-c"]);
     assert_eq!(code, Some(0), "{shown}");
 
