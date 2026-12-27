@@ -1255,6 +1255,7 @@ function bindEvents() {
 bindEvents();
 draw();
 void listen<string[]>("ask-quit", event => askQuit(event.payload));
+void listen("refresh", () => void refresh(true));
 
 /** 操作进行中读得更勤，状态变化能及时显示 */
 async function poll(first = false) {

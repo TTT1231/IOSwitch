@@ -54,6 +54,8 @@ const LINK_WAIT: Duration = Duration::from_secs(60);
 /// Edge 的扩展提示在窗口出现几秒后弹出，机器忙时更久
 const NOTICE: Duration = Duration::from_secs(30);
 const NOTICE_WATCH: Duration = Duration::from_millis(50);
+/// ChatGPT 里点开的网页，等浏览器窗口出来、带到前面最多花这么久
+const RAISE: Duration = Duration::from_secs(10);
 /// 这么久看不到窗口才算关了，避开浏览器自己重启的间隙
 const GONE: Duration = Duration::from_secs(1);
 
@@ -272,6 +274,7 @@ impl Shared {
             let args = with_menu(&args, menu.as_deref());
             if self.show_browser(&ticket, launch, &args, exit, checked)? {
                 self.watch_browser(&ticket, launch, extension.is_some());
+                self.raise_browser(launch, &ticket.job());
                 return Ok(());
             }
         }
@@ -280,7 +283,12 @@ impl Shared {
 
     /// 在已经开着的窗口里新开标签页：同一个目录再启动一次，浏览器会转交给原来的。
     /// 照样带上代理参数，它恰好关掉时也不会直连
-    fn add_page(&self, job: &Job, launch: &Launch, proxy_port: u16) -> Result<(), Error> {
+    fn add_page(
+        self: &Arc<Self>,
+        job: &Arc<Job>,
+        launch: &Launch,
+        proxy_port: u16,
+    ) -> Result<(), Error> {
         let data = UserData::new(&launch.dir, launch.browser);
         let extension =
             (launch.webrtc && launch.browser == Browser::Edge).then(|| data.extension());
@@ -291,7 +299,52 @@ impl Shared {
         job.start(|| spawn_detached(&launch.program, &args, &env))
             .map_err(|_| self.broken(launch))?;
         window::focus(&browser_pids(job, &launch.program));
+        self.raise_browser(launch, job);
         Ok(())
+    }
+
+    /// 从 ChatGPT 里点开的网页，前台是 ChatGPT，浏览器会开在它后面，要带到前面。
+    /// 用户已经切到别的窗口就不抢
+    fn raise_browser(self: &Arc<Self>, launch: &Launch, job: &Arc<Job>) {
+        if launch.link.is_none() || !self.in_desktop(&launch.account) {
+            return;
+        }
+        let shared: Weak<Self> = Arc::downgrade(self);
+        let (account, program) = (launch.account.clone(), launch.program.clone());
+        let job = job.clone();
+        thread::spawn(move || {
+            let end = Instant::now() + RAISE;
+            while Instant::now() < end {
+                let waiting = shared
+                    .upgrade()
+                    .is_some_and(|shared| shared.in_desktop(&account));
+                if !waiting {
+                    return;
+                }
+                let pids = browser_pids(&job, &program);
+                if window::open(&pids) {
+                    window::take_front(&pids);
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+    }
+
+    /// 用户正在用这个账号的 ChatGPT 窗口
+    fn in_desktop(&self, account: &str) -> bool {
+        let job = {
+            let inner = lock(&self.inner);
+            inner.session.as_ref().and_then(|session| {
+                let mut apps = session.children.iter();
+                let own = apps.find(|app| {
+                    app.desktop
+                        .as_ref()
+                        .is_some_and(|desktop| desktop.account == account)
+                })?;
+                Some(own.job.clone())
+            })
+        };
+        job.is_some_and(|job| job.pids().contains(&window::front()))
     }
 
     /// 登记这次启动。同一个账号只开一个实例
@@ -469,7 +522,12 @@ impl Shared {
                 ticket,
                 launch,
                 args,
-                ["--headless=new".into(), page.url().into()],
+                [
+                    "--headless=new".into(),
+                    // 核对没有画面。不加的话，页面第一次用 WebRTC 要先找显卡的视频编码器，卡住约 1 秒
+                    "--disable-gpu".into(),
+                    page.url().into(),
+                ],
             )
             .ok_or_else(|| problem(CHANGED))?;
         // 在锁里启动：停档已经结束作业时，不会再往里放进程

@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 
-use ioswitch_desktop_lib::{accounts::Platform, browser::Browser};
+use ioswitch_desktop_lib::{accounts::Platform, browser::Browser, network::DesktopOptions};
 use ioswitch_terminal::webrtc::Policy;
 
 use super::*;
@@ -17,6 +17,10 @@ struct Links {
 
 impl Links {
     fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    fn with(change: impl FnOnce(&mut World)) -> Self {
         let mut world = World::new();
         let browser = &mut world.settings.browser;
         browser.args = [
@@ -27,6 +31,7 @@ impl Links {
         .into();
         browser.policy =
             Policy::testing(&format!(r"Software\IOSwitch-test-{}", std::process::id()));
+        change(&mut world);
         let (desktop, profile, other) = desktop(&mut world);
         desktop.core.set_webrtc_guard(false).unwrap();
         fs::copy(cmd(), world.dir.join("chrome.exe")).unwrap();
@@ -281,9 +286,80 @@ fn links_always_ask_and_any_account_can_open_them() {
     core.open_link("https://github.com/login/device").unwrap();
     let other = core.snapshot().link.unwrap();
     assert!(other.kind.is_none());
+    // 弹窗还开着时又打开同一个，不重新问，只把它带到前面
+    core.open_link("https://github.com/login/device").unwrap();
+    assert_eq!(core.snapshot().link.unwrap().seq, other.seq);
+    assert_eq!(shown.load(Ordering::SeqCst), 4);
     core.dismiss_link(other.seq);
     assert!(core.snapshot().link.is_none());
+    // 程序连着打开两次的不再问，用户关掉后再点的要问
+    core.open_link("https://github.com/login/device").unwrap();
+    assert!(core.snapshot().link.is_none());
+    thread::sleep(Duration::from_millis(1100));
+    core.open_link("https://github.com/login/device").unwrap();
+    let again = core.snapshot().link.expect("再点一次没有反应");
+    assert!(again.seq > other.seq);
+    core.dismiss_link(again.seq);
     for bad in ["javascript:alert(1)", "https://", "report.html"] {
         assert!(core.open_link(bad).is_err(), "{bad}");
     }
+}
+
+/// ChatGPT 里点开的网页，和它的终端里打开的，都不问，直接用这个账号自己的浏览器。
+/// 用 Cmd 代替 ChatGPT：先开一个窗口，再执行放进来的命令
+#[test]
+fn links_in_chatgpt_open_in_its_own_account() {
+    let links = Links::with(|world| {
+        let app = world.dir.join("app.cmd");
+        let edge = Browser::Edge.find().unwrap();
+        let (dir, edge) = (world.dir.display(), edge.display());
+        let text = format!(
+            "@start \"\" \"{edge}\" \"--user-data-dir={dir}\\window\" --no-first-run \
+             --proxy-server=http://127.0.0.1:9 --window-position=-32000,-32000 about:blank\r\n\
+             :next\r\n\
+             @ping -n 2 127.0.0.1 > nul\r\n\
+             @if exist \"{dir}\\click.cmd\" call \"{dir}\\click.cmd\" & del \"{dir}\\click.cmd\"\r\n\
+             @goto next\r\n"
+        );
+        fs::write(&app, text).unwrap();
+        world.settings.desktop = DesktopOptions {
+            program: Some(cmd()),
+            args: ["/d", "/c"]
+                .map(OsString::from)
+                .into_iter()
+                .chain([app.into()])
+                .collect(),
+            ..DesktopOptions::default()
+        };
+    });
+    let core = links.core();
+    let add = |name| {
+        core.add_account(&links.profile, Platform::Gpt, name, Browser::Edge)
+            .unwrap()
+    };
+    let (_other, account) = (add("别的"), add("主号"));
+    core.open_desktop(&account).unwrap();
+    let run = |text: String| {
+        let file = links.world.dir.join("click.tmp");
+        fs::write(&file, format!("@{text}\r\n")).unwrap();
+        fs::rename(file, links.world.dir.join("click.cmd")).unwrap();
+    };
+    // 第一个要先打开浏览器，第二个在开着的窗口里新开标签页
+    run(links.everyday("https://auth.openai.com/authorize", "app"));
+    assert!(links.opened("auth.openai.com"), "应用里点的网页");
+    assert!(wait(|| !links.world.dir.join("click.cmd").exists()));
+    let line = links.everyday("https://github.com/login/device", "terminal");
+    fs::write(links.world.dir.join("terminal.cmd"), format!("@{line}\r\n")).unwrap();
+    let inner = links.world.dir.join("terminal.cmd");
+    run(format!("cmd /d /c \"{}\"", inner.display()));
+    assert!(links.opened("github.com"), "终端里打开的网页");
+    let shot = core.snapshot();
+    assert!(shot.link.is_none(), "不该问用哪个账号");
+    assert!(shot.web_failures.is_empty());
+    let web = shot.manager.web;
+    assert!(web.len() == 1 && web[0].account == account && web[0].open);
+    assert!(
+        !links.ran("app") && !links.ran("terminal"),
+        "日常浏览器运行了"
+    );
 }

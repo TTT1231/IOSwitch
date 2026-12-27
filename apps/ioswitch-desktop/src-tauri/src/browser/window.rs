@@ -2,10 +2,12 @@
 
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM},
+    UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput},
     UI::WindowsAndMessaging::{
-        EnumWindows, GW_OWNER, GetClassNameW, GetWindow, GetWindowTextW, GetWindowThreadProcessId,
-        IsIconic, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW,
-        SetForegroundWindow, ShowWindow, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION,
+        EnumWindows, GW_OWNER, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG,
+        SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, WM_CLOSE, WM_ENDSESSION,
+        WM_QUERYENDSESSION,
     },
 };
 
@@ -81,6 +83,26 @@ pub fn focus(pids: &[u32]) -> bool {
         SetForegroundWindow(hwnd);
     }
     true
+}
+
+/// 用户正在用的窗口属于哪个进程，没有时是 0
+pub fn front() -> u32 {
+    let mut pid = 0;
+    // SAFETY: 只查询窗口的归属，没有前台窗口时不会写入
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
+    pid
+}
+
+/// 在别的程序前面时也把窗口带到最前。后台程序直接 [`focus`] 会被 Windows 拦下，只闪任务栏图标；
+/// 刚发过输入的程序不受这个限制，所以先发一个什么也不做的鼠标事件
+pub fn take_front(pids: &[u32]) {
+    let nothing = INPUT {
+        r#type: INPUT_MOUSE,
+        ..Default::default()
+    };
+    // SAFETY: 结构体有效，长度如实传入。全零的鼠标事件不移动也不点击
+    unsafe { SendInput(1, &nothing, size_of::<INPUT>() as i32) };
+    focus(pids);
 }
 
 /// Edge 每次启动都提示关闭开发者模式的扩展，自带的 WebRTC 扩展也算。点了「关闭扩展」防护就失效

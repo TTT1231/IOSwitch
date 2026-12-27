@@ -20,7 +20,7 @@ use serde_json::json;
 const PAGE: &str = include_str!("check.html");
 /// 结果只有几项文字，正常不到 1 KB
 const REPORT_LIMIT: usize = 16 * 1024;
-const POLL: Duration = Duration::from_millis(20);
+const POLL: Duration = Duration::from_millis(5);
 
 /// 交给核对页的内容
 pub struct Plan<'a> {
