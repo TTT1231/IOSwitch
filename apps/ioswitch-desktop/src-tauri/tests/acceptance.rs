@@ -2206,6 +2206,84 @@ fn ip_check_reports_unsupported_dns_and_rate_limits() {
     assert!(manager.recheck().is_err(), "没有运行时不能检查");
 }
 
+/// 久了没查过就在后台重查：查的时候旧结果照用，没查到的沿用上次的，查出问题才换掉
+#[test]
+fn ip_check_is_repeated_in_the_background() {
+    let mut world = World::new();
+    world.settings.ip_check = Some(check_plan());
+    world.settings.check_age = Duration::from_secs(1);
+    world.settings.check_retry = Duration::from_secs(1);
+    let manager = Manager::new(world.settings.clone());
+    manager.set_ipapi_key(Some("k1".into()));
+    let at = activate(&manager, &world.profile("A"), &[]);
+    let first = settled(&manager);
+    assert_eq!(first.status, ipcheck::Status::Passed, "{first:?}");
+
+    let asked = || {
+        let events = world.control("");
+        let all = events["check"].as_array().unwrap().iter();
+        all.filter(|x| x.as_str().unwrap().starts_with("/trace/"))
+            .count()
+    };
+    // 检测网站限流：又查了两轮，结果仍是上次的，中途也没有变回正在查
+    world.control("check_trace=limit");
+    let before = asked();
+    assert!(
+        wait(|| {
+            let check = manager.state().ip_check.unwrap();
+            assert_eq!(check.status, ipcheck::Status::Passed, "{check:?}");
+            asked() >= before + 6
+        }),
+        "没有在后台重查"
+    );
+
+    world.control("check_trace=ok&check_score=88");
+    assert!(
+        wait(|| {
+            let check = manager.state().ip_check.unwrap();
+            check.quality.is_some_and(|quality| quality.score == 88)
+        }),
+        "查到的新结果没有换上"
+    );
+    assert_eq!(manager.state().endpoint, Some(at), "重查不重启内核");
+    manager.stop().unwrap();
+}
+
+/// 订阅更新成功就跟着重查一次节点，节点没变也查；更新失败不查，上次的结果留着
+#[test]
+fn ip_check_follows_successful_updates() {
+    let mut world = World::new();
+    world.settings.ip_check = Some(check_plan());
+    world.airport(&proxies(&[node("出口", "socks5", world.port("socks"))]));
+    let core = world.open();
+    let id = core
+        .import_proxies(&[], &world.airport_url())
+        .unwrap()
+        .remove(0);
+    let work = core.create_profile("工作", &id, "出口").unwrap();
+    core.activate(&work).unwrap();
+    let first = settled(core.network());
+    assert_eq!(first.quality.unwrap().score, 6);
+
+    world.control("check_score=88");
+    world.airport("proxies: []");
+    assert!(core.update_proxy(&id).is_err());
+    thread::sleep(Duration::from_secs(2));
+    let check = core.network().state().ip_check.unwrap();
+    assert_eq!(check.quality.unwrap().score, 6, "更新失败不重查");
+
+    world.airport(&proxies(&[node("出口", "socks5", world.port("socks"))]));
+    core.update_proxy(&id).unwrap();
+    assert!(
+        wait(|| {
+            let check = core.network().state().ip_check.unwrap();
+            check.quality.is_some_and(|quality| quality.score == 88)
+        }),
+        "更新成功后没有重查"
+    );
+    core.stop().unwrap();
+}
+
 /// 有 ipapi.is 密钥才查，经档案线路带上出口和密钥；密钥无效时界面请用户重填，不影响判定。
 /// 填好密钥后只补查 ipapi.is，网站和 DNS 不重查
 #[test]

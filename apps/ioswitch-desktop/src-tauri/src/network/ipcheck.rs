@@ -1561,6 +1561,54 @@ pub fn check_security(plan: &Plan, exit: Ipv4Addr, get: &Get<'_>) -> SecurityPar
 }
 
 impl IpCheck {
+    /// 看节点条件要用的都查到了。没填密钥的不算缺，重查也不会有
+    pub fn complete(&self) -> bool {
+        self.items
+            .iter()
+            .all(|item| item.status != Status::Unexecuted)
+            && self.quality.is_some()
+            && self.registration.asn_country.value.is_some()
+            && self.security_problem.is_none()
+    }
+
+    /// 后台重查时没查到的，沿用上次的结果：检测网站一时不通，不等于节点变了
+    #[must_use]
+    pub fn or_last(mut self, last: &Self) -> Self {
+        for (item, last) in self.items.iter_mut().zip(&last.items) {
+            if item.status == Status::Unexecuted {
+                item.clone_from(last);
+            }
+        }
+        self.status = self
+            .items
+            .iter()
+            .fold(Status::Passed, |status, item| status.worse(item.status));
+        if self.quality.is_none() {
+            self.quality.clone_from(&last.quality);
+            self.quality_problem.clone_from(&last.quality_problem);
+        }
+        // 密钥没填或无效要请用户处理，不能盖住
+        if self.security.is_none() && self.security_key.is_none() && last.security.is_some() {
+            self.security.clone_from(&last.security);
+            self.security_problem = None;
+        }
+        if self.google.country.is_none() {
+            self.google.clone_from(&last.google);
+        }
+        let (new, old) = (&mut self.registration, &last.registration);
+        if new.status.value.is_none() {
+            new.status.clone_from(&old.status);
+        }
+        if new.address.value.is_none() {
+            new.address.clone_from(&old.address);
+            new.map.clone_from(&old.map);
+        }
+        if new.asn_country.value.is_none() {
+            new.asn_country.clone_from(&old.asn_country);
+        }
+        self
+    }
+
     #[must_use]
     pub fn with_security(mut self, part: &SecurityPart) -> Self {
         self.security.clone_from(&part.security);
