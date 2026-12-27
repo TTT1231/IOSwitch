@@ -51,8 +51,14 @@ fn launch(args: Vec<OsString>) -> Result<i32, String> {
     } else {
         let node = std::env::var(vscode::NODE).unwrap_or_else(|_| vscode::PLAIN.into());
         let usual = Path::new(&var("APPDATA")).join(r"Code\User");
-        vscode::prepare(&data, &usual, &node, port)
+        let integration = vscode::integration(&program);
+        vscode::prepare(&data, &usual, &node, port, integration.as_deref())
             .map_err(|error| format!("写不了 VS Code 的设置，没有打开：{error}"))?;
+        let prompts = vscode::prompts(&node, &variable("PROMPT"), &variable("PROMPT_COMMAND"));
+        for (name, value) in prompts {
+            // SAFETY: 这时还没有别的线程
+            unsafe { std::env::set_var(name, value) };
+        }
     }
     let mut all = vscode::args(&data, port).to_vec();
     all.extend(args);

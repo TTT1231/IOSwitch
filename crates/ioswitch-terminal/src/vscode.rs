@@ -29,6 +29,19 @@ const DATA_DIR: &str = "--user-data-dir";
 const OTHERS: [&str; 3] = ["tunnel", "serve-web", "agent"];
 /// VS Code 在 Windows 上默认的窗口标题
 const TITLE: &str = "${dirty}${activeEditorShort}${separator}${rootName}${separator}${profileName}${separator}${appName}";
+/// Git Bash 每次显示提示符前运行：前面没有节点标识就加上，用户的配置后来改了提示符也一样。
+/// 标识加在最后一行，也就是输入命令的那行
+const BASH_PROMPT: &str = r#"case "$PS1" in *"$IOSWITCH_NODE "*) ;; *'\n'*) PS1="${PS1%'\n'*}\n$IOSWITCH_NODE ${PS1##*'\n'}" ;; *) PS1="$IOSWITCH_NODE $PS1" ;; esac"#;
+/// 自带的两种 PowerShell 终端和它们的程序。别的是用户自己配的，不动。
+/// VS Code 只会自己找 PowerShell 7，系统自带的那个要写位置，写成 `source` 会从菜单里消失
+const POWERSHELLS: [(&str, &str, &str); 2] = [
+    ("PowerShell", "source", "PowerShell"),
+    (
+        "Windows PowerShell",
+        "path",
+        r"${env:windir}\System32\WindowsPowerShell\v1.0\powershell.exe",
+    ),
+];
 /// 上次写进设置的内容
 const RECORD: &str = "ioswitch.json";
 
@@ -108,8 +121,87 @@ pub fn same_line(data: &Path, port: u16) -> bool {
     record(data).port == port
 }
 
-/// 启动前写好设置。第一次从用户平时用的 `usual` 复制一份，之后只改代理和窗口标题
-pub fn prepare(data: &Path, usual: &Path, node: &str, port: u16) -> io::Result<()> {
+/// 内置终端从环境变量里认得节点标识：Cmd 和 Git Bash 的提示符。PowerShell 不认，写在设置里
+pub fn prompts(node: &str, cmd: &str, bash: &str) -> [(&'static str, String); 3] {
+    let cmd = if cmd.is_empty() { "$P$G" } else { cmd };
+    let cmd = if cmd.starts_with(node) {
+        cmd.into()
+    } else {
+        format!("{node} {cmd}")
+    };
+    let bash = match bash.trim() {
+        "" => BASH_PROMPT.into(),
+        bash => format!("{BASH_PROMPT}; {bash}"),
+    };
+    [
+        (NODE, node.into()),
+        ("PROMPT", cmd),
+        ("PROMPT_COMMAND", bash),
+    ]
+}
+
+/// VS Code 自己的 PowerShell 脚本，命令记录、跳转这些功能靠它。指定了参数它就不自动运行，要自己带上。
+/// 位置带着版本号，从 `code.cmd` 里读
+pub fn integration(program: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(program).ok()?;
+    let from = text.find("%~dp0..\\")? + "%~dp0..\\".len();
+    let app = text[from..].split('"').find_map(|part| {
+        let part = part.rsplit("%~dp0..\\").next()?;
+        part.strip_suffix(r"\out\cli.js")
+    })?;
+    let root = program.parent()?.parent()?;
+    let script = root
+        .join(app)
+        .join(r"out\vs\workbench\contrib\terminal\common\scripts\shellIntegration.ps1");
+    script.is_file().then_some(script)
+}
+
+/// 用户的启动脚本读完以后才运行，主题原样留着，只在前面加标识
+fn powershell(integration: Option<&Path>) -> String {
+    let mut script = format!(
+        "if ($env:{NODE}) {{ $global:IoswitchPrompt = $function:prompt; function global:prompt {{ \"$env:{NODE} \" + (& $global:IoswitchPrompt) }} }}"
+    );
+    if let Some(path) = integration {
+        let path = path.to_string_lossy().replace('\'', "''");
+        script.push_str(&format!("; try {{ . '{path}' }} catch {{ }}"));
+    }
+    script
+}
+
+/// 用户给自带的终端指定过程序或参数的，照用户的
+fn profiles(text: &str, integration: Option<&Path>) -> String {
+    const KEY: &str = "terminal.integrated.profiles.windows";
+    let mut all = match member(text, KEY) {
+        Some(at) if text[at.clone()].starts_with('{') => text[at].to_owned(),
+        _ => "{}".into(),
+    };
+    for (name, kind, program) in POWERSHELLS {
+        if let Some(at) = member(&all, name) {
+            let old = &all[at];
+            let custom = ["path", "args"]
+                .iter()
+                .any(|key| member(old, key).is_some());
+            if custom && !old.contains(NODE) {
+                continue;
+            }
+        }
+        let args = ["-NoExit", "-Command", &powershell(integration)];
+        let profile = serde_json::json!({
+            kind: program, "icon": "terminal-powershell", "args": args,
+        });
+        all = set(&all, name, &profile.to_string());
+    }
+    set(text, KEY, &all)
+}
+
+/// 启动前写好设置。第一次从用户平时用的 `usual` 复制一份，之后只改代理、窗口标题和终端的提示符
+pub fn prepare(
+    data: &Path,
+    usual: &Path,
+    node: &str,
+    port: u16,
+    integration: Option<&Path>,
+) -> io::Result<()> {
     let user = data.join("User");
     let settings = user.join("settings.json");
     if !data.join(RECORD).is_file() {
@@ -129,6 +221,7 @@ pub fn prepare(data: &Path, usual: &Path, node: &str, port: u16) -> io::Result<(
         Err(error) => return Err(error),
     };
     let new = adjust(&old, &record(data).node, node, port);
+    let new = profiles(&new, integration);
     if new != old {
         fs::write(&settings, new)?;
     }
@@ -394,6 +487,56 @@ mod tests {
         assert!(own.contains(r#"["window.title", "a"]"#), "{own}");
     }
 
+    /// 两种自带的 PowerShell 都加，用户自己配过的不动；VS Code 更新后换成新的脚本位置
+    #[test]
+    fn terminals_show_the_node() {
+        let key = "terminal.integrated.profiles.windows";
+        let read = |text: &str| -> Value {
+            serde_json::from_str(&text[member(text, key).unwrap()]).unwrap()
+        };
+        let first = profiles("{}", Some(Path::new(r"C:\it's\1.ps1")));
+        for (name, kind, program) in POWERSHELLS {
+            let profile = &read(&first)[name];
+            assert_eq!(profile[kind], program);
+            let script = profile["args"][2].as_str().unwrap();
+            assert!(script.contains(r". 'C:\it''s\1.ps1'"), "{script}");
+        }
+        let next = profiles(&first, Some(Path::new(r"C:\2.ps1")));
+        assert!(next.contains("2.ps1") && !next.contains("1.ps1"), "{next}");
+        let own = format!(
+            r#"{{"{key}": {{"PowerShell": {{"path": "x.exe"}}, "我的": {{"path": "y.exe"}}}}}}"#
+        );
+        let own = read(&profiles(&own, None));
+        assert_eq!(own["PowerShell"], serde_json::json!({"path": "x.exe"}));
+        assert_eq!(own["我的"], serde_json::json!({"path": "y.exe"}));
+        assert!(own["Windows PowerShell"]["args"].is_array());
+
+        let [_, cmd, bash] = prompts("US01", "", " a; b ");
+        assert_eq!(cmd.1, "US01 $P$G");
+        assert!(bash.1.ends_with("esac; a; b"), "{}", bash.1);
+        assert_eq!(prompts("US01", "US01 $P$G", "")[1].1, "US01 $P$G");
+    }
+
+    #[test]
+    fn integration_script_follows_the_version() {
+        let temp = Temp::new("integration");
+        let code = temp.file(r"bin\code.cmd");
+        let script = temp.file(
+            r"abc\resources\app\out\vs\workbench\contrib\terminal\common\scripts\shellIntegration.ps1",
+        );
+        fs::write(
+            &code,
+            "set X=1\r\n\"%~dp0..\\Code.exe\" \"%~dp0..\\abc\\resources\\app\\out\\cli.js\" %*\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            integration(&code).unwrap().canonicalize().unwrap(),
+            script.canonicalize().unwrap()
+        );
+        fs::write(&code, "@echo").unwrap();
+        assert_eq!(integration(&code), None);
+    }
+
     /// 第一次复制用户平时的设置，之后用户在这里改的不再覆盖
     #[test]
     fn settings_are_copied_only_once() {
@@ -402,7 +545,7 @@ mod tests {
         temp.file(r"usual\snippets\a.json");
         fs::write(usual.join("settings.json"), "{\"editor.fontSize\": 15}").unwrap();
         fs::write(usual.join("keybindings.json"), "[]").unwrap();
-        prepare(&data, &usual, "US01", 7890).unwrap();
+        prepare(&data, &usual, "US01", 7890, None).unwrap();
         let settings = data.join(r"User\settings.json");
         let read = || fs::read_to_string(&settings).unwrap();
         assert!(read().contains("\"editor.fontSize\": 15"));
@@ -416,11 +559,12 @@ mod tests {
         assert!(same_line(&data, 7890) && !same_line(&data, 7891));
 
         fs::write(&settings, read().replace("15", "20")).unwrap();
-        prepare(&data, &usual, "JP02", 7891).unwrap();
+        prepare(&data, &usual, "JP02", 7891, None).unwrap();
         assert!(read().contains("\"editor.fontSize\": 20"));
         assert!(get(&read(), "window.title").unwrap().starts_with("JP02 $"));
         assert!(same_line(&data, 7891));
         // 平时没用过 VS Code 的也能开
-        prepare(&temp.0.join("new"), &temp.0.join("none"), "US01", 7890).unwrap();
+        let (new, none) = (temp.0.join("new"), temp.0.join("none"));
+        prepare(&new, &none, "US01", 7890, None).unwrap();
     }
 }
