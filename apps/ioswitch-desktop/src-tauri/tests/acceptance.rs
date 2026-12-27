@@ -6006,6 +6006,8 @@ fn node_change_rebuilds_core() {
     let mut profile = first.profile("A");
     let old = activate(&manager, &profile, &[first.app("app")]);
     let pids = first.app_dumps("app").map(|dump| pid(&dump));
+    // 退出前先查一次，`alive` 才会握住它们，之后进程号被别的程序重用也不会认错
+    assert!(alive(old.core_pid) && pids.iter().all(|pid| alive(*pid)));
     assert!(
         manager
             .state()
