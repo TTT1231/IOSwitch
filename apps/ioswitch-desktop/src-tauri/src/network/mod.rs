@@ -18,6 +18,7 @@ pub(crate) mod store;
 pub mod subscription;
 pub mod system;
 mod terminal;
+mod trackers;
 mod window;
 mod zone;
 
@@ -394,6 +395,8 @@ struct Shared {
     known_proxies: Mutex<Vec<u16>>,
     /// 用户填的 ipapi.is 密钥。每次检查开始时读取
     ipapi_key: Mutex<Option<String>>,
+    /// 网页版拒绝跟踪域名。切换和启动时写规则都先锁它再锁 `inner`
+    block_trackers: Mutex<bool>,
     /// 激活、停止和故障清理互斥，同一时间只运行一个流程
     flow: Mutex<()>,
     inner: Mutex<Inner>,
@@ -603,6 +606,7 @@ impl Manager {
             controller_probe,
             known_proxies: Mutex::new(known),
             ipapi_key: Mutex::new(None),
+            block_trackers: Mutex::new(true),
             flow: Mutex::new(()),
             inner: Mutex::new(inner),
             updater: Mutex::new(None),
@@ -642,6 +646,31 @@ impl Manager {
     /// 换了 ipapi.is 密钥。下次检查起用新的，不自动重新检查
     pub fn set_ipapi_key(&self, key: Option<String>) {
         *lock(&self.0.ipapi_key) = key;
+    }
+
+    /// 网页版拒不拒绝跟踪域名。运行中的内核马上换上，不重启；没换成就保持原样
+    pub fn set_block_trackers(&self, on: bool) -> Result<(), Error> {
+        let shared = &self.0;
+        let mut block = lock(&shared.block_trackers);
+        let running = lock(&shared.inner).session.as_ref().map(|session| {
+            (
+                session.endpoint,
+                session.secret.clone(),
+                session.dir.clone(),
+            )
+        });
+        if let Some((at, secret, dir)) = running
+            && let Err(error) = switch_trackers(at, &secret, &dir, on)
+        {
+            let same = |session: &Session| session.endpoint == at;
+            // 正好停下或换了档案，下次启动会按新的写
+            if lock(&shared.inner).session.as_ref().is_some_and(same) {
+                let _ = switch_trackers(at, &secret, &dir, *block);
+                return Err(error);
+            }
+        }
+        *block = on;
+        Ok(())
     }
 
     /// 更新禁止回连的端口，下次生成配置时生效
@@ -1766,6 +1795,9 @@ impl Shared {
             updated_at: 0,
         }
         .save(&session.dir)?;
+        // 启动途中可能切换过，锁到会话登记好，之后的切换才找得到它
+        let block = lock(&self.block_trackers);
+        switch_trackers(endpoint, &session.secret, &session.dir, *block)?;
         open_gate(&session)?;
         let mut inner = lock(&self.inner);
         inner.session = Some(session);
@@ -1870,6 +1902,7 @@ impl Shared {
         // 内核自己的下载标记与这里重写过的订阅缓存对不上，每次都从头记
         let _ = fs::remove_file(dir.join("cache.db"));
         config::write_gate(dir, false)?;
+        config::write_trackers(dir, *lock(&self.block_trackers))?;
         let file = dir.join(store::ACTIVE);
         store::replace(&file, text)?;
 
@@ -2151,28 +2184,36 @@ fn controller_healthy(shared: &Shared, at: Endpoint, secret: &str) -> Result<(),
 /// 断开经过线路的连接，让程序立即重连、用上新节点。内核经线路访问 DoH 的连接、
 /// 中转那一层的连接也在列表里，一起断开。本机和局域网的直连不经过线路，不受影响
 fn close_line(at: Endpoint, secret: &str) {
-    let Ok(reply) = controller::request(at, Some(secret), "GET", "/connections") else {
-        return;
-    };
     let line = config::hop_name(0);
     let on_line = |hop: &serde_json::Value| {
         hop.as_str()
             .is_some_and(|hop| hop == line || hop.starts_with(config::RELAY_PREFIX))
     };
+    let _ = close_connections(at, secret, |item| {
+        item["chains"]
+            .as_array()
+            .is_some_and(|chains| chains.iter().any(on_line))
+    });
+}
+
+/// 断开内核里符合条件的连接
+fn close_connections(
+    at: Endpoint,
+    secret: &str,
+    chosen: impl Fn(&serde_json::Value) -> bool,
+) -> Result<(), Error> {
+    let reply = controller::request(at, Some(secret), "GET", "/connections")?;
     let ids: Vec<String> = reply.body["connections"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|item| {
-            item["chains"]
-                .as_array()
-                .is_some_and(|chains| chains.iter().any(on_line))
-        })
+        .filter(|item| chosen(item))
         .filter_map(|item| item["id"].as_str().map(percent_encode))
         .collect();
     for id in ids {
         let _ = controller::request(at, Some(secret), "DELETE", &format!("/connections/{id}"));
     }
+    Ok(())
 }
 
 /// 查出口连续失败后分段测：先测整条线路，再只测最后一跳（机场节点）
@@ -2706,13 +2747,34 @@ fn wait_forwarding(session: &mut Session) -> Result<(), Error> {
 /// 出口核对通过，让内核开始接受业务请求。确认换上了才算激活成功
 fn open_gate(session: &Session) -> Result<(), Error> {
     config::write_gate(&session.dir, true)?;
-    let request = |method: &str, path: &str| {
-        controller::request(session.endpoint, Some(&session.secret), method, path)
-    };
-    let updated = request("PUT", &format!("/providers/rules/{}", config::GATE))?.code == 204;
-    let gates = request("GET", "/providers/rules")?.body;
-    if !updated || gates["providers"][config::GATE]["ruleCount"] != config::GATE_OPEN_COUNT {
+    let (at, secret) = (session.endpoint, &session.secret);
+    if !reload_rules(at, secret, config::GATE, config::GATE_OPEN_COUNT)? {
         return Err(Error::Core("内核没有开始接受请求".into()));
+    }
+    Ok(())
+}
+
+/// 让内核重新读取一个规则集，返回条数对不对
+fn reload_rules(at: Endpoint, secret: &str, name: &str, count: usize) -> Result<bool, Error> {
+    let request = |method: &str, path: &str| controller::request(at, Some(secret), method, path);
+    let updated = request("PUT", &format!("/providers/rules/{name}"))?.code == 204;
+    let rules = request("GET", "/providers/rules")?.body;
+    Ok(updated && rules["providers"][name]["ruleCount"] == count)
+}
+
+/// 换上网页版的防广告跟踪规则
+fn switch_trackers(at: Endpoint, secret: &str, dir: &Path, block: bool) -> Result<(), Error> {
+    let count = config::write_trackers(dir, block)?;
+    if !reload_rules(at, secret, config::TRACKERS, count)? {
+        return Err(Error::Core("内核没有换上防广告跟踪的规则".into()));
+    }
+    if block {
+        // 规则只管新连接。浏览器会接着用已经连上的，刷新网页也拦不住
+        close_connections(at, secret, |item| {
+            let meta = &item["metadata"];
+            meta["inboundName"] == config::WEB_RULES
+                && meta["host"].as_str().is_some_and(trackers::matches)
+        })?;
     }
     Ok(())
 }

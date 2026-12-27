@@ -453,6 +453,22 @@ impl Core {
         })
     }
 
+    /// 网页版拒不拒绝广告和跟踪的域名。马上生效，没换成或没存成都保持原样
+    pub fn set_block_trackers(&self, on: bool) -> Result<(), String> {
+        let before = !lock(&self.inner).saved.trackers_off;
+        self.manager
+            .set_block_trackers(on)
+            .map_err(|_| "没能切换防广告跟踪，请重试")?;
+        let saved = self.update(|saved| {
+            saved.trackers_off = !on;
+            Ok(())
+        });
+        if saved.is_err() {
+            let _ = self.manager.set_block_trackers(before);
+        }
+        saved
+    }
+
     /// 关掉时只删 IOSwitch 自己给 Chrome 写的策略，用户取消管理员确认就保持开启
     pub fn set_webrtc_guard(&self, on: bool) -> Result<(), String> {
         use ioswitch_terminal::webrtc::Problem;
@@ -640,6 +656,11 @@ pub async fn open_web(core: State<'_, Arc<Core>>, id: String) -> Result<bool, St
 #[tauri::command]
 pub fn set_follow_language(core: State<'_, Arc<Core>>, on: bool) -> Result<(), String> {
     core.set_follow_language(on)
+}
+
+#[tauri::command]
+pub async fn set_block_trackers(core: State<'_, Arc<Core>>, on: bool) -> Result<(), String> {
+    blocking(core, move |core| core.set_block_trackers(on)).await
 }
 
 #[tauri::command]
