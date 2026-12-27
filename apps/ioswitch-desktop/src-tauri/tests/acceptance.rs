@@ -35,11 +35,21 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 const EXIT: &str = "203.0.113.24";
 const NONE: [u32; 0] = [];
-const TELEMETRY: [&str; 4] = [
+const TELEMETRY: [&str; 14] = [
     "http-intake.logs.datadoghq.com",
     "browser-intake-datadoghq.com",
     "o1.ingest.sentry.io",
     "static.cloudflareinsights.com",
+    "statsig.anthropic.com",
+    "api.statsig.com",
+    "statsigapi.net",
+    "api.statsigcdn.com",
+    "featuregates.org",
+    "featureassets.org",
+    "assetsconfigcdn.org",
+    "prodregistryv2.org",
+    "beyondwickedmapping.org",
+    "events.statsigapi.net",
 ];
 /// 订阅地址里的路径和 token，以及跳转后的 token，编码前后都算
 const ADDRESS_SECRETS: [&str; 7] = [
@@ -5059,6 +5069,7 @@ fn known_proxies_update_applies_to_next_activation() {
     manager.stop().unwrap();
 }
 
+/// 终端和网页版都拦。ab.chatgpt.com 也下发功能开关，要照常能连
 #[test]
 fn telemetry_is_rejected() {
     let world = World::new();
@@ -5069,8 +5080,13 @@ fn telemetry_is_rejected() {
         world.saw("socks", "datadoghq.com:443"),
         "正向对照没有经过档案线路"
     );
+    for inbound in ["127.0.0.1", WEB] {
+        let reply = via_host(inbound, at, "https://ab.chatgpt.com/");
+        assert_eq!(reply.1, "via-upstream", "{inbound}");
+    }
     for host in TELEMETRY {
         world.rejected(at, &format!("https://{host}/"), host);
+        world.rejected_by(WEB, at, &format!("https://{host}/"), host);
         assert!(!world.saw("socks", host), "上游收到了 {host}");
         assert!(
             !world.saw("dns", host) && !world.saw("doh", host),
