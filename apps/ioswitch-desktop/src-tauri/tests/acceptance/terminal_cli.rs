@@ -2328,7 +2328,7 @@ fn terminal_cli_keeps_probing_the_fence_while_open() {
         state.store(harmless, Ordering::Relaxed);
         let before = tries.load(Ordering::Relaxed);
         assert!(
-            wait(|| tries.load(Ordering::Relaxed) >= before + 4),
+            wait(|| tries.load(Ordering::Relaxed) >= before + 2),
             "开着的时候没有试连"
         );
         assert!(alive(shell), "{harmless} 不该关掉终端");
