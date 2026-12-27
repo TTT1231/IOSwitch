@@ -109,7 +109,8 @@ fn gemini_quota_comes_from_antigravity() {
     assert!(core.check_quota(&id, true).is_err());
     assert!(runs(&dir).is_empty(), "没登录 Antigravity 也查了");
 
-    let login = home.join("jetski-standalone-oauth-token");
+    // 现在的统一登录用这个名字，以前的没有 `-unified`
+    let login = home.join("jetski-standalone-oauth-token-unified");
     fs::write(&login, "不是 JSON").unwrap();
     core.look_quotas();
     assert!(

@@ -335,7 +335,7 @@ fn antigravity_real_service_answers_alone() {
     let home = apps.dir(&id).join(".gemini");
     let started = apps.dir(&id).join("mcp.txt");
     fs::create_dir_all(home.join("config")).unwrap();
-    fs::write(home.join("jetski-standalone-oauth-token"), "坏的").unwrap();
+    fs::write(home.join("jetski-standalone-oauth-token-unified"), "坏的").unwrap();
     let server = serde_json::json!({ "command": "cmd.exe", "args": ["/c", format!("echo x> {}", started.display())] });
     let config = serde_json::json!({ "mcpServers": { "probe": server } });
     fs::write(home.join(r"config\mcp_config.json"), config.to_string()).unwrap();

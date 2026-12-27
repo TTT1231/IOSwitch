@@ -34,12 +34,14 @@ pub(crate) fn prepare(account: &Path) -> io::Result<()> {
     fs::create_dir_all(account.join(FOLDER))
 }
 
-/// Antigravity 登录了没有。只看登录文件在不在，不读内容
+/// Antigravity 登录了没有。只看登录文件在不在，不读内容。统一登录和以前的登录各用一个名字
 pub(crate) fn antigravity_signed_in(account: &Path) -> bool {
-    account
-        .join(FOLDER)
-        .join("jetski-standalone-oauth-token")
-        .is_file()
+    const LOGIN: [&str; 2] = [
+        "jetski-standalone-oauth-token-unified",
+        "jetski-standalone-oauth-token",
+    ];
+    let home = account.join(FOLDER);
+    LOGIN.iter().any(|name| home.join(name).is_file())
 }
 
 /// 终端里的 `gemini` 登录了没有，登录了就给出邮箱。登录文件只看在不在，邮箱它另外记了一份。
