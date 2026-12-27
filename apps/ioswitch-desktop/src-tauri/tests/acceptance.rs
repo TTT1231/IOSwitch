@@ -2206,6 +2206,84 @@ fn ip_check_reports_unsupported_dns_and_rate_limits() {
     assert!(manager.recheck().is_err(), "没有运行时不能检查");
 }
 
+/// 久了没查过就在后台重查：查的时候旧结果照用，没查到的沿用上次的，查出问题才换掉
+#[test]
+fn ip_check_is_repeated_in_the_background() {
+    let mut world = World::new();
+    world.settings.ip_check = Some(check_plan());
+    world.settings.check_age = Duration::from_secs(1);
+    world.settings.check_retry = Duration::from_secs(1);
+    let manager = Manager::new(world.settings.clone());
+    manager.set_ipapi_key(Some("k1".into()));
+    let at = activate(&manager, &world.profile("A"), &[]);
+    let first = settled(&manager);
+    assert_eq!(first.status, ipcheck::Status::Passed, "{first:?}");
+
+    let asked = || {
+        let events = world.control("");
+        let all = events["check"].as_array().unwrap().iter();
+        all.filter(|x| x.as_str().unwrap().starts_with("/trace/"))
+            .count()
+    };
+    // 检测网站限流：又查了两轮，结果仍是上次的，中途也没有变回正在查
+    world.control("check_trace=limit");
+    let before = asked();
+    assert!(
+        wait(|| {
+            let check = manager.state().ip_check.unwrap();
+            assert_eq!(check.status, ipcheck::Status::Passed, "{check:?}");
+            asked() >= before + 6
+        }),
+        "没有在后台重查"
+    );
+
+    world.control("check_trace=ok&check_score=88");
+    assert!(
+        wait(|| {
+            let check = manager.state().ip_check.unwrap();
+            check.quality.is_some_and(|quality| quality.score == 88)
+        }),
+        "查到的新结果没有换上"
+    );
+    assert_eq!(manager.state().endpoint, Some(at), "重查不重启内核");
+    manager.stop().unwrap();
+}
+
+/// 订阅更新成功就跟着重查一次节点，节点没变也查；更新失败不查，上次的结果留着
+#[test]
+fn ip_check_follows_successful_updates() {
+    let mut world = World::new();
+    world.settings.ip_check = Some(check_plan());
+    world.airport(&proxies(&[node("出口", "socks5", world.port("socks"))]));
+    let core = world.open();
+    let id = core
+        .import_proxies(&[], &world.airport_url())
+        .unwrap()
+        .remove(0);
+    let work = core.create_profile("工作", &id, "出口").unwrap();
+    core.activate(&work).unwrap();
+    let first = settled(core.network());
+    assert_eq!(first.quality.unwrap().score, 6);
+
+    world.control("check_score=88");
+    world.airport("proxies: []");
+    assert!(core.update_proxy(&id).is_err());
+    thread::sleep(Duration::from_secs(2));
+    let check = core.network().state().ip_check.unwrap();
+    assert_eq!(check.quality.unwrap().score, 6, "更新失败不重查");
+
+    world.airport(&proxies(&[node("出口", "socks5", world.port("socks"))]));
+    core.update_proxy(&id).unwrap();
+    assert!(
+        wait(|| {
+            let check = core.network().state().ip_check.unwrap();
+            check.quality.is_some_and(|quality| quality.score == 88)
+        }),
+        "更新成功后没有重查"
+    );
+    core.stop().unwrap();
+}
+
 /// 有 ipapi.is 密钥才查，经档案线路带上出口和密钥；密钥无效时界面请用户重填，不影响判定。
 /// 填好密钥后只补查 ipapi.is，网站和 DNS 不重查
 #[test]
@@ -4971,6 +5049,141 @@ fn telemetry_is_rejected() {
     }
 }
 
+/// 内核正在用的防广告跟踪名单
+fn tracker_domains(world: &World) -> Vec<String> {
+    let file = world.run_dir().join("providers/ioswitch-trackers.yaml");
+    let rules: Yaml = serde_yaml_ng::from_str(&fs::read_to_string(file).unwrap()).unwrap();
+    rules["payload"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(|rule| rule.as_str().unwrap().strip_prefix("DOMAIN-SUFFIX,"))
+        .map(Into::into)
+        .collect()
+}
+
+const WEB: &str = "127.0.0.2";
+
+/// 默认就拦，只拦网页版的入口。名单里的域名和子域名都不会送到上游，也不解析
+#[test]
+fn trackers_are_rejected_only_for_the_web() {
+    let world = World::new();
+    let manager = Manager::new(world.settings.clone());
+    let at = activate(&manager, &world.profile("A"), &[]);
+    let domains = tracker_domains(&world);
+    assert_eq!(domains.len(), 47);
+    for domain in ["google-analytics.com", "clarity.ms", "doubleclick.net"] {
+        assert!(domains.iter().any(|item| item == domain), "{domain}");
+    }
+    for domain in &domains {
+        for host in [domain.clone(), format!("sub.{domain}")] {
+            world.rejected_by(WEB, at, &format!("https://{host}/"), &host);
+        }
+    }
+    let events = world.control("");
+    for kind in ["socks", "dns", "doh"] {
+        for event in event_names(&events, kind) {
+            let leaked = domains.iter().any(|domain| event.contains(domain.as_str()));
+            assert!(!leaked, "{kind} 收到了 {event}");
+        }
+    }
+
+    // 名字像的和故意不拦的照常打开
+    for host in [
+        "connect.facebook.net",
+        "www.googletagmanager.com",
+        "notclarity.ms",
+    ] {
+        let url = format!("https://{host}/");
+        assert_eq!(via_host(WEB, at, &url).1, "via-upstream", "{host}");
+    }
+    for host in ["www.google-analytics.com", "clarity.ms", "doubleclick.net"] {
+        assert_eq!(via(at, &format!("https://{host}/")).1, "via-upstream");
+        assert!(world.saw("socks", &format!("{host}:443")), "{host}");
+    }
+}
+
+/// 经网页版入口建一条一直在传数据的隧道，读到第一个字节才返回
+fn web_stream(at: Endpoint, host: &str) -> Child {
+    let mut stream = Command::new("curl.exe")
+        .args(["-s", "-N", "-p", "--noproxy", "", "-x"])
+        .arg(format!("http://{WEB}:{}", at.proxy_port))
+        .arg(format!("http://{host}/slow"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let body = stream.stdout.as_mut().unwrap();
+    body.read_exact(&mut [0; 1]).unwrap();
+    stream
+}
+
+/// 运行中切换马上生效，内核不重启；没在运行时切换，下次启动按新的来
+#[test]
+fn trackers_switch_applies_without_restarting() {
+    let world = World::new();
+    let source = world.dir.join("nodes.yaml");
+    fs::write(
+        &source,
+        proxies(&[node("出口", "socks5", world.port("socks"))]),
+    )
+    .unwrap();
+    let core = world.open();
+    let id = import_file(&core, &source);
+    let profile = core.create_profile("工作", &id, "出口").unwrap();
+    assert!(core.snapshot().block_trackers, "应该默认打开");
+    core.activate(&profile).unwrap();
+    let running = |core: &Core| core.snapshot().manager.endpoint.unwrap();
+    let at = running(&core);
+    let url = "https://www.clarity.ms/";
+    let rejected = |at| world.rejected_by(WEB, at, url, "www.clarity.ms");
+    let opens = |at| assert_eq!(via_host(WEB, at, url).1, "via-upstream");
+    rejected(at);
+
+    core.set_block_trackers(false).unwrap();
+    assert!(!core.snapshot().block_trackers);
+    opens(at);
+
+    // 已经连着的跟踪域名断开，别的网页和终端不受影响
+    let mut tracker = web_stream(at, "live.clarity.ms");
+    let mut page = web_stream(at, "live.test");
+    let (mut terminal, _body) = long_stream(at);
+    core.set_block_trackers(true).unwrap();
+    assert!(
+        wait(|| tracker.try_wait().unwrap().is_some()),
+        "旧连接还在用"
+    );
+    assert!(page.try_wait().unwrap().is_none(), "别的网页断开了");
+    assert!(terminal.try_wait().unwrap().is_none(), "终端断开了");
+    for stream in [&mut page, &mut terminal] {
+        let _ = stream.kill();
+        let _ = stream.wait();
+    }
+    rejected(at);
+    assert_eq!(running(&core), at, "切换时重启了内核");
+    assert_eq!(cores(), [at.core_pid]);
+
+    // 规则写不进去：报错，开关和拦截都保持原样
+    let file = world.run_dir().join("providers/ioswitch-trackers.yaml");
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert!(core.set_block_trackers(false).is_err());
+    assert!(core.snapshot().block_trackers);
+    rejected(at);
+    fs::remove_dir(&file).unwrap();
+
+    core.stop().unwrap();
+    core.set_block_trackers(false).unwrap();
+    drop(core);
+    let core = world.open();
+    assert!(!core.snapshot().block_trackers, "重新打开后忘了");
+    core.activate(&profile).unwrap();
+    opens(running(&core));
+    core.stop().unwrap();
+    core.set_block_trackers(true).unwrap();
+    core.activate(&profile).unwrap();
+    rejected(running(&core));
+}
+
 #[test]
 fn ipv6_target_is_rejected() {
     let world = World::new();
@@ -5871,6 +6084,8 @@ fn node_change_rebuilds_core() {
     let mut profile = first.profile("A");
     let old = activate(&manager, &profile, &[first.app("app")]);
     let pids = first.app_dumps("app").map(|dump| pid(&dump));
+    // 退出前先查一次，`alive` 才会握住它们，之后进程号被别的程序重用也不会认错
+    assert!(alive(old.core_pid) && pids.iter().all(|pid| alive(*pid)));
     assert!(
         manager
             .state()

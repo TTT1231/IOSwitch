@@ -278,6 +278,8 @@ export interface Snapshot {
     webrtc_guard: boolean;
     /** 网页版的语言跟随出口地区 */
     follow_language: boolean;
+    /** 网页版拒绝广告和跟踪的域名 */
+    block_trackers: boolean;
     /** Windows 和终端的时区跟随出口，`timezone_failed` 是没能改 */
     follow_timezone: boolean;
     timezone_failed: boolean;

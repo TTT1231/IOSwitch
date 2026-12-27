@@ -101,6 +101,9 @@ struct Record {
     /// 默认收藏的图标放过一次了
     #[serde(default)]
     icons: bool,
+    /// 定位默认拒绝过一次了
+    #[serde(default)]
+    location: bool,
 }
 
 /// 网站语言和浏览器菜单怎么处理
@@ -330,6 +333,10 @@ impl UserData {
             // 图标放不进去不影响打开，下次再试
             record.icons = icons::add(&self.profile().join("Favicons"), &ICONS).is_ok();
         }
+        if fresh || !record.location {
+            deny_location(&mut prefs);
+            record.location = true;
+        }
         if self.browser == Browser::Edge {
             if fresh || !record.new_tab {
                 clean_new_tab(&mut prefs);
@@ -486,6 +493,18 @@ fn clean_hot_news(prefs: &mut Value) {
     // 键名写的是 Copilot 建议，管的是「显示必应热点」
     choose(prefs, "ntp.show_copilot_suggestions_toggle", false.into());
     choose(prefs, "ntp.topsites_open_in_new_tab", false.into());
+}
+
+/// 网站要定位时直接拒绝，不弹窗问。点了允许，网站拿到的是电脑的真实位置
+fn deny_location(prefs: &mut Value) {
+    let values = &mut object(prefs, "profile")
+        .entry("default_content_setting_values")
+        .or_insert_with(|| json!({}));
+    if !values.is_object() {
+        **values = json!({});
+    }
+    // 1 是允许，2 是拒绝，3 是询问
+    values["geolocation"] = 2.into();
 }
 
 /// 有些设置没有单独的键，Edge 只记在用户做过的选择里
@@ -841,6 +860,29 @@ mod tests {
             round(&data, Language::Unknown);
             assert_eq!(shown(), Some(false));
             assert!(!file.exists());
+        }
+    }
+
+    /// 以前就有的账号也拒绝一次，别的权限留着。用户自己再打开的不动
+    #[test]
+    fn location_is_denied_only_once() {
+        for browser in Browser::ALL {
+            let temp = Temp::new(&format!("location-{}", browser.folder()));
+            let data = UserData::new(&temp.0, browser);
+            fs::create_dir_all(data.profile()).unwrap();
+            let old = json!({"profile": {"default_content_setting_values": {"notifications": 2}}});
+            data.save(&old).unwrap();
+            let values = || {
+                let prefs = data.preferences().unwrap();
+                prefs["profile"]["default_content_setting_values"].clone()
+            };
+            round(&data, Language::Unknown);
+            assert_eq!(values(), json!({"notifications": 2, "geolocation": 2}));
+            change(&data, |prefs| {
+                prefs["profile"]["default_content_setting_values"]["geolocation"] = 3.into();
+            });
+            round(&data, Language::Unknown);
+            assert_eq!(values()["geolocation"], 3);
         }
     }
 
