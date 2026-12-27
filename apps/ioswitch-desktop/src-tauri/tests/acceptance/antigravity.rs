@@ -112,7 +112,7 @@ pub(super) fn stand_in(world: &World) -> DesktopOptions {
         "@if not \"%~1\"==\"\" echo %~1> \"%USERPROFILE%\\link.txt\"\r\n\
          @if exist \"%USERPROFILE%\\running\" exit\r\n\
          @type nul > \"%USERPROFILE%\\running\"\r\n\
-         @echo %GEMINI_CLI_HOME%[%AGY_CLI_FORCE_FILE_TOKEN_STORAGE%][%HTTPS_PROXY%]> \"%USERPROFILE%\\env.txt\"\r\n\
+         @echo [%AGY_CLI_FORCE_FILE_TOKEN_STORAGE%][%HTTPS_PROXY%]> \"%USERPROFILE%\\env.txt\"\r\n\
          @start \"\" \"{}\" \"--user-data-dir=%USERPROFILE%\\window\" --no-first-run \
          --proxy-server=http://127.0.0.1:9 --window-position=-32000,-32000 about:blank\r\n\
          :next\r\n\
@@ -217,7 +217,7 @@ fn antigravity_keeps_accounts_apart_and_lets_updates_finish() {
     let port = core.snapshot().manager.endpoint.unwrap().proxy_port;
     for id in [&a, &b] {
         let shown = fs::read_to_string(apps.dir(id).join("env.txt")).unwrap();
-        let expected = format!("{}[true][http://127.0.0.1:{port}]", apps.dir(id).display());
+        let expected = format!("[true][http://127.0.0.1:{port}]");
         assert_eq!(shown.trim(), expected);
         assert!(apps.dir(id).join(".gemini").is_dir());
         assert!(!apps.dir(id).join(".codex").exists());

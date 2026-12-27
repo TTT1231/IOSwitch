@@ -1,4 +1,4 @@
-//! 用 npm 装的命令行工具：`cli/codex` 和 `cli/gemini` 排在 PATH 前面，再从这里找到用户原来的。
+//! 用 npm 装的命令行工具：`cli/codex` 排在 PATH 前面，再从这里找到用户原来的。
 
 use std::{
     ffi::{OsStr, OsString},

@@ -62,7 +62,7 @@ pub struct SavedProfile {
     /// 默认 CLI 账号的编号，终端里的 `codex` 用它的数据
     #[serde(default)]
     pub cli: Option<String>,
-    /// 同上，`gemini` 用的
+    /// 同上，`agy` 用的
     #[serde(default)]
     pub gemini_cli: Option<String>,
 }

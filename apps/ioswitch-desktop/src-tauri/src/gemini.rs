@@ -1,22 +1,27 @@
 //! 每个 Gemini 账号有自己的一份数据，放在账号目录的 `.gemini` 里，和平时用户目录下的一样。
-//! 终端里的 `gemini` 和 Antigravity 都用它，但各登各的。用户目录下的 `.gemini` 不读也不改。
+//! 终端里的 `agy` 和 Antigravity 都用它，但各登各的。用户目录下的 `.gemini` 不读也不改。
 
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
 
-use ioswitch_terminal::gemini;
-use serde_json::Value;
+use ioswitch_terminal::agy;
 
 use crate::{
     accounts::Platform,
     app::{Core, lock},
 };
 
-pub(crate) const FOLDER: &str = ".gemini";
-/// Antigravity 的登录默认存在 Windows 凭据管理器里，不分目录，几个账号会互相覆盖
-const TOKEN_FILES: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+pub(crate) const FOLDER: &str = agy::FOLDER;
+/// `agy` 的数据，在 `.gemini` 里
+pub(crate) const AGY: &str = "antigravity-cli";
+/// 登录文件。统一登录和以前的登录各用一个名字，最后一个是空的，标明用的是统一登录
+const AGY_LOGIN: [&str; 3] = [
+    "antigravity-oauth-token-unified",
+    "antigravity-oauth-token",
+    "antigravity-oauth-token-unified-session",
+];
 /// 开发工具默认把东西放在用户目录里。Antigravity 只认用户目录，换掉以后要把它们指回原来的，
 /// 不然 `cargo` 会重新下载工具链，npm 读不到用户的配置。Git 和 SSH 不看这个变量，不用管
 const TOOLS: [(&str, &str); 7] = [
@@ -34,34 +39,69 @@ pub(crate) fn prepare(account: &Path) -> io::Result<()> {
     fs::create_dir_all(account.join(FOLDER))
 }
 
-/// Antigravity 登录了没有。只看登录文件在不在，不读内容。统一登录和以前的登录各用一个名字
-pub(crate) fn antigravity_signed_in(account: &Path) -> bool {
-    const LOGIN: [&str; 2] = [
+/// 账号在哪里登录的，额度就问谁
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Login {
+    Antigravity,
+    Agy,
+}
+
+/// 两边都登录了算 Antigravity 的。只看登录文件在不在，不读内容
+pub(crate) fn login(account: &Path) -> Option<Login> {
+    const ANTIGRAVITY: [&str; 2] = [
         "jetski-standalone-oauth-token-unified",
         "jetski-standalone-oauth-token",
     ];
     let home = account.join(FOLDER);
-    LOGIN.iter().any(|name| home.join(name).is_file())
+    let any = |dir: &Path, names: &[&str]| names.iter().any(|name| dir.join(name).is_file());
+    if any(&home, &ANTIGRAVITY) {
+        Some(Login::Antigravity)
+    } else {
+        any(&home.join(AGY), &AGY_LOGIN[..2]).then_some(Login::Agy)
+    }
 }
 
-/// 终端里的 `gemini` 登录了没有，登录了就给出邮箱。登录文件只看在不在，邮箱它另外记了一份。
-/// 用密钥登录的没有邮箱
-pub(crate) fn cli_signed_in(account: &Path) -> Option<Option<String>> {
-    let home = account.join(FOLDER);
-    let read = |name: &str| -> Value {
-        let text = fs::read(home.join(name)).unwrap_or_default();
-        serde_json::from_slice(&text).unwrap_or_default()
-    };
-    if home.join("oauth_creds.json").is_file() {
-        let email = read("google_accounts.json")["active"]
-            .as_str()
-            .map(Into::into);
-        return Some(email);
+/// 在后台问 `agy` 时用的数据目录，只有登录是账号的。直接用账号的那份，会启动用户配的 MCP 程序，
+/// 用户这时打开的 `agy` 还会接到后台的这个上，查完就断了
+pub(crate) struct Lent(PathBuf);
+
+impl Lent {
+    /// 登录文件是硬链接过去的，不读内容
+    pub fn new(account: &Path) -> io::Result<Self> {
+        let home = account.join(FOLDER);
+        let lent = Self(home.join(r"ioswitch\agy"));
+        fs::create_dir_all(lent.0.join(AGY))?;
+        lent.clear();
+        for name in AGY_LOGIN {
+            let login = home.join(AGY).join(name);
+            if login.is_file() {
+                fs::hard_link(login, lent.0.join(AGY).join(name))?;
+            }
+        }
+        Ok(lent)
     }
-    // 这个文件里也放 MCP 的登录，要看选的是不是密钥
-    let key = home.join("gemini-credentials.json").is_file()
-        && read("settings.json")["security"]["auth"]["selectedType"] == "gemini-api-key";
-    key.then_some(None)
+
+    pub fn dir(&self) -> &Path {
+        &self.0
+    }
+
+    /// 它启动好以后把端口和口令写在这里
+    pub fn service(&self) -> PathBuf {
+        self.0.join(AGY).join(r"daemon\cli-server.json")
+    }
+
+    fn clear(&self) {
+        for name in AGY_LOGIN {
+            let _ = fs::remove_file(self.0.join(AGY).join(name));
+        }
+        let _ = fs::remove_file(self.service());
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 /// Antigravity 要多设的变量。它没有单独指定数据目录的办法，只能把用户目录换成账号的
@@ -69,10 +109,9 @@ pub(crate) fn desktop_vars(account: &Path) -> Vec<(String, String)> {
     let real = std::env::var_os("USERPROFILE").map(PathBuf::from);
     tools(real.as_deref(), |name| std::env::var_os(name).is_some())
         .into_iter()
-        .chain(gemini::vars(account))
         .chain([
             ("USERPROFILE".into(), account.to_string_lossy().into_owned()),
-            (TOKEN_FILES.into(), "true".into()),
+            (agy::FILES.into(), "true".into()),
         ])
         .collect()
 }
@@ -90,9 +129,9 @@ fn tools(user: Option<&Path>, set: impl Fn(&str) -> bool) -> Vec<(String, String
 }
 
 impl Core {
-    /// 这个档案的终端用的 `GEMINI_CLI_HOME`。没有默认账号时放在一个文件下面，谁也建不出来，
+    /// 这个档案的终端里 `agy` 用哪个账号的目录。没有默认账号时放在一个文件下面，谁也建不出来，
     /// 不会冒出一份不属于任何账号的数据
-    pub fn gemini_home(&self, profile: &str) -> PathBuf {
+    pub fn agy_home(&self, profile: &str) -> PathBuf {
         let _data = self.use_web_data();
         let _codex = self.use_codex();
         let (id, root) = {
@@ -108,7 +147,7 @@ impl Core {
             (account.id.clone(), self.browsers_root(&inner.saved))
         };
         let home = root.join(id);
-        // 硬盘没插或建不了时目录不存在，敲 `gemini` 时会说没有账号，别的命令照常用
+        // 硬盘没插或建不了时目录不存在，敲 `agy` 时会说没有账号，别的命令照常用
         if self.ready_browsers_dir().is_ok() {
             let _ = prepare(&home);
         }
@@ -119,6 +158,40 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_login_is_lent_and_taken_back() {
+        let account = std::env::temp_dir().join(format!("ioswitch-lent-{}", std::process::id()));
+        let home = account.join(FOLDER);
+        let own = home.join(AGY);
+        fs::create_dir_all(&own).unwrap();
+        // 退出登录后，标记可能还在
+        fs::write(own.join(AGY_LOGIN[2]), "").unwrap();
+        assert_eq!(login(&account), None);
+        fs::write(own.join(AGY_LOGIN[0]), "登录").unwrap();
+        assert_eq!(login(&account), Some(Login::Agy));
+
+        let names = |dir: &Path| {
+            let files = fs::read_dir(dir).unwrap().flatten();
+            let mut names: Vec<_> = files.map(|file| file.file_name()).collect();
+            names.sort();
+            names
+        };
+        // 上次没来得及收回的
+        let left = home.join(r"ioswitch\agy").join(AGY);
+        fs::create_dir_all(&left).unwrap();
+        fs::write(left.join(AGY_LOGIN[1]), "旧的").unwrap();
+        let lent = Lent::new(&account).unwrap();
+        assert!(lent.dir().starts_with(&home));
+        assert_eq!(names(&left), names(&own));
+        drop(lent);
+        assert!(names(&left).is_empty());
+        assert_eq!(names(&own).len(), 2, "把账号的登录删了");
+
+        fs::write(home.join("jetski-standalone-oauth-token-unified"), "").unwrap();
+        assert_eq!(login(&account), Some(Login::Antigravity));
+        fs::remove_dir_all(account).unwrap();
+    }
 
     #[test]
     fn tools_keep_using_the_real_user_folder() {

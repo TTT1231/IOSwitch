@@ -497,14 +497,14 @@ impl Core {
         });
     }
 
-    /// 终端打开时从这里问 `codex` 和 `gemini` 用哪个目录
+    /// 终端打开时从这里问 `codex` 和 `agy` 用哪个目录
     pub(crate) fn serve_homes(self: &Arc<Self>) {
         let core = Arc::downgrade(self);
         self.manager.set_homes(Arc::new(move |profile: &str| {
             let core = core.upgrade()?;
             Some(Homes {
                 codex: core.codex_home(profile),
-                gemini: core.gemini_home(profile),
+                agy: core.agy_home(profile),
             })
         }));
     }

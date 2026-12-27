@@ -1,6 +1,7 @@
 //! `ioswitch`：IOSwitch 的命令行。和桌面端同版安装，不另存档案，也不启动内核。
 //! 帮助、版本和状态写标准输出，错误和提醒写标准错误，不混进业务命令的输出。
 
+mod agy;
 mod args;
 mod check;
 mod claude;
@@ -11,7 +12,6 @@ mod connect;
 mod ctrl;
 mod curl;
 mod detect;
-mod gemini;
 mod helper;
 mod open;
 mod path;
@@ -42,8 +42,8 @@ fn main() -> ExitCode {
     if codex::invoked() {
         return codex::run(args);
     }
-    if gemini::invoked() {
-        return gemini::run(args);
+    if agy::invoked() {
+        return agy::run(args);
     }
     if curl::invoked() {
         return curl::run(args);
@@ -55,7 +55,7 @@ fn main() -> ExitCode {
         Some(fence::COMMAND) => return fence_run(&args[1..]),
         Some("__path") => return path::run(&args[1..]),
         Some("__close") => return close::run(&args[1..]),
-        // 构建时生成 cli/ssh 和旁边的 cli/claude、cli/codex、cli/gemini
+        // 构建时生成 cli/ssh 和旁边的 cli/claude、cli/codex、cli/agy
         Some("__shims") if args.len() == 2 => {
             return match ssh::install(std::path::Path::new(&args[1])) {
                 Ok(()) => ExitCode::SUCCESS,

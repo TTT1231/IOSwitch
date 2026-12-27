@@ -4,13 +4,13 @@
 #[cfg(test)]
 use clean_env as _;
 
+pub mod agy;
 pub mod check;
 pub mod claude;
 pub mod codex;
 pub mod env;
 #[cfg(windows)]
 pub mod fence;
-pub mod gemini;
 #[cfg(windows)]
 pub mod links;
 pub mod npm;

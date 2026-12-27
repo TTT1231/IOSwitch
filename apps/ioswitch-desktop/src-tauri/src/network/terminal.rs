@@ -25,8 +25,9 @@ use super::{
 };
 use crate::accounts::Platform;
 use ioswitch_terminal::{
+    agy,
     check::{self, EXPIRED},
-    env, fence, gemini,
+    env, fence,
     pipe::{self, Listener, Pipe, Wait},
     process::{self as terminal_process, Process},
     protocol::{self, Launch, LaunchReply, Shell, Stage, StartPlan},
@@ -233,8 +234,8 @@ impl Shared {
                     .into_iter()
                     .chain(homes.iter().flat_map(|homes| {
                         let codex = homes.codex.to_string_lossy().into_owned();
-                        std::iter::once((env::CODEX_HOME.into(), codex))
-                            .chain(gemini::vars(&homes.gemini))
+                        let agy = homes.agy.to_string_lossy().into_owned();
+                        [(env::CODEX_HOME.into(), codex), (agy::HOME.into(), agy)]
                     }))
                     .collect(),
                 job,
@@ -256,7 +257,7 @@ impl Shared {
                     cwd: app.cwd.as_deref(),
                     zone: zone.as_deref(),
                     codex: homes.as_ref().map(|homes| &*homes.codex),
-                    gemini: homes.as_ref().map(|homes| &*homes.gemini),
+                    agy: homes.as_ref().map(|homes| &*homes.agy),
                     temp: &temp,
                 },
             );

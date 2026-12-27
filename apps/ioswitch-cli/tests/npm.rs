@@ -1,4 +1,4 @@
-//! `cli/codex` 和 `cli/gemini`：真实的 ioswitch.exe 副本启动假的 codex 和 gemini，看它们收到什么
+//! `cli/codex` 和 `cli/agy`：真实的 ioswitch.exe 副本启动假的 codex 和 agy，看它们收到什么
 #![cfg(windows)]
 
 use std::{os::windows::process::CommandExt, process::Command};
@@ -60,55 +60,65 @@ fn codex_gets_a_powershell_its_sandbox_can_start() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// `cli/gemini`：账号的目录在才启动用户原来的 gemini，参数和退出码原样。不在时说清楚，不启动
+/// `cli/agy`：替用户加上默认账号的数据目录，登录存成文件，参数和退出码原样。账号不在时说清楚，不启动
 #[test]
-fn gemini_runs_only_with_an_account() {
-    let root = std::env::temp_dir().join(format!("ioswitch gemini 测试 {}", protocol::ticket()));
-    let main = root.join(r"npm\node_modules\@google\gemini-cli\bundle\gemini.js");
-    std::fs::create_dir_all(main.parent().unwrap()).unwrap();
-    std::fs::write(root.join(r"npm\gemini.cmd"), "@exit /b 9\r\n").unwrap();
-    std::fs::write(
-        &main,
-        "console.log(JSON.stringify(process.argv.slice(2))); process.exitCode = 3;",
-    )
-    .unwrap();
+fn agy_uses_the_default_account() {
+    let root = std::env::temp_dir().join(format!("ioswitch agy 测试 {}", protocol::ticket()));
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // 前面多出来的参数 Cmd 不管，命令行能原样显示
+    let cmd = std::env::var_os("ComSpec").unwrap();
+    std::fs::copy(cmd, bin.join("agy.exe")).unwrap();
     let made = Command::new(env!("CARGO_BIN_EXE_ioswitch"))
         .arg("__shims")
         .arg(root.join(r"cli\ssh"))
         .status()
         .unwrap();
     assert!(made.success());
-    let own = root.join(r"cli\gemini");
-    let args = ["-p", "两行\n和 \"引号\""];
-    let run = |home: Option<&str>| {
-        let rest = std::env::var_os("PATH").unwrap_or_default();
-        let dirs = [own.clone(), root.join("npm")];
-        let path = std::env::join_paths(dirs.into_iter().chain(std::env::split_paths(&rest)));
-        let mut command = Command::new(own.join("gemini.exe"));
+    let own = root.join(r"cli\agy");
+    let run = |home: Option<&str>, dirs: &[&std::path::Path]| {
+        let mut command = Command::new(own.join("agy.exe"));
         command
-            .args(args)
-            .env("PATH", path.unwrap())
-            .env_remove("GEMINI_CLI_HOME")
+            .args([
+                "/d",
+                "/c",
+                "echo %CMDCMDLINE%[%AGY_CLI_FORCE_FILE_TOKEN_STORAGE%]& exit 3",
+            ])
+            .env("PATH", std::env::join_paths(dirs).unwrap())
+            .env("LOCALAPPDATA", root.join("local"))
+            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "false")
+            .env_remove("IOSWITCH_AGY")
             .creation_flags(NO_WINDOW);
         if let Some(home) = home {
-            command.env("GEMINI_CLI_HOME", root.join(home));
+            command.env("IOSWITCH_AGY", root.join(home));
         }
         command.output().unwrap()
     };
-    // 没指定目录的是用户自己的终端，不管
-    for home in [Some("npm"), None] {
-        let output = run(home);
-        assert_eq!(output.status.code(), Some(3), "{output:?}");
-        let got: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(got, args);
-    }
+    let both = [&*own, &*bin];
+    let output = run(Some("bin"), &both);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    let (data, user) = (shown.find("--gemini_dir="), shown.find("/d /c"));
+    assert!(data.is_some() && data < user, "没有放在前面：{shown}");
+    assert!(shown.contains(r"\bin\.gemini"), "{shown}");
+    assert!(shown.contains("[true]"), "{shown}");
+    // 没指定账号的，例如 Antigravity 的终端，什么都不加
+    let output = run(None, &both);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        !shown.contains("gemini_dir") && shown.contains("[false]"),
+        "{shown}"
+    );
     // 目录没了，和放在一个文件下面、谁也建不出来的
-    for home in ["gone", r"npm\gemini.cmd\none"] {
-        let output = run(Some(home));
+    for home in ["gone", r"bin\agy.exe\none"] {
+        let output = run(Some(home), &both);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let shown = String::from_utf8_lossy(&output.stderr);
         assert!(shown.contains("没有默认的 Gemini 账号"), "{shown}");
         assert!(output.stdout.is_empty() && !root.join("gone").exists());
     }
+    let output = run(Some("bin"), &both[..1]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("没有找到 agy"));
     let _ = std::fs::remove_dir_all(root);
 }

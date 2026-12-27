@@ -172,7 +172,7 @@ fn start(
             cwd: Some(cwd),
             zone: prepared.timezone.as_deref(),
             codex: Some(&prepared.codex),
-            gemini: Some(&prepared.gemini),
+            agy: Some(&prepared.agy),
             temp: &temp,
         },
     );

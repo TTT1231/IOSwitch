@@ -164,6 +164,8 @@ pub struct Settings {
     pub codex: Option<(PathBuf, Vec<OsString>)>,
     /// 测试用：代替 Antigravity 后台程序的程序和参数。为空时用电脑上装的
     pub antigravity_service: Option<(PathBuf, Vec<OsString>)>,
+    /// 测试用：代替 `agy` 的程序和参数。为空时用电脑上装的
+    pub agy: Option<(PathBuf, Vec<OsString>)>,
     /// 改 Windows 的时区。为空时不改，测试不能动电脑的时区
     pub zone: Option<Arc<Keeper>>,
 }
@@ -205,6 +207,7 @@ impl Settings {
             accounts_dir: None,
             codex: None,
             antigravity_service: None,
+            agy: None,
             zone: None,
         }
     }
@@ -298,14 +301,14 @@ pub type Linker = Arc<dyn Fn(&str) + Send + Sync>;
 /// 官方程序查到的账号和额度
 pub(crate) enum Answers {
     Codex(codex::Answer),
-    Antigravity(antigravity::Answer),
+    Gemini(antigravity::Answer),
 }
 
-/// 终端里的 `codex` 和 `gemini` 用哪个目录
+/// 终端里的 `codex` 和 `agy` 用哪个目录
 #[derive(Clone)]
 pub struct Homes {
     pub codex: PathBuf,
-    pub gemini: PathBuf,
+    pub agy: PathBuf,
 }
 
 /// 参数是档案编号
@@ -622,7 +625,7 @@ impl Manager {
         *lock(&self.0.linker) = Some(linker);
     }
 
-    /// 受管终端里的 `codex` 和 `gemini` 用哪个数据目录。没设时不动用户的变量
+    /// 受管终端里的 `codex` 和 `agy` 用哪个数据目录。没设时不动用户的变量
     pub fn set_homes(&self, homes: FindHomes) {
         *lock(&self.0.homes) = Some(homes);
     }
@@ -805,9 +808,13 @@ impl Manager {
         self.0.ask_codex(home)
     }
 
-    /// 让 Antigravity 自带的程序查账号和额度，`vars` 是用这个账号的数据要设的变量
-    pub fn ask_antigravity(&self, vars: &[(String, String)]) -> Result<antigravity::Answer, Error> {
-        self.0.ask_antigravity(vars)
+    /// 在哪登录的就让谁查账号和额度，`account` 是账号自己的目录
+    pub(crate) fn ask_gemini(
+        &self,
+        account: &Path,
+        login: crate::gemini::Login,
+    ) -> Result<antigravity::Answer, Error> {
+        self.0.ask_gemini(account, login)
     }
 
     /// 这个账号的桌面应用开着，或者正在打开
@@ -2110,12 +2117,12 @@ fn apply_proxy_env(command: &mut Command, at: Endpoint, cli: Option<&Path>) {
     command.env_clear().envs(profile_env(at, cli));
 }
 
-/// 以 ioswitch 自己的环境为底，只改代理相关的变量，再接上 SSH、Claude Code 和 Codex。规则和受管终端、普通连接共用
+/// 以 ioswitch 自己的环境为底，只改代理相关的变量，再接上 SSH 和几个命令行工具。规则和受管终端、普通连接共用
 fn profile_env(at: Endpoint, cli: Option<&Path>) -> Vec<(OsString, OsString)> {
     let mut env = ioswitch_terminal::env::build(std::env::vars_os(), at.proxy_port);
     let ssh = cli.map(ioswitch_terminal::ssh::dir);
     if let Some(ssh) = ssh.filter(|dir| dir.join("ssh.exe").is_file()) {
-        ioswitch_terminal::gemini::attach(&mut env, &ioswitch_terminal::gemini::dir(&ssh));
+        ioswitch_terminal::agy::attach(&mut env, &ioswitch_terminal::agy::dir(&ssh));
         ioswitch_terminal::codex::attach(&mut env, &ioswitch_terminal::codex::dir(&ssh));
         ioswitch_terminal::claude::attach(&mut env, &ioswitch_terminal::claude::dir(&ssh));
         ioswitch_terminal::ssh::attach(&mut env, &ssh);
