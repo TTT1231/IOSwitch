@@ -588,7 +588,7 @@ impl Moved {
             let _ = rename(&to, &from);
         }
         for (_, to) in self.copied {
-            let _ = fs::remove_dir_all(to);
+            let _ = delete(&to);
         }
     }
 
@@ -597,7 +597,7 @@ impl Moved {
         for (from, _) in self.copied {
             // 先改名，没删完的留下来也不会当成账号数据
             let gone = from.with_extension(DELETING);
-            let _ = fs::remove_dir_all(rename(&from, &gone).map_or(from, |()| gone));
+            let _ = delete(&rename(&from, &gone).map_or(from, |()| gone));
         }
     }
 }
@@ -629,7 +629,7 @@ fn relocate_with(
                 let partial = target.with_extension(DELETING);
                 let copied = copy(&source, &partial).and_then(|()| fs::rename(&partial, &target));
                 if let Err(error) = copied {
-                    let _ = fs::remove_dir_all(partial);
+                    let _ = delete(&partial);
                     return Err(error);
                 }
                 moved.copied.push((source, target));
@@ -676,13 +676,38 @@ pub fn unretire(gone: &Path) {
     let _ = fs::rename(gone, gone.with_extension(""));
 }
 
+/// 删掉整个账号目录。Windows 会在 Antigravity 的用户目录里建 `INetCache\Content.IE5` 这种链接，
+/// 不让列出里面的内容，`remove_dir_all` 碰到就停下，登录数据会留在后面，所以要先单独去掉链接
+pub fn delete(dir: &Path) -> io::Result<()> {
+    fs::remove_dir_all(dir).or_else(|_| {
+        unlink(dir)?;
+        fs::remove_dir_all(dir)
+    })
+}
+
+/// 去掉目录里的全部链接，不动它们指向的内容
+fn unlink(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let (path, kind) = {
+            let entry = entry?;
+            (entry.path(), entry.file_type()?)
+        };
+        if kind.is_symlink() {
+            fs::remove_dir(&path).or_else(|_| fs::remove_file(&path))?;
+        } else if kind.is_dir() {
+            unlink(&path)?;
+        }
+    }
+    Ok(())
+}
+
 /// 上次没删完的，打开软件时接着删
 pub fn sweep(root: &Path) {
     for entry in fs::read_dir(root).into_iter().flatten().flatten() {
         let path = entry.path();
         let id = path.file_stem().unwrap_or_default().to_string_lossy();
         if path.extension().is_some_and(|ext| ext == DELETING) && valid_id(&id) {
-            let _ = fs::remove_dir_all(&path);
+            let _ = delete(&path);
         }
     }
 }
@@ -1199,5 +1224,53 @@ mod tests {
         fs::create_dir_all(temp.0.join("other.deleting")).unwrap();
         sweep(&temp.0);
         assert!(!gone.exists() && temp.0.join("other.deleting").exists());
+    }
+
+    #[test]
+    fn links_that_cannot_be_listed_do_not_stop_deletion() {
+        let temp = Temp::new("unlisted");
+        let (dir, outside) = (temp.0.join("01234567"), temp.0.join("outside"));
+        for dir in [&dir.join(r"INetCache\IE"), &outside] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("keep"), "x").unwrap();
+        }
+        let run = |program: &str, args: &[&std::ffi::OsStr]| {
+            let done = std::process::Command::new(program)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{program} {done:?}");
+        };
+        for (name, target) in [
+            ("Content.IE5", &dir.join(r"INetCache\IE")),
+            ("out", &outside),
+        ] {
+            let link = dir.join("INetCache").join(name);
+            let (link, target) = (link.as_os_str(), target.as_os_str());
+            run(
+                "cmd",
+                &[
+                    "/d".as_ref(),
+                    "/c".as_ref(),
+                    "mklink".as_ref(),
+                    "/J".as_ref(),
+                    link,
+                    target,
+                ],
+            );
+            // 和 Windows 自己建的一样，谁都不能列出
+            run(
+                "icacls",
+                &[
+                    link,
+                    "/deny".as_ref(),
+                    "*S-1-1-0:(RD)".as_ref(),
+                    "/L".as_ref(),
+                ],
+            );
+        }
+        assert!(fs::remove_dir_all(&dir).is_err(), "已经不用单独处理了");
+        delete(&dir).unwrap();
+        assert!(!dir.exists() && outside.join("keep").exists());
     }
 }

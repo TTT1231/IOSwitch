@@ -173,7 +173,7 @@ export interface ManagerState {
     ip_check: IpCheck | null;
     apps: string[];
     web: WebState[];
-    /** 账号的 ChatGPT 桌面应用，`open` 为假时还在打开 */
+    /** 账号的桌面应用，`open` 为假时还在打开 */
     desktop: { account: string; open: boolean }[];
     subscriptions: Subscription[];
     /** 线路连续连不上：机场节点连不上，或者机场节点通、出口节点连不上 */
@@ -191,6 +191,8 @@ export interface Profile {
     accounts: SavedAccount[];
     /** 默认 CLI 账号的编号，终端里的 `codex` 用它 */
     cli: string | null;
+    /** 同上，`gemini` 用的 */
+    gemini_cli: string | null;
 }
 
 export interface Node {
@@ -282,14 +284,15 @@ export interface Snapshot {
     /** 浏览器数据的存放位置，`browsers_moved` 是用户自己选的 */
     browsers_dir: string;
     browsers_moved: boolean;
-    /** 自动打开时没能打开的：网页版、ChatGPT，和 ChatGPT 里点开的网页。`seq` 递增 */
+    /** 自动打开时没能打开的：网页版、桌面应用，和桌面应用里点开的网页。`seq` 递增 */
     web_failures: { seq: number; what: "web" | "desktop" | "link"; account: string; message: string }[];
     /** 终端里打开的网页，等用户选账号。认不出平台时 `kind` 为空，只是打开浏览器时 `host` 是空的 */
     link: { seq: number; host: string; path: string; kind: Platform | null } | null;
-    /** 最近一次拦下从外面打开的 ChatGPT，递增的编号 */
-    outside: number | null;
-    /** 拦不拦从外面打开的 ChatGPT */
+    /** 最近一次拦下从外面打开的桌面应用，`seq` 递增 */
+    outside: { seq: number; kind: Platform } | null;
+    /** 拦不拦从外面打开的 */
     guard_chatgpt: boolean;
+    guard_antigravity: boolean;
     /** GPT 账号的额度，按账号编号 */
     quotas: Record<string, Quota>;
 }

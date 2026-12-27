@@ -8,7 +8,8 @@
             "target/release/cli/ioswitch.exe": "cli/ioswitch.exe",
             "target/release/cli/ssh/": "cli/ssh/",
             "target/release/cli/claude/": "cli/claude/",
-            "target/release/cli/codex/": "cli/codex/"
+            "target/release/cli/codex/": "cli/codex/",
+            "target/release/cli/gemini/": "cli/gemini/"
         },
         "windows": { "nsis": { "installerHooks": "windows/hooks.nsh" } }
     }

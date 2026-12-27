@@ -11,6 +11,7 @@ use std::{
     ffi::OsString,
     io,
     net::Ipv4Addr,
+    os::windows::io::AsHandle,
     path::{Path, PathBuf},
     sync::{Arc, Weak, atomic::Ordering},
     thread,
@@ -18,13 +19,14 @@ use std::{
 };
 
 use ioswitch_terminal::{
+    links,
     process::{Suspended, spawn_detached},
     webrtc,
 };
 use serde::Serialize;
 
 use super::{
-    Error, Kind, ManagedChild, RunningApp, Shared, Stage, Status,
+    Error, Kind, ManagedChild, RunningApp, Shared, Stage, Status, desktop,
     instance::Ticket,
     ipcheck::IpCheck,
     lock, next_instance,
@@ -54,7 +56,7 @@ const LINK_WAIT: Duration = Duration::from_secs(60);
 /// Edge 的扩展提示在窗口出现几秒后弹出，机器忙时更久
 const NOTICE: Duration = Duration::from_secs(30);
 const NOTICE_WATCH: Duration = Duration::from_millis(50);
-/// ChatGPT 里点开的网页，等浏览器窗口出来、带到前面最多花这么久
+/// 桌面应用里点开的网页，等浏览器窗口出来、带到前面最多花这么久
 const RAISE: Duration = Duration::from_secs(10);
 /// 这么久看不到窗口才算关了，避开浏览器自己重启的间隙
 const GONE: Duration = Duration::from_secs(1);
@@ -82,6 +84,8 @@ pub(super) struct Web {
     pub account: String,
     pub browser: Browser,
     pub check: Option<Checked>,
+    /// 看着它里面点开的 Antigravity，丢弃后就不看了
+    apps: Option<links::Watch>,
 }
 
 /// 登记启动的结果
@@ -303,7 +307,7 @@ impl Shared {
         Ok(())
     }
 
-    /// 从 ChatGPT 里点开的网页，前台是 ChatGPT，浏览器会开在它后面，要带到前面。
+    /// 从桌面应用里点开的网页，前台是它，浏览器会开在它后面，要带到前面。
     /// 用户已经切到别的窗口就不抢
     fn raise_browser(self: &Arc<Self>, launch: &Launch, job: &Arc<Job>) {
         if launch.link.is_none() || !self.in_desktop(&launch.account) {
@@ -330,7 +334,7 @@ impl Shared {
         });
     }
 
-    /// 用户正在用这个账号的 ChatGPT 窗口
+    /// 用户正在用这个账号的桌面应用
     fn in_desktop(&self, account: &str) -> bool {
         let job = {
             let inner = lock(&self.inner);
@@ -384,6 +388,7 @@ impl Shared {
                 account: launch.account.clone(),
                 browser: launch.browser,
                 check: None,
+                apps: None,
             }),
             desktop: None,
         });
@@ -582,6 +587,18 @@ impl Shared {
         let command = self
             .command(ticket, launch, args, last)
             .ok_or_else(|| problem(CHANGED))?;
+        // 要在作业里有进程之前看着。看不了也照常打开
+        let linker = lock(&self.app_linker).clone();
+        let apps = linker.and_then(|linker| {
+            let account = launch.account.clone();
+            let found = move |pid| {
+                let link = desktop::ANTIGRAVITY_LINK;
+                if let Some(url) = links::intercept_app(pid, desktop::is_antigravity, link) {
+                    linker(&account, &url);
+                }
+            };
+            links::watch_new(ticket.job().as_handle(), found).ok()
+        });
         let mut inner = lock(&self.inner);
         let known = inner.state.exit_ip;
         let app = inner
@@ -601,6 +618,7 @@ impl Shared {
         app.stage = Stage::Running;
         if let Some(web) = &mut app.web {
             web.check = Some(checked);
+            web.apps = apps;
         }
         ticket.finish();
         inner.refresh_apps();

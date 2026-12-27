@@ -75,13 +75,14 @@ fn shown_path(url: &str) -> String {
 impl Platform {
     /// 登录这个平台要打开的网站
     fn of(host: &str) -> Option<Self> {
-        const SITES: [(&str, Platform); 6] = [
+        const SITES: [(&str, Platform); 7] = [
             ("openai.com", Platform::Gpt),
             ("chatgpt.com", Platform::Gpt),
             ("claude.ai", Platform::Claude),
             ("claude.com", Platform::Claude),
             ("anthropic.com", Platform::Claude),
             ("google.com", Platform::Gemini),
+            ("antigravity.google", Platform::Gemini),
         ];
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         SITES
@@ -213,6 +214,7 @@ mod tests {
             ("CLAUDE.com.", Some(Platform::Claude)),
             ("console.anthropic.com", Some(Platform::Claude)),
             ("accounts.google.com", Some(Platform::Gemini)),
+            ("antigravity.google", Some(Platform::Gemini)),
             ("github.com", None),
             ("notclaude.ai", None),
             ("claude.ai.evil.test", None),

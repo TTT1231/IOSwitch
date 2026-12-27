@@ -26,7 +26,7 @@ use super::{
 use crate::accounts::Platform;
 use ioswitch_terminal::{
     check::{self, EXPIRED},
-    env, fence,
+    env, fence, gemini,
     pipe::{self, Listener, Pipe, Wait},
     process::{self as terminal_process, Process},
     protocol::{self, Launch, LaunchReply, Shell, Stage, StartPlan},
@@ -128,8 +128,8 @@ impl Shared {
             let ticket = Ticket::new(self, session.run_id.clone(), id, job);
             (ticket, session.endpoint.proxy_port, session.profile.clone())
         };
-        let codex = lock(&self.codex).clone();
-        let codex = codex.and_then(|home| home(&profile));
+        let homes = lock(&self.homes).clone();
+        let homes = homes.and_then(|find| find(&profile));
         let cancelled = || !ticket.current();
 
         // 打开窗口，让它运行助手。控制台窗口由桌面直接创建，助手一开始就在作业里
@@ -231,9 +231,10 @@ impl Shared {
                 extra: zone
                     .map(|zone| ("TZ".into(), zone))
                     .into_iter()
-                    .chain(codex.map(|codex| {
-                        let codex = codex.to_string_lossy().into_owned();
-                        (env::CODEX_HOME.into(), codex)
+                    .chain(homes.iter().flat_map(|homes| {
+                        let codex = homes.codex.to_string_lossy().into_owned();
+                        std::iter::once((env::CODEX_HOME.into(), codex))
+                            .chain(gemini::vars(&homes.gemini))
                     }))
                     .collect(),
                 job,
@@ -254,7 +255,8 @@ impl Shared {
                     badge: badge.unwrap_or_default(),
                     cwd: app.cwd.as_deref(),
                     zone: zone.as_deref(),
-                    codex: codex.as_deref(),
+                    codex: homes.as_ref().map(|homes| &*homes.codex),
+                    gemini: homes.as_ref().map(|homes| &*homes.gemini),
                     temp: &temp,
                 },
             );

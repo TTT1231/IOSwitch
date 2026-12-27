@@ -10,8 +10,10 @@ pub mod codex;
 pub mod env;
 #[cfg(windows)]
 pub mod fence;
+pub mod gemini;
 #[cfg(windows)]
 pub mod links;
+pub mod npm;
 #[cfg(windows)]
 pub mod pipe;
 #[cfg(windows)]

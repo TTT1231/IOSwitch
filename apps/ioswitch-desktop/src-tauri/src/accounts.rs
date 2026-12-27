@@ -34,6 +34,15 @@ impl Platform {
             Self::Gemini => "Gemini",
         }
     }
+
+    /// 账号能打开的桌面应用。没接上的为空
+    pub(crate) fn app(self) -> Option<&'static str> {
+        match self {
+            Self::Gpt => Some("ChatGPT"),
+            Self::Gemini => Some("Antigravity"),
+            Self::Claude => None,
+        }
+    }
 }
 
 /// 只存这几项。网站的登录状态都在浏览器自己的目录里，IOSwitch 不读
@@ -64,7 +73,7 @@ pub struct BrowserEntry {
 pub enum Failed {
     Web,
     Desktop,
-    /// ChatGPT 里点开的网页
+    /// 桌面应用里点开的网页
     Link,
 }
 
@@ -78,7 +87,7 @@ pub struct WebFailure {
     pub message: String,
 }
 
-/// 换线路时关掉的网页版和 ChatGPT，新线路通过后重新打开。只记在内存里
+/// 换线路时关掉的网页版和桌面应用，新线路通过后重新打开。只记在内存里
 #[derive(Default)]
 pub(crate) struct Reopen {
     profile: String,
@@ -159,7 +168,7 @@ impl Core {
         self.web_data.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// 关掉全部网页版和 ChatGPT，等正在打开的停下来，之后不会再有程序用这些数据
+    /// 关掉全部网页版和桌面应用，等正在打开的停下来，之后不会再有程序用这些数据
     fn claim_web_data(&self) -> Result<RwLockWriteGuard<'_, ()>, String> {
         let close = || {
             let state = self.manager.state();
@@ -175,7 +184,7 @@ impl Core {
             close();
             match self.web_data.try_write() {
                 Err(TryLockError::WouldBlock) if Instant::now() >= end => {
-                    return Err("网页版和 ChatGPT 还没关完，请稍后再试".into());
+                    return Err("网页版和桌面应用还没关完，请稍后再试".into());
                 }
                 Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(50)),
                 Ok(guard) => {
@@ -273,7 +282,7 @@ impl Core {
     }
 
     /// 每一类分开显示，各自不重名就行。大小写不同也算重名。
-    /// 档案里第一个 GPT 账号自动成为默认 CLI 账号，加完就能用 `codex`
+    /// 档案里第一个 GPT、Gemini 账号自动成为默认 CLI 账号，加完就能用 `codex`、`gemini`
     pub fn add_account(
         &self,
         profile: &str,
@@ -307,20 +316,21 @@ impl Core {
                     kind.name()
                 ));
             }
-            if kind == Platform::Gpt && !accounts.iter().any(|item| item.kind == kind) {
-                profile.cli = Some(id.clone());
-            }
+            let first = !accounts.iter().any(|item| item.kind == kind);
             accounts.push(Account {
                 id: id.clone(),
                 kind,
                 name: name.into(),
                 browser,
             });
+            if first && let Some(cli) = profile.cli_slot(kind) {
+                *cli = Some(id.clone());
+            }
             Ok(id.clone())
         })
     }
 
-    /// 先关掉它的浏览器和 ChatGPT，再删掉账号和它的全部数据。数据还被占用时什么都不删。
+    /// 先关掉它的浏览器和桌面应用，再删掉账号和它的全部数据。数据还被占用时什么都不删。
     /// 删的是默认 CLI 账号时由 `heir` 接替，没给就不再有默认的
     pub fn remove_account(
         &self,
@@ -328,14 +338,16 @@ impl Core {
         id: &str,
         heir: Option<&str>,
     ) -> Result<(), String> {
-        let heir = {
+        let (kind, heir) = {
             let inner = lock(&self.inner);
             let saved = inner.saved.find(profile)?;
-            find(saved, id)?;
-            let default = saved.cli.as_deref() == Some(id);
+            let kind = find(saved, id)?.kind;
+            let default = saved.cli_id(kind) == Some(id);
             let heir = heir.filter(|heir| default && *heir != id);
-            heir.map(|heir| saved.gpt(heir)).transpose()?;
-            heir
+            if let Some(heir) = heir {
+                saved.of_kind(heir, kind)?;
+            }
+            (kind, heir)
         };
         let _data = self.use_web_data();
         let _codex = self.use_codex();
@@ -347,15 +359,18 @@ impl Core {
         let result = self.update(|saved| {
             let profile = saved.find_mut(profile)?;
             profile.accounts.retain(|account| account.id != id);
-            if profile.cli.as_deref() == Some(id) {
-                profile.cli = heir.map(Into::into);
+            if let Some(cli) = profile
+                .cli_slot(kind)
+                .filter(|cli| cli.as_deref() == Some(id))
+            {
+                *cli = heir.map(Into::into);
             }
             Ok(())
         });
         if let Some(gone) = gone {
             match result {
                 // 没删完的下次打开软件时接着删
-                Ok(()) => drop(fs::remove_dir_all(gone)),
+                Ok(()) => drop(files::delete(&gone)),
                 Err(_) => files::unretire(&gone),
             }
         }
@@ -505,7 +520,7 @@ impl Core {
             .map_err(|error| error.to_string())
     }
 
-    /// 停掉旧线路之前调用。`change` 为真是用户换节点或换代理，记下开着的网页版和 ChatGPT；
+    /// 停掉旧线路之前调用。`change` 为真是用户换节点或换代理，记下开着的网页版和桌面应用；
     /// 重试沿用上次没来得及打开的名单；换到别的档案就清空
     pub(crate) fn note_open_web(&self, profile: &str, change: bool, same: bool) {
         let state = self.manager.state();

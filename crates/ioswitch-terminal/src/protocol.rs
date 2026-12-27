@@ -202,6 +202,8 @@ pub struct Prepared {
     /// 默认 CLI 账号的 Codex 数据目录，写进子 Shell 的 `CODEX_HOME`。
     /// 没有默认账号时是一个不存在的目录，`codex` 会自己报错
     pub codex: PathBuf,
+    /// 默认 CLI 账号的目录，写进子 Shell 的 `GEMINI_CLI_HOME`。没有默认账号时是一个不存在的目录
+    pub gemini: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
