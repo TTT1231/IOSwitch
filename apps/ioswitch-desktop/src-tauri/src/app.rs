@@ -96,6 +96,8 @@ pub struct Snapshot {
     pub webrtc_guard: bool,
     /// 网页版的语言跟随出口地区
     pub follow_language: bool,
+    /// 网页版拒绝广告和跟踪的域名
+    pub block_trackers: bool,
     /// Windows 的时区跟随出口，`timezone_failed` 是没能改
     pub follow_timezone: bool,
     pub timezone_failed: bool,
@@ -265,6 +267,9 @@ pub(crate) struct Saved {
     /// 网页版的语言不跟随出口地区
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub language_off: bool,
+    /// 关掉了网页版的防广告跟踪
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trackers_off: bool,
     /// Windows 的时区不跟随出口
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub timezone_off: bool,
@@ -638,6 +643,7 @@ impl Core {
             let _ = zone.restore();
         }
         let follow_timezone = !saved.timezone_off;
+        let block_trackers = !saved.trackers_off;
         let core = Arc::new(Self {
             clash_dir,
             download_timeout: settings.download_timeout,
@@ -673,6 +679,7 @@ impl Core {
             manager: Manager::new(settings),
         });
         core.manager.set_ipapi_key(ipapi_key);
+        let _ = core.manager.set_block_trackers(block_trackers);
         let _ = core.manager.follow_timezone(follow_timezone);
         core.sweep_accounts();
         {
@@ -745,6 +752,7 @@ impl Core {
             browsers: Self::browser_entries(&inner.saved),
             webrtc_guard: !inner.saved.webrtc_off,
             follow_language: !inner.saved.language_off,
+            block_trackers: !inner.saved.trackers_off,
             follow_timezone: !inner.saved.timezone_off,
             timezone_failed: self.manager.timezone_failed(),
             browsers_dir: self.browsers_root(&inner.saved).display().to_string(),
