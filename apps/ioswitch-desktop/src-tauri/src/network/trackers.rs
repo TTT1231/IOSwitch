@@ -2,8 +2,9 @@
 //! 参考 https://github.com/ByZain/Envara 的 electron/privacy-policy.mjs（MIT）。
 
 /// 故意不拦 connect.facebook.net 和 googletagmanager.com：Facebook 登录要用前一个，
-/// 有的网站靠后一个加载正常功能。不要加进来
-pub(super) const DOMAINS: [&str; 47] = [
+/// 有的网站靠后一个加载正常功能。HubSpot 的 hs-scripts.com 也一样，表单和聊天窗口都由它加载。
+/// 不要加进来
+pub(super) const DOMAINS: [&str; 58] = [
     // 统计
     "google-analytics.com",
     "hm.baidu.com",
@@ -15,6 +16,17 @@ pub(super) const DOMAINS: [&str; 47] = [
     "quantcount.com",
     "omtrdc.net",
     "2o7.net",
+    "hs-analytics.net",
+    // hubspot.com 本身有正常功能，只能按地区一个个写
+    "track.hubspot.com",
+    "track-na1.hubspot.com",
+    "track-na2.hubspot.com",
+    "track-na3.hubspot.com",
+    "track-eu1.hubspot.com",
+    "track-ap1.hubspot.com",
+    "cdn.usefathom.com",
+    "cdn-eu.usefathom.com",
+    "collect.usefathom.com",
     // 收集行为再转发
     "api.segment.io",
     "api.segment.com",
@@ -57,6 +69,7 @@ pub(super) const DOMAINS: [&str; 47] = [
     "outbrain.com",
     "adnxs.com",
     "amazon-adsystem.com",
+    "hsadspixel.net",
 ];
 
 pub(super) fn matches(host: &str) -> bool {
