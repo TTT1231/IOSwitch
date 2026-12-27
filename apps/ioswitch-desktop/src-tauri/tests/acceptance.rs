@@ -4840,6 +4840,36 @@ fn secret_is_not_exposed() {
     assert!(acl.contains(&format!("\\{user}:(")), "{acl}");
 }
 
+/// 上级目录给别的账户开了权限时，打开 IOSwitch 后只有自己和系统能访问，已有的文件也一样
+#[test]
+fn opening_closes_the_data_directory_to_other_accounts() {
+    let world = World::new();
+    let data = world.dir.join("data");
+    fs::create_dir_all(data.join("logs")).unwrap();
+    fs::write(data.join("logs/mihomo.log"), "旧的").unwrap();
+    let users = "*S-1-5-32-545:(OI)(CI)M";
+    let out = Command::new("icacls")
+        .arg(&data)
+        .args(["/grant", users])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let count = |path: &str| {
+        let out = Command::new("icacls")
+            .arg(data.join(path))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).matches(":(").count()
+    };
+    assert!(count("logs/mihomo.log") > 2);
+
+    let core = Core::open(data.clone(), None, None, world.settings.clone()).unwrap();
+    core.set_ipapi_key("0123456789abcdef").unwrap();
+    for path in ["", "logs", "logs/mihomo.log", "profiles.json"] {
+        assert_eq!(count(path), 2, "{path} 别的账户也能访问");
+    }
+}
+
 // ---- 路由与 DNS ----
 
 #[test]

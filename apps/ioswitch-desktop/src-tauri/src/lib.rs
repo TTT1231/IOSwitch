@@ -11,6 +11,7 @@ pub mod links;
 mod map;
 pub mod network;
 mod outside;
+mod private;
 pub mod proxies;
 pub mod quota;
 mod sqlite;

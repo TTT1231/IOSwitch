@@ -410,6 +410,14 @@ Edge 的新标签页默认不显示推广链接、网站导航、小工具、信
 - 同一次请求只算一次。在应用里删了对话，用量不会变少，删了账号就一起删掉。
 - 日期按电脑原来的时区算，不跟着节点变。
 
+## 本机数据
+
+代理、档案、密钥和日志存在 `%LOCALAPPDATA%\com.ioswitch.desktop`，只有你自己的 Windows 账户和系统能读写，别的账户都不行，包括 Codex 沙箱用的账户。
+
+- 每次打开 IOSwitch 时检查一遍，已有的文件也一起收紧。别的程序后来开的权限，下次打开时去掉。
+- 名字以 `before-accept-` 和 `before-move-` 开头的旧备份文件夹不动，原来谁能读现在还是谁能读。
+- 放在 `.ioswitch` 里的账号数据不在这里面，权限不变。
+
 ## 断网保护
 
 从 IOSwitch 打开的终端、`ioswitch -c` 的子 Shell、网页版、ChatGPT 和 Antigravity，以及它们启动的程序，只能经档案代理联网。绕过代理直连外网的，TCP、UDP、QUIC 和 IPv6 都由 Windows 拦下。其他程序只[拦直连 Claude 的和 Claude 自己的](#直连-claude-防护)，也不改系统网络和防火墙设置。

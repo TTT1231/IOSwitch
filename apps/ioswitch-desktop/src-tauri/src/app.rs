@@ -630,6 +630,9 @@ impl Core {
         clash_dir: Option<PathBuf>,
         settings: Settings,
     ) -> Arc<Self> {
+        // 每次打开都查一遍：旧版本留下的和别的程序后来开的权限也要去掉。
+        // 改不了时照常打开，这时文件和以前一样能用
+        let _ = crate::private::tighten(&data_dir);
         let log_file = settings.log_file.clone();
         let profiles_file = data_dir.join("profiles.json");
         let saved = Saved::load(&profiles_file);
