@@ -1,10 +1,11 @@
-//! GPT 账号的邮箱、套餐和额度。先看 Codex 自己写在对话记录里的，不用联网；
-//! 旧了或者用户点了刷新，才让官方的 `codex` 经档案线路查一次。
+//! 账号的邮箱、套餐和额度。GPT 的先看 Codex 自己写在对话记录里的，不用联网；
+//! 旧了或者用户点了刷新，才让官方的 `codex` 经档案线路查一次。Gemini 的没有写在本机，
+//! 每次都让 Antigravity 自带的程序查；终端里的 `gemini` 只有邮箱，查不到额度。
 //!
 //! 不读登录凭据，只看登录文件在不在。
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
@@ -20,7 +21,8 @@ use tauri::State;
 use crate::{
     accounts::Platform,
     app::{Core, blocking, lock, now_ms},
-    codex,
+    codex, gemini,
+    network::Answers,
 };
 
 /// 多久看一次本机的记录
@@ -33,7 +35,10 @@ const TAIL: u64 = 512 * 1024;
 const RECENT: usize = 5;
 /// 上次的结果，和账号的数据放在一起，删账号时一起删掉
 const FILE: &str = "quota.json";
-const SIGN_IN: &str = "需要重新登录";
+pub(crate) const SIGN_IN: &str = "需要重新登录";
+
+const NO_LIMITS: &str = "没有查到额度，请稍后再试";
+const WEEK: u64 = 7 * 24 * 60;
 
 /// 一段时间里的额度
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,8 +54,11 @@ pub struct Window {
 pub struct Quota {
     #[serde(skip_deserializing)]
     pub signed_in: bool,
+    /// 查得到额度。只登录了终端里的 `gemini` 就查不到
+    #[serde(skip_deserializing)]
+    pub limited: bool,
     pub email: Option<String>,
-    /// Codex 给的套餐代号，例如 `plus`
+    /// 官方给的套餐代号，例如 `plus`、`g1-pro-tier`
     pub plan: Option<String>,
     pub windows: Vec<Window>,
     /// 什么时候的数，毫秒
@@ -77,6 +85,8 @@ pub(crate) struct Quotas {
     seen: HashMap<String, (PathBuf, SystemTime)>,
     /// 上次联网查是什么时候
     asked: HashMap<String, u64>,
+    /// 开着 Antigravity 的，关了要重新查
+    used: HashSet<String>,
 }
 
 /// Codex 记的时间，固定是 `2026-12-26T18:56:31.573Z`
@@ -119,6 +129,64 @@ fn windows(limits: &Value) -> Vec<Window> {
             })
         })
         .collect()
+}
+
+/// 额度是多长时间的，单位分钟，例如 `5h`、`5-hour`、`weekly`
+fn length(name: &str) -> Option<u64> {
+    let name = name.to_lowercase();
+    let digits = |letter: char| letter.is_ascii_digit();
+    let (count, rest) = match name.find(digits) {
+        Some(start) => {
+            let rest = name[start..].trim_start_matches(digits);
+            let count = &name[start..name.len() - rest.len()];
+            (count.parse().ok()?, rest)
+        }
+        None => (if name.contains("five") { 5 } else { 1 }, name.as_str()),
+    };
+    let mut words = rest.split(|letter: char| !letter.is_ascii_alphabetic());
+    let minutes = words.find_map(|word| match word {
+        "h" | "hour" | "hours" | "hourly" => Some(60),
+        "d" | "day" | "days" | "daily" => Some(24 * 60),
+        "w" | "week" | "weeks" | "weekly" => Some(WEEK),
+        _ => None,
+    })?;
+    (count > 0).then(|| count * minutes)
+}
+
+/// Antigravity 查到的，只要 Gemini 自己的模型那一组。认不出是多长时间的不要
+fn gemini_windows(summary: &Value) -> Vec<Window> {
+    let groups = summary["response"]["groups"].as_array();
+    let own = groups.into_iter().flatten().find(|group| {
+        let name = group["displayName"].as_str().unwrap_or_default();
+        name.to_lowercase().contains("gemini")
+    });
+    let buckets = own.and_then(|group| group["buckets"].as_array());
+    let mut windows: Vec<Window> = vec![];
+    for bucket in buckets.into_iter().flatten() {
+        let names = ["window", "displayName"].iter();
+        let minutes = names
+            .filter_map(|name| bucket[*name].as_str())
+            .find_map(length);
+        let (Some(minutes), Some(left)) = (minutes, bucket["remainingFraction"].as_f64()) else {
+            continue;
+        };
+        if bucket["disabled"] == true {
+            continue;
+        }
+        let window = Window {
+            minutes,
+            used: ((1.0 - left) * 100.0).round().clamp(0.0, 100.0) as u32,
+            reset: bucket["resetTime"].as_str().and_then(millis),
+        };
+        // 一样长的几份，剩得最少的先用完
+        match windows.iter_mut().find(|item| item.minutes == minutes) {
+            Some(item) if item.used < window.used => *item = window,
+            Some(_) => {}
+            None => windows.push(window),
+        }
+    }
+    windows.sort_by_key(|window| window.minutes);
+    windows
 }
 
 fn text(value: &Value) -> Option<String> {
@@ -216,20 +284,64 @@ impl Core {
         (self.browsers_root(&inner.saved), ids)
     }
 
+    /// 能看到用量和额度的账号
+    pub(crate) fn counted_accounts(&self) -> (PathBuf, Vec<(String, Platform)>) {
+        let inner = lock(&self.inner);
+        let accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
+        let all = accounts.filter(|account| account.kind != Platform::Claude);
+        let all = all
+            .map(|account| (account.id.clone(), account.kind))
+            .collect();
+        (self.browsers_root(&inner.saved), all)
+    }
+
+    /// 退出登录以后，可能换另一个账号登录
+    fn forget_quota(&self, id: &str, dir: &Path, left: Quota) {
+        let mut quotas = lock(&self.quotas);
+        quotas.shown.insert(id.into(), left);
+        quotas.asked.remove(id);
+        quotas.seen.remove(id);
+        let _ = fs::remove_file(dir.join(FILE));
+    }
+
+    fn look_gemini(&self, id: String, dir: &Path) {
+        if !gemini::antigravity_signed_in(dir) {
+            let email = gemini::cli_signed_in(dir);
+            let left = Quota {
+                signed_in: email.is_some(),
+                email: email.flatten(),
+                ..Quota::default()
+            };
+            return self.forget_quota(&id, dir, left);
+        }
+        let open = self.manager.has_desktop(&id);
+        let mut quotas = lock(&self.quotas);
+        if open {
+            quotas.used.insert(id.clone());
+        }
+        let quota = quotas.shown.entry(id).or_default();
+        if !quota.limited {
+            *quota = Quota::load(dir);
+            quota.signed_in = true;
+            quota.limited = true;
+        }
+    }
+
     /// 看一遍本机的记录
     pub fn look_quotas(&self) {
-        let (root, ids) = self.gpt_accounts();
-        lock(&self.quotas).shown.retain(|id, _| ids.contains(id));
-        for id in ids {
+        let (root, all) = self.counted_accounts();
+        lock(&self.quotas)
+            .shown
+            .retain(|id, _| all.iter().any(|(own, _)| own == id));
+        for (id, kind) in all {
             let dir = root.join(&id);
+            if kind == Platform::Gemini {
+                self.look_gemini(id, &dir);
+                continue;
+            }
             let home = codex::home(&root, &id);
             if !home.join("auth.json").is_file() {
-                // 退出登录以后，可能换另一个账号登录
-                let mut quotas = lock(&self.quotas);
-                quotas.shown.insert(id.clone(), Quota::default());
-                quotas.asked.remove(&id);
-                quotas.seen.remove(&id);
-                let _ = fs::remove_file(dir.join(FILE));
+                self.forget_quota(&id, &dir, Quota::default());
                 continue;
             }
             let mut files = sessions(&home);
@@ -257,6 +369,7 @@ impl Core {
             if !quota.signed_in {
                 *quota = saved;
                 quota.signed_in = true;
+                quota.limited = true;
             }
             if found.is_some_and(|found| quota.take(found)) {
                 quota.save(&dir);
@@ -285,12 +398,25 @@ impl Core {
         let Some(run) = self.manager.run() else {
             return Err("请先激活档案".into());
         };
-        lock(&self.inner).saved.find(&run.profile)?.gpt(id)?;
+        let kind = {
+            let inner = lock(&self.inner);
+            let mut accounts = inner.saved.find(&run.profile)?.accounts.iter();
+            let account = accounts.find(|account| account.id == id);
+            account.ok_or("这个账号已经不存在")?.kind
+        };
+        if kind == Platform::Gemini && self.manager.has_desktop(id) {
+            return if force {
+                Err("请先停止 Antigravity，再刷新额度".into())
+            } else {
+                Ok(())
+            };
+        }
         {
             let now = now_ms();
             let mut quotas = lock(&self.quotas);
             let asked = quotas.asked.get(id).copied();
-            let Some(quota) = quotas.shown.get_mut(id).filter(|quota| quota.signed_in) else {
+            let force = force || quotas.used.contains(id);
+            let Some(quota) = quotas.shown.get_mut(id).filter(|quota| quota.limited) else {
                 return Err("还没有登录".into());
             };
             let fresh = |at: Option<u64>| at.is_some_and(|at| now.saturating_sub(at) < STALE);
@@ -301,11 +427,23 @@ impl Core {
             }
             quota.checking = true;
             quotas.asked.insert(id.into(), now);
+            quotas.used.remove(id);
         }
         // 查的时候不能换存放位置
         let _data = self.use_web_data();
         let root = self.browsers_root(&lock(&self.inner).saved);
-        let answer = self.manager.ask_codex(&codex::home(&root, id));
+        let answer = match kind {
+            Platform::Gemini => {
+                let vars = gemini::desktop_vars(&root.join(id));
+                self.manager
+                    .ask_antigravity(&vars)
+                    .map(Answers::Antigravity)
+            }
+            _ => self
+                .manager
+                .ask_codex(&codex::home(&root, id))
+                .map(Answers::Codex),
+        };
         let mut quotas = lock(&self.quotas);
         let Some(quota) = quotas.shown.get_mut(id) else {
             return Ok(());
@@ -314,13 +452,27 @@ impl Core {
         let done = answer
             .map_err(|error| error.to_string())
             .and_then(|answer| {
+                let answer = match answer {
+                    Answers::Codex(answer) => answer,
+                    Answers::Antigravity(answer) => {
+                        quota.email = Some(answer.email);
+                        quota.plan = answer.plan;
+                        let windows = gemini_windows(&answer.limits.unwrap_or_default());
+                        if windows.is_empty() {
+                            return Err(NO_LIMITS.into());
+                        }
+                        quota.windows = windows;
+                        quota.at = Some(now_ms());
+                        return Ok(());
+                    }
+                };
                 let account = &answer.account["account"];
                 if account.is_null() {
                     return Err(SIGN_IN.to_string());
                 }
                 quota.email = text(&account["email"]);
                 quota.plan = text(&account["planType"]).or(quota.plan.take());
-                let limits = answer.limits.map_err(|_| "没有查到额度，请稍后再试")?;
+                let limits = answer.limits.map_err(|_| NO_LIMITS)?;
                 quota.take(Found {
                     plan: text(&limits["rateLimits"]["planType"]),
                     windows: windows(&limits["rateLimits"]),
@@ -376,6 +528,43 @@ mod tests {
         ] {
             assert_eq!(millis(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn only_the_gemini_group_is_shown() {
+        for (name, minutes) in [
+            ("5h", Some(300)),
+            ("5-hour limit", Some(300)),
+            ("FIVE_HOUR", Some(300)),
+            ("weekly", Some(WEEK)),
+            ("7d", Some(WEEK)),
+            ("daily", Some(1440)),
+            ("Monthly", None),
+            ("gemini-3", None),
+            ("", None),
+        ] {
+            assert_eq!(length(name), minutes, "{name}");
+        }
+        let summary = serde_json::json!({ "response": { "groups": [
+            { "displayName": "Claude and GPT", "buckets": [{ "window": "5h", "remainingFraction": 0.1 }] },
+            { "displayName": "Gemini models", "buckets": [
+                { "window": "weekly", "remainingFraction": 0.4, "resetTime": "2027-01-01T00:00:00Z" },
+                { "window": "5h", "remainingFraction": 1 },
+                { "window": "5h", "remainingFraction": 0 },
+                { "window": "daily", "remainingFraction": 0.5, "disabled": true },
+                { "window": "someday", "remainingFraction": 0.5 },
+                { "window": "2d" },
+            ] },
+        ] } });
+        let windows: Vec<_> = gemini_windows(&summary)
+            .iter()
+            .map(|item| (item.minutes, item.used, item.reset))
+            .collect();
+        assert_eq!(
+            windows,
+            [(300, 100, None), (WEEK, 60, millis("2027-01-01T00:00:00Z"))]
+        );
+        assert!(gemini_windows(&Value::Null).is_empty());
     }
 
     #[test]

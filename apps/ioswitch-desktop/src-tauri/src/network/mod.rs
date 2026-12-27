@@ -1,5 +1,6 @@
 //! 单档案网络：生成 Mihomo 配置、管理内核和受管应用。
 
+mod antigravity;
 mod browser;
 pub mod clash;
 mod codex;
@@ -161,6 +162,8 @@ pub struct Settings {
     pub accounts_dir: Option<PathBuf>,
     /// 测试用：代替 `codex` 的程序和参数。为空时用电脑上装的
     pub codex: Option<(PathBuf, Vec<OsString>)>,
+    /// 测试用：代替 Antigravity 后台程序的程序和参数。为空时用电脑上装的
+    pub antigravity_service: Option<(PathBuf, Vec<OsString>)>,
     /// 改 Windows 的时区。为空时不改，测试不能动电脑的时区
     pub zone: Option<Arc<Keeper>>,
 }
@@ -201,6 +204,7 @@ impl Settings {
             antigravity: DesktopOptions::default(),
             accounts_dir: None,
             codex: None,
+            antigravity_service: None,
             zone: None,
         }
     }
@@ -290,6 +294,12 @@ pub type Updater = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// 接住受管终端里打开的外部网页
 pub type Linker = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// 官方程序查到的账号和额度
+pub(crate) enum Answers {
+    Codex(codex::Answer),
+    Antigravity(antigravity::Answer),
+}
 
 /// 终端里的 `codex` 和 `gemini` 用哪个目录
 #[derive(Clone)]
@@ -793,6 +803,19 @@ impl Manager {
     /// 让官方的 `codex` 查账号和额度，`home` 是账号的数据目录
     pub fn ask_codex(&self, home: &Path) -> Result<codex::Answer, Error> {
         self.0.ask_codex(home)
+    }
+
+    /// 让 Antigravity 自带的程序查账号和额度，`vars` 是用这个账号的数据要设的变量
+    pub fn ask_antigravity(&self, vars: &[(String, String)]) -> Result<antigravity::Answer, Error> {
+        self.0.ask_antigravity(vars)
+    }
+
+    /// 这个账号的桌面应用开着，或者正在打开
+    pub fn has_desktop(&self, account: &str) -> bool {
+        let inner = lock(&self.0.inner);
+        let apps = inner.session.iter().flat_map(|session| &session.children);
+        let mut desktops = apps.filter_map(|app| app.desktop.as_ref());
+        desktops.any(|desktop| desktop.account == account)
     }
 
     /// 让一个账号的桌面应用正常退出，没打开时什么也不做

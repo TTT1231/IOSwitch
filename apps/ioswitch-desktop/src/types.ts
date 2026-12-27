@@ -293,15 +293,17 @@ export interface Snapshot {
     /** 拦不拦从外面打开的 */
     guard_chatgpt: boolean;
     guard_antigravity: boolean;
-    /** GPT 账号的额度，按账号编号 */
+    /** GPT 和 Gemini 账号的登录和额度，按账号编号 */
     quotas: Record<string, Quota>;
 }
 
 export interface Quota {
     signed_in: boolean;
+    /** 查得到额度。只登录了终端里的 gemini 就查不到 */
+    limited: boolean;
     /** 联网查过一次才有 */
     email: string | null;
-    /** Codex 给的套餐代号 */
+    /** 官方给的套餐代号 */
     plan: string | null;
     /** 每段时间已用的百分比，`reset` 是恢复时间，毫秒 */
     windows: { minutes: number; used: number; reset: number | null }[];

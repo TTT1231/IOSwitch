@@ -1,4 +1,4 @@
-//! GPT 账号的额度。`codex` 用一段脚本代替，回的格式和真的一样。
+//! 账号的额度和用量。`codex` 和 Antigravity 的后台程序用一段脚本代替，回的格式和真的一样。
 
 use ioswitch_desktop_lib::{accounts::Platform, app::Core, browser::Browser, quota::Window};
 use ioswitch_terminal::{fence, process::Process};
@@ -35,6 +35,168 @@ fn runs(dir: &Path) -> Vec<Json> {
     lines.collect()
 }
 
+fn node_exe() -> PathBuf {
+    let found = Command::new("where.exe").arg("node.exe").output().unwrap();
+    let found = String::from_utf8_lossy(&found.stdout);
+    found.lines().next().unwrap().into()
+}
+
+/// 稍等一会儿才开始听，关掉输入就退出，和真的一样
+const SERVICE: &str = r#"
+const { appendFileSync, readFileSync } = require("node:fs");
+const dir = __dirname, args = process.argv.slice(2);
+const option = name => args.find(arg => arg.startsWith(`--${name}=`))?.split("=")[1];
+const { USERPROFILE, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: files, HTTPS_PROXY } = process.env;
+appendFileSync(dir + "/runs.txt", JSON.stringify({ pid: process.pid, USERPROFILE, files, HTTPS_PROXY, args }) + "\n");
+const replies = {
+    HasAuthToken: mode => mode === "out" ? { supportsUnifiedLogin: true } : { hasToken: true },
+    GetUserStatus: mode => ({ userStatus: mode === "error" ? {} : { email: "a@b.test", userTier: { id: "g1-pro-tier", name: "Google AI Pro" } } }),
+    RetrieveUserQuotaSummary: mode => ({ response: mode === "empty" ? {} : { groups: [{ displayName: "Gemini", buckets: [
+        { window: "5h", remainingFraction: 0.75, resetTime: "2027-01-01T00:00:00Z" }] }] } }),
+};
+const server = require("node:http").createServer((request, response) => {
+    const reply = replies[request.url.split("/").pop()];
+    const allowed = request.headers["x-codeium-csrf-token"] === option("csrf_token") && request.method === "POST";
+    response.writeHead(allowed ? 200 : 403, { "content-type": "application/json" });
+    response.end(JSON.stringify(allowed ? reply(readFileSync(dir + "/mode.txt", "utf8")) : {}));
+});
+setTimeout(() => server.listen(Number(option("http_server_port")), "127.0.0.1"), 1500);
+process.stdin.resume().on("end", () => { appendFileSync(dir + "/quit.txt", "x"); process.exit(); });
+"#;
+
+/// 只登录了终端里的 `gemini` 时只有邮箱；登录了 Antigravity 就让它自带的程序查，用账号自己的登录，
+/// 但不用它的对话和配置。Antigravity 开着时不查，关了再查
+#[test]
+fn gemini_quota_comes_from_antigravity() {
+    let mut world = World::new();
+    let dir = world.dir.clone();
+    fs::write(dir.join("service.js"), SERVICE).unwrap();
+    fs::write(dir.join("mode.txt"), "ok").unwrap();
+    world.settings.antigravity_service = Some((node_exe(), vec![dir.join("service.js").into()]));
+    world.settings.cli = Some(super::terminal_cli::cli(&world));
+    world.settings.antigravity = super::antigravity::stand_in(&world);
+    let core = world.open();
+    let file = dir.join("airport.yaml");
+    fs::write(
+        &file,
+        proxies(&[node("出口", "socks5", world.port("socks"))]),
+    )
+    .unwrap();
+    let proxy = import_file(&core, &file);
+    let profile = core.create_profile("工作", &proxy, "出口").unwrap();
+    let id = core
+        .add_account(&profile, Platform::Gemini, "主账号", Browser::Edge)
+        .unwrap();
+    let shown = || core.snapshot().quotas.get(&id).cloned().unwrap_or_default();
+    let home = dir.join("browsers").join(&id).join(".gemini");
+    fs::create_dir_all(&home).unwrap();
+    core.look_quotas();
+    assert!(!shown().signed_in);
+
+    // 只看在不在，不读内容
+    fs::write(home.join("oauth_creds.json"), "不是 JSON").unwrap();
+    fs::write(
+        home.join("google_accounts.json"),
+        r#"{"active":"cli@b.test","old":[]}"#,
+    )
+    .unwrap();
+    core.activate(&profile).unwrap();
+    core.look_quotas();
+    let cli = shown();
+    assert!(cli.signed_in && !cli.limited);
+    assert_eq!(cli.email.as_deref(), Some("cli@b.test"));
+    core.check_quotas();
+    assert!(core.check_quota(&id, true).is_err());
+    assert!(runs(&dir).is_empty(), "没登录 Antigravity 也查了");
+
+    // 现在的统一登录用这个名字，以前的没有 `-unified`
+    let login = home.join("jetski-standalone-oauth-token-unified");
+    fs::write(&login, "不是 JSON").unwrap();
+    core.look_quotas();
+    assert!(
+        shown().limited && shown().email.is_none(),
+        "两边可能不是同一个账号"
+    );
+    thread::scope(|scope| {
+        scope.spawn(|| core.check_quotas());
+        assert!(wait(|| !runs(&dir).is_empty()), "没有查");
+        assert!(shown().checking);
+        let run = &runs(&dir)[0];
+        let process = Process::open_query(run["pid"].as_u64().unwrap() as u32).unwrap();
+        assert!(fence::marked(&process).unwrap(), "没有断网标记");
+        assert_eq!(
+            run["USERPROFILE"],
+            home.parent().unwrap().to_string_lossy().as_ref()
+        );
+        assert_eq!(run["files"], "true");
+        let port = core.snapshot().manager.endpoint.unwrap().proxy_port;
+        assert_eq!(run["HTTPS_PROXY"], format!("http://127.0.0.1:{port}"));
+        let args = run["args"].to_string();
+        for own in ["--app_data_dir=ioswitch", "--config_dir=ioswitch/config"] {
+            assert!(args.contains(own), "会启动用户配的 MCP 程序：{args}");
+        }
+    });
+    let online = shown();
+    assert_eq!(online.email.as_deref(), Some("a@b.test"));
+    assert_eq!(online.plan.as_deref(), Some("g1-pro-tier"));
+    let used: Vec<_> = online
+        .windows
+        .iter()
+        .map(|item| (item.minutes, item.used))
+        .collect();
+    assert_eq!(used, [(300, 25)]);
+    assert!(!online.checking && online.problem.is_none());
+    assert!(dir.join("quit.txt").is_file(), "不是自己退出的");
+    core.check_quotas();
+    assert_eq!(runs(&dir).len(), 1, "刚查过又查");
+
+    for (mode, reason) in [
+        ("out", "需要重新登录"),
+        ("error", "没有查到账号"),
+        ("empty", "没有查到额度"),
+    ] {
+        fs::write(dir.join("mode.txt"), mode).unwrap();
+        let error = core.check_quota(&id, true).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(
+            (shown().windows, shown().at),
+            (online.windows.clone(), online.at)
+        );
+        assert_eq!(shown().problem, Some(error));
+    }
+    fs::write(dir.join("mode.txt"), "ok").unwrap();
+
+    let count = runs(&dir).len();
+    core.open_desktop(&id).unwrap();
+    core.look_quotas();
+    core.check_quotas();
+    assert!(
+        core.check_quota(&id, true)
+            .unwrap_err()
+            .contains("Antigravity")
+    );
+    assert_eq!(runs(&dir).len(), count, "开着时也查了");
+    core.close_desktop(&id);
+    core.look_quotas();
+    core.check_quotas();
+    assert_eq!(runs(&dir).len(), count + 1, "关了没有查");
+    assert!(shown().problem.is_none());
+    core.check_quotas();
+    assert_eq!(runs(&dir).len(), count + 1);
+
+    core.stop().unwrap();
+    drop(core);
+    let core: Arc<Core> = world.open();
+    core.look_quotas();
+    let quota = core.snapshot().quotas.remove(&id).unwrap();
+    assert_eq!(quota.email, online.email);
+    fs::remove_file(login).unwrap();
+    core.look_quotas();
+    let quota = core.snapshot().quotas.remove(&id).unwrap();
+    assert_eq!(quota.email.as_deref(), Some("cli@b.test"));
+    assert!(quota.windows.is_empty() && !quota.limited);
+}
+
 /// 先用本机的记录，旧了才查一次；查的时候用账号自己的数据，走档案代理，带断网标记。
 /// 查不到时留着原来的数，退出登录后不再显示
 #[test]
@@ -43,13 +205,7 @@ fn quota_comes_from_local_records_then_codex() {
     let dir = world.dir.clone();
     fs::write(dir.join("codex.js"), CODEX).unwrap();
     fs::write(dir.join("mode.txt"), "ok").unwrap();
-    let node_exe = Command::new("where.exe").arg("node.exe").output().unwrap();
-    let node_exe = String::from_utf8_lossy(&node_exe.stdout)
-        .lines()
-        .next()
-        .unwrap()
-        .to_string();
-    world.settings.codex = Some((node_exe.into(), vec![dir.join("codex.js").into()]));
+    world.settings.codex = Some((node_exe(), vec![dir.join("codex.js").into()]));
     world.settings.cli = Some(super::terminal_cli::cli(&world));
     let core = world.open();
     let file = dir.join("airport.yaml");
@@ -186,6 +342,18 @@ fn usage_is_counted_for_each_account() {
     write(&a, "r2", 20);
     write(&b, "r3", 3);
     write(&claude, "r4", 900);
+    // Codex 的记录不会算到 Gemini 头上，它自己的在 `.gemini` 里
+    let gemini = add(Platform::Gemini, "一号");
+    write(&gemini, "r5", 900);
+    let chats = world
+        .dir
+        .join("browsers")
+        .join(&gemini)
+        .join(r".gemini\tmp\x\chats");
+    fs::create_dir_all(&chats).unwrap();
+    let script = "console.log(JSON.stringify({ id: 'm', timestamp: new Date().toISOString(), type: 'gemini', model: 'gemini-x', tokens: { input: 30, cached: 20, output: 5, thoughts: 4 } }))";
+    let line = Command::new("node").args(["-e", script]).output().unwrap();
+    fs::write(chats.join("session-a.jsonl"), line.stdout).unwrap();
     core.look_usage();
     let today = |core: &Core| {
         let report = core.usage();
@@ -200,10 +368,10 @@ fn usage_is_counted_for_each_account() {
         all.sort_by_key(|item| item.1);
         all
     };
-    let wanted = [(b.clone(), 10), (a.clone(), 134)];
+    let wanted = [(b.clone(), 10), (gemini.clone(), 19), (a.clone(), 134)];
     assert_eq!(today(&core), wanted);
     let report = core.usage();
-    assert_eq!(report.accounts.len(), 2);
+    assert_eq!(report.accounts.len(), 3);
     let [row] = &report.accounts[&a].rows[..] else {
         panic!("{report:?}");
     };
@@ -221,6 +389,6 @@ fn usage_is_counted_for_each_account() {
     assert_eq!(today(&core), wanted);
     core.remove_account(&profile, &a, None).unwrap();
     core.look_usage();
-    assert_eq!(today(&core), wanted[..1]);
+    assert_eq!(today(&core), wanted[..2]);
     assert!(!world.dir.join("disk").join(&a).exists(), "又建出来了");
 }
