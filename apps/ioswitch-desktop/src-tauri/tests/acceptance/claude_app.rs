@@ -280,7 +280,7 @@ fn window(apps: &Apps, id: &str) -> PathBuf {
     apps.dir(id).join(format!("Claude-{id}"))
 }
 
-/// 应用和 Cowork 的虚拟机固定用的代理
+/// 应用和 Cowork 的虚拟机固定用的代理。也不让它自己更新
 fn pinned(apps: &Apps, id: &str) -> String {
     let dir = apps.dir(id).join(r"Local\Claude-3p\configLibrary");
     let read = |name: &str| -> Json {
@@ -288,7 +288,9 @@ fn pinned(apps: &Apps, id: &str) -> String {
         serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
     };
     let used = read("_meta")["appliedId"].as_str().unwrap().to_owned();
-    read(&used)["egressProxyUrl"].as_str().unwrap().into()
+    let used = read(&used);
+    assert_eq!(used["disableAutoUpdates"], true);
+    used["egressProxyUrl"].as_str().unwrap().into()
 }
 
 /// 没有 `--type=` 的 Claude 桌面应用进程
@@ -332,6 +334,12 @@ fn claude_real_app_runs_side_by_side() {
         let log = window(&apps, id).join(r"logs\main.log");
         let written = || fs::read_to_string(&log).is_ok_and(|text| text.contains(&line));
         assert!(wait_long(written), "没有固定到档案的代理");
+        // 更新由 Windows 下载，会用真实 IP
+        let quiet = || {
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            text.contains("[updater] Auto-updates disabled")
+        };
+        assert!(wait_long(quiet), "还会自己更新");
     }
     let close = format!("(Get-Process -Id {}).CloseMainWindow()", roots[0]);
     let closed = Command::new("powershell.exe")
