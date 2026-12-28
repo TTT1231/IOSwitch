@@ -242,9 +242,10 @@ fn switching_takes_effect_on_the_next_command() {
     type_into(managed, &say("agy /d /c call agylog 1", "agy1"));
     assert_eq!([lab.used("codex-1"), lab.used("codex-p1")], [&*a, &a]);
     assert_eq!(lab.used("agy-1"), x);
-    type_into(managed, "claude 1");
+    type_into(managed, &say("claude 1", "claude1"));
     enter("claude p1");
     assert_eq!([lab.used("claude-1"), lab.used("claude-p1")], [&*c, &c]);
+    lab.said("claude1");
     assert!(!lab.said("first").contains("IOSwitch"), "没换过也说了");
 
     assert_eq!(lab.switch(&b), nothing(Some("codex")));
