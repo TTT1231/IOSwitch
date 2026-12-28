@@ -11,6 +11,8 @@ pub mod claude;
 pub mod codex;
 pub mod commands;
 #[cfg(windows)]
+pub mod cowork;
+#[cfg(windows)]
 pub mod direct;
 pub mod env;
 #[cfg(windows)]

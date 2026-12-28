@@ -55,6 +55,7 @@ fn stand_in(world: &World) -> DesktopOptions {
             .into_iter()
             .chain([app.into()])
             .collect(),
+        cowork: Some(world.dir.join("cowork")),
         ..DesktopOptions::default()
     }
 }
@@ -86,12 +87,23 @@ fn claude_keeps_accounts_apart() {
         let roots = apps.using(&window(&apps, id));
         assert_eq!(roots.len(), 1, "窗口数据没有分开");
         assert!(fence::marked(&Process::open_query(roots[0]).unwrap()).unwrap());
+        // Cowork 的服务只在它自己认的位置找虚拟机，应用写在窗口数据里的要能在那里看到
+        fs::write(window(&apps, id).join(r"vm_bundles\disk"), "").unwrap();
+        assert!(cowork(&apps, id).join(r"vm_bundles\disk").is_file());
     }
     let mut names = core.running_apps();
     names.sort();
     assert_eq!(names, ["Claude · 一号 Claude", "Claude · 二号 Claude"]);
     core.close_desktop(&ids[0]);
     assert_eq!(apps.open_ones(), [ids[1].clone()]);
+    // 换了数据的位置照样认得，删掉账号才一起删
+    core.close_desktop(&ids[1]);
+    let moved = apps.world.dir.join("moved");
+    core.set_browsers_dir(Some(&moved)).unwrap();
+    core.remove_account(&apps.profile, &ids[0], None).unwrap();
+    assert!(!cowork(&apps, &ids[0]).exists() && cowork(&apps, &ids[1]).exists());
+    core.delete_profile(&apps.profile).unwrap();
+    assert!(!cowork(&apps, &ids[1]).exists());
 }
 
 /// 网页版里点了「打开 Claude」：商店应用由 Windows 启动，不在浏览器的作业里。是 Claude 账号就把链接
@@ -317,6 +329,11 @@ fn claude_app_needs_the_direct_guard() {
 /// 窗口的数据。最后一段的名字每个账号不同，Cowork 的虚拟机靠它分开
 fn window(apps: &Apps, id: &str) -> PathBuf {
     apps.dir(id).join(format!("Claude-{id}"))
+}
+
+/// 它的 Cowork 虚拟机的文件
+fn cowork(apps: &Apps, id: &str) -> PathBuf {
+    apps.world.dir.join("cowork").join(format!("Claude-{id}"))
 }
 
 /// 应用和 Cowork 的虚拟机固定用的代理。也不让它自己更新
