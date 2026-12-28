@@ -80,7 +80,8 @@ impl Core {
                 }
                 Platform::Claude => {
                     let home = claude::home(&root, &account.id);
-                    let vars = pinned(Tool::Claude, &account.id, &home);
+                    let mut vars = pinned(Tool::Claude, &account.id, &home);
+                    vars.push(("LOCALAPPDATA".into(), text(&claude::local(&own))));
                     claude::prepare(&home)
                         .map(|()| (own.join(format!("{CLAUDE}{}", account.id)), vars))
                 }

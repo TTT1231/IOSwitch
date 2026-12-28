@@ -10,11 +10,12 @@ use std::{
 
 use ioswitch_terminal::{
     account::Tool,
-    env::CLAUDE_HOME,
+    env::{CLAUDE_HOME, proxy_url},
     links,
     process::{self, Entry, Process, same_file},
     vscode,
 };
+use serde_json::{Map, Value, json};
 
 use crate::{
     accounts::Platform,
@@ -42,7 +43,13 @@ pub(crate) fn prepare(home: &Path) -> io::Result<()> {
         Err(error) => return Err(error),
     };
     // 写坏了的不动，它自己会报错
-    match vscode::include(&text, "claudeMdExcludes", &format!("{own}/.claude/**")) {
+    let next = vscode::include(&text, "claudeMdExcludes", &format!("{own}/.claude/**"));
+    // 桌面应用里的换掉了，见 `local`。Code 页里运行的命令还用原来的，不然找不到装在里面的程序和缓存
+    let next = match std::env::var("LOCALAPPDATA") {
+        Ok(local) => next.and_then(|text| vscode::set_variable(&text, "LOCALAPPDATA", &local)),
+        Err(_) => next,
+    };
+    match next {
         Some(next) if next != text => {
             let temp = file.with_extension("json.ioswitch");
             fs::write(&temp, next)?;
@@ -50,6 +57,50 @@ pub(crate) fn prepare(home: &Path) -> io::Result<()> {
         }
         _ => Ok(()),
     }
+}
+
+/// 桌面应用从 `%LOCALAPPDATA%\Claude-3p` 读本机配置，全电脑共用，只能换掉这个变量才能每个账号一份。
+/// `account` 是账号自己的目录
+pub(crate) fn local(account: &Path) -> PathBuf {
+    account.join("Local")
+}
+
+/// 把桌面应用和 Cowork 的虚拟机都固定到档案的代理。虚拟机由 Claude 的后台服务代为联网，
+/// 不认 `--proxy-server` 和环境变量，不设就跟着 Windows 的系统代理走。
+/// 官方文档：<https://claude.com/docs/third-party/claude-desktop/network-proxy.md>
+pub(crate) fn pin_proxy(local: &Path, port: u16) -> io::Result<()> {
+    const OURS: &str = "00000000-0000-4000-8000-000000000001";
+    let dir = local.join(r"Claude-3p\configLibrary");
+    fs::create_dir_all(&dir)?;
+    let read = |file: &Path| -> Map<String, Value> {
+        let text = fs::read_to_string(file).unwrap_or_default();
+        serde_json::from_str(&text).unwrap_or_default()
+    };
+    let write = |file: &Path, value: Value| {
+        let next = file.with_extension("json.ioswitch");
+        fs::write(&next, value.to_string())?;
+        fs::rename(next, file)
+    };
+    // 用户在它的设置窗口里存过的，只改代理这一项
+    let index = dir.join("_meta.json");
+    let used = read(&index)
+        .get("appliedId")
+        .and_then(Value::as_str)
+        .filter(|id| id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+        .map(|id| dir.join(id).with_extension("json"))
+        .filter(|file| file.is_file());
+    let file = match used {
+        Some(file) => file,
+        None => {
+            let entry = json!({ "id": OURS, "name": "IOSwitch" });
+            write(&index, json!({ "appliedId": OURS, "entries": [entry] }))?;
+            dir.join(OURS).with_extension("json")
+        }
+    };
+    let mut all = read(&file);
+    all.remove("egressProxyPacUrl");
+    all.insert("egressProxyUrl".into(), proxy_url(port).into());
+    write(&file, all.into())
 }
 
 /// 记着完整路径的文件：装了哪些插件、在哪，和设置里写的程序。换数据的位置后要跟着改，不然插件用不了
@@ -149,5 +200,40 @@ impl Core {
             let _ = prepare(&home);
         }
         home
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_app_is_pinned_to_the_profile() {
+        let local = std::env::temp_dir().join(format!("ioswitch-pin-{}", std::process::id()));
+        let dir = local.join(r"Claude-3p\configLibrary");
+        let read = |file: &str| -> Value {
+            serde_json::from_slice(&fs::read(dir.join(file)).unwrap()).unwrap()
+        };
+        let used = || {
+            let id = read("_meta.json")["appliedId"].as_str().unwrap().to_owned();
+            read(&format!("{id}.json"))
+        };
+        for port in [7890, 7891] {
+            pin_proxy(&local, port).unwrap();
+            let url = format!("http://127.0.0.1:{port}");
+            assert_eq!(used(), json!({ "egressProxyUrl": url }));
+        }
+        // 用户自己存过的配置留着
+        let own = "11111111-2222-3333-4444-555555555555";
+        let index = json!({ "appliedId": own, "entries": [{ "id": own, "name": "我的" }] });
+        fs::write(dir.join("_meta.json"), index.to_string()).unwrap();
+        let mine = json!({ "egressProxyPacUrl": "x", "disableAutoUpdates": true });
+        fs::write(dir.join(format!("{own}.json")), mine.to_string()).unwrap();
+        pin_proxy(&local, 7892).unwrap();
+        assert_eq!(read("_meta.json"), index);
+        let wanted =
+            json!({ "disableAutoUpdates": true, "egressProxyUrl": "http://127.0.0.1:7892" });
+        assert_eq!(used(), wanted);
+        fs::remove_dir_all(local).unwrap();
     }
 }

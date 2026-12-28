@@ -353,7 +353,15 @@ impl Shared {
             args.extend((launch.platform == Platform::Claude).then(|| "--".into()));
             args.push(url.into());
         }
-        move || spawn_app(&program, &args, &vars)
+        let local = launch.platform == Platform::Claude;
+        let local = local.then(|| launch.vars.iter().find(|(name, _)| name == "LOCALAPPDATA"));
+        let local = local.flatten().map(|(_, dir)| PathBuf::from(dir));
+        move || {
+            if let Some(local) = local {
+                crate::claude::pin_proxy(&local, at.proxy_port)?;
+            }
+            spawn_app(&program, &args, &vars)
+        }
     }
 
     /// 已经开着的，再启动一次就会回到原来的窗口，收在托盘里的也会出来。

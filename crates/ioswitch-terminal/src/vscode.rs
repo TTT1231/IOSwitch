@@ -277,6 +277,23 @@ pub fn include(text: &str, key: &str, item: &str) -> Option<String> {
     Some(set(text, key, &Value::Array(all).to_string()))
 }
 
+/// 同上，在最外层的 `env` 里设一个变量。`env` 写坏了的不动
+pub fn set_variable(text: &str, name: &str, value: &str) -> Option<String> {
+    const ENV: &str = "env";
+    if !text.trim().is_empty() && !serde_json::from_str::<Value>(text).ok()?.is_object() {
+        return None;
+    }
+    let mut all: serde_json::Map<String, Value> = match member(text, ENV) {
+        Some(at) => serde_json::from_str(&text[at]).ok()?,
+        None => Default::default(),
+    };
+    if all.get(name).is_some_and(|own| own == value) {
+        return Some(text.into());
+    }
+    all.insert(name.into(), value.into());
+    Some(set(text, ENV, &Value::Object(all).to_string()))
+}
+
 /// 启动前写好设置。第一次从用户平时用的 `usual` 复制一份，之后只改代理、窗口标题和终端的提示符
 pub fn prepare(
     data: &Path,
@@ -477,6 +494,26 @@ mod tests {
     }
 
     /// 安装目录和里面的 bin 哪个在 PATH 里都行；别的编辑器装的 `code` 排在前面时不管
+    #[test]
+    fn one_variable_is_set_and_the_rest_stays() {
+        let set = |text: &str| set_variable(text, "A", r"C:\x");
+        let read = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        for (text, wanted) in [
+            ("", r#"{"env":{"A":"C:\\x"}}"#),
+            (r#"{"b":1}"#, r#"{"b":1,"env":{"A":"C:\\x"}}"#),
+            (
+                r#"{"env":{"A":"旧","B":"2"}}"#,
+                r#"{"env":{"A":"C:\\x","B":"2"}}"#,
+            ),
+        ] {
+            let done = set(text).unwrap();
+            assert_eq!(read(&done), read(wanted), "{text}");
+            assert_eq!(set(&done).unwrap(), done);
+        }
+        assert_eq!(set("[]"), None);
+        assert_eq!(set(r#"{"env":1}"#), None);
+    }
+
     #[test]
     fn only_the_users_vscode_is_wrapped() {
         let temp = Temp::new("find");

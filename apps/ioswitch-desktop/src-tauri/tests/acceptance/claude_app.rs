@@ -78,6 +78,11 @@ fn claude_keeps_accounts_apart() {
         let data = apps.dir(id).join(".claude");
         let expected = format!("[{}][http://127.0.0.1:{port}][]", data.display());
         assert_eq!(shown.trim(), expected);
+        assert_eq!(pinned(&apps, id), format!("http://127.0.0.1:{port}"));
+        let settings = fs::read(data.join("settings.json")).unwrap();
+        let settings: Json = serde_json::from_slice(&settings).unwrap();
+        let real = std::env::var("LOCALAPPDATA").unwrap();
+        assert_eq!(settings["env"]["LOCALAPPDATA"], real, "命令也用了换掉的");
         let roots = apps.using(&window(&apps, id));
         assert_eq!(roots.len(), 1, "窗口数据没有分开");
         assert!(fence::marked(&Process::open_query(roots[0]).unwrap()).unwrap());
@@ -275,6 +280,17 @@ fn window(apps: &Apps, id: &str) -> PathBuf {
     apps.dir(id).join(format!("Claude-{id}"))
 }
 
+/// 应用和 Cowork 的虚拟机固定用的代理
+fn pinned(apps: &Apps, id: &str) -> String {
+    let dir = apps.dir(id).join(r"Local\Claude-3p\configLibrary");
+    let read = |name: &str| -> Json {
+        let file = dir.join(name).with_extension("json");
+        serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+    };
+    let used = read("_meta")["appliedId"].as_str().unwrap().to_owned();
+    read(&used)["egressProxyUrl"].as_str().unwrap().into()
+}
+
 /// 没有 `--type=` 的 Claude 桌面应用进程
 fn windows_of_claude() -> Vec<(u32, String)> {
     let all = processes();
@@ -309,6 +325,14 @@ fn claude_real_app_runs_side_by_side() {
     });
     core.open_desktop(&ids[0]).unwrap();
     assert!(core.snapshot().outside.is_none(), "误拦了自己打开的");
+    // 真的认那份配置，才会写这一句。Cowork 的虚拟机跟着它走
+    let address = core.snapshot().manager.endpoint.unwrap().proxy_port;
+    let line = format!("pinned to fixed proxy at 127.0.0.1:{address}");
+    for id in &ids {
+        let log = window(&apps, id).join(r"logs\main.log");
+        let written = || fs::read_to_string(&log).is_ok_and(|text| text.contains(&line));
+        assert!(wait_long(written), "没有固定到档案的代理");
+    }
     let close = format!("(Get-Process -Id {}).CloseMainWindow()", roots[0]);
     let closed = Command::new("powershell.exe")
         .args(["-NoProfile", "-Command", &close])
