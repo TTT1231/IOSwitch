@@ -432,7 +432,11 @@ impl Saved {
     /// 没有这个文件是第一次用。坏了的另存一份，换回上次打开时的：从空白开始的话，
     /// 之后一保存就把原来的盖掉，账号的登录还在，却再也对不上
     fn load(file: &Path) -> Self {
-        let parse = |bytes: Vec<u8>| serde_json::from_slice::<Self>(&bytes).ok();
+        // `[]` 也读得成一份空白的，不算
+        let parse = |bytes: Vec<u8>| {
+            let whole = bytes.trim_ascii_start().starts_with(b"{");
+            whole.then(|| serde_json::from_slice::<Self>(&bytes).ok())?
+        };
         let last = file.with_extension("json.last");
         let end = Instant::now() + READABLE;
         let bytes = loop {

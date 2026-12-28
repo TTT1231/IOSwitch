@@ -419,6 +419,23 @@ mod tests {
         assert!(out.status.success(), "{out:?}");
     }
 
+    /// 查不到名字的编号，icacls 不给加
+    fn grant(folder: &Path, sid: &str) {
+        let script = "$d = [IO.DirectoryInfo]$env:TARGET; $a = $d.GetAccessControl('Access'); \
+            $s = [Security.Principal.SecurityIdentifier]$env:SID; \
+            $a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(\
+            $s, 'Modify', 'ContainerInherit, ObjectInherit', 'None', 'Allow')); \
+            $d.SetAccessControl($a)";
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .env("TARGET", folder)
+            .env("SID", sid)
+            .env_remove("PSModulePath")
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    }
+
     /// SDDL 里的权限部分
     fn sddl(path: &Path) -> String {
         let script =
@@ -556,6 +573,8 @@ mod tests {
         const MACHINES: &str = "S-1-5-83-0";
         let root = std::env::temp_dir().join(format!("ioswitch-evict-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
+        // 临时目录可能已经给过别的账户权限
+        tighten(&root).unwrap();
         let account = root.join("01234567");
         let login = account.join(r".codex\auth.json");
         let project = account.join(r"Documents\proj");
@@ -563,7 +582,7 @@ mod tests {
         fs::create_dir_all(&project).unwrap();
         fs::write(&login, "x").unwrap();
         for sid in [SANDBOX, MACHINES, PACKAGES] {
-            icacls(&project, &["/grant", &format!("*{sid}:(OI)(CI)M")]);
+            grant(&project, sid);
         }
         let all = [&root, &account, &login, &project];
         let shown = || all.map(|path| sddl(path));
