@@ -35,8 +35,9 @@ agy /d /c call agylog nested
 "#;
 /// 窗口由用例自己开，这里只看它带着哪个账号，再像里面的终端那样敲一次 `codex` 和 `code`
 const CODE: &str = r#"@echo off
->>"%IOSWITCH_TEST_LOG%" echo code-%4 [%CODEX_HOME%]
-if "%4"=="inside" exit /b 0
+for %%a in (%*) do set last=%%a
+>>"%IOSWITCH_TEST_LOG%" echo code-%last% [%CODEX_HOME%]
+if "%last%"=="inside" exit /b 0
 start "" /b cmd /d /c "%~dp0inside.cmd"
 "#;
 const INSIDE: &str = r#"@echo off

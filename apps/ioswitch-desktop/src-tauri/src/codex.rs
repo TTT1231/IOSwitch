@@ -458,6 +458,7 @@ impl Core {
         let core = Arc::downgrade(self);
         self.manager.set_homes(Arc::new(move |profile: &str| {
             let core = core.upgrade()?;
+            core.look_commands();
             Some(Homes {
                 codex: core.codex_home(profile),
             })

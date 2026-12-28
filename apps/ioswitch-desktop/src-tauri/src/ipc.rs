@@ -336,6 +336,7 @@ fn prepare(
     core.manager
         .confirm_exit()
         .map_err(|error| failed(Code::Launch, &error.to_string()))?;
+    core.look_commands();
     Ok((
         Prepared {
             profile: profile.name.clone(),
