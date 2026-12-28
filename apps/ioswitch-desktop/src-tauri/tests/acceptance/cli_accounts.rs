@@ -276,8 +276,9 @@ fn running_commands_keep_their_account() {
     lab.go();
     assert_eq!(lab.used("codex-nested"), a, "中途换了账号");
     assert_eq!(lab.used("agy-nested"), x, "中途换了账号");
-    type_into(one, "codex after");
+    type_into(one, &say("codex after", "after"));
     assert_eq!(lab.used("codex-after"), b);
+    lab.said("after");
     assert_eq!(lab.switch(&a).using, [], "已经退出的还算");
 
     // 命令退出了，后台任务还在
