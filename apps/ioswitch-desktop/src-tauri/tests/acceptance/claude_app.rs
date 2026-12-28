@@ -575,7 +575,7 @@ fn claude_real_vscode_plugin_uses_the_account() {
             "{folder}：{:?}\n{:?}\n{}",
             sessions(),
             lines(),
-            super::vscode::logs(&home.join(r".ioswitch\vscode"))
+            super::vscode::logs(&home.join(r".ioswitch\vscode"), &["Claude VSCode.log"])
         );
     }
     assert!(sessions().iter().all(|line| line.contains("--settings")));

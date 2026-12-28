@@ -34,8 +34,10 @@ exports.activate = async () => {
 };
 "#;
 
+const LOGS: [&str; 4] = ["exthost.log", "ptyhost.log", "terminal.log", "renderer.log"];
+
 /// 没成时看 VS Code 自己记了什么
-pub(super) fn logs(dir: &Path) -> String {
+pub(super) fn logs(dir: &Path, names: &[&str]) -> String {
     let mut all = String::new();
     let mut dirs = vec![dir.join("logs")];
     while let Some(dir) = dirs.pop() {
@@ -44,9 +46,7 @@ pub(super) fn logs(dir: &Path) -> String {
             let name = entry.file_name().to_string_lossy().into_owned();
             if path.is_dir() {
                 dirs.push(path);
-            } else if ["exthost.log", "ptyhost.log", "terminal.log", "renderer.log"]
-                .contains(&name.as_str())
-            {
+            } else if names.contains(&name.as_str()) {
                 let text = fs::read_to_string(&path).unwrap_or_default();
                 all.push_str(&format!("\n## {name}\n{text}"));
             }
@@ -129,7 +129,7 @@ fn vscode_real_opens_apart_from_the_users_own() {
     assert!(
         wait_long(|| read().contains(" end")),
         "内置终端没有运行：{}",
-        logs(&data)
+        logs(&data, &LOGS)
     );
     let inside = read();
     eprintln!("内置终端：{inside}");
@@ -184,7 +184,7 @@ fn vscode_real_opens_apart_from_the_users_own() {
     fs::remove_file(world.dir.join("cmd.txt")).unwrap();
     type_into(pid, "code one");
     prompt("cmd");
-    let shown = logs(&data);
+    let shown = logs(&data, &LOGS);
     assert!(
         !shown.contains("Revived process"),
         "恢复了上次的终端：{shown}"
