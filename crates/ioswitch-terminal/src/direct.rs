@@ -98,14 +98,20 @@ impl Direct {
             thread::sleep(Duration::from_millis(100));
             // 停住之前它可能已经启动了别的，例如联网的后台进程
             let (own, since) = (self.process.id(), self.process.created().unwrap_or(0));
-            for child in process::snapshot().unwrap_or_default() {
+            let children: Vec<_> = process::snapshot()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|child| child.parent == own)
+                .filter_map(|child| Process::open(child.pid).ok())
                 // 进程号会重复用，比它早的不是它启动的
-                if child.parent == own
-                    && let Ok(child) = Process::open(child.pid)
-                    && child.created().is_ok_and(|at| at >= since)
-                {
-                    child.kill(1);
-                }
+                .filter(|child| child.created().is_ok_and(|at| at >= since))
+                .collect();
+            for child in &children {
+                child.kill(1);
+            }
+            // 要等它们退出：它一结束，上一层就接着运行，这时文件还被占着就会出错
+            for child in &children {
+                let _ = child.wait(Some(Duration::from_secs(2)));
             }
             self.process.kill(1);
         });
