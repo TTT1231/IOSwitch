@@ -17,7 +17,7 @@ use std::{
 };
 
 use ioswitch_terminal::{
-    agy, claude, codex,
+    agy, claude, codex, commands,
     process::{Job, Process},
     ssh::{self, BASH_ENV, GIT, NAMES, PLAN, TUNNEL, Tools},
     vscode,
@@ -63,12 +63,8 @@ pub fn install(dir: &Path) -> io::Result<()> {
 }
 
 /// 在构造好的环境上接上 `cli/ssh` 和旁边的几个。启动脚本靠 PATH 里的顺序认出它们
-pub fn attach(env: &mut Vec<(OsString, OsString)>, dir: &Path) {
-    vscode::attach(env, &vscode::dir(dir));
-    agy::attach(env, &agy::dir(dir));
-    codex::attach(env, &codex::dir(dir));
-    claude::attach(env, &claude::dir(dir));
-    ssh::attach(env, dir);
+pub fn attach(env: &mut Vec<(OsString, OsString)>, dir: &Path, later: Option<&Path>) {
+    commands::attach(env, dir, later, &commands::NAMES);
 }
 
 /// 新环境要用的 `cli/ssh`。缺了就不打开终端，否则 SSH 连不上

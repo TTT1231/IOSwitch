@@ -2,6 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 import { browserLogo, browserName, browserPicker, defaultBrowser } from "./browsers";
+import { type Switched, switchedText } from "./cli";
 import { offerFence } from "./fence";
 import type { BrowserId, ManagerState, Platform, Profile, Quota, SavedAccount, Snapshot, WebState } from "./types";
 import {
@@ -23,14 +24,14 @@ type Kind = Platform;
 
 export const KINDS: readonly Kind[] = ["GPT", "Claude", "Gemini"];
 
-/** 三角打开的桌面应用。Claude 的还没接上 */
-const APPS: Partial<Record<Kind, string>> = { GPT: "ChatGPT", Gemini: "Antigravity" };
-export const appName = (kind: Kind) => APPS[kind] ?? "";
+/** 三角打开的桌面应用 */
+const APPS: Record<Kind, string> = { GPT: "ChatGPT", Claude: "Claude", Gemini: "Antigravity" };
+export const appName = (kind: Kind) => APPS[kind];
 
 /** 终端里用默认 CLI 账号的命令 */
-const COMMANDS: Partial<Record<Kind, string>> = { GPT: "codex", Gemini: "agy" };
+const COMMANDS: Record<Kind, string> = { GPT: "codex", Claude: "claude", Gemini: "agy" };
 const cliOf = (profile: Profile | undefined, kind: Kind) =>
-    (kind === "GPT" ? profile?.cli : kind === "Gemini" ? profile?.gemini_cli : null) ?? null;
+    (profile && { GPT: profile.cli, Claude: profile.claude_cli, Gemini: profile.gemini_cli }[kind]) ?? null;
 
 /** Codex 给的套餐代号对应的名字。企业和教育版有好几种代号，按开头认 */
 const PLANS: [code: string, name: string][] = [
@@ -107,7 +108,7 @@ let tab: Kind = "GPT";
 let forward = false;
 let masked = false;
 
-/** Claude 的登录和额度还没接上，按没登录显示 */
+/** Claude 的邮箱和额度还没接上，按没登录显示 */
 const accountsOf = (profile: Profile | undefined): Account[] =>
     (profile?.accounts ?? []).map(saved => {
         const quota = host?.snapshot()?.quotas[saved.id];
@@ -169,7 +170,6 @@ const sameKind = (profile: Profile, account: Account) =>
 
 /** 启动桌面应用，已经打开时回到原来的窗口。停止时等它自己退出 */
 async function runDesktop(account: Account, stop: boolean) {
-    if (!appName(account.kind)) return toast("暂未支持");
     if (switching.has(account.id) || (!stop && returning.has(account.id))) return;
     const pending = !stop && isRunning(account.id) ? returning : switching;
     pending.add(account.id);
@@ -221,7 +221,13 @@ export function reportFailures(snapshot: Snapshot) {
     const lines = fresh.map(item => {
         const account = accounts.find(found => found.id === item.account);
         const app = account ? ` ${appName(account.kind)} ` : "应用";
-        const what = { web: "没有重新打开", desktop: `的${app}没有打开`, link: "的网页没有打开" }[item.what];
+        const what = {
+            web: "没有重新打开",
+            desktop: `的${app}没有打开`,
+            link: "的网页没有打开",
+            home: "不能直接打开用户目录",
+            unguarded: `的${app}已关闭`,
+        }[item.what];
         return `${account ? `${account.kind} · ${masked ? "****" : account.name}` : "账号"} ${what}，${item.message}`;
     });
     toast(lines.join("；"), true);
@@ -351,7 +357,7 @@ function card(
             ${refreshable ? `<button class="icon ${account.signedIn ? "" : "unused"}" data-key="refresh" data-action="account-quota" data-id="${id}" data-tip="${checking ? "正在刷新" : "刷新额度"}" aria-label="刷新 ${esc(name)} 的额度" ${checking ? 'aria-busy="true"' : ""} ${checking || host?.snapshot()?.manager.status !== "running" ? "disabled" : ""}>${icon("sync", checking ? "spin" : "")}</button>` : ""}
         </div>
         <div class="acts">
-            ${button("account-run", `${act} ${name}${app && ` 的 ${app}`}`, moving ? `正在${act}` : `${act}${app && ` ${app}`}`, running ? "stop" : "play", moving, offline && !running)}
+            ${button("account-run", `${act} ${name} 的 ${app}`, moving ? `正在${act}` : `${act} ${app}`, running ? "stop" : "play", moving, offline && !running)}
             ${button("account-web", `${shown ? "查看" : "打开"} ${name} 网页版`, busy ? "正在打开" : `${shown ? "查看" : "打开"}网页版 · ${browser}`, "globe", busy, offline && !shown, shown)}
             <button class="icon" data-action="pick-account" data-id="${id}" data-tip="更多" aria-label="${esc(name)} 更多操作" aria-haspopup="listbox" aria-expanded="${menuOpen}">${icon("more")}</button>
         </div>
@@ -406,7 +412,7 @@ export function accountMenu(profile: Profile, id: string) {
             ? [{ value: "show", name: `查看 ${appName(account.kind)}`, icon: "window", used: false }]
             : []),
         { value: "browser", name: "浏览器设置", icon: "gear", note: browserName(account.browser), used: false },
-        ...(COMMANDS[account.kind] && id !== cliOf(profile, account.kind)
+        ...(id !== cliOf(profile, account.kind)
             ? [{ value: "cli", name: "设为默认 CLI 账号", icon: "term", used: false }]
             : []),
         { value: "remove", name: "删除", icon: "trash", used: false, divided: true },
@@ -422,7 +428,7 @@ export function pickAccountMenu(profile: Profile | undefined, id: string, value:
     if (value !== "remove") return;
     const what = {
         GPT: "登录、对话、网页版的数据和在 ChatGPT 里新建的项目都会删除",
-        Claude: "登录状态也会清除",
+        Claude: "登录、对话和网页版的数据都会删除",
         Gemini: "登录、对话和网页版的数据都会删除",
     }[account.kind];
     openDialog(
@@ -444,8 +450,11 @@ function heirs(profile: Profile, account: Account): string {
 
 async function setCli(profile: Profile, account: Account) {
     if (saving) return;
-    const problem = await call("set_cli_account", { profile: profile.id, id: account.id });
-    toast(problem || `新打开的终端里，${COMMANDS[account.kind]} 用 ${account.name}`, Boolean(problem));
+    let switched: Switched = { using: [], sign_in: null };
+    const problem = await call("set_cli_account", { profile: profile.id, id: account.id }, (result: Switched) => {
+        switched = result;
+    });
+    toast(problem || switchedText(account.name, switched), Boolean(problem));
 }
 
 /** 弹窗里正在选的浏览器。`used` 是这个账号用过的，换到没用过的要重新登录 */
@@ -517,11 +526,12 @@ const currentProfile = () => {
 };
 
 /** 保存后读回新的快照，返回报错，成功时为空 */
-async function call(command: string, args: Record<string, unknown>): Promise<string> {
+async function call<T>(command: string, args: Record<string, unknown>, done?: (result: T) => void): Promise<string> {
     saving = true;
     let problem = "";
     try {
-        await invoke(command, args);
+        const result = await invoke<T>(command, args);
+        done?.(result);
     } catch (error) {
         problem = String(error);
     }

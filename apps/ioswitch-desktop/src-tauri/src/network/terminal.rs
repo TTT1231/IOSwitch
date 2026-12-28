@@ -25,7 +25,7 @@ use super::{
 };
 use crate::accounts::Platform;
 use ioswitch_terminal::{
-    agy,
+    account,
     check::{self, EXPIRED},
     env, fence,
     pipe::{self, Listener, Pipe, Wait},
@@ -214,7 +214,7 @@ impl Shared {
         }
         let job = ticket
             .job()
-            .share_shell(&helper, linker)
+            .share_shell(&helper, linker, &cli)
             .map_err(|error| failed(&format!("无法接管终端窗口：{error}")))?;
         let helper_created = helper.created().unwrap_or(since);
         let helper_pid = helper.id();
@@ -233,11 +233,15 @@ impl Shared {
                     .map(|zone| ("TZ".into(), zone))
                     .into_iter()
                     .chain(homes.iter().flat_map(|homes| {
-                        let codex = homes.codex.to_string_lossy().into_owned();
-                        let agy = homes.agy.to_string_lossy().into_owned();
-                        [(env::CODEX_HOME.into(), codex), (agy::HOME.into(), agy)]
+                        [
+                            (env::CODEX_HOME, &homes.codex),
+                            (env::CLAUDE_HOME, &homes.claude),
+                        ]
+                        .map(|(name, home)| (name.into(), home.to_string_lossy().into_owned()))
                     }))
+                    .chain([(account::TERMINAL.into(), token.clone())])
                     .collect(),
+                later: self.settings.later.clone(),
                 job,
             }
         } else {
@@ -257,7 +261,8 @@ impl Shared {
                     cwd: app.cwd.as_deref(),
                     zone: zone.as_deref(),
                     codex: homes.as_ref().map(|homes| &*homes.codex),
-                    agy: homes.as_ref().map(|homes| &*homes.agy),
+                    claude: homes.as_ref().map(|homes| &*homes.claude),
+                    later: self.settings.later.as_deref(),
                     temp: &temp,
                 },
             );
@@ -272,6 +277,7 @@ impl Shared {
                 cwd: app.cwd.clone(),
                 proxy_port: port,
                 extra: launch.extra,
+                later: self.settings.later.clone(),
                 job,
             }
         };

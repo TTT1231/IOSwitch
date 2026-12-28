@@ -12,12 +12,12 @@ use std::{
 };
 
 use ioswitch_terminal::process::{self, Process};
-use tauri::State;
 use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::{
-    accounts::{Account, Platform},
-    app::{Core, SavedProfile, blocking, lock},
+    accounts::Platform,
+    app::{Core, lock},
+    claude,
     network::Homes,
     quota::sessions,
     sqlite,
@@ -49,42 +49,64 @@ pub(crate) fn fits(root: &Path) -> bool {
     home(root, "01234567").join(SOCKET).to_string_lossy().len() <= 107
 }
 
-/// 新账号的配置。`user` 是用户目录
-fn config(user: Option<&Path>) -> String {
+/// 新账号的配置
+fn config() -> String {
     // MCP 的登录默认存在 Windows 凭据管理器里，不分目录，几个账号会共用
-    let mut text = String::from(
-        "cli_auth_credentials_store = \"file\"\nmcp_oauth_credentials_store = \"file\"\n",
-    );
-    // 终端默认在用户目录打开。`codex` 会把当前文件夹下的 `.codex` 当成项目配置，
-    // 信任了用户目录，就把原来的 `.codex` 读进来了
-    if let Some(user) = user {
-        let user = user.to_string_lossy().replace('\\', r"\\");
-        text.push_str(&format!(
-            "\n[projects.\"{user}\"]\ntrust_level = \"untrusted\"\n"
-        ));
-    }
-    text.push_str(&format!("\n[windows]\nsandbox = \"{SANDBOX}\"\n"));
-    text
+    format!(
+        "cli_auth_credentials_store = \"file\"\nmcp_oauth_credentials_store = \"file\"\n\
+         \n[windows]\nsandbox = \"{SANDBOX}\"\n"
+    )
 }
 
-/// 目录不存在时 `codex` 不肯启动，要先建好。已经有的配置只管沙箱那一项
+/// 目录不存在时 `codex` 不肯启动，要先建好。已经有的配置只管沙箱和信不信任用户目录
 pub(crate) fn prepare(home: &Path) -> io::Result<()> {
+    let user = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    prepare_for(home, user.as_deref())
+}
+
+fn prepare_for(home: &Path, user: Option<&Path>) -> io::Result<()> {
+    let file = home.join("config.toml");
     fs::create_dir_all(home)?;
     let mut options = fs::File::options();
-    match options
-        .write(true)
-        .create_new(true)
-        .open(home.join("config.toml"))
-    {
-        Ok(mut file) => {
-            let user = std::env::var_os("USERPROFILE").map(PathBuf::from);
-            file.write_all(config(user.as_deref()).as_bytes())
-        }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            plain_sandbox(&home.join("config.toml"))
-        }
-        Err(error) => Err(error),
+    match options.write(true).create_new(true).open(&file) {
+        Ok(mut file) => file.write_all(config().as_bytes())?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => plain_sandbox(&file)?,
+        Err(error) => return Err(error),
     }
+    match user {
+        Some(user) => distrust(&file, user),
+        None => Ok(()),
+    }
+}
+
+/// 终端默认在用户目录打开。`codex` 会把当前文件夹下的 `.codex` 当成项目配置，信任了用户目录，
+/// 就把原来的 `.codex` 读进来了，所以固定不信任
+fn distrust(file: &Path, user: &Path) -> io::Result<()> {
+    const LEVEL: &str = "trust_level";
+    const NO: &str = "untrusted";
+    let user = user.to_string_lossy();
+    edit(file, "projects", |projects| {
+        // Codex 自己记的是小写
+        let mut known: Vec<String> = projects
+            .iter()
+            .map(|(key, _)| key.to_owned())
+            .filter(|key| key.to_lowercase() == user.to_lowercase())
+            .collect();
+        if known.is_empty() {
+            known.push(user.clone().into_owned());
+        }
+        let mut changed = false;
+        for key in known {
+            let level = projects.get(&key).and_then(|item| item.get(LEVEL));
+            if level.and_then(Item::as_str) != Some(NO) {
+                let mut own = toml_edit::Table::new();
+                own.insert(LEVEL, toml_edit::value(NO));
+                projects.insert(&key, Item::Table(own));
+                changed = true;
+            }
+        }
+        Ok(changed)
+    })
 }
 
 /// 打开 ChatGPT 前用，比终端多设工作文件夹。用户在 ChatGPT 里自己换过的不动，
@@ -367,7 +389,7 @@ fn repath_databases(home: &Path, old: &str, new: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// 账号数据从 `from` 搬到 `to` 以后，改 Codex 和 ChatGPT 记着的位置。它们记的是完整路径，
+/// 账号数据从 `from` 搬到 `to` 以后，改 Codex、ChatGPT 和 Claude Code 记着的位置。它们记的是完整路径，
 /// 不改的话项目找不到，接着聊以前的对话时还在旧文件夹里干活
 pub(crate) fn repath(from: &Path, to: &Path) -> io::Result<()> {
     let own = |root: &Path, id: &std::ffi::OsStr| root.join(id).to_string_lossy().into_owned();
@@ -380,6 +402,9 @@ pub(crate) fn repath(from: &Path, to: &Path) -> io::Result<()> {
             let old = own(from, &id);
             repath_databases(&home, &old, &new)?;
             repath_files(&home, &old, &new)?;
+            for file in claude::records(&account.path()) {
+                repath_file(&file, &old, &new)?;
+            }
         }
     }
     Ok(())
@@ -398,44 +423,13 @@ fn real(path: &Path) -> Option<PathBuf> {
     Some(full.strip_prefix(r"\\?\").unwrap_or(&full).into())
 }
 
-impl SavedProfile {
-    /// 这个平台的默认 CLI 账号记在哪。Claude Code 还没接上
-    pub(crate) fn cli_slot(&mut self, kind: Platform) -> Option<&mut Option<String>> {
-        match kind {
-            Platform::Gpt => Some(&mut self.cli),
-            Platform::Gemini => Some(&mut self.gemini_cli),
-            Platform::Claude => None,
-        }
-    }
-
-    pub(crate) fn cli_id(&self, kind: Platform) -> Option<&str> {
-        match kind {
-            Platform::Gpt => self.cli.as_deref(),
-            Platform::Gemini => self.gemini_cli.as_deref(),
-            Platform::Claude => None,
-        }
-    }
-
-    /// 这个平台的默认 CLI 账号
-    pub(crate) fn cli_account(&self, kind: Platform) -> Option<&Account> {
-        self.of_kind(self.cli_id(kind)?, kind).ok()
-    }
-
-    pub(crate) fn of_kind(&self, id: &str, kind: Platform) -> Result<&Account, String> {
-        self.accounts
-            .iter()
-            .find(|account| account.id == id && account.kind == kind)
-            .ok_or_else(|| "这个账号已经不存在".into())
-    }
-}
-
 impl Core {
     /// 建目录和删目录互斥，免得账号刚删掉又被建出来。先拿浏览器数据的锁，再拿它，最后锁 `inner`
     pub(crate) fn use_codex(&self) -> MutexGuard<'_, ()> {
         lock(&self.codex)
     }
 
-    /// 这个档案的终端用的 `CODEX_HOME`。没有默认账号时是一个不存在的目录
+    /// 终端打开时的 `CODEX_HOME`，给不经过 `cli/codex` 的用，例如 `npx`。没有默认账号时是一个不存在的目录
     pub fn codex_home(&self, profile: &str) -> PathBuf {
         let _data = self.use_web_data();
         let _codex = self.use_codex();
@@ -458,18 +452,6 @@ impl Core {
         home(&root, &id)
     }
 
-    /// 换档案里这个账号所属平台的默认 CLI 账号。之后新开的终端用它，已经开着的不变
-    pub fn set_cli_account(&self, profile: &str, id: &str) -> Result<(), String> {
-        const GONE: &str = "这个账号已经不存在";
-        lock(&self.inner).edit(&self.profiles_file, |saved| {
-            let saved = saved.find_mut(profile)?;
-            let mut accounts = saved.accounts.iter();
-            let kind = accounts.find(|account| account.id == id).ok_or(GONE)?.kind;
-            *saved.cli_slot(kind).ok_or(GONE)? = Some(id.into());
-            Ok(())
-        })
-    }
-
     pub(crate) fn stop_codex_services(&self) {
         let (root, ids) = self.gpt_accounts();
         for id in ids {
@@ -487,36 +469,29 @@ impl Core {
         }
     }
 
-    /// 应用全部关闭时，Codex 的后台服务也关掉
+    /// 应用全部关闭时，Codex 和 Claude Code 的后台服务也关掉
     pub(crate) fn stop_services_too(self: &Arc<Self>) {
         let core = Arc::downgrade(self);
         self.manager.set_after(move || {
             if let Some(core) = core.upgrade() {
+                core.stop_claude_services();
                 core.stop_codex_services();
             }
         });
     }
 
-    /// 终端打开时从这里问 `codex` 和 `agy` 用哪个目录
+    /// 终端打开时从这里问 `CODEX_HOME` 和 `CLAUDE_CONFIG_DIR` 设成什么
     pub(crate) fn serve_homes(self: &Arc<Self>) {
         let core = Arc::downgrade(self);
         self.manager.set_homes(Arc::new(move |profile: &str| {
             let core = core.upgrade()?;
+            core.look_commands();
             Some(Homes {
                 codex: core.codex_home(profile),
-                agy: core.agy_home(profile),
+                claude: core.claude_home(profile),
             })
         }));
     }
-}
-
-#[tauri::command]
-pub async fn set_cli_account(
-    core: State<'_, Arc<Core>>,
-    profile: String,
-    id: String,
-) -> Result<(), String> {
-    blocking(core, move |core| core.set_cli_account(&profile, &id)).await
 }
 
 #[cfg(test)]
@@ -530,7 +505,7 @@ mod tests {
         let file = dir.join("config.toml");
         let after = |text: &str| {
             fs::write(&file, text).unwrap();
-            prepare(&dir).unwrap();
+            prepare_for(&dir, None).unwrap();
             fs::read_to_string(&file).unwrap()
         };
         let kept = "# 我的\nmodel = \"x\"\n";
@@ -549,10 +524,39 @@ mod tests {
             assert_eq!(after(broken), broken);
         }
         fs::remove_file(&file).unwrap();
-        prepare(&dir).unwrap();
+        prepare_for(&dir, None).unwrap();
         let fresh = fs::read_to_string(&file).unwrap();
         assert_eq!(after(&fresh), fresh, "新配置里已经有了");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_user_folder_is_never_trusted() {
+        let root = std::env::temp_dir().join(format!("ioswitch-trust-{}", std::process::id()));
+        let (dir, user) = (root.join("a.b"), root.join("Me"));
+        let file = dir.join("config.toml");
+        let level = |key: &Path| {
+            prepare_for(&dir, Some(&user)).unwrap();
+            let text = fs::read_to_string(&file).unwrap();
+            let config: DocumentMut = text.parse().unwrap();
+            let own = config.get("projects")?.get(&*key.to_string_lossy())?;
+            Some(own["trust_level"].as_str().unwrap().to_owned())
+        };
+        assert_eq!(level(&user).as_deref(), Some("untrusted"));
+        let text = fs::read_to_string(&file).unwrap();
+        level(&user);
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+
+        // 用户在 Codex 里选了信任，下次换回来。别的项目不动
+        let lower = PathBuf::from(user.to_string_lossy().to_lowercase());
+        let trusted = format!(
+            "[projects.'{}']\ntrust_level = \"trusted\"\n\n[projects.'d:\\x']\ntrust_level = \"trusted\"\n",
+            lower.display()
+        );
+        fs::write(&file, trusted).unwrap();
+        assert_eq!(level(&lower).as_deref(), Some("untrusted"));
+        assert_eq!(level(Path::new(r"d:\x")).as_deref(), Some("trusted"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -711,7 +715,8 @@ mod tests {
         let new = home(&to, id);
         let chats = new.join(r"sessions\2026\12\27");
         let suggest = new.join(r"ambient-suggestions\x");
-        for dir in [&chats, &suggest, &new.join(r"plugins\a\b")] {
+        let claude = to.join(id).join(r".claude\plugins");
+        for dir in [&chats, &suggest, &new.join(r"plugins\a\b"), &claude] {
             fs::create_dir_all(dir).unwrap();
         }
         // 各种写法都有：普通的、JSON 里的、再套一层的、斜杠的、带前缀的、大小写不同的
@@ -731,6 +736,8 @@ mod tests {
             new.join(r"plugins\a\b\.mcp.json"),
             suggest.join("ambient-suggestions.json"),
             chats.join("rollout-a.jsonl"),
+            to.join(id).join(".claude/settings.json"),
+            to.join(id).join(".claude/plugins/installed_plugins.json"),
         ];
         for file in &files {
             fs::write(file, &before).unwrap();
@@ -783,9 +790,8 @@ mod tests {
         // 搬不成要退回去时，再改回来
         fs::rename(&to, &from).unwrap();
         repath(&to, &from).unwrap();
-        let back = home(&from, id);
         for file in &files {
-            let file = back.join(file.strip_prefix(&new).unwrap());
+            let file = from.join(id).join(file.strip_prefix(to.join(id)).unwrap());
             assert_eq!(fs::read_to_string(file).unwrap(), before);
         }
         fs::rename(&from, &to).unwrap();

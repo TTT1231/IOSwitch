@@ -8,13 +8,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ioswitch_terminal::{cowork, erase};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::{
     app::{Core, Saved, SavedProfile, blocking, lock},
     browser::{Browser, Version, files},
-    codex,
+    claude, codex,
     network::{self, BrowserLaunch},
 };
 
@@ -35,12 +36,12 @@ impl Platform {
         }
     }
 
-    /// 账号能打开的桌面应用。没接上的为空
-    pub(crate) fn app(self) -> Option<&'static str> {
+    /// 账号能打开的桌面应用
+    pub(crate) fn app(self) -> &'static str {
         match self {
-            Self::Gpt => Some("ChatGPT"),
-            Self::Gemini => Some("Antigravity"),
-            Self::Claude => None,
+            Self::Gpt => "ChatGPT",
+            Self::Claude => "Claude",
+            Self::Gemini => "Antigravity",
         }
     }
 }
@@ -75,6 +76,10 @@ pub enum Failed {
     Desktop,
     /// 桌面应用里点开的网页
     Link,
+    /// Claude 桌面应用直接打开了用户目录
+    Home,
+    /// 用着的时候「直连Claude防护」没了，关掉了 Claude 桌面应用
+    Unguarded,
 }
 
 /// 自动打开时没通过的账号。没有点按钮的操作可以接住报错，放在快照里
@@ -113,15 +118,14 @@ fn find<'a>(profile: &'a SavedProfile, id: &str) -> Result<&'a Account, String> 
 
 /// 在用户选的文件夹里单独建一个，不和里面别的东西混在一起
 fn own_folder(chosen: &Path) -> Result<PathBuf, String> {
-    const NAME: &str = ".ioswitch";
     // 浏览器的数据放在网络位置会损坏
     if !chosen.is_absolute() || chosen.to_string_lossy().starts_with(r"\\") {
         return Err("只能放在本机硬盘上，换一个".into());
     }
-    if chosen.file_name().is_some_and(|name| name == NAME) {
+    if chosen.file_name().is_some_and(|name| name == erase::FOLDER) {
         return Ok(chosen.into());
     }
-    Ok(chosen.join(NAME))
+    Ok(chosen.join(erase::FOLDER))
 }
 
 /// 选好就查，不等到关掉正在用的程序以后才报错
@@ -211,6 +215,15 @@ impl Core {
         if new.starts_with(&old) || old.starts_with(&new) {
             return Err(UNUSABLE.into());
         }
+        let ids: Vec<_> = {
+            let inner = lock(&self.inner);
+            let accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
+            accounts.map(|account| account.id.clone()).collect()
+        };
+        if ids.iter().any(|id| self.running_tools(id)) {
+            return Err(BUSY.into());
+        }
+        self.stop_claude_services();
         self.drop_codex_services();
         // 自己选的位置别的 Windows 用户可能读得到，只留给当前用户
         let made = match custom {
@@ -249,13 +262,27 @@ impl Core {
         }
         moved.finish();
         clean(&old);
+        let places = self.manager.settings().claude.coworks();
+        for id in ids {
+            cowork::follow(
+                &places,
+                &new.join(&id).join(format!("{}{id}", cowork::NAME)),
+            );
+        }
         Ok(())
     }
 
-    /// 上次没删完的账号数据，和 IOSwitch 被强制结束时留下的 Codex 后台服务
+    /// 上次没删完的账号数据，和 IOSwitch 被强制结束时留下的后台服务
     pub(crate) fn sweep_accounts(&self) {
+        self.stop_claude_services();
         self.stop_codex_services();
         files::sweep(&self.browsers_dir());
+        self.sweep_cowork();
+    }
+
+    /// 已经删掉的 Claude 账号，它的 Cowork 虚拟机的文件
+    pub(crate) fn sweep_cowork(&self) {
+        cowork::sweep(&self.manager.settings().claude.coworks());
     }
 
     pub(crate) fn browser_entries(saved: &Saved) -> Vec<BrowserEntry> {
@@ -282,7 +309,7 @@ impl Core {
     }
 
     /// 每一类分开显示，各自不重名就行。大小写不同也算重名。
-    /// 档案里第一个 GPT、Gemini 账号自动成为默认 CLI 账号，加完就能用 `codex`、`agy`
+    /// 档案里每一类的第一个账号自动成为默认 CLI 账号，加完就能用 `claude`、`codex`、`agy`
     pub fn add_account(
         &self,
         profile: &str,
@@ -323,8 +350,8 @@ impl Core {
                 name: name.into(),
                 browser,
             });
-            if first && let Some(cli) = profile.cli_slot(kind) {
-                *cli = Some(id.clone());
+            if first {
+                *profile.cli_slot(kind) = Some(id.clone());
             }
             Ok(id.clone())
         })
@@ -354,15 +381,19 @@ impl Core {
         let root = self.ready_browsers_dir()?;
         self.manager.close_browser(id);
         self.manager.close_desktop(id);
+        if self.running_tools(id) {
+            return Err(BUSY.into());
+        }
+        if kind == Platform::Claude {
+            claude::stop_services(&[claude::home(&root, id)]);
+        }
         codex::stop_service(&root, id);
         let gone = files::retire(&root, id).map_err(|_| BUSY.to_string())?;
         let result = self.update(|saved| {
             let profile = saved.find_mut(profile)?;
             profile.accounts.retain(|account| account.id != id);
-            if let Some(cli) = profile
-                .cli_slot(kind)
-                .filter(|cli| cli.as_deref() == Some(id))
-            {
+            let cli = profile.cli_slot(kind);
+            if cli.as_deref() == Some(id) {
                 *cli = heir.map(Into::into);
             }
             Ok(())
@@ -370,7 +401,10 @@ impl Core {
         if let Some(gone) = gone {
             match result {
                 // 没删完的下次打开软件时接着删
-                Ok(()) => drop(files::delete(&gone)),
+                Ok(()) => {
+                    let _ = files::delete(&gone);
+                    self.sweep_cowork();
+                }
                 Err(_) => files::unretire(&gone),
             }
         }
@@ -383,9 +417,15 @@ impl Core {
         if accounts.is_empty() {
             return Ok(vec![]);
         }
+        if accounts.iter().any(|own| self.running_tools(&own.id)) {
+            return Err(BUSY.into());
+        }
         let root = self.ready_browsers_dir()?;
         let mut gone = vec![];
         for account in accounts {
+            if account.kind == Platform::Claude {
+                claude::stop_services(&[claude::home(&root, &account.id)]);
+            }
             codex::stop_service(&root, &account.id);
             match files::retire(&root, &account.id) {
                 Ok(dir) => gone.extend(dir),

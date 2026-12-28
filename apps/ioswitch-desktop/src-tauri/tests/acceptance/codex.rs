@@ -41,6 +41,7 @@ fn codex_in_every_terminal_uses_the_default_account() {
     unsafe {
         std::env::set_var("CODEX_HOME", &own);
         std::env::set_var("CODEX_SQLITE_HOME", &own);
+        std::env::set_var("USERPROFILE", world.dir.join("home"));
     }
     let (desktop, a, b) = desktop(&mut world);
     let core: &Core = &desktop.core;
@@ -109,9 +110,10 @@ fn codex_in_every_terminal_uses_the_default_account() {
     let config = fs::read_to_string(home(&first).join("config.toml")).unwrap();
     assert!(config.contains("mcp_oauth_credentials_store = \"file\""));
     // 在用户目录里运行时，原来的 `.codex` 不当成项目配置
-    let user = std::env::var("USERPROFILE").unwrap().replace('\\', r"\\");
-    let untrusted = format!("[projects.\"{user}\"]\ntrust_level = \"untrusted\"");
-    assert!(config.contains(&untrusted), "{config}");
+    let user = std::env::var("USERPROFILE").unwrap();
+    let parsed: toml_edit::DocumentMut = config.parse().unwrap();
+    let level = parsed["projects"][&user]["trust_level"].as_str();
+    assert_eq!(level, Some("untrusted"), "{config}");
     assert!(!home(&second).exists(), "没用到的账号不用建");
     // 用户改过的配置不动
     fs::write(home(&first).join("config.toml"), "model = \"x\"\n").unwrap();
@@ -159,7 +161,7 @@ fn codex_in_every_terminal_uses_the_default_account() {
     assert_eq!(fs::read_dir(&own).unwrap().count(), 0, "动了原来的目录");
 }
 
-/// 只有 GPT 账号能当默认，删除时可以指定接替的。数据被占用时账号、数据和默认都不变
+/// 只由同类的接替，几类账号的默认互不影响。数据被占用时账号、数据和默认都不变
 #[test]
 fn codex_default_account_changes_and_removal() {
     let world = World::new();
@@ -170,7 +172,8 @@ fn codex_default_account_changes_and_removal() {
         .add_account(&profile, Platform::Claude, "别家", Browser::Edge)
         .unwrap();
     assert_eq!(cli_of(&core, &profile), None);
-    assert!(core.set_cli_account(&profile, &claude).is_err());
+    core.set_cli_account(&profile, &claude).unwrap();
+    assert_eq!(cli_of(&core, &profile), None);
     let first = add(&core, &profile, "一号");
     let second = add(&core, &profile, "二号");
     let home = core.codex_home(&profile);

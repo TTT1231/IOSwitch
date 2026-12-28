@@ -9,7 +9,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::env::Issue;
+use crate::{
+    account::{Account, Tool},
+    env::Issue,
+};
 
 pub const VERSION: u32 = 1;
 /// 安装程序用这个事件请桌面端退出
@@ -115,6 +118,19 @@ pub enum Request {
         url: String,
         connection: Option<String>,
     },
+    /// 终端里敲了 `claude`、`codex` 或 `agy`，问用哪个账号
+    Account {
+        tool: Tool,
+        /// 它是由同一个命令启动的，或者在 VS Code、桌面应用里：接着用这个账号的编号
+        pinned: Option<String>,
+        /// 哪个终端
+        terminal: Option<String>,
+        connection: Option<String>,
+    },
+    /// 要打开 VS Code，问现在的默认账号
+    Accounts {
+        connection: Option<String>,
+    },
 }
 
 /// 桌面端回复 CLI
@@ -129,6 +145,15 @@ pub enum Reply {
     Connected(Connected),
     /// 已经接手，网页随后打开
     Opened,
+    Account {
+        account: Account,
+        /// 这个终端里，同一个命令上次用的是别的账号
+        changed: bool,
+    },
+    /// 没有默认账号的也在里面，编号是空的
+    Accounts {
+        accounts: Vec<(Tool, Account)>,
+    },
     Failed(Failure),
 }
 
@@ -199,11 +224,13 @@ pub struct Prepared {
     pub marker: String,
     /// 节点所在的时区，写进子 Shell 的 `TZ`
     pub timezone: Option<String>,
-    /// 默认 CLI 账号的 Codex 数据目录，写进子 Shell 的 `CODEX_HOME`。
-    /// 没有默认账号时是一个不存在的目录，`codex` 会自己报错
+    /// 默认 CLI 账号的 Codex 数据目录，写进子 Shell 的 `CODEX_HOME`，给不经过 `cli/codex` 的用。
+    /// 没有默认账号时是一个不存在的目录
     pub codex: PathBuf,
-    /// 默认 CLI 账号的目录，终端里的 `agy` 用它。没有默认账号时是一个不存在的目录
-    pub agy: PathBuf,
+    /// 同上，写进 `CLAUDE_CONFIG_DIR`。没有默认账号时谁也建不出来
+    pub claude: PathBuf,
+    /// 见 [`crate::commands`]
+    pub later: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +244,8 @@ pub struct Connected {
 pub enum Code {
     /// 桌面端在运行，但没有运行中的档案
     NoProfile,
+    /// 没有默认 CLI 账号，或者正在用的账号已经删了
+    NoAccount,
     /// 桌面端正在启动档案
     Starting,
     /// 握手后档案或运行变了
@@ -303,6 +332,8 @@ pub struct StartPlan {
     pub proxy_port: u16,
     /// 启动脚本用的内部变量
     pub extra: Vec<(String, String)>,
+    /// 见 [`crate::commands`]
+    pub later: Option<PathBuf>,
     /// 放 Shell 的作业，已经复制到助手进程里的句柄
     pub job: u64,
 }

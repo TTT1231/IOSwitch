@@ -24,18 +24,19 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HANDLE, INVALID_HANDLE_VALUE, LocalFree},
     System::{
+        Diagnostics::Debug::ReadProcessMemory,
         IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, PostQueuedCompletionStatus},
         JobObjects::{
             JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JobObjectAssociateCompletionPortInformation,
             SetInformationJobObject,
         },
         SystemServices::JOB_OBJECT_MSG_NEW_PROCESS,
-        Threading::{INFINITE, PROCESS_SUSPEND_RESUME},
+        Threading::{INFINITE, PROCESS_QUERY_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_VM_READ},
     },
     UI::Shell::{ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE, AssocQueryStringW, CommandLineToArgvW},
 };
 
-use crate::process::Process;
+use crate::{account::Tool, direct, process::Process};
 
 /// 让认它的程序直接调用 `ioswitch.exe <网址>`
 const BROWSER: &str = "BROWSER";
@@ -206,6 +207,88 @@ pub fn arguments(process: &Process) -> Option<Vec<String>> {
     }
 }
 
+/// 别的进程启动时的参数块。Windows 没有直接的查法，要从它自己的内存里读，只管 64 位的
+struct Block {
+    process: Process,
+    at: usize,
+}
+
+impl Block {
+    fn open(pid: u32) -> Option<Self> {
+        const BASIC: i32 = 0;
+        let process = Process::open_with(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ).ok()?;
+        let mut basic = [0usize; 6];
+        // SAFETY: 缓冲区和 PROCESS_BASIC_INFORMATION 一样大
+        let status = unsafe {
+            NtQueryInformationProcess(
+                process.raw(),
+                BASIC,
+                basic.as_mut_ptr().cast(),
+                size_of_val(&basic) as u32,
+                &mut 0,
+            )
+        };
+        let mut block = Self { process, at: 0 };
+        // PEB 里的 ProcessParameters
+        block.at = (status >= 0)
+            .then(|| block.pointer(basic[1] + 0x20))
+            .flatten()?;
+        Some(block)
+    }
+
+    fn read(&self, from: usize, length: usize) -> Option<Vec<u8>> {
+        let mut to = vec![0u8; length];
+        let mut done = 0;
+        // SAFETY: 目标缓冲区按长度如实传入，对方的地址读不了时返回 0
+        let ok = unsafe {
+            ReadProcessMemory(
+                self.process.raw(),
+                from as *const _,
+                to.as_mut_ptr().cast(),
+                length,
+                &mut done,
+            )
+        };
+        (ok != 0 && done == length).then_some(to)
+    }
+
+    fn pointer(&self, from: usize) -> Option<usize> {
+        let bytes = self.read(from, 8)?;
+        Some(u64::from_le_bytes(bytes.try_into().ok()?) as usize)
+    }
+
+    fn text(&self, from: usize, length: usize) -> Option<Vec<u16>> {
+        let bytes = self.read(from, length)?;
+        let pairs = bytes.as_chunks::<2>().0.iter();
+        Some(pairs.map(|pair| u16::from_le_bytes(*pair)).collect())
+    }
+}
+
+/// 进程的当前文件夹
+pub fn folder(pid: u32) -> Option<PathBuf> {
+    let block = Block::open(pid)?;
+    // CurrentDirectory.DosPath
+    let length = block.pointer(block.at + 0x38)? & 0xffff;
+    let text = block.text(block.pointer(block.at + 0x40)?, length)?;
+    (!text.is_empty()).then(|| String::from_utf16_lossy(&text).into())
+}
+
+/// 进程的一个环境变量，不分大小写
+pub fn variable(pid: u32, name: &str) -> Option<String> {
+    let block = Block::open(pid)?;
+    // Environment 和 EnvironmentSize
+    let (from, size) = (
+        block.pointer(block.at + 0x80)?,
+        block.pointer(block.at + 0x3f0)?,
+    );
+    let text = block.text(from, size.min(1 << 20))?;
+    text.split(|unit| *unit == 0).find_map(|item| {
+        let item = String::from_utf16_lossy(item);
+        let (key, value) = item.split_once('=')?;
+        key.eq_ignore_ascii_case(name).then(|| value.to_owned())
+    })
+}
+
 /// 新进程是日常浏览器时，结束它并返回要打开的网址或文件，没有时是空的文字
 pub fn intercept(pid: u32, default: Option<&str>) -> Option<String> {
     let process = open_new(pid).ok()?;
@@ -248,14 +331,19 @@ pub fn open_new(pid: u32) -> io::Result<Process> {
     Process::open_with(pid, Process::CONTROL | PROCESS_SUSPEND_RESUME)
 }
 
-/// 结束刚启动的程序。先停住它，启动它的程序走完创建步骤后才结束，不然对方会报错
-pub fn stop_new(process: Process) {
+/// 停住 [`open_new`] 打开的程序
+pub(crate) fn pause(process: &Process) {
     // 第一次可能早于主线程创建，隔一会儿再停一次
     for _ in 0..3 {
         // SAFETY: 句柄具有挂起权限
         unsafe { NtSuspendProcess(process.raw()) };
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// 结束刚启动的程序。先停住它，启动它的程序走完创建步骤后才结束，不然对方会报错
+pub fn stop_new(process: Process) {
+    pause(&process);
     thread::spawn(move || {
         thread::sleep(SETTLE);
         process.kill(0);
@@ -275,6 +363,23 @@ impl Drop for Watch {
         // SAFETY: 端口在 self 存活期间有效
         unsafe { PostQueuedCompletionStatus(self.0.0.as_raw_handle(), 0, QUIT, ptr::null()) };
     }
+}
+
+/// 终端的 Shell 所在的作业：除了 [`watch`] 做的，绕过包装程序启动的 `claude` 等也结束，
+/// `refuse` 负责说明
+pub fn watch_shell(
+    job: impl AsHandle,
+    open: impl Fn(String) + Send + 'static,
+    refuse: impl Fn(u32, Tool) + Clone + Send + 'static,
+) -> io::Result<Watch> {
+    let default = default_browser();
+    watch_new(job, move |pid| {
+        if let Some(url) = intercept(pid, default.as_deref()) {
+            open(url);
+        } else if let Some(found) = direct::find(pid) {
+            found.refuse(refuse.clone());
+        }
+    })
 }
 
 /// 拦下作业里打开的日常浏览器，网址交给 `open`。要在作业里有进程之前调用
@@ -341,6 +446,27 @@ pub fn watch_new(job: impl AsHandle, found: impl Fn(u32) + Send + 'static) -> io
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_and_environment_of_another_process_are_read() {
+        let dir = std::env::temp_dir().join(format!("ioswitch-中文-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .current_dir(&dir)
+            .env("IOSWITCH_TEST_BLOCK", "a=中文")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let found = folder(child.id()).unwrap();
+        let value = variable(child.id(), "ioswitch_test_block");
+        assert_eq!(variable(child.id(), "IOSWITCH_TEST_NONE"), None);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(found.canonicalize().unwrap(), dir.canonicalize().unwrap());
+        assert_eq!(value.as_deref(), Some("a=中文"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| arg.to_string()).collect()

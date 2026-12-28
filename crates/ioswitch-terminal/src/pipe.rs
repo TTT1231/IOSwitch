@@ -442,8 +442,14 @@ impl Listener {
                 Ok(pipe)
             }
             Err(error) => {
-                // 没连上的实例留给下一次 accept，管道名仍然属于本进程
-                *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(pipe.handle);
+                // 没连上的实例留给下一次 accept，管道名仍然属于本进程。
+                // 对方连上又马上退出的，这个实例再也连不上了，要换一个
+                let waiting = [io::ErrorKind::Interrupted, io::ErrorKind::TimedOut];
+                let next = match waiting.contains(&error.kind()) {
+                    true => pipe.handle,
+                    false => self.instance(false).unwrap_or(pipe.handle),
+                };
+                *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
                 Err(error)
             }
         }
@@ -502,6 +508,30 @@ mod tests {
             default_name().unwrap(),
             crate::protocol::ticket()
         )
+    }
+
+    /// 刚敲就按了 Ctrl+C 的，连上马上又断开，不能让后面的都连不上
+    #[test]
+    fn client_that_left_early_does_not_block_the_next() {
+        let name = test_name("gone");
+        let listener = Listener::bind(&name).unwrap();
+        drop(connect(&name, Wait::up_to(Duration::from_secs(5))).unwrap());
+        let first = listener.accept(Wait::up_to(Duration::from_secs(5)));
+        // 有的系统把它当成连上了，读的时候才知道断开
+        assert!(
+            first.is_err()
+                || first.is_ok_and(|pipe| {
+                    pipe.receive_raw(Wait::up_to(Duration::from_secs(5)))
+                        .is_err()
+                })
+        );
+        let client = thread::spawn(move || {
+            connect(&name, Wait::up_to(Duration::from_secs(5))).map(|pipe| pipe.server_pid())
+        });
+        listener
+            .accept(Wait::up_to(Duration::from_secs(5)))
+            .unwrap();
+        client.join().unwrap().unwrap().unwrap();
     }
 
     /// 对方可能抢在 `accept` 之前就连上了，这时系统不会再通知一次

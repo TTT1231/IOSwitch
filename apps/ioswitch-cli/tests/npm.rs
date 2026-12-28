@@ -4,9 +4,47 @@
 use std::{os::windows::process::CommandExt, process::Command};
 
 use clean_env as _;
-use ioswitch_terminal::protocol;
+use desktop::Desktop;
+use ioswitch_terminal::{
+    account::{Account, Tool},
+    protocol::{self, Code, Failure, Reply, Request},
+};
+
+#[path = "support/desktop.rs"]
+mod desktop;
 
 const NO_WINDOW: u32 = 0x0800_0000;
+
+/// 扮演桌面端：每次都用这个目录里的账号，没给目录的就是没有默认账号
+fn answering(dir: Option<std::path::PathBuf>) -> Desktop {
+    Desktop::new(move |request| {
+        let account = |id: &str| Account {
+            id: id.into(),
+            name: "一号".into(),
+            dir: dir.clone().unwrap_or_default(),
+        };
+        Some(match request {
+            Request::Account { pinned, .. } if dir.is_some() => Reply::Account {
+                account: account(pinned.as_deref().unwrap_or("a")),
+                changed: pinned.is_none(),
+            },
+            Request::Accounts { .. } => Reply::Accounts {
+                accounts: vec![(Tool::Codex, account("a"))],
+            },
+            _ => Reply::Failed(Failure::new(Code::NoAccount, "没有默认的 Gemini 账号")),
+        })
+    })
+}
+
+/// 包装程序找得到扮演的桌面端
+fn ask<'a>(command: &'a mut Command, desktop: &Desktop) -> &'a mut Command {
+    command
+        .env("IOSWITCH_PIPE", &desktop.name)
+        .env("IOSWITCH_DESKTOP", std::env::current_exe().unwrap())
+        .env_remove("IOSWITCH_CONNECTION")
+        .env_remove("IOSWITCH_CODEX_ACCOUNT")
+        .env_remove("IOSWITCH_AGY_ACCOUNT")
+}
 
 #[test]
 fn codex_gets_a_powershell_its_sandbox_can_start() {
@@ -19,7 +57,7 @@ fn codex_gets_a_powershell_its_sandbox_can_start() {
     write("npm/codex.cmd", "@exit /b 9\r\n");
     write(
         "npm/node_modules/@openai/codex/bin/codex.js",
-        "console.log(JSON.stringify([process.env.PATH.split(';')[0], ...process.argv.slice(2)])); process.exitCode = 3;",
+        "console.log(JSON.stringify([process.env.PATH.split(';')[0], process.env.CODEX_HOME, ...process.argv.slice(2)])); process.exitCode = 3;",
     );
     write("WindowsApps/pwsh.exe", "");
     write("good/pwsh.exe", "");
@@ -30,14 +68,17 @@ fn codex_gets_a_powershell_its_sandbox_can_start() {
         .unwrap();
     assert!(made.success());
     let own = root.join(r"cli\codex");
+    let home = root.join(".codex");
+    let desktop = answering(Some(home.clone()));
     let run = |dirs: &[&str]| -> Vec<String> {
         let rest = std::env::var_os("PATH").unwrap_or_default();
         let dirs = dirs.iter().map(|dir| root.join(dir));
         let path = std::env::join_paths(dirs.chain(std::env::split_paths(&rest)));
         let args = ["exec", "两行\n和 \"引号\""];
-        let output = Command::new(own.join("codex.exe"))
+        let output = ask(&mut Command::new(own.join("codex.exe")), &desktop)
             .args(args)
             .env("PATH", path.unwrap())
+            .env("CODEX_HOME", root.join("opened"))
             // 不去找电脑上 ChatGPT 自带的
             .env("USERPROFILE", root.join("home"))
             .creation_flags(NO_WINDOW)
@@ -46,7 +87,9 @@ fn codex_gets_a_powershell_its_sandbox_can_start() {
         assert_eq!(output.status.code(), Some(3), "{output:?}");
         let mut got: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
         let first = got.remove(0);
+        assert_eq!(got.remove(0), home.to_string_lossy());
         assert_eq!(got, args);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("现在用的是 一号"));
         vec![first]
     };
     let show = |dir: &str| vec![root.join(dir).to_string_lossy().into_owned()];
@@ -77,8 +120,8 @@ fn agy_uses_the_default_account() {
     assert!(made.success());
     let own = root.join(r"cli\agy");
     let run = |home: Option<&str>, dirs: &[&std::path::Path]| {
-        let mut command = Command::new(own.join("agy.exe"));
-        command
+        let desktop = answering(home.map(|home| root.join(home)));
+        ask(&mut Command::new(own.join("agy.exe")), &desktop)
             .args([
                 "/d",
                 "/c",
@@ -87,38 +130,24 @@ fn agy_uses_the_default_account() {
             .env("PATH", std::env::join_paths(dirs).unwrap())
             .env("LOCALAPPDATA", root.join("local"))
             .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "false")
-            .env_remove("IOSWITCH_AGY")
-            .creation_flags(NO_WINDOW);
-        if let Some(home) = home {
-            command.env("IOSWITCH_AGY", root.join(home));
-        }
-        command.output().unwrap()
+            .creation_flags(NO_WINDOW)
+            .output()
+            .unwrap()
     };
     let both = [&*own, &*bin];
-    let output = run(Some("bin"), &both);
+    let output = run(Some(r"a\.gemini"), &both);
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     let shown = String::from_utf8_lossy(&output.stdout).into_owned();
     let (data, user) = (shown.find("--gemini_dir="), shown.find("/d /c"));
     assert!(data.is_some() && data < user, "没有放在前面：{shown}");
-    assert!(shown.contains(r"\bin\.gemini"), "{shown}");
+    assert!(shown.contains(r"\a\.gemini"), "{shown}");
     assert!(shown.contains("[true]"), "{shown}");
-    // 没指定账号的，例如 Antigravity 的终端，什么都不加
     let output = run(None, &both);
-    assert_eq!(output.status.code(), Some(3), "{output:?}");
-    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(
-        !shown.contains("gemini_dir") && shown.contains("[false]"),
-        "{shown}"
-    );
-    // 目录没了，和放在一个文件下面、谁也建不出来的
-    for home in ["gone", r"bin\agy.exe\none"] {
-        let output = run(Some(home), &both);
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        let shown = String::from_utf8_lossy(&output.stderr);
-        assert!(shown.contains("没有默认的 Gemini 账号"), "{shown}");
-        assert!(output.stdout.is_empty() && !root.join("gone").exists());
-    }
-    let output = run(Some("bin"), &both[..1]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let shown = String::from_utf8_lossy(&output.stderr);
+    assert!(shown.contains("没有默认的 Gemini 账号"), "{shown}");
+    assert!(output.stdout.is_empty());
+    let output = run(Some("a"), &both[..1]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("没有找到 agy"));
     let _ = std::fs::remove_dir_all(root);
 }
@@ -144,8 +173,9 @@ fn code_opens_a_separate_vscode() {
         .unwrap();
     assert!(made.success());
     let own = root.join(r"cli\code");
+    let desktop = answering(Some(root.join("a")));
     let run = |port: u16, args: &[&str]| {
-        let output = Command::new(own.join("code.exe"))
+        let output = ask(&mut Command::new(own.join("code.exe")), &desktop)
             .args(args)
             .env("PATH", std::env::join_paths([&own, &bin]).unwrap())
             .env("USERPROFILE", &root)

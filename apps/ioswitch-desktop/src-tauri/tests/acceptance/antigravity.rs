@@ -15,11 +15,11 @@ use super::*;
 
 const LINK: &str = "antigravity://oauth-success";
 
-struct Apps {
+pub(super) struct Apps {
     // 先停内核和应用，再删临时目录
-    core: Arc<Core>,
-    profile: String,
-    world: World,
+    pub core: Arc<Core>,
+    pub profile: String,
+    pub world: World,
 }
 
 impl Drop for Apps {
@@ -30,6 +30,10 @@ impl Drop for Apps {
 
 impl Apps {
     fn new(options: impl FnOnce(&World) -> DesktopOptions) -> Self {
+        Self::with(|world| world.settings.antigravity = options(world))
+    }
+
+    pub fn with(change: impl FnOnce(&mut World)) -> Self {
         let mut world = World::new();
         world.settings.browser.args = [
             "--ignore-certificate-errors",
@@ -41,7 +45,7 @@ impl Apps {
             r"Software\IOSwitch-test-{}",
             std::process::id()
         ));
-        world.settings.antigravity = options(&world);
+        change(&mut world);
         let core = world.open();
         let file = world.dir.join("airport.yaml");
         let nodes = [node("出口", "socks5", world.port("socks"))];
@@ -58,17 +62,17 @@ impl Apps {
         }
     }
 
-    fn add(&self, kind: Platform, name: &str) -> String {
+    pub fn add(&self, kind: Platform, name: &str) -> String {
         self.core
             .add_account(&self.profile, kind, name, Browser::Edge)
             .unwrap()
     }
 
-    fn dir(&self, id: &str) -> PathBuf {
+    pub fn dir(&self, id: &str) -> PathBuf {
         self.world.dir.join("browsers").join(id)
     }
 
-    fn open_ones(&self) -> Vec<String> {
+    pub fn open_ones(&self) -> Vec<String> {
         let desktop = self.core.snapshot().manager.desktop;
         let open = desktop.into_iter().filter(|item| item.open);
         open.map(|item| item.account).collect()
@@ -80,7 +84,7 @@ impl Apps {
     }
 
     /// 用这个数据目录的主进程。要整个一样，账号目录里还有别的数据目录
-    fn using(&self, dir: &Path) -> Vec<u32> {
+    pub fn using(&self, dir: &Path) -> Vec<u32> {
         let mark = format!("--user-data-dir={}", dir.display());
         roots(|arg| arg == mark)
     }
@@ -134,12 +138,12 @@ pub(super) fn stand_in(world: &World) -> DesktopOptions {
     }
 }
 
-fn ping() -> PathBuf {
+pub(super) fn ping() -> PathBuf {
     PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\PING.EXE")
 }
 
 /// 像 `parent` 自己启动的那样启动程序，会进它的作业
-fn spawn_under(parent: u32, program: &Path, args: &str) -> Process {
+pub(super) fn spawn_under(parent: u32, program: &Path, args: &str) -> Process {
     use std::{os::windows::ffi::OsStrExt, ptr};
     use windows_sys::Win32::{
         Foundation::CloseHandle,
@@ -445,7 +449,7 @@ fn antigravity_real_runs_side_by_side() {
     core.close_desktop(&a);
     println!("停止用了 {:?}", begin.elapsed());
     assert!(!alive(roots[0]) && alive(roots[1]));
-    assert_eq!(apps.open_ones(), [b.clone()]);
+    assert_eq!(apps.open_ones(), std::slice::from_ref(&b));
     assert!(wait(|| services() == 1), "后台服务没有一起关掉");
     // 点过登录的，用户目录里多了 Windows 建的链接，也要删得干净
     for id in [&a, &b] {

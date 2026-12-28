@@ -79,7 +79,7 @@ impl Shared {
         let running = || self.endpoint();
         self.check_node(Platform::Gpt, &|| running().is_some())?;
         let at = running().ok_or_else(not_active)?;
-        let mut vars = profile_env(at, self.settings.cli.as_deref());
+        let mut vars = profile_env(at, &self.settings);
         let home = home.to_string_lossy().into_owned();
         env::overlay(&mut vars, &[(env::CODEX_HOME.into(), home)]);
 

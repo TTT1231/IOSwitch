@@ -192,7 +192,7 @@ impl Shared {
         let running = || self.endpoint();
         self.check_node(Platform::Gemini, &|| running().is_some())?;
         let at = running().ok_or_else(not_active)?;
-        let mut all = profile_env(at, self.settings.cli.as_deref());
+        let mut all = profile_env(at, &self.settings);
         env::overlay(&mut all, &service.vars);
 
         // 丢弃时连它启动的程序一起结束

@@ -14,6 +14,7 @@ use std::{
 };
 
 use ioswitch_terminal::{
+    commands,
     pipe::{Listener, Pipe, Wait},
     process::{self, Process},
     protocol::{
@@ -112,6 +113,18 @@ fn failed(code: Code, message: &str) -> Reply {
     Reply::Failed(Failure::new(code, message))
 }
 
+/// 是同版的 ioswitch.exe，或者它的包装程序
+fn known(image: &Path, cli: &Path, later: Option<&Path>) -> bool {
+    process::same_file(image, cli)
+        || commands::NAMES.iter().any(|name| {
+            let file = Path::new(name).join(name).with_extension("exe");
+            [cli.parent(), later]
+                .into_iter()
+                .flatten()
+                .any(|dir| process::same_file(image, &dir.join(&file)))
+        })
+}
+
 fn handle(core: &Arc<Core>, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
     let Some(caller) = pipe
         .client_pid()
@@ -130,10 +143,8 @@ fn handle(core: &Arc<Core>, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
         ));
         return;
     }
-    if !caller
-        .image()
-        .is_ok_and(|image| process::same_file(&image, cli))
-    {
+    let later = core.manager.settings().later.as_deref();
+    if !caller.image().is_ok_and(|image| known(&image, cli, later)) {
         return;
     }
     let stopped = || stop.load(Ordering::SeqCst);
@@ -173,6 +184,31 @@ fn handle(core: &Arc<Core>, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
                 ..
             } => managed(core, shell, cwd),
             Request::Open { url, connection } => open(core, &caller, &url, connection.as_deref()),
+            Request::Account {
+                tool,
+                pinned,
+                terminal,
+                connection,
+            } => match running(core, &caller, connection.as_deref()) {
+                Ok(run) => {
+                    let (pinned, terminal) = (pinned.as_deref(), terminal.as_deref());
+                    core.use_tool(&run.profile, tool, pinned, terminal, &caller)
+                        .map_or_else(
+                            |message| failed(Code::NoAccount, &message),
+                            |(account, changed)| Reply::Account { account, changed },
+                        )
+                }
+                Err(reply) => *reply,
+            },
+            Request::Accounts { connection } => {
+                match running(core, &caller, connection.as_deref()) {
+                    Ok(run) => core.tool_accounts(&run.profile).map_or_else(
+                        |message| failed(Code::NoAccount, &message),
+                        |accounts| Reply::Accounts { accounts },
+                    ),
+                    Err(reply) => *reply,
+                }
+            }
             Request::Commit | Request::Cancel => failed(Code::Invalid, "请求无效"),
         };
         if pipe.send(&reply).is_err() {
@@ -300,6 +336,7 @@ fn prepare(
     core.manager
         .confirm_exit()
         .map_err(|error| failed(Code::Launch, &error.to_string()))?;
+    core.look_commands();
     Ok((
         Prepared {
             profile: profile.name.clone(),
@@ -308,7 +345,8 @@ fn prepare(
             marker: protocol::marker(&run.profile, &run.run),
             timezone: core.manager.timezone(),
             codex: core.codex_home(&run.profile),
-            agy: core.agy_home(&run.profile),
+            claude: core.claude_home(&run.profile),
+            later: core.manager.settings().later.clone(),
         },
         run,
     ))
@@ -342,6 +380,28 @@ fn managed(core: &Core, shell: protocol::Shell, cwd: PathBuf) -> Reply {
         Ok(_) => connected(status),
         Err(error) => failed(Code::Launch, &readable(&error)),
     }
+}
+
+/// 问账号的在哪个档案里。只认受管终端、桌面应用和仍有效的普通连接，
+/// 换了档案的不能用上新档案的账号
+fn running(core: &Core, caller: &Process, connection: Option<&str>) -> Result<Run, Box<Reply>> {
+    let run = core.manager.run();
+    if let Some(run) = &run
+        && core.manager.holds(caller)
+    {
+        return Ok(run.clone());
+    }
+    let Some((profile, id)) = connection.and_then(protocol::parse_marker) else {
+        return Err(failed(Code::Invalid, "请在 IOSwitch 的终端里用").into());
+    };
+    run.filter(|run| run.profile == profile && run.run == id)
+        .ok_or_else(|| {
+            failed(
+                Code::Stale,
+                "原连接已失效，请先输入 exit 返回原终端，再执行 ioswitch -c",
+            )
+            .into()
+        })
 }
 
 /// 只替受管终端和仍有效的普通连接打开网页，不能让别的终端里的网页用上档案线路

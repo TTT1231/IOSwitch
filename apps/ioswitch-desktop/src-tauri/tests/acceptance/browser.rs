@@ -13,6 +13,10 @@ use ioswitch_terminal::{
     process::Process,
     webrtc::{Policy, Root, read_text},
 };
+use windows_sys::Win32::{
+    Security::{GetTokenInformation, TOKEN_QUERY, TokenIsAppContainer},
+    System::Threading::OpenProcessToken,
+};
 
 use super::{direct::Direct, poll::Poll, *};
 
@@ -207,6 +211,25 @@ fn still_running(pids: &[u32]) -> Vec<String> {
             None => pid.to_string(),
         })
         .collect()
+}
+
+/// 这个进程在应用容器里运行
+fn in_container(pid: u32) -> bool {
+    let process = Process::open(pid).unwrap();
+    let (mut token, mut inside, mut size) = (std::ptr::null_mut(), 0u32, 0);
+    // SAFETY: 输出指针有效，长度与类型一致。令牌的句柄随测试进程关闭
+    unsafe {
+        assert_ne!(OpenProcessToken(process.raw(), TOKEN_QUERY, &mut token), 0);
+        let read = GetTokenInformation(
+            token,
+            TokenIsAppContainer,
+            (&raw mut inside).cast(),
+            size_of::<u32>() as u32,
+            &mut size,
+        );
+        assert_ne!(read, 0);
+    }
+    inside != 0
 }
 
 fn kill(pid: u32) {
@@ -752,6 +775,40 @@ fn web_opening_is_cancelled_when_the_core_exits() {
     });
     assert_eq!(web.roots(&id), NONE);
     assert!(!web.visited(NEW_TAB));
+}
+
+/// 浏览器把负责联网的进程放进应用容器后，直连照样被拦。这项功能厂商会在线打开
+#[test]
+fn web_cannot_go_direct_from_a_container() {
+    let web = Web::with(|settings| {
+        settings.browser.args.extend(
+            [
+                "--enable-features=NetworkServiceSandbox",
+                // 让这个网站不走代理。要用真的外网地址：文档专用的那些，Windows 自己就不让容器连，
+                // 断网保护失效了也测不出来。拦住时一个包也不会发出去
+                "--proxy-bypass-list=out.test",
+                "--host-resolver-rules=MAP out.test 1.1.1.1",
+            ]
+            .map(OsString::from),
+        );
+    });
+    for browser in Browser::ALL {
+        let id = web.open(browser);
+        let network = processes().processes().values().find_map(|process| {
+            let mut args = process.cmd().iter();
+            let network = args.any(|arg| arg == "--utility-sub-type=network.mojom.NetworkService");
+            let pid = process.pid().as_u32();
+            (network && tree(web.roots(&id)[0]).contains(&pid)).then_some(pid)
+        });
+        assert!(
+            in_container(network.expect("没有负责联网的进程")),
+            "{browser:?} 没有把它放进容器，测不出来"
+        );
+        let poll = Poll::start("https://out.test/", "no-cors");
+        web.visit(&id, browser, &poll.url);
+        assert!(wait_long(|| counts(&poll).1 > 5), "{browser:?} 没有报错");
+        assert_eq!(counts(&poll).0, 0, "{browser:?} 没有拦住");
+    }
 }
 
 /// 线路断开时窗口留着，网页的请求只会失败，不直连；恢复后不用重开。断线时新开的打不开

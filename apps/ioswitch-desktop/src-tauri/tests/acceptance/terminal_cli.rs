@@ -57,11 +57,18 @@ pub struct Desktop {
     pub cli: PathBuf,
 }
 
-impl Drop for Desktop {
-    fn drop(&mut self) {
+impl Desktop {
+    /// 命令行连不上它，档案还在运行
+    pub fn close(&mut self) {
         if let Some(server) = self.server.take() {
             server.stop();
         }
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        self.close();
         self.core.shutdown();
     }
 }
@@ -103,6 +110,8 @@ pub fn desktop(world: &mut World) -> (Desktop, String, String) {
     unsafe {
         std::env::set_var("IOSWITCH_PIPE", &name);
         std::env::set_var("IOSWITCH_DESKTOP", std::env::current_exe().unwrap());
+        // 电脑上装了什么不影响用例
+        std::env::set_var("IOSWITCH_SAVED_PATH", "");
     }
     let server = ipc::start(
         core.clone(),

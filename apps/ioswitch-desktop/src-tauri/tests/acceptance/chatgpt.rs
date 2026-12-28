@@ -128,10 +128,6 @@ fn chatgpt_runs_once_per_account_side_by_side() {
     let apps = Apps::new(false);
     let core = &apps.core;
     let (a, b) = (apps.add("一号"), apps.add("二号"));
-    let claude = core
-        .add_account(&apps.profile, Platform::Claude, "别家", Browser::Edge)
-        .unwrap();
-    assert!(core.open_desktop(&claude).is_err());
     thread::scope(|scope| {
         for id in [&a, &b] {
             scope.spawn(|| core.open_desktop(id).unwrap());

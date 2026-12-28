@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
+    io::{self, Write as _},
     net::Ipv4Addr,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
@@ -11,10 +12,11 @@ use std::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use ioswitch_terminal::{fence, process::Refused};
+use ioswitch_terminal::{erase, fence, process::Refused};
 use serde::{Deserialize, Serialize};
 #[cfg(not(feature = "desktop-e2e"))]
 use tauri::Manager as _;
@@ -27,7 +29,7 @@ use crate::{
     badge,
     browser::Browser,
     browser::files,
-    links,
+    cli, links,
     network::{
         self, App, Manager, Profile, Settings, State as NetworkState, Status, clash, latency,
     },
@@ -37,6 +39,9 @@ use crate::{
     terminals::{self, Finder, Found, Window},
     usage::Books,
 };
+
+/// 档案文件被别的程序占着时最多等多久
+const READABLE: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Serialize)]
 pub struct AppEntry {
@@ -65,6 +70,9 @@ pub struct SavedProfile {
     /// 同上，`agy` 用的
     #[serde(default)]
     pub gemini_cli: Option<String>,
+    /// 同上，`claude` 用的
+    #[serde(default)]
+    pub claude_cli: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -112,6 +120,7 @@ pub struct Snapshot {
     pub outside: Option<Outside>,
     pub guard_chatgpt: bool,
     pub guard_antigravity: bool,
+    pub guard_claude: bool,
     /// GPT 账号的邮箱、套餐和额度
     pub quotas: HashMap<String, Quota>,
 }
@@ -171,6 +180,9 @@ pub struct Core {
     pub(crate) web_data: RwLock<()>,
     /// 建和删账号的 Codex 数据互斥，见 `use_codex`
     pub(crate) codex: Mutex<()>,
+    pub(crate) uses: Mutex<cli::Uses>,
+    /// 网页版里最近一次点的「打开应用」
+    pub(crate) app_link: Mutex<Option<(String, Instant)>>,
     /// 各账号的额度。需要同时持有时先锁 `inner`
     pub(crate) quotas: Mutex<Quotas>,
     /// 各账号的用量。需要同时持有时先锁 `inner`
@@ -279,6 +291,9 @@ pub(crate) struct Saved {
     /// 不拦从外面打开的 Antigravity
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub antigravity_free: bool,
+    /// 不拦从外面打开的 Claude
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claude_free: bool,
     /// 用户选的浏览器数据位置，没选过时放在 IOSwitch 自己的目录里
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browsers_dir: Option<PathBuf>,
@@ -410,25 +425,43 @@ impl Saved {
         match kind {
             Platform::Gpt => !self.chatgpt_free,
             Platform::Gemini => !self.antigravity_free,
-            Platform::Claude => false,
+            Platform::Claude => !self.claude_free,
         }
     }
 
-    /// 文件损坏时另存一份再从空白开始，避免后续保存覆盖原有档案
+    /// 没有这个文件是第一次用。坏了的另存一份，换回上次打开时的：从空白开始的话，
+    /// 之后一保存就把原来的盖掉，账号的登录还在，却再也对不上
     fn load(file: &Path) -> Self {
-        let Ok(text) = fs::read_to_string(file) else {
-            return Self::default();
+        // `[]` 也读得成一份空白的，不算
+        let parse = |bytes: Vec<u8>| {
+            let whole = bytes.trim_ascii_start().starts_with(b"{");
+            whole.then(|| serde_json::from_slice::<Self>(&bytes).ok())?
         };
-        serde_json::from_str(&text).unwrap_or_else(|_| {
-            let _ = fs::copy(file, file.with_extension("json.bad"));
-            Self::default()
-        })
+        let last = file.with_extension("json.last");
+        let end = Instant::now() + READABLE;
+        let bytes = loop {
+            match fs::read(file) {
+                Ok(bytes) => break Some(bytes),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Self::default(),
+                // 杀毒和备份软件可能正占着
+                Err(_) if Instant::now() < end => thread::sleep(Duration::from_millis(50)),
+                Err(_) => break None,
+            }
+        };
+        if let Some(saved) = bytes.and_then(parse) {
+            let _ = fs::copy(file, last);
+            return saved;
+        }
+        let _ = fs::copy(file, file.with_extension("json.bad"));
+        fs::read(last).ok().and_then(parse).unwrap_or_default()
     }
 
     pub fn save(&self, file: &Path) -> Result<(), String> {
         let text = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
         let temp = file.with_extension("json.tmp");
-        fs::write(&temp, text)
+        // 真的写进磁盘才换上。不然这时断电，换上的可能是空的
+        fs::File::create(&temp)
+            .and_then(|mut out| out.write_all(text.as_bytes()).and_then(|()| out.sync_all()))
             .and_then(|()| fs::rename(&temp, file))
             .map_err(|error| format!("无法保存档案：{error}"))
     }
@@ -552,9 +585,14 @@ impl Core {
             )));
             settings.desktop.guard = network::Guard::Store;
             settings.antigravity.guard = network::Guard::Antigravity;
+            settings.claude.guard = network::Guard::Claude;
             // 和 GPT 的 `.codex` 一样放在用户目录下，路径短。
             // 不能用 AppData\Local\IOSwitch，那是安装目录
-            settings.accounts_dir = app.path().home_dir().ok().map(|dir| dir.join(".ioswitch"));
+            settings.accounts_dir = app
+                .path()
+                .home_dir()
+                .ok()
+                .map(|dir| dir.join(erase::FOLDER));
         }
         let core = Self::build(data_dir, default, clash_dir, settings);
         #[cfg(feature = "desktop-e2e")]
@@ -628,11 +666,12 @@ impl Core {
         data_dir: PathBuf,
         default: Option<PathBuf>,
         clash_dir: Option<PathBuf>,
-        settings: Settings,
+        mut settings: Settings,
     ) -> Arc<Self> {
         // 每次打开都查一遍：旧版本留下的和别的程序后来开的权限也要去掉。
         // 改不了时照常打开，这时文件和以前一样能用
         let _ = crate::private::tighten(&data_dir);
+        settings.later = Some(data_dir.join("commands"));
         let log_file = settings.log_file.clone();
         let profiles_file = data_dir.join("profiles.json");
         let saved = Saved::load(&profiles_file);
@@ -660,6 +699,8 @@ impl Core {
             line: Mutex::new(()),
             web_data: RwLock::new(()),
             codex: Mutex::new(()),
+            uses: Mutex::default(),
+            app_link: Mutex::default(),
             quotas: Mutex::default(),
             usage: Mutex::default(),
             inner: Mutex::new(Inner {
@@ -685,6 +726,8 @@ impl Core {
         let _ = core.manager.set_block_trackers(block_trackers);
         let _ = core.manager.follow_timezone(follow_timezone);
         core.sweep_accounts();
+        // 账号的登录就在里面。文件很多，平时只看一眼，真有别的账户能读才在后台逐个收回
+        crate::private::evict(&core.browsers_root(&lock(&core.inner).saved));
         {
             let mut inner = lock(&core.inner);
             let proxies = inner.saved.proxies.clone();
@@ -765,6 +808,7 @@ impl Core {
             outside: inner.outside,
             guard_chatgpt: inner.saved.guards(Platform::Gpt),
             guard_antigravity: inner.saved.guards(Platform::Gemini),
+            guard_claude: inner.saved.guards(Platform::Claude),
             quotas: lock(&self.quotas).shown.clone(),
         }
     }
@@ -963,8 +1007,19 @@ impl Core {
         })
     }
 
-    /// 请求管理员确认，打开或关掉对直连 Claude 的拦截
+    /// 请求管理员确认，打开或关掉对直连 Claude 的拦截。Claude 桌面应用要靠它，开着时不让关
     pub fn set_block_claude(&self, on: bool) -> Result<(), String> {
+        let open = self.manager.state().desktop;
+        let used = || {
+            let inner = lock(&self.inner);
+            let mut accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
+            accounts.any(|account| {
+                account.kind == Platform::Claude && open.iter().any(|own| own.account == account.id)
+            })
+        };
+        if !on && used() {
+            return Err("请先关掉打开着的 Claude 桌面应用".into());
+        }
         fence::request_block_claude(self.cli()?, on).map_err(|refused| match refused {
             Refused::Cancelled => "没有管理员确认，没有更改".into(),
             Refused::Failed(_) => "没有改成，请重试".into(),
@@ -1051,6 +1106,7 @@ impl Core {
                     accounts: vec![],
                     cli: None,
                     gemini_cli: None,
+                    claude_cli: None,
                 });
                 if !running {
                     saved.current = Some(id.clone());
@@ -1100,6 +1156,7 @@ impl Core {
             // 没删完的下次打开软件时接着删
             let _ = files::delete(&dir);
         }
+        self.sweep_cowork();
         Ok(())
     }
 
@@ -1810,7 +1867,46 @@ pub async fn pick_program(window: WebviewWindow) -> Result<Option<String>, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{app_targets, powershells};
+    use super::{Saved, app_targets, powershells};
+    use std::{fs, os::windows::fs::OpenOptionsExt, thread, time::Duration};
+
+    /// 断电、写坏了或被别的程序占着，都不能变成空白的再把原来的盖掉
+    #[test]
+    fn a_broken_file_does_not_lose_the_profiles() {
+        let dir = std::env::temp_dir().join(format!("ioswitch-saved-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("profiles.json");
+        assert!(!Saved::load(&file).seeded, "第一次用是空白的");
+        let saved = Saved {
+            seeded: true,
+            current: Some("一号".into()),
+            ..Saved::default()
+        };
+        saved.save(&file).unwrap();
+        let current = || Saved::load(&file).current;
+        assert_eq!(current().as_deref(), Some("一号"));
+        for broken in ["", "\0\0\0\0", "{\"profiles\": [{", "[]"] {
+            fs::write(&file, broken).unwrap();
+            assert_eq!(current().as_deref(), Some("一号"), "{broken:?}");
+            assert_eq!(
+                fs::read(file.with_extension("json.bad")).unwrap(),
+                broken.as_bytes()
+            );
+        }
+        saved.save(&file).unwrap();
+        let held = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let wait = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        assert_eq!(current().as_deref(), Some("一号"));
+        wait.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn newest_powershell_is_the_default() {

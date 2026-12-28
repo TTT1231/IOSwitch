@@ -1,13 +1,16 @@
 //! 数据目录里存着订阅地址和密钥，只留给当前用户和系统。上级目录可能给别的账户开过权限，
 //! 例如 Codex 沙箱的用户组，所以数据目录不再继承它，里面已有的文件逐个去掉别的账户。
+//! 账号数据里有登录，也不给别的账户，但浏览器、Codex 和虚拟机自己加的权限要留着。
 
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     ffi::c_void,
     fs, io,
     mem::zeroed,
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
-    path::Path,
-    ptr,
+    path::{Path, PathBuf},
+    ptr, thread,
 };
 
 use ioswitch_terminal::process;
@@ -16,12 +19,13 @@ use windows_sys::Win32::{
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION_DS, AddAce,
         Authorization::ConvertStringSidToSidW, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-        EqualSid, GetAce, GetKernelObjectSecurity, GetSecurityDescriptorControl,
+        EqualSid, GetAce, GetKernelObjectSecurity, GetLengthSid, GetSecurityDescriptorControl,
         GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetSidIdentifierAuthority,
-        INHERIT_ONLY_ACE, InitializeAcl, InitializeSecurityDescriptor, OBJECT_INHERIT_ACE,
-        OWNER_SECURITY_INFORMATION, PSID, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED,
-        SE_DACL_PROTECTED, SECURITY_DESCRIPTOR, SetKernelObjectSecurity,
-        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+        GetSidSubAuthority, INHERIT_ONLY_ACE, InitializeAcl, InitializeSecurityDescriptor,
+        LookupAccountSidW, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSID,
+        SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR,
+        SetKernelObjectSecurity, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+        SetSecurityDescriptorOwner,
     },
     Storage::FileSystem::{
         FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, READ_CONTROL,
@@ -37,11 +41,16 @@ const DENY: u8 = 1;
 /// 应用容器的 SID（S-1-15-…）。浏览器的沙箱进程靠它读写缓存，它不是另一个账户，
 /// 用户本人进不去的地方它也进不去
 const APP_PACKAGE: [u8; 6] = [0, 0, 0, 0, 0, 15];
+/// 普通账户和组的 SID（S-1-5-21-…）
+const NT: [u8; 6] = [0, 0, 0, 0, 0, 5];
+const ACCOUNT: u32 = 21;
+/// 每个人、登录过的人和全部用户
+const EVERYONE: [&str; 3] = ["S-1-1-0", "S-1-5-11", "S-1-5-32-545"];
 
 /// 收紧数据目录和里面已有的文件，之后新建的自动继承。个别文件改不了不影响其余的，返回第一个错误
 pub fn tighten(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let accounts = Accounts::new()?;
+    let accounts = Accounts::new(Rule::Private)?;
     // 先改目录再列出内容，中间新建的文件已经继承了新的权限
     accounts.fix(dir, true, true)?;
     let mut first = Ok(());
@@ -54,6 +63,38 @@ pub fn tighten(dir: &Path) -> io::Result<()> {
         }
     }
     first
+}
+
+/// 账号数据里去掉别的账户的权限。Codex 沙箱会给用户目录下的每个文件夹开权限，里面的登录就能被它的命令读到。
+/// 只看位置本身和每个账号的文件夹，真有才在后台把里面的也收回来
+pub fn evict(root: &Path) {
+    let found = || -> io::Result<bool> {
+        let accounts = Accounts::new(Rule::NoOthers)?;
+        let mut found = accounts.fix(root, true, false)?;
+        for entry in fs::read_dir(root)?.flatten() {
+            let folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            found |= folder && accounts.fix(&entry.path(), true, false).unwrap_or(false);
+        }
+        Ok(found)
+    };
+    if !found().unwrap_or(false) {
+        return;
+    }
+    let root: PathBuf = root.into();
+    thread::spawn(move || {
+        if let Ok(accounts) = Accounts::new(Rule::NoOthers) {
+            accounts.walk(&root, true, &mut Ok(()));
+        }
+    });
+}
+
+/// 留下谁的权限
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rule {
+    /// 只留本人、系统和应用容器
+    Private,
+    /// 只去掉电脑上别的账户。认不出是谁的留着：Codex 沙箱给命令用的、虚拟机的都不是账户
+    NoOthers,
 }
 
 struct Sid(PSID);
@@ -83,22 +124,68 @@ impl Drop for Sid {
 }
 
 struct Accounts {
+    rule: Rule,
     user: Sid,
     system: Sid,
     admins: Sid,
+    everyone: Vec<Sid>,
+    /// 查过的。查一次可能要问域控制器
+    known: RefCell<HashMap<Vec<u8>, bool>>,
 }
 
 impl Accounts {
-    fn new() -> io::Result<Self> {
+    fn new(rule: Rule) -> io::Result<Self> {
         Ok(Self {
+            rule,
             user: Sid::new(&process::user_sid()?)?,
             system: Sid::new("S-1-5-18")?,
             admins: Sid::new("S-1-5-32-544")?,
+            everyone: EVERYONE
+                .map(Sid::new)
+                .into_iter()
+                .collect::<io::Result<_>>()?,
+            known: RefCell::default(),
         })
     }
 
+    /// 是电脑上别的账户或组，或者谁都算
+    fn other(&self, sid: PSID) -> bool {
+        if self.user.is(sid) {
+            return false;
+        }
+        if self.everyone.iter().any(|own| own.is(sid)) {
+            return true;
+        }
+        // SAFETY: `sid` 有效，长度由系统给出
+        let bytes = unsafe {
+            if (*GetSidIdentifierAuthority(sid)).Value != NT
+                || *GetSidSubAuthority(sid, 0) != ACCOUNT
+            {
+                return false;
+            }
+            std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize)
+        };
+        *self
+            .known
+            .borrow_mut()
+            .entry(bytes.to_vec())
+            .or_insert_with(|| exists(sid))
+    }
+
+    fn keeps(&self, sid: PSID) -> bool {
+        match self.rule {
+            // SAFETY: `sid` 有效
+            Rule::Private => unsafe {
+                self.user.is(sid)
+                    || self.system.is(sid)
+                    || (*GetSidIdentifierAuthority(sid)).Value == APP_PACKAGE
+            },
+            Rule::NoOthers => !self.other(sid),
+        }
+    }
+
     fn walk(&self, path: &Path, folder: bool, first: &mut io::Result<()>) {
-        let mut note = |result: io::Result<()>| match result {
+        let mut note = |result: io::Result<bool>| match result {
             // 浏览器的缓存随时会删
             Err(error) if error.kind() != io::ErrorKind::NotFound && first.is_ok() => {
                 *first = Err(error);
@@ -121,8 +208,8 @@ impl Accounts {
         }
     }
 
-    /// 去掉别的账户的权限，其余的原样保留。`root` 是数据目录本身，不再继承上级
-    fn fix(&self, path: &Path, folder: bool, root: bool) -> io::Result<()> {
+    /// 去掉别的账户的权限，其余的原样保留，返回改没改。`root` 是数据目录本身，不再继承上级
+    fn fix(&self, path: &Path, folder: bool, root: bool) -> io::Result<bool> {
         let open = |access| {
             let link = if root {
                 0
@@ -173,8 +260,7 @@ impl Accounts {
                             own |= user
                                 && (*entry).Mask & FILE_ALL_ACCESS == FILE_ALL_ACCESS
                                 && u32::from(header.AceFlags) & INHERIT_ONLY_ACE == 0;
-                            user || self.system.is(sid)
-                                || (*GetSidIdentifierAuthority(sid)).Value == APP_PACKAGE
+                            self.keeps(sid)
                         }
                         _ => false,
                     };
@@ -189,11 +275,16 @@ impl Accounts {
         }
         // 所有者随时能把权限改回来。管理员本来就能，不用换
         let stranger = owner.is_null()
-            || ![&self.user, &self.system, &self.admins]
-                .iter()
-                .any(|known| known.is(owner));
-        if !dropped && own && !stranger && (protected || !root) {
-            return Ok(());
+            || match self.rule {
+                Rule::Private => ![&self.user, &self.system, &self.admins]
+                    .iter()
+                    .any(|known| known.is(owner)),
+                Rule::NoOthers => self.other(owner),
+            };
+        // 账号数据里有的本来就写得特别，没有别的账户就不动
+        let fine = own || self.rule == Rule::NoOthers;
+        if !dropped && fine && !stranger && (protected || !root) {
+            return Ok(false);
         }
 
         let fresh = root || !own;
@@ -259,8 +350,27 @@ impl Accounts {
                 access |= WRITE_OWNER;
             }
             let file = open(access)?;
-            done(SetKernelObjectSecurity(file.as_raw_handle(), parts, new))
+            done(SetKernelObjectSecurity(file.as_raw_handle(), parts, new))?;
         }
+        Ok(true)
+    }
+}
+
+/// 查得到名字，是真的账户或组
+fn exists(sid: PSID) -> bool {
+    let (mut name, mut domain) = ([0u16; 256], [0u16; 256]);
+    let (mut long, mut wide, mut kind) = (name.len() as u32, domain.len() as u32, 0);
+    // SAFETY: `sid` 有效，缓冲区长度如实传入
+    unsafe {
+        LookupAccountSidW(
+            ptr::null(),
+            sid,
+            name.as_mut_ptr(),
+            &mut long,
+            domain.as_mut_ptr(),
+            &mut wide,
+            &mut kind,
+        ) != 0
     }
 }
 
@@ -307,6 +417,23 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
+    }
+
+    /// 查不到名字的编号，icacls 不给加
+    fn grant(folder: &Path, sid: &str) {
+        let script = "$d = [IO.DirectoryInfo]$env:TARGET; $a = $d.GetAccessControl('Access'); \
+            $s = [Security.Principal.SecurityIdentifier]$env:SID; \
+            $a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(\
+            $s, 'Modify', 'ContainerInherit, ObjectInherit', 'None', 'Allow')); \
+            $d.SetAccessControl($a)";
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .env("TARGET", folder)
+            .env("SID", sid)
+            .env_remove("PSModulePath")
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
     }
 
     /// SDDL 里的权限部分
@@ -437,5 +564,52 @@ mod tests {
         assert_eq!(sddl(&data), before);
         fs::remove_dir(data.join("link")).unwrap();
         fs::remove_dir_all(&temp).unwrap();
+    }
+
+    /// 别的账户读不到账号的登录。Codex 沙箱给命令用的、应用容器和虚拟机的权限还在
+    #[test]
+    fn other_accounts_cannot_read_the_logins() {
+        const SANDBOX: &str = "S-1-5-21-1-2-3-4";
+        const MACHINES: &str = "S-1-5-83-0";
+        let root = std::env::temp_dir().join(format!("ioswitch-evict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // 临时目录可能已经给过别的账户权限
+        tighten(&root).unwrap();
+        let account = root.join("01234567");
+        let login = account.join(r".codex\auth.json");
+        let project = account.join(r"Documents\proj");
+        fs::create_dir_all(login.parent().unwrap()).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::write(&login, "x").unwrap();
+        for sid in [SANDBOX, MACHINES, PACKAGES] {
+            grant(&project, sid);
+        }
+        let all = [&root, &account, &login, &project];
+        let shown = || all.map(|path| sddl(path));
+        let before = shown();
+        evict(&root);
+        thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(shown(), before, "没有别的账户时动了");
+
+        // 每台电脑都有来宾账户，编号的开头和本人一样
+        let user = process::user_sid().unwrap();
+        let guest = format!("{}-501", user.rsplit_once('-').unwrap().0);
+        for sid in [&*guest, USERS] {
+            icacls(&root, &["/grant", &format!("*{sid}:(OI)(CI)M")]);
+        }
+        let open = |text: &String| text.contains(";BU)") || text.contains(";LG)");
+        assert!(shown().iter().all(open), "{:?}", shown());
+        evict(&root);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while shown().iter().any(open) {
+            assert!(std::time::Instant::now() < end, "{:?}", shown());
+            thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let left = sddl(&project);
+        for sid in [SANDBOX, MACHINES, ";AC)"] {
+            assert!(left.contains(sid), "{sid} 也去掉了：{left}");
+        }
+        assert_eq!(fs::read(&login).unwrap(), b"x");
+        fs::remove_dir_all(root).unwrap();
     }
 }

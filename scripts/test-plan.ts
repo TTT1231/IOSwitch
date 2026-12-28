@@ -21,6 +21,7 @@ const steps = [
     "pnpm test:rust antigravity_real -- --ignored",
     "pnpm test:rust agy_real -- --ignored",
     "pnpm test:rust vscode_real -- --ignored",
+    "pnpm test:rust claude_real -- --ignored",
     "cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored",
     "pnpm test:rust line_ -- --ignored",
     "pnpm test:e2e:web",
@@ -81,6 +82,13 @@ const rules: [RegExp, Step[]][] = [
             `^${tauri}tests/acceptance/vscode\\.rs$|^apps/ioswitch-cli/src/vscode\\.rs$|^crates/ioswitch-terminal/src/vscode\\.rs$`,
         ),
         ["pnpm test:rust vscode_real -- --ignored"],
+    ],
+    // 真的 Claude Code、VS Code 插件和桌面应用：没写进文档的参数还认不认，网页里的链接交给谁。CI 用脚本代替
+    [
+        new RegExp(
+            `^${tauri}src/(?:claude|outside)\\.rs$|^${net}desktop\\.rs$|^${tauri}tests/acceptance/claude_app\\.rs$|^apps/ioswitch-cli/src/(?:claude|vscode)\\.rs$|^crates/ioswitch-terminal/src/(?:claude|vscode)\\.rs$`,
+        ),
+        ["pnpm test:rust claude_real -- --ignored"],
     ],
     // 核对对方权限
     [

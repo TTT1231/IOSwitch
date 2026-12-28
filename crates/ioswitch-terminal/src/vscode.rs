@@ -13,20 +13,36 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    env::{proxy_url, value},
-    npm,
+    account::{Account, Tool},
+    env::{CLAUDE_HOME, CLAUDE_LOGINS, is_proxy_name, proxy_url},
     ssh::other_dirs,
 };
 
 pub const NAME: &str = "code";
 /// 节点的标识，留在终端里给 `cli/code` 写进窗口标题
 pub const NODE: &str = "IOSWITCH_NODE";
+/// 在这个 VS Code 里面
+pub const INSIDE: &str = "IOSWITCH_VSCODE";
 /// 不写节点名时的标识
 pub const PLAIN: &str = "IOSwitch";
 const EXE: &str = "Code.exe";
 const DATA_DIR: &str = "--user-data-dir";
 /// 不开窗口、也不认数据目录的子命令
 const OTHERS: [&str; 3] = ["tunnel", "serve-web", "agent"];
+/// 只查东西、装插件，不开窗口的
+const QUIET: [&str; 11] = [
+    "-h",
+    "--help",
+    "-v",
+    "--version",
+    "-s",
+    "--status",
+    "--list-extensions",
+    "--install-extension",
+    "--uninstall-extension",
+    "--update-extensions",
+    "--locate-shell-integration-path",
+];
 /// VS Code 在 Windows 上默认的窗口标题
 const TITLE: &str = "${dirty}${activeEditorShort}${separator}${rootName}${separator}${profileName}${separator}${appName}";
 /// Git Bash 每次显示提示符前运行：前面没有节点标识就加上，用户的配置后来改了提示符也一样。
@@ -72,15 +88,6 @@ pub fn find(path: &OsStr, local: &OsStr, skip: &Path) -> Option<PathBuf> {
     (usual.is_absolute() && usual.is_file()).then_some(usual)
 }
 
-/// 装了 VS Code 才放
-pub fn attach(env: &mut Vec<(OsString, OsString)>, dir: &Path) {
-    if dir.join("code.exe").is_file()
-        && find(value(env, "PATH"), value(env, "LOCALAPPDATA"), dir).is_some()
-    {
-        npm::front(env, dir);
-    }
-}
-
 /// 用户自己指定了数据目录，或者不开窗口的，原样启动
 pub fn untouched(args: &[OsString]) -> bool {
     let first = args.first().and_then(|arg| arg.to_str());
@@ -90,6 +97,14 @@ pub fn untouched(args: &[OsString]) -> bool {
             .any(|arg| arg.to_string_lossy().starts_with(DATA_DIR))
 }
 
+/// 不会开窗口的，开着的是哪个账号都不影响
+pub fn quiet(args: &[OsString]) -> bool {
+    args.iter().any(|arg| {
+        let text = arg.to_string_lossy();
+        QUIET.contains(&text.split('=').next().unwrap_or_default())
+    })
+}
+
 /// 插件目录不用指定，它不跟着数据目录走，和外面的共用
 pub fn args(data: &Path, port: u16) -> [OsString; 2] {
     let mut dir = OsString::from(format!("{DATA_DIR}="));
@@ -97,10 +112,24 @@ pub fn args(data: &Path, port: u16) -> [OsString; 2] {
     [dir, format!("--proxy-server={}", proxy_url(port)).into()]
 }
 
+/// 打开它时用的线路和账号。里面的插件和终端一直用这几个账号，全部关掉再打开才换
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Record {
-    port: u16,
-    node: String,
+pub struct Record {
+    pub port: u16,
+    pub node: String,
+    #[serde(default)]
+    pub accounts: Vec<(Tool, Account)>,
+    /// 从 `ioswitch -c` 里打开的。停止档案、IP 变了都不会关，里面不能用 Claude Code
+    #[serde(default)]
+    pub plain: bool,
+}
+
+impl Record {
+    pub fn account(&self, tool: Tool) -> Option<&Account> {
+        let mut all = self.accounts.iter();
+        all.find(|(own, _)| *own == tool)
+            .map(|(_, account)| account)
+    }
 }
 
 fn record(data: &Path) -> Record {
@@ -110,15 +139,32 @@ fn record(data: &Path) -> Record {
         .unwrap_or_default()
 }
 
-/// 用这个目录开着的 VS Code 的进程号。它异常退出时文件会留着，要再看进程在不在
-pub fn lock(data: &Path) -> Option<u32> {
+/// 用这个目录的 VS Code 开着时，它的线路和账号。它异常退出时文件会留着，进程号可能已经给了别的程序，
+/// 要看是不是它
+#[cfg(windows)]
+pub fn opened(data: &Path) -> Option<Record> {
+    use crate::process::Process;
     let text = fs::read_to_string(data.join("code.lock")).ok()?;
-    text.trim().parse().ok()
+    let process = Process::open_query(text.trim().parse().ok()?).ok()?;
+    let image = process.image().ok()?;
+    let own = image
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(EXE));
+    (own && process.alive()).then(|| record(data))
 }
 
-/// 已经开着的那个用的是不是同一条线路。换过线路还开着的，新窗口交给它会一直连不上
-pub fn same_line(data: &Path, port: u16) -> bool {
-    record(data).port == port
+/// 装没装用这个账号的插件。插件和外面的 VS Code 共用
+pub fn plugged(tool: Tool, home: &OsStr) -> bool {
+    let Some(plugin) = tool.plugin() else {
+        return false;
+    };
+    let found = fs::read_dir(Path::new(home).join(r".vscode\extensions"));
+    found.into_iter().flatten().flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        // 后面是版本号
+        name.strip_prefix(plugin)
+            .is_some_and(|rest| rest.starts_with('-'))
+    })
 }
 
 /// 内置终端从环境变量里认得节点标识：Cmd 和 Git Bash 的提示符。PowerShell 不认，写在设置里
@@ -194,14 +240,72 @@ fn profiles(text: &str, integration: Option<&Path>) -> String {
     set(text, KEY, &all)
 }
 
+/// Claude 插件自己带着 Claude Code，不经过 PATH。让它从 `cli/claude` 启动，账号和代理才由我们定。
+/// 设置里给插件写的登录、数据目录和代理去掉，复制来的可能是平时用的那份
+fn plugins(text: &str, claude: &Path) -> String {
+    const VARS: &str = "claudeCode.environmentVariables";
+    let path = Value::from(&*claude.to_string_lossy()).to_string();
+    let text = set(text, "claudeCode.claudeProcessWrapper", &path);
+    let Some(at) = member(&text, VARS) else {
+        return text;
+    };
+    let Ok(Value::Array(mut all)) = serde_json::from_str(&text[at]) else {
+        return set(&text, VARS, "[]");
+    };
+    let count = all.len();
+    all.retain(|item| {
+        let name = item["name"].as_str().unwrap_or_default();
+        let taken = CLAUDE_LOGINS.iter().chain([&CLAUDE_HOME]);
+        !is_proxy_name(name) && !taken.into_iter().any(|own| name.eq_ignore_ascii_case(own))
+    });
+    match all.len() == count {
+        true => text,
+        false => set(&text, VARS, &Value::Array(all).to_string()),
+    }
+}
+
+/// 改 JSON 设置里最外层的一个列表，没有这一项就加上，其他文字不动。写坏了的返回空
+pub fn include(text: &str, key: &str, item: &str) -> Option<String> {
+    if !text.trim().is_empty() && !serde_json::from_str::<Value>(text).ok()?.is_object() {
+        return None;
+    }
+    let mut all: Vec<Value> = match member(text, key) {
+        Some(at) => serde_json::from_str(&text[at]).ok()?,
+        None => vec![],
+    };
+    if all.iter().any(|own| own == item) {
+        return Some(text.into());
+    }
+    all.push(item.into());
+    Some(set(text, key, &Value::Array(all).to_string()))
+}
+
+/// 同上，在最外层的 `env` 里设一个变量。`env` 写坏了的不动
+pub fn set_variable(text: &str, name: &str, value: &str) -> Option<String> {
+    const ENV: &str = "env";
+    if !text.trim().is_empty() && !serde_json::from_str::<Value>(text).ok()?.is_object() {
+        return None;
+    }
+    let mut all: serde_json::Map<String, Value> = match member(text, ENV) {
+        Some(at) => serde_json::from_str(&text[at]).ok()?,
+        None => Default::default(),
+    };
+    if all.get(name).is_some_and(|own| own == value) {
+        return Some(text.into());
+    }
+    all.insert(name.into(), value.into());
+    Some(set(text, ENV, &Value::Object(all).to_string()))
+}
+
 /// 启动前写好设置。第一次从用户平时用的 `usual` 复制一份，之后只改代理、窗口标题和终端的提示符
 pub fn prepare(
     data: &Path,
     usual: &Path,
-    node: &str,
-    port: u16,
+    next: &Record,
     integration: Option<&Path>,
+    claude: &Path,
 ) -> io::Result<()> {
+    let (node, port) = (&*next.node, next.port);
     let user = data.join("User");
     let settings = user.join("settings.json");
     if !data.join(RECORD).is_file() {
@@ -222,6 +326,7 @@ pub fn prepare(
     };
     let new = adjust(&old, &record(data).node, node, port);
     let new = profiles(&new, integration);
+    let new = plugins(&new, claude);
     // 恢复的终端照上次的环境变量启动，换过线路就还是旧的代理和节点标识
     let new = set(
         &new,
@@ -231,11 +336,7 @@ pub fn prepare(
     if new != old {
         fs::write(&settings, new)?;
     }
-    let next = Record {
-        port,
-        node: node.into(),
-    };
-    fs::write(data.join(RECORD), serde_json::to_string(&next)?)
+    fs::write(data.join(RECORD), serde_json::to_string(next)?)
 }
 
 fn copy(from: &Path, to: &Path) -> io::Result<()> {
@@ -397,6 +498,26 @@ mod tests {
 
     /// 安装目录和里面的 bin 哪个在 PATH 里都行；别的编辑器装的 `code` 排在前面时不管
     #[test]
+    fn one_variable_is_set_and_the_rest_stays() {
+        let set = |text: &str| set_variable(text, "A", r"C:\x");
+        let read = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        for (text, wanted) in [
+            ("", r#"{"env":{"A":"C:\\x"}}"#),
+            (r#"{"b":1}"#, r#"{"b":1,"env":{"A":"C:\\x"}}"#),
+            (
+                r#"{"env":{"A":"旧","B":"2"}}"#,
+                r#"{"env":{"A":"C:\\x","B":"2"}}"#,
+            ),
+        ] {
+            let done = set(text).unwrap();
+            assert_eq!(read(&done), read(wanted), "{text}");
+            assert_eq!(set(&done).unwrap(), done);
+        }
+        assert_eq!(set("[]"), None);
+        assert_eq!(set(r#"{"env":1}"#), None);
+    }
+
+    #[test]
     fn only_the_users_vscode_is_wrapped() {
         let temp = Temp::new("find");
         let [own, code, cursor, local] =
@@ -411,20 +532,13 @@ mod tests {
             find(&path, local.as_os_str(), &own)
         };
         let (bin, other) = (code.join("bin"), cursor.join("bin"));
+        assert!(quiet(&["--install-extension=x".into()]) && !quiet(&[".".into()]));
         assert_eq!(search(&[&own, &bin]), Some(script.clone()));
         assert_eq!(search(&[&own, &code, &bin]), Some(script.clone()));
         assert_eq!(search(&[&own, &other, &bin]), None);
         assert_eq!(search(&[&own]), None);
         let usual = temp.file(r"local\Programs\Microsoft VS Code\bin\code.cmd");
         assert_eq!(search(&[&own]), Some(usual));
-
-        let mut env: Vec<(OsString, OsString)> = vec![("Path".into(), bin.clone().into())];
-        attach(&mut env, &own);
-        let path = std::env::join_paths([&own, &bin]).unwrap();
-        assert_eq!(value(&env, "PATH"), path);
-        let mut env: Vec<(OsString, OsString)> = vec![("Path".into(), other.clone().into())];
-        attach(&mut env, &own);
-        assert_eq!(value(&env, "PATH"), other, "别的编辑器的也换了");
     }
 
     #[test]
@@ -466,6 +580,31 @@ mod tests {
             "\"\\",
         ] {
             let _ = set(broken, "b", "1");
+        }
+    }
+
+    #[test]
+    fn claude_plugin_runs_through_the_wrapper() {
+        let own = r#"{"claudeCode.environmentVariables": [{"name": "A", "value": "1"}, {"name": "https_proxy", "value": "x"}, {"name": "CLAUDE_CONFIG_DIR", "value": "x"}], "b": 1 // 我的
+}"#;
+        let new = plugins(own, Path::new(r"C:\a b\claude.exe"));
+        assert_eq!(
+            get(&new, "claudeCode.claudeProcessWrapper").as_deref(),
+            Some(r"C:\a b\claude.exe")
+        );
+        assert!(new.contains(r#"[{"name":"A","value":"1"}]"#), "{new}");
+        assert!(new.contains("// 我的"));
+        assert_eq!(plugins(&new, Path::new(r"C:\a b\claude.exe")), new);
+    }
+
+    #[test]
+    fn lists_in_settings_are_extended_once() {
+        let first = include("", "x", "a").unwrap();
+        assert_eq!(include(&first, "x", "a").as_ref(), Some(&first));
+        let both = include("{\"y\": 1, \"x\": [\"b\"]}", "x", "a").unwrap();
+        assert_eq!(both, "{\"y\": 1, \"x\": [\"b\",\"a\"]}");
+        for broken in ["{", "[]", "{\"x\": 1}"] {
+            assert_eq!(include(broken, "x", "a"), None, "{broken}");
         }
     }
 
@@ -551,7 +690,14 @@ mod tests {
         temp.file(r"usual\snippets\a.json");
         fs::write(usual.join("settings.json"), "{\"editor.fontSize\": 15}").unwrap();
         fs::write(usual.join("keybindings.json"), "[]").unwrap();
-        prepare(&data, &usual, "US01", 7890, None).unwrap();
+        let line = |node: &str, port| Record {
+            port,
+            node: node.into(),
+            accounts: vec![(Tool::Codex, Account::default())],
+            plain: false,
+        };
+        let claude = Path::new(r"C:\cli\claude\claude.exe");
+        prepare(&data, &usual, &line("US01", 7890), None, claude).unwrap();
         let settings = data.join(r"User\settings.json");
         let read = || fs::read_to_string(&settings).unwrap();
         assert!(read().contains("\"editor.fontSize\": 15"));
@@ -567,15 +713,20 @@ mod tests {
             "terminal.integrated.persistentSessionReviveProcess",
         );
         assert_eq!(revive.as_deref(), Some("never"));
-        assert!(same_line(&data, 7890) && !same_line(&data, 7891));
+        assert_eq!(record(&data), line("US01", 7890));
 
         fs::write(&settings, read().replace("15", "20")).unwrap();
-        prepare(&data, &usual, "JP02", 7891, None).unwrap();
+        prepare(&data, &usual, &line("JP02", 7891), None, claude).unwrap();
         assert!(read().contains("\"editor.fontSize\": 20"));
         assert!(get(&read(), "window.title").unwrap().starts_with("JP02 $"));
-        assert!(same_line(&data, 7891));
+        assert_eq!(record(&data).port, 7891);
         // 平时没用过 VS Code 的也能开
         let (new, none) = (temp.0.join("new"), temp.0.join("none"));
-        prepare(&new, &none, "US01", 7890, None).unwrap();
+        prepare(&new, &none, &line("US01", 7890), None, claude).unwrap();
+        assert!(!plugged(Tool::Codex, temp.0.as_os_str()));
+        temp.file(r".vscode\extensions\openai.chatgpt-0.5.1-win32-x64\package.json");
+        assert!(
+            plugged(Tool::Codex, temp.0.as_os_str()) && !plugged(Tool::Agy, temp.0.as_os_str())
+        );
     }
 }
