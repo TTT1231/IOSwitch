@@ -83,7 +83,7 @@ fn prepare_for(home: &Path, user: Option<&Path>) -> io::Result<()> {
 }
 
 /// 终端默认在用户目录打开。`codex` 会把当前文件夹下的 `.codex` 当成项目配置，信任了用户目录，
-/// 就把原来的 `.codex` 读进来了，所以里面有东西时不信任。没有东西时去掉这一项，由用户自己选
+/// 就把原来的 `.codex` 读进来了，所以里面有账号信息时不信任。没有时去掉这一项，由用户自己选
 fn distrust(file: &Path, user: &Path, used: bool) -> io::Result<()> {
     const LEVEL: &str = "trust_level";
     const NO: &str = "untrusted";
@@ -543,6 +543,7 @@ mod tests {
 
     #[test]
     fn the_user_folder_is_not_trusted_while_it_has_its_own_codex() {
+        const SIGNED: &str = "model_provider = \"x\"\n";
         let root = std::env::temp_dir().join(format!("ioswitch-trust-{}", std::process::id()));
         let (dir, user) = (root.join("a.b"), root.join("me"));
         fs::create_dir_all(user.join(".codex")).unwrap();
@@ -558,7 +559,9 @@ mod tests {
         assert!(!fs::read_to_string(&file).unwrap().contains("projects"));
 
         let own = user.join(r".codex\config.toml");
-        fs::write(&own, "").unwrap();
+        fs::write(&own, "model = \"x\"\n").unwrap();
+        assert_eq!(level(&user), None, "普通设置也不信任");
+        fs::write(&own, SIGNED).unwrap();
         assert_eq!(level(&user).as_deref(), Some("untrusted"));
         let text = fs::read_to_string(&file).unwrap();
         level(&user);
@@ -566,7 +569,7 @@ mod tests {
         fs::remove_file(&own).unwrap();
         assert_eq!(level(&user), None);
 
-        // 用户后来选了信任，原来的 `.codex` 才有东西。别的项目不动
+        // 用户后来选了信任，原来的 `.codex` 才有账号信息。别的项目不动
         let lower = PathBuf::from(user.to_string_lossy().to_lowercase());
         let trusted = format!(
             "[projects.'{}']\ntrust_level = \"trusted\"\n\n[projects.'d:\\x']\ntrust_level = \"untrusted\"\n",
@@ -574,7 +577,7 @@ mod tests {
         );
         fs::write(&file, trusted).unwrap();
         assert_eq!(level(&lower).as_deref(), Some("trusted"));
-        fs::write(&own, "").unwrap();
+        fs::write(&own, SIGNED).unwrap();
         assert_eq!(level(&lower).as_deref(), Some("untrusted"));
         assert_eq!(level(Path::new(r"d:\x")).as_deref(), Some("untrusted"));
         fs::remove_dir_all(root).unwrap();

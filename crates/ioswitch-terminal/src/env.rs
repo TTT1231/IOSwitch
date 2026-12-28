@@ -39,12 +39,21 @@ pub const CODEX_HOME: &str = "CODEX_HOME";
 pub const CODEX_SQLITE: &str = "CODEX_SQLITE_HOME";
 /// Claude Code 的数据目录，每个账号一个
 pub const CLAUDE_HOME: &str = "CLAUDE_CONFIG_DIR";
+/// 用 API 控制台的账号登录时，Claude Code 把登录存在这里，不跟着 [`CLAUDE_HOME`]。
+/// 默认在 `%APPDATA%\Anthropic`，几个账号会共用
+pub const CLAUDE_PROFILES: &str = "ANTHROPIC_CONFIG_DIR";
 /// 电脑上给 Claude Code 设的登录和服务地址，会盖过账号自己的登录。别的代理工具常设这些
-pub const CLAUDE_LOGINS: [&str; 8] = [
+pub const CLAUDE_LOGINS: [&str; 14] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_BASE_URL",
+    CLAUDE_PROFILES,
     "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "ANTHROPIC_ORGANIZATION_ID",
+    "ANTHROPIC_PROFILE",
+    "ANTHROPIC_WORKSPACE_ID",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_FOUNDRY",

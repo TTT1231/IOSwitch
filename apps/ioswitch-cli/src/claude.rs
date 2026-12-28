@@ -59,7 +59,7 @@ fn launch(mut args: Vec<OsString>) -> Result<i32, String> {
     let mut project = std::env::current_dir().unwrap_or_default();
     let mut root = None;
     if claude::at_home(&project, Path::new(&home)) {
-        // 原来的 `.claude` 里没有东西，就读不到什么
+        // 原来的 `.claude` 里没有账号信息，就和别的项目一样
         let own = own::claude(Path::new(&home));
         match claude::home_plan(&args) {
             Home::Here => {

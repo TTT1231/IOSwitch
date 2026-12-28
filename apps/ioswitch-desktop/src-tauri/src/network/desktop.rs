@@ -434,7 +434,7 @@ impl Shared {
 }
 
 /// Claude 的 Code 页打开了用户目录，它启动的 Claude Code 会把用户原来的 `.claude` 当成项目的配置。
-/// 里面没有东西就不管
+/// 里面没有账号信息就不管
 fn working_at_home(pid: u32) -> Option<Process> {
     let process = links::open_new(pid).ok()?;
     let named = process.image().is_ok_and(|image| {

@@ -58,7 +58,7 @@ pub fn at_home(cwd: &Path, home: &Path) -> bool {
     same(cwd, home) || same(&cwd.join(".claude"), &home.join(".claude"))
 }
 
-/// 在用户目录里怎么运行。原来的 `.claude` 里没有东西时，[`Home::Refused`] 也照常运行
+/// 在用户目录里怎么运行。原来的 `.claude` 里没有账号信息时，[`Home::Refused`] 也照常运行
 #[derive(Debug, PartialEq, Eq)]
 pub enum Home {
     /// 项目的配置换到 [`root`]，在前面加上这个参数

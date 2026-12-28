@@ -30,7 +30,7 @@ codex nested
 "#;
 const CLAUDE: &str = r#"@echo off
 if "%1"=="leave" (start "" /b cmd /d /c ""%~f0" wait" & exit /b 0)
->"%IOSWITCH_TEST_LOG%\claude-%1.txt" echo claude-%1 [%CLAUDE_CONFIG_DIR%][%ANTHROPIC_API_KEY%%ANTHROPIC_BASE_URL%]
+>"%IOSWITCH_TEST_LOG%\claude-%1.txt" echo claude-%1 [%CLAUDE_CONFIG_DIR%][%ANTHROPIC_API_KEY%%ANTHROPIC_BASE_URL%%ANTHROPIC_PROFILE%][%ANTHROPIC_CONFIG_DIR%]
 set way=%1
 if not "%way:~0,4%"=="wait" exit /b 0
 :loop
@@ -105,6 +105,8 @@ impl Lab {
             std::env::set_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
             std::env::set_var("ANTHROPIC_API_KEY", "own-key");
             std::env::set_var("ANTHROPIC_BASE_URL", "http://127.0.0.1:1");
+            std::env::set_var("ANTHROPIC_PROFILE", "own-key");
+            std::env::set_var("ANTHROPIC_CONFIG_DIR", home.join("own-key"));
         }
         let (desktop, profile, other) = desktop(&mut world);
         let lab = Self {

@@ -67,7 +67,13 @@ impl Tool {
     pub fn vars(self, account: &Account) -> Vec<(&'static str, Option<OsString>)> {
         let mut vars = vec![(self.pin(), Some(pinned(account)))];
         match self {
-            Self::Claude => vars.push((env::CLAUDE_HOME, Some(account.dir.clone().into()))),
+            Self::Claude => vars.extend([
+                (env::CLAUDE_HOME, Some(account.dir.clone().into())),
+                (
+                    env::CLAUDE_PROFILES,
+                    Some(account.dir.join(r"ioswitch\anthropic").into()),
+                ),
+            ]),
             Self::Codex => vars.extend([
                 (env::CODEX_HOME, Some(account.dir.clone().into())),
                 (env::CODEX_SQLITE, None),

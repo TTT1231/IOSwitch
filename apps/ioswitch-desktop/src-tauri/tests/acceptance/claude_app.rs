@@ -237,8 +237,8 @@ fn claude_opened_outside_is_stopped() {
     survives("关掉开关还在拦");
 }
 
-/// Code 页直接打开用户目录时，会把原来的 `.claude` 当成项目的配置：里面有东西就结束那次会话，说一声。
-/// 没有东西，或者是别的文件夹，照常
+/// Code 页直接打开用户目录时，会把原来的 `.claude` 当成项目的配置：里面有账号信息就结束那次会话，说一声。
+/// 没有，或者是别的文件夹，照常
 #[test]
 fn claude_app_cannot_read_the_users_own_settings() {
     let mut home = PathBuf::new();
@@ -254,12 +254,13 @@ fn claude_app_cannot_read_the_users_own_settings() {
     core.open_desktop(&id).unwrap();
     let dir = apps.dir(&id);
     let ran = dir.join("home-ran.txt");
+    fs::create_dir_all(home.join(r".claude\skills")).unwrap();
+    fs::write(home.join(r".claude\settings.json"), r#"{"hooks":{}}"#).unwrap();
     fs::write(dir.join("home"), "").unwrap();
-    assert!(wait_long(|| ran.exists()), "没有原来的也不行");
+    assert!(wait_long(|| ran.exists()), "没有账号信息也不行");
     assert_eq!(core.snapshot().web_failures.len(), 0);
     fs::remove_file(&ran).unwrap();
-    fs::create_dir_all(home.join(".claude")).unwrap();
-    fs::write(home.join(r".claude\CLAUDE.md"), "").unwrap();
+    fs::write(home.join(r".claude\.credentials.json"), "{}").unwrap();
     fs::write(dir.join("home"), "").unwrap();
     let told = || {
         let failures = core.snapshot().web_failures;
