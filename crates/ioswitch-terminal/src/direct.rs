@@ -96,6 +96,17 @@ impl Direct {
             say(self.parent, self.tool);
             // 启动它的程序还在走创建步骤时结束它，对方会报错
             thread::sleep(Duration::from_millis(100));
+            // 停住之前它可能已经启动了别的，例如联网的后台进程
+            let (own, since) = (self.process.id(), self.process.created().unwrap_or(0));
+            for child in process::snapshot().unwrap_or_default() {
+                // 进程号会重复用，比它早的不是它启动的
+                if child.parent == own
+                    && let Ok(child) = Process::open(child.pid)
+                    && child.created().is_ok_and(|at| at >= since)
+                {
+                    child.kill(1);
+                }
+            }
             self.process.kill(1);
         });
     }

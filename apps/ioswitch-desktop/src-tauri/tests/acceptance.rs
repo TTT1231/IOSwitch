@@ -292,7 +292,13 @@ fn left(dir: &Path) -> Vec<PathBuf> {
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
             match entry.path().is_dir() {
-                true => dirs.push(entry.path()),
+                true => {
+                    // 空文件夹也可能是删不掉的那个
+                    if fs::read_dir(entry.path()).is_ok_and(|mut own| own.next().is_none()) {
+                        files.push(entry.path());
+                    }
+                    dirs.push(entry.path());
+                }
                 false => files.push(entry.path()),
             }
         }
@@ -316,14 +322,17 @@ fn holders(dir: &Path) -> Vec<String> {
 
 /// 进程刚退出时文件可能还被占用，删一次会留下一半。目录里有环境变量，不能留在本机
 fn remove(dir: &Path) {
+    let mut why = String::new();
     let gone = wait(|| {
-        let _ = fs::remove_dir_all(dir);
+        if let Err(error) = fs::remove_dir_all(dir) {
+            why = error.to_string();
+        }
         !dir.exists()
     });
     // 测试已经失败时保留原来的错误
     assert!(
         gone || thread::panicking(),
-        "临时目录没有删掉：{}，还剩 {:?}，可能占着它的：{:?}",
+        "临时目录没有删掉（{why}）：{}，还剩 {:?}，可能占着它的：{:?}",
         dir.display(),
         left(dir),
         holders(dir)

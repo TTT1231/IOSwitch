@@ -112,9 +112,10 @@ fn codex_in_every_terminal_uses_the_default_account() {
     let config = fs::read_to_string(home(&first).join("config.toml")).unwrap();
     assert!(config.contains("mcp_oauth_credentials_store = \"file\""));
     // 在用户目录里运行时，原来的 `.codex` 不当成项目配置
-    let user = std::env::var("USERPROFILE").unwrap().replace('\\', r"\\");
-    let untrusted = format!("[projects.\"{user}\"]\ntrust_level = \"untrusted\"");
-    assert!(config.contains(&untrusted), "{config}");
+    let user = std::env::var("USERPROFILE").unwrap();
+    let parsed: toml_edit::DocumentMut = config.parse().unwrap();
+    let level = parsed["projects"][&user]["trust_level"].as_str();
+    assert_eq!(level, Some("untrusted"), "{config}");
     assert!(!home(&second).exists(), "没用到的账号不用建");
     // 用户改过的配置不动
     fs::write(home(&first).join("config.toml"), "model = \"x\"\n").unwrap();
