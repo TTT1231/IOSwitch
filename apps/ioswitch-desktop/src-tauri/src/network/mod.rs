@@ -805,6 +805,25 @@ impl Manager {
         Ok(())
     }
 
+    /// 内核启动以来一共传了多少
+    pub fn traffic(&self) -> Result<Traffic, Error> {
+        let (at, secret) = {
+            let inner = lock(&self.0.inner);
+            match (&inner.session, inner.state.status) {
+                (Some(session), Status::Running) => (session.endpoint, session.secret.clone()),
+                _ => return Err(not_active()),
+            }
+        };
+        let reply = controller::request(at, Some(&secret), "GET", "/connections")?;
+        match (
+            reply.body["uploadTotal"].as_u64(),
+            reply.body["downloadTotal"].as_u64(),
+        ) {
+            (Some(up), Some(down)) => Ok(Traffic { up, down }),
+            _ => Err(Error::Core("管理接口没有返回流量".into())),
+        }
+    }
+
     /// 换了 ipapi.is 密钥后只重查风险标记，出口、网站和 DNS 的结果不动。
     /// 删掉密钥时直接换回填写框。没有运行的档案时什么也不做，下次激活自然会查
     pub fn recheck_security(&self) {
@@ -1238,6 +1257,13 @@ impl Manager {
             body: reply.body,
         })
     }
+}
+
+/// 按字节
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Traffic {
+    pub up: u64,
+    pub down: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]

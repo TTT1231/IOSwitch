@@ -31,7 +31,8 @@ use crate::{
     browser::files,
     cli, links,
     network::{
-        self, App, Manager, Profile, Settings, State as NetworkState, Status, clash, latency,
+        self, App, Manager, Profile, Settings, State as NetworkState, Status, Traffic, clash,
+        latency,
     },
     outside::Outside,
     proxies::{Importable, Loaded, Proxy, ProxyInfo, Verge},
@@ -1799,6 +1800,15 @@ pub fn test_proxy(
 #[tauri::command]
 pub fn recheck(core: State<'_, Arc<Core>>) -> Result<(), String> {
     core.recheck()
+}
+
+/// 档案启动以来一共传了多少，界面按前后两次的差算网速
+#[tauri::command]
+pub async fn traffic(core: State<'_, Arc<Core>>) -> Result<Traffic, String> {
+    blocking(core, |core| {
+        core.manager.traffic().map_err(|error| error.to_string())
+    })
+    .await
 }
 
 /// 只重查 ipapi.is 的风险标记，结果从快照里读取

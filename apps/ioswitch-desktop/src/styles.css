@@ -984,6 +984,53 @@ dialog[data-scrolling] .map iframe {
     min-height: 36px;
     margin-bottom: 20px;
 }
+.speed {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-left: 14px;
+    border-left: 1px solid var(--line-strong);
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 20px;
+    white-space: nowrap;
+}
+.speed .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--line-strong);
+}
+.speed.live .dot {
+    background: var(--focus);
+    animation: speed-live 1.6s ease-in-out infinite;
+}
+@keyframes speed-live {
+    50% {
+        opacity: 0.3;
+    }
+}
+/* 宽度固定，数字变化时旁边不动 */
+.speed b {
+    min-width: 82px;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    color: var(--text);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+.speed b .i {
+    width: 14px;
+    height: 14px;
+    stroke-width: 2.2;
+    color: var(--muted);
+}
+@media (prefers-reduced-motion: reduce) {
+    .speed.live .dot {
+        animation: none;
+    }
+}
 .picker {
     width: 240px;
     padding: 0 12px 0 14px;
