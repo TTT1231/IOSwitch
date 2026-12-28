@@ -360,13 +360,21 @@ fn sign_in(account: &Path, trusted: &[&Path]) {
         "subscriptionType": "pro",
     } });
     fs::write(account.join(".credentials.json"), login.to_string()).unwrap();
-    let projects: serde_json::Map<_, _> = trusted
-        .iter()
-        .map(|dir| {
-            let dir = dir.to_string_lossy().replace('\\', "/");
-            (dir, serde_json::json!({ "hasTrustDialogAccepted": true }))
-        })
-        .collect();
+    // 临时目录可能是缩写（`RUNNER~1`），它按真正的位置记，VS Code 又把盘符写成小写
+    let mut projects = serde_json::Map::new();
+    for dir in trusted {
+        let real = dir.canonicalize().unwrap();
+        for dir in [dir.to_path_buf(), real] {
+            let dir = dir
+                .to_string_lossy()
+                .replace(r"\\?\", "")
+                .replace('\\', "/");
+            for drive in [dir[..1].to_uppercase(), dir[..1].to_lowercase()] {
+                let trust = serde_json::json!({ "hasTrustDialogAccepted": true });
+                projects.insert(format!("{drive}{}", &dir[1..]), trust);
+            }
+        }
+    }
     let state = serde_json::json!({ "hasCompletedOnboarding": true, "projects": projects });
     fs::write(account.join(".claude.json"), state.to_string()).unwrap();
 }
@@ -572,8 +580,9 @@ fn claude_real_vscode_plugin_uses_the_account() {
         let found = || sessions().iter().any(|line| line.contains(wanted));
         assert!(
             wait_long(found),
-            "{folder}：{:?}\n{:?}\n{}",
+            "{folder}：{:?}\n{}\n{:?}\n{}",
             sessions(),
+            world.control("")["http"],
             lines(),
             super::vscode::logs(&home.join(r".ioswitch\vscode"), &["Claude VSCode.log"])
         );
