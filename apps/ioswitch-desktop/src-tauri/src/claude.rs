@@ -100,6 +100,8 @@ pub(crate) fn pin_proxy(local: &Path, port: u16) -> io::Result<()> {
     let mut all = read(&file);
     all.remove("egressProxyPacUrl");
     all.insert("egressProxyUrl".into(), proxy_url(port).into());
+    // 更新由 Windows 的系统服务下载，不带断网标记，也不走上面的代理，会用真实 IP 连 Claude 的下载服务器
+    all.insert("disableAutoUpdates".into(), true.into());
     write(&file, all.into())
 }
 
@@ -221,7 +223,8 @@ mod tests {
         for port in [7890, 7891] {
             pin_proxy(&local, port).unwrap();
             let url = format!("http://127.0.0.1:{port}");
-            assert_eq!(used(), json!({ "egressProxyUrl": url }));
+            let wanted = json!({ "egressProxyUrl": url, "disableAutoUpdates": true });
+            assert_eq!(used(), wanted);
         }
         // 用户自己存过的配置留着
         let own = "11111111-2222-3333-4444-555555555555";
