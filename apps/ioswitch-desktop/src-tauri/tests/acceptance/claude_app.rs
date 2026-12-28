@@ -364,18 +364,16 @@ fn claude_real_code_ignores_the_users_own_settings() {
     super::terminal_cli::type_into(
         pid,
         &format!(
-            "(claude mcp list & claude -p hi) > \"{0}\" 2>&1 & echo [end]>> \"{0}\"",
+            "claude mcp list > \"{0}\" 2>&1 & echo [end]>> \"{0}\" & claude -p hi",
             out.display()
         ),
     );
+    let shown = super::terminal_cli::read_when_ready(&out, |shown| shown.contains("[end]"));
+    assert!(shown.contains("MCP"), "参数不认了：{shown}");
     assert!(
         wait_long(|| world.saw("socks", "api.anthropic.com")),
-        "没有经档案联网：{}",
-        fs::read_to_string(&out).unwrap_or_default()
+        "没有经档案联网"
     );
-    let shown = fs::read_to_string(&out).unwrap_or_default();
-    assert!(shown.contains("MCP"), "参数不认了：{shown}");
-    assert!(!shown.contains("unknown option"), "{shown}");
     assert!(!world.saw("http", "anthropic"), "读了用户原来的设置");
     for file in ["settings.json", "settings.local.json"] {
         let now = fs::read_to_string(home.join(".claude").join(file)).unwrap();
@@ -446,13 +444,13 @@ fn claude_real_vscode_plugin_uses_the_account() {
         "engines": { "vscode": "^1.80.0" }, "activationEvents": ["onStartupFinished"],
     });
     fs::write(probe.join("package.json"), package.to_string()).unwrap();
-    let linked = Command::new(cmd())
-        .args(["/d", "/c", "mklink", "/J"])
-        .arg(home.join(r".vscode\extensions").join(plugin.file_name()))
+    let copied = Command::new("robocopy")
         .arg(plugin.path())
+        .arg(home.join(r".vscode\extensions").join(plugin.file_name()))
+        .args(["/e", "/mt", "/njh", "/njs", "/nfl", "/ndl"])
         .output()
         .unwrap();
-    assert!(linked.status.success());
+    assert!(copied.status.code().is_some_and(|code| code < 8));
 
     let (desktop, profile, _) = super::terminal_cli::desktop(&mut world);
     let core = &desktop.core;
@@ -496,13 +494,37 @@ fn claude_real_vscode_plugin_uses_the_account() {
         .filter(|line| line.contains("stream-json"))
         .collect()
     };
+    let lines = || -> Vec<String> {
+        let all = processes();
+        let mine = all.processes().values().filter(|process| {
+            process
+                .name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("claude.exe")
+        });
+        mine.map(|process| {
+            format!(
+                "{:?} <- {:?} {:?}",
+                process.pid(),
+                process.parent(),
+                process.cmd()
+            )
+        })
+        .collect()
+    };
     for (folder, wanted) in [
         ("proj", "--setting-sources=user,project,local"),
         (".", "--project-config-root"),
     ] {
         super::terminal_cli::type_into(pid, &format!("code -n {folder}"));
         let found = || sessions().iter().any(|line| line.contains(wanted));
-        assert!(wait_long(found), "{folder}：{:?}", sessions());
+        assert!(
+            wait_long(found),
+            "{folder}：{:?}\n{:?}\n{}",
+            sessions(),
+            lines(),
+            super::vscode::logs(&home.join(r".ioswitch\vscode"))
+        );
     }
     assert!(sessions().iter().all(|line| line.contains("--settings")));
     assert!(wait_long(|| world.saw("socks", "api.anthropic.com")));

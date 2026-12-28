@@ -35,7 +35,7 @@ exports.activate = async () => {
 "#;
 
 /// 没成时看 VS Code 自己记了什么
-fn logs(dir: &Path) -> String {
+pub(super) fn logs(dir: &Path) -> String {
     let mut all = String::new();
     let mut dirs = vec![dir.join("logs")];
     while let Some(dir) = dirs.pop() {
