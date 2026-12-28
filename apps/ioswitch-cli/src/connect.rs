@@ -15,7 +15,7 @@ use std::{
 };
 
 use ioswitch_terminal::{
-    check,
+    check, direct,
     env::{self, Fit},
     fence::{Fence, Watch},
     links,
@@ -179,7 +179,8 @@ fn start(
             cwd: Some(cwd),
             zone: prepared.timezone.as_deref(),
             codex: Some(&prepared.codex),
-            agy: Some(&prepared.agy),
+            claude: Some(&prepared.claude),
+            later: prepared.later.as_deref(),
             temp: &temp,
         },
     );
@@ -189,7 +190,7 @@ fn start(
         std::fs::write(path, text).map_err(|error| error.to_string())?;
     }
     let mut environment = env::build(std::env::vars_os(), prepared.proxy_port);
-    attach(&mut environment, &shims()?);
+    attach(&mut environment, &shims()?, prepared.later.as_deref());
     environment.push((env::CONNECTION.into(), prepared.marker.clone().into()));
     shell::finish_env(detected.shell, &mut environment, &launch.extra);
     links::set_browser(&mut environment, &check);
@@ -197,13 +198,16 @@ fn start(
     let job = Job::new().map_err(|error| error.to_string())?;
     let marker = prepared.marker.clone();
     // 拦不了也照常连接，进入时已经提醒登录账号用受管终端
-    let _links = links::watch(job.as_handle(), move |url| {
+    let open = move |url| {
         let marker = marker.clone();
         std::thread::spawn(move || {
             if let Err(message) = open::hand_over(url, Some(marker)) {
                 eprintln!("{message}");
             }
         });
+    };
+    let _links = links::watch_shell(job.as_handle(), open, |_, tool| {
+        eprintln!("{}", direct::message(tool.name()));
     });
     let guard = ctrl::guard();
     guard.watch_job(job.raw());

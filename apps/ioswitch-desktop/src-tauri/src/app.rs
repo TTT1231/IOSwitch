@@ -11,7 +11,7 @@ use std::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ioswitch_terminal::{fence, process::Refused};
@@ -27,7 +27,7 @@ use crate::{
     badge,
     browser::Browser,
     browser::files,
-    links,
+    cli, links,
     network::{
         self, App, Manager, Profile, Settings, State as NetworkState, Status, clash, latency,
     },
@@ -65,6 +65,9 @@ pub struct SavedProfile {
     /// 同上，`agy` 用的
     #[serde(default)]
     pub gemini_cli: Option<String>,
+    /// 同上，`claude` 用的
+    #[serde(default)]
+    pub claude_cli: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -112,6 +115,7 @@ pub struct Snapshot {
     pub outside: Option<Outside>,
     pub guard_chatgpt: bool,
     pub guard_antigravity: bool,
+    pub guard_claude: bool,
     /// GPT 账号的邮箱、套餐和额度
     pub quotas: HashMap<String, Quota>,
 }
@@ -171,6 +175,9 @@ pub struct Core {
     pub(crate) web_data: RwLock<()>,
     /// 建和删账号的 Codex 数据互斥，见 `use_codex`
     pub(crate) codex: Mutex<()>,
+    pub(crate) uses: Mutex<cli::Uses>,
+    /// 网页版里最近一次点的「打开应用」
+    pub(crate) app_link: Mutex<Option<(String, Instant)>>,
     /// 各账号的额度。需要同时持有时先锁 `inner`
     pub(crate) quotas: Mutex<Quotas>,
     /// 各账号的用量。需要同时持有时先锁 `inner`
@@ -279,6 +286,9 @@ pub(crate) struct Saved {
     /// 不拦从外面打开的 Antigravity
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub antigravity_free: bool,
+    /// 不拦从外面打开的 Claude
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claude_free: bool,
     /// 用户选的浏览器数据位置，没选过时放在 IOSwitch 自己的目录里
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browsers_dir: Option<PathBuf>,
@@ -410,7 +420,7 @@ impl Saved {
         match kind {
             Platform::Gpt => !self.chatgpt_free,
             Platform::Gemini => !self.antigravity_free,
-            Platform::Claude => false,
+            Platform::Claude => !self.claude_free,
         }
     }
 
@@ -552,6 +562,7 @@ impl Core {
             )));
             settings.desktop.guard = network::Guard::Store;
             settings.antigravity.guard = network::Guard::Antigravity;
+            settings.claude.guard = network::Guard::Claude;
             // 和 GPT 的 `.codex` 一样放在用户目录下，路径短。
             // 不能用 AppData\Local\IOSwitch，那是安装目录
             settings.accounts_dir = app.path().home_dir().ok().map(|dir| dir.join(".ioswitch"));
@@ -628,11 +639,12 @@ impl Core {
         data_dir: PathBuf,
         default: Option<PathBuf>,
         clash_dir: Option<PathBuf>,
-        settings: Settings,
+        mut settings: Settings,
     ) -> Arc<Self> {
         // 每次打开都查一遍：旧版本留下的和别的程序后来开的权限也要去掉。
         // 改不了时照常打开，这时文件和以前一样能用
         let _ = crate::private::tighten(&data_dir);
+        settings.later = Some(data_dir.join("commands"));
         let log_file = settings.log_file.clone();
         let profiles_file = data_dir.join("profiles.json");
         let saved = Saved::load(&profiles_file);
@@ -660,6 +672,8 @@ impl Core {
             line: Mutex::new(()),
             web_data: RwLock::new(()),
             codex: Mutex::new(()),
+            uses: Mutex::default(),
+            app_link: Mutex::default(),
             quotas: Mutex::default(),
             usage: Mutex::default(),
             inner: Mutex::new(Inner {
@@ -765,6 +779,7 @@ impl Core {
             outside: inner.outside,
             guard_chatgpt: inner.saved.guards(Platform::Gpt),
             guard_antigravity: inner.saved.guards(Platform::Gemini),
+            guard_claude: inner.saved.guards(Platform::Claude),
             quotas: lock(&self.quotas).shown.clone(),
         }
     }
@@ -963,8 +978,19 @@ impl Core {
         })
     }
 
-    /// 请求管理员确认，打开或关掉对直连 Claude 的拦截
+    /// 请求管理员确认，打开或关掉对直连 Claude 的拦截。Claude 桌面应用要靠它，开着时不让关
     pub fn set_block_claude(&self, on: bool) -> Result<(), String> {
+        let open = self.manager.state().desktop;
+        let used = || {
+            let inner = lock(&self.inner);
+            let mut accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
+            accounts.any(|account| {
+                account.kind == Platform::Claude && open.iter().any(|own| own.account == account.id)
+            })
+        };
+        if !on && used() {
+            return Err("请先关掉打开着的 Claude 桌面应用".into());
+        }
         fence::request_block_claude(self.cli()?, on).map_err(|refused| match refused {
             Refused::Cancelled => "没有管理员确认，没有更改".into(),
             Refused::Failed(_) => "没有改成，请重试".into(),
@@ -1051,6 +1077,7 @@ impl Core {
                     accounts: vec![],
                     cli: None,
                     gemini_cli: None,
+                    claude_cli: None,
                 });
                 if !running {
                     saved.current = Some(id.clone());
@@ -1100,6 +1127,7 @@ impl Core {
             // 没删完的下次打开软件时接着删
             let _ = files::delete(&dir);
         }
+        self.sweep_cowork();
         Ok(())
     }
 

@@ -8,11 +8,6 @@ use std::{
 
 use ioswitch_terminal::agy;
 
-use crate::{
-    accounts::Platform,
-    app::{Core, lock},
-};
-
 pub(crate) const FOLDER: &str = agy::FOLDER;
 /// `agy` 的数据，在 `.gemini` 里
 pub(crate) const AGY: &str = "antigravity-cli";
@@ -59,6 +54,12 @@ pub(crate) fn login(account: &Path) -> Option<Login> {
     } else {
         any(&home.join(AGY), &AGY_LOGIN[..2]).then_some(Login::Agy)
     }
+}
+
+/// 只看 `agy` 自己登录过没有
+pub(crate) fn agy_signed_in(account: &Path) -> bool {
+    let own = account.join(FOLDER).join(AGY);
+    AGY_LOGIN[..2].iter().any(|name| own.join(name).is_file())
 }
 
 /// 在后台问 `agy` 时用的数据目录，只有登录是账号的。直接用账号的那份，会启动用户配的 MCP 程序，
@@ -126,33 +127,6 @@ fn tools(user: Option<&Path>, set: impl Fn(&str) -> bool) -> Vec<(String, String
             path.exists().then(|| ((*name).into(), text))
         })
         .collect()
-}
-
-impl Core {
-    /// 这个档案的终端里 `agy` 用哪个账号的目录。没有默认账号时放在一个文件下面，谁也建不出来，
-    /// 不会冒出一份不属于任何账号的数据
-    pub fn agy_home(&self, profile: &str) -> PathBuf {
-        let _data = self.use_web_data();
-        let _codex = self.use_codex();
-        let (id, root) = {
-            let inner = lock(&self.inner);
-            let account = inner
-                .saved
-                .find(profile)
-                .ok()
-                .and_then(|profile| profile.cli_account(Platform::Gemini));
-            let Some(account) = account else {
-                return self.profiles_file.join("no-default-gemini-account");
-            };
-            (account.id.clone(), self.browsers_root(&inner.saved))
-        };
-        let home = root.join(id);
-        // 硬盘没插或建不了时目录不存在，敲 `agy` 时会说没有账号，别的命令照常用
-        if self.ready_browsers_dir().is_ok() {
-            let _ = prepare(&home);
-        }
-        home
-    }
 }
 
 #[cfg(test)]

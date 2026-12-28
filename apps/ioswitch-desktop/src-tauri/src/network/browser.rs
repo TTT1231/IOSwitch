@@ -459,7 +459,7 @@ impl Shared {
             .as_ref()
             .filter(|session| session.run_id == ticket.run)?
             .endpoint;
-        let env = without_compat(profile_env(endpoint, self.settings.cli.as_deref()));
+        let env = without_compat(profile_env(endpoint, &self.settings));
         let own = self.settings.browser.args.iter();
         let args: Vec<_> = args.iter().chain(own).cloned().chain(last).collect();
         let program = launch.program.clone();
@@ -591,10 +591,16 @@ impl Shared {
         let linker = lock(&self.app_linker).clone();
         let apps = linker.and_then(|linker| {
             let account = launch.account.clone();
+            let apps = [
+                (Platform::Gemini, desktop::Guard::Antigravity),
+                (Platform::Claude, desktop::Guard::Claude),
+            ];
             let found = move |pid| {
-                let link = desktop::ANTIGRAVITY_LINK;
-                if let Some(url) = links::intercept_app(pid, desktop::is_antigravity, link) {
-                    linker(&account, &url);
+                for (platform, app) in &apps {
+                    let link = desktop::scheme(*platform);
+                    if let Some(url) = links::intercept_app(pid, |image| app.matches(image), link) {
+                        return linker(&account, *platform, &url);
+                    }
                 }
             };
             links::watch_new(ticket.job().as_handle(), found).ok()

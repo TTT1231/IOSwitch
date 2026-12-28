@@ -1,7 +1,7 @@
 //! 有的工具先认自己配置文件里的代理，也没有环境变量能盖过去。打开终端时找出来提醒。
 //! 能盖过去的在 [`crate::env`]，Claude Code 见 [`crate::claude`]。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::env::{self, Fit};
 
@@ -37,6 +37,14 @@ pub fn check(var: impl Fn(&str) -> Option<PathBuf>, port: u16) -> Vec<Found> {
             conflicts(&text, port).then_some(Found { tool, file })
         })
         .collect()
+}
+
+/// 敲 `codex` 时换成了别的账号，打开终端时查的不是它的配置，再查一次
+pub fn codex(home: &Path, port: u16) -> Vec<Found> {
+    check(
+        |name| (name == env::CODEX_HOME).then(|| home.to_owned()),
+        port,
+    )
 }
 
 /// 三种文件都是一行一项。认 `HTTPS_PROXY=…`、`proxy = "…"`、`-x …`、`https-proxy = "…"` 这些写法
@@ -140,6 +148,8 @@ mod tests {
         let expected = [("Codex", codex), ("uv", uv)].map(|(tool, file)| Found { tool, file });
         assert_eq!(found, expected);
         assert!(text(&found).unwrap().contains(r".codex\.env"));
+        let own = super::codex(&root.join(r"home\.codex"), 7890);
+        assert_eq!(own[..], found[..1]);
         assert_eq!(text(&[]), None);
         let _ = std::fs::remove_dir_all(root);
     }

@@ -6,7 +6,7 @@ use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 use ioswitch_terminal::{
     check::{EXPIRED, notes_text},
-    env,
+    commands, env,
     pipe::{self, Wait},
     protocol::{Launch, LaunchReply, Stage},
     tools,
@@ -65,6 +65,17 @@ fn report(stage: Stage) -> Result<(), String> {
                 && let Some(text) = tools::text(&tools::check(path_variable, port))
             {
                 eprintln!("{text}");
+            }
+            if stage == Stage::Final
+                && let Some(later) = path_variable(commands::LATER)
+            {
+                let var = |name: &str| std::env::var_os(name).unwrap_or_default();
+                let places = commands::Places {
+                    path: &var("PATH"),
+                    home: &var("USERPROFILE"),
+                    local: &var("LOCALAPPDATA"),
+                };
+                commands::recheck(&later, &places);
             }
             Ok(())
         }

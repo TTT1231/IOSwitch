@@ -12,8 +12,8 @@
 use std::path::Path;
 
 use crate::{
-    agy, claude, codex,
-    env::{self, CLEARED, CODEX_HOME, CODEX_SQLITE, INTERNAL},
+    account, commands,
+    env::{self, CLAUDE_HOME, CLAUDE_LOGINS, CLEARED, CODEX_HOME, CODEX_SQLITE, INTERNAL},
     protocol::Shell,
     ssh, vscode,
 };
@@ -59,6 +59,10 @@ pub fn powershell_script(port: u16, profiles: &[&str]) -> String {
     fix.push_str("    if ($env:IOSWITCH_TZ) { $env:TZ = $env:IOSWITCH_TZ }\n");
     fix.push_str(&format!(
         "    if ($env:IOSWITCH_CODEX) {{ $env:{CODEX_HOME} = $env:IOSWITCH_CODEX; Remove-Item Env:\\{CODEX_SQLITE} -ErrorAction Ignore }}\n"
+    ));
+    fix.push_str(&format!(
+        "    if ($env:IOSWITCH_CLAUDE) {{ $env:{CLAUDE_HOME} = $env:IOSWITCH_CLAUDE; foreach ($__ioswitchName in @({})) {{ Remove-Item -LiteralPath \"Env:\\$__ioswitchName\" -ErrorAction Ignore }} }}\n",
+        quoted_list(&CLAUDE_LOGINS)
     ));
     fix.push_str("    if ($env:IOSWITCH_SSH -and -not $env:PATH.StartsWith(\"$env:IOSWITCH_SSH;\")) { $env:PATH = \"$env:IOSWITCH_SSH;$env:PATH\" }\n");
     format!(
@@ -122,6 +126,11 @@ pub fn cmd_line(port: u16, badge: bool) -> String {
     parts.push(format!(
         r#"(if defined IOSWITCH_CODEX set "{CODEX_HOME}=%IOSWITCH_CODEX%" & set "{CODEX_SQLITE}=")"#
     ));
+    let logins = CLAUDE_LOGINS.map(|name| format!(r#" & set "{name}=""#));
+    parts.push(format!(
+        r#"(if defined IOSWITCH_CLAUDE set "{CLAUDE_HOME}=%IOSWITCH_CLAUDE%"{})"#,
+        logins.concat()
+    ));
     parts.push(r#"(if defined IOSWITCH_CWD cd /d "%IOSWITCH_CWD%")"#.into());
     if badge {
         // 用带引号的 set：prompt 命令会把 & 前的空格也算进提示符
@@ -160,6 +169,7 @@ unset {names}
 export {exports}
 [ -n "$IOSWITCH_TZ" ] && export TZ="$IOSWITCH_TZ"
 [ -n "$IOSWITCH_CODEX" ] && export {CODEX_HOME}="$IOSWITCH_CODEX" && unset {CODEX_SQLITE}
+[ -n "$IOSWITCH_CLAUDE" ] && export {CLAUDE_HOME}="$IOSWITCH_CLAUDE" && unset {logins}
 __ioswitch_path
 unset -f __ioswitch_path
 [ -n "$IOSWITCH_CWD" ] && cd "$IOSWITCH_CWD"
@@ -180,6 +190,7 @@ if [ "$(trap -p INT)" = "trap -- '' SIGINT" ]; then
 fi
 unset __ioswitch_int
 "#,
+        logins = CLAUDE_LOGINS.join(" "),
         names = env::all_names().join(" "),
         internal = INTERNAL.join(" "),
     )
@@ -250,8 +261,10 @@ pub struct Context<'a> {
     pub zone: Option<&'a str>,
     /// 默认 CLI 账号的 Codex 数据目录
     pub codex: Option<&'a Path>,
-    /// 默认 CLI 账号的目录，`agy` 用里面的 `.gemini`
-    pub agy: Option<&'a Path>,
+    /// 默认 CLI 账号的 Claude Code 数据目录
+    pub claude: Option<&'a Path>,
+    /// 见 [`crate::commands`]
+    pub later: Option<&'a Path>,
     /// 放 Git Bash 启动文件的目录
     pub temp: &'a Path,
 }
@@ -283,12 +296,19 @@ pub fn launch(shell: Shell, context: &Context) -> Launch {
         extra.push((CODEX_HOME.into(), codex.clone()));
         extra.push(("IOSWITCH_CODEX".into(), codex));
     }
+    if let Some(claude) = context.claude {
+        let claude = claude.to_string_lossy().into_owned();
+        extra.push((CLAUDE_HOME.into(), claude.clone()));
+        extra.push(("IOSWITCH_CLAUDE".into(), claude));
+    }
     if !context.badge.is_empty() {
         // 提示符用的那个会删掉，这个一直留着
         extra.push((vscode::NODE.into(), context.badge.into()));
     }
-    if let Some(home) = context.agy {
-        extra.push((agy::HOME.into(), home.to_string_lossy().into_owned()));
+    // 也是随机的，正好用来区分终端
+    extra.push((account::TERMINAL.into(), context.ticket.into()));
+    if let Some(later) = context.later {
+        extra.push((commands::LATER.into(), later.to_string_lossy().into_owned()));
     }
     let (args, raw) = match shell {
         Shell::PowerShell => (powershell_args(context.port), None),
@@ -334,11 +354,7 @@ pub fn finish_env(
         .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
         .into_iter()
         .flat_map(|(_, path)| std::env::split_paths(path).skip(1))
-        .take_while(|dir| {
-            [claude::NAME, codex::NAME, agy::NAME, vscode::NAME]
-                .iter()
-                .any(|name| dir.ends_with(name))
-        })
+        .take_while(|dir| commands::NAMES.iter().any(|name| dir.ends_with(name)))
         .collect();
     let front = env.iter_mut().find(|(key, _)| key == "IOSWITCH_SSH");
     let Some((_, front)) = front else {
@@ -420,7 +436,8 @@ mod tests {
         assert!(bash.contains(" ALL_PROXY "));
         for script in [cmd, ps, bash] {
             assert!(script.contains("IOSWITCH_TZ"));
-            assert!(script.contains("IOSWITCH_CODEX"));
+            assert!(script.contains("IOSWITCH_CODEX") && script.contains("IOSWITCH_CLAUDE"));
+            assert!(script.contains("ANTHROPIC_API_KEY"));
         }
     }
 

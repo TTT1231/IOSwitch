@@ -1,5 +1,5 @@
-//! 从开始菜单、任务栏或链接打开的 ChatGPT 和 Antigravity。它们用的是另一份数据，也不走档案线路，
-//! 窗口又长得一样，所以有对应的账号时不让打开，免得误用。只认主程序，外面的 `codex`、`agy` 不管。
+//! 从开始菜单、任务栏或链接打开的 ChatGPT、Claude 和 Antigravity。它们用的是另一份数据，也不走档案线路，
+//! 窗口又长得一样，所以有对应的账号时不让打开，免得误用。只认主程序，外面的 `codex`、`claude`、`agy` 不管。
 //!
 //! 刚启动就停住，窗口还没出来。看着它之前就开着的可能在跑任务，不动。
 
@@ -15,7 +15,7 @@ use tauri::State;
 use crate::{
     accounts::Platform,
     app::{Core, lock},
-    network::Guard,
+    network::{self, Guard},
 };
 
 const LOOK: Duration = Duration::from_millis(50);
@@ -31,6 +31,33 @@ fn outside(pid: u32, guard: &Guard) -> Option<Process> {
     (!child).then_some(process)
 }
 
+/// 从 IOSwitch 里打开、用的却是平时那份数据的主进程，例如网页版里点了「打开 Claude」。
+/// 商店应用由系统启动，不在浏览器的作业里，但标记还在，父进程也还是浏览器。
+/// 返回它的父进程和带来的链接
+fn astray(
+    pid: u32,
+    guard: &Guard,
+    scheme: &str,
+) -> Option<(Process, Option<Process>, Option<String>)> {
+    let process = links::open_new(pid).ok()?;
+    if !guard.matches(&process.image().ok()?) || !fence::marked(&process).unwrap_or(false) {
+        return None;
+    }
+    let args = links::first_arguments(&process)?;
+    // 账号自己的窗口都指定了数据目录
+    let own = |arg: &String| arg.starts_with("--type=") || arg.starts_with("--user-data-dir=");
+    if args.iter().any(own) {
+        return None;
+    }
+    let link = args.into_iter().find(|arg| {
+        arg.get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    });
+    let parent = process::parent_of(pid).ok().flatten();
+    let parent = parent.and_then(|pid| Process::open_query(pid).ok());
+    Some((process, parent, link))
+}
+
 /// 看着一个应用
 struct Look {
     kind: Platform,
@@ -38,32 +65,80 @@ struct Look {
     known: Option<HashSet<u32>>,
     /// 之前就开着的。它还在时再点一次，只是回到原来的窗口
     kept: Vec<Process>,
+    /// 上次看的时候拦不拦
+    on: bool,
 }
 
 impl Look {
     /// `all` 是现在的全部进程。返回真是拦下了，要说一声
-    fn once(&mut self, core: &Core, all: &HashSet<u32>) -> bool {
-        if !core.guards(self.kind) {
-            self.known = None;
+    fn once(&mut self, core: &Arc<Core>, all: &HashSet<u32>) -> bool {
+        let on = core.guards(self.kind);
+        // 网页版里点的链接要交给账号，关了开关也一样
+        let links = self.kind == Platform::Claude && core.network().run().is_some();
+        let started = on && !self.on;
+        self.on = on;
+        if !on {
             self.kept.clear();
+        }
+        if !on && !links {
+            self.known = None;
             return false;
         }
         let old = self.known.replace(all.clone());
-        let fresh = all
+        let fresh: Vec<u32> = all
             .iter()
-            .filter(|pid| old.as_ref().is_none_or(|old| !old.contains(pid)));
-        let found: Vec<_> = fresh.filter_map(|pid| outside(*pid, &self.guard)).collect();
+            .filter(|pid| old.as_ref().is_none_or(|old| !old.contains(pid)))
+            .copied()
+            .collect();
+        let mut stopped = false;
+        if links && old.is_some() {
+            for pid in &fresh {
+                stopped |= self.hand_over(core, *pid, on);
+            }
+        }
+        if !on {
+            return stopped;
+        }
+        let looked: Vec<u32> = match started {
+            true => all.iter().copied().collect(),
+            false => fresh,
+        };
+        let found: Vec<_> = looked
+            .iter()
+            .filter_map(|pid| outside(*pid, &self.guard))
+            .collect();
         self.kept.retain(Process::alive);
-        if old.is_none() {
+        if started || old.is_none() {
             self.kept = found;
-            return false;
+            return stopped;
         }
         // 忙的时候找一遍要很久，用户可能刚关掉开关才打开的，动手前再看一次
         if !self.kept.is_empty() || found.is_empty() || !core.guards(self.kind) {
-            return false;
+            return stopped;
         }
         found.into_iter().for_each(links::stop_new);
         true
+    }
+
+    /// 网页版里点的交给同一个账号的窗口。返回真是拦下了又没有账号可以交
+    fn hand_over(&self, core: &Arc<Core>, pid: u32, on: bool) -> bool {
+        let scheme = network::scheme(self.kind);
+        let Some((process, parent, link)) = astray(pid, &self.guard, scheme) else {
+            return false;
+        };
+        let account = parent.and_then(|parent| core.network().web_of(&parent));
+        match (account, link) {
+            (Some(account), Some(link)) => {
+                links::stop_new(process);
+                core.take_app_link(&account, self.kind, &link);
+                false
+            }
+            _ if on => {
+                links::stop_new(process);
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -87,7 +162,7 @@ impl Core {
             match kind {
                 Platform::Gpt => saved.chatgpt_free = !on,
                 Platform::Gemini => saved.antigravity_free = !on,
-                Platform::Claude => {}
+                Platform::Claude => saved.claude_free = !on,
             }
             Ok(())
         })
@@ -101,9 +176,10 @@ impl Core {
                 guard,
                 known: None,
                 kept: vec![],
+                on: false,
             })
         };
-        let mut looks: Vec<_> = [Platform::Gpt, Platform::Gemini]
+        let mut looks: Vec<_> = [Platform::Gpt, Platform::Claude, Platform::Gemini]
             .into_iter()
             .filter_map(look)
             .collect();

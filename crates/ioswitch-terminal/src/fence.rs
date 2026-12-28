@@ -72,6 +72,9 @@ use crate::process::{self, Process, Refused};
 const MARK: &str = "S-1-5-15";
 /// 日常浏览器的沙箱进程把所有组都设成只用于拒绝。这个组还启用着的，才是我们标记的
 const LOCAL: &str = "S-1-2-0";
+/// 所有应用容器，普通的和更严的。容器里的程序除了组还要写明容器，不然哪条规则都对不上，就放过去了。
+/// Edge 和 Chrome 能在线给用户打开一项功能，把负责联网的进程放进容器
+const CONTAINERS: &str = "(A;;CC;;;S-1-15-2-1)(A;;CC;;;S-1-15-2-2)";
 const FENCE: Group = Group {
     name: "IOSwitch",
     provider: GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a10),
@@ -182,7 +185,7 @@ impl Rule {
 }
 
 fn rules() -> Vec<Rule> {
-    let user = |aces: &str| When::User(format!("O:SYG:SYD:{aces}"));
+    let user = |aces: &str| When::User(format!("O:SYG:SYD:{aces}{CONTAINERS}"));
     let ours = || user(&format!("(A;;CC;;;{LOCAL})"));
     let v4 = |a, b, prefix: u32| When::V4(Ipv4Addr::new(a, b, 0, 0), prefix);
     let v6 = |head, prefix| When::V6(Ipv6Addr::new(head, 0, 0, 0, 0, 0, 0, 0), prefix);
@@ -219,7 +222,7 @@ fn rules() -> Vec<Rule> {
                     "IOSwitch 系统程序",
                     14,
                     false,
-                    vec![user(&format!("(D;;CC;;;{MARK})(A;;CC;;;WD)(A;;CC;;;AC)"))],
+                    vec![user(&format!("(D;;CC;;;{MARK})(A;;CC;;;WD)"))],
                 ),
                 rule("IOSwitch 本机", 12, false, vec![When::Loopback]),
                 // 路由器会把域名查询转到外网
@@ -275,7 +278,7 @@ fn claude_programs() -> Vec<When> {
         When::Program(r"\claude.exe"),
         // exe 安装的桌面应用由它下载更新
         When::Program(r"\anthropicclaude\update.exe"),
-        // Cowork 里的程序由它代为联网
+        // Cowork 的后台服务。新任务都在云端跑，以前留在本机的任务由它代为联网
         When::Program(r"\cowork-svc.exe"),
         When::NotLoopback,
     ]

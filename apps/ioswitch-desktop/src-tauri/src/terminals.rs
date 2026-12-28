@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ioswitch_terminal::webrtc::{Root, read_text};
+use ioswitch_terminal::commands::saved_path;
 use serde::{Deserialize, Serialize};
 
 use crate::{app::ShellId, badge, network::Host};
@@ -148,17 +148,7 @@ impl Default for Finder {
 fn current_path() -> Vec<PathBuf> {
     let own = std::env::var_os("PATH").unwrap_or_default();
     let mut dirs: Vec<PathBuf> = std::env::split_paths(&own).collect();
-    for (root, key) in [
-        (
-            Root::Machine,
-            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-        ),
-        (Root::User, "Environment"),
-    ] {
-        // 读不到就只用自己的
-        let saved = read_text(root, key, "Path").ok().flatten();
-        dirs.extend(std::env::split_paths(&saved.unwrap_or_default()));
-    }
+    dirs.extend(saved_path());
     // 大部分目录两边都有，连不上的网络盘不要等两次
     let mut seen = HashSet::new();
     dirs.retain(|dir| seen.insert(dir.as_os_str().to_ascii_lowercase()));
@@ -301,6 +291,8 @@ fn split_args(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use ioswitch_terminal::webrtc::{Root, read_text};
+
     use super::*;
 
     /// 假装装了这些程序的电脑，用完删掉

@@ -7,7 +7,7 @@ use std::ffi::{OsStr, OsString};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{agy, vscode};
+use crate::{account, commands, vscode};
 
 /// 新环境里由 IOSwitch 设定的变量
 pub const SET: [&str; 12] = [
@@ -37,12 +37,34 @@ const CARGO_REVOCATION: &str = "CARGO_HTTP_CHECK_REVOKE";
 pub const CODEX_HOME: &str = "CODEX_HOME";
 /// 单独指定 Codex 的数据库放哪。留着它，几个账号会用同一个数据库
 pub const CODEX_SQLITE: &str = "CODEX_SQLITE_HOME";
+/// Claude Code 的数据目录，每个账号一个
+pub const CLAUDE_HOME: &str = "CLAUDE_CONFIG_DIR";
+/// 用 API 控制台的账号登录时，Claude Code 把登录存在这里，不跟着 [`CLAUDE_HOME`]。
+/// 默认在 `%APPDATA%\Anthropic`，几个账号会共用
+pub const CLAUDE_PROFILES: &str = "ANTHROPIC_CONFIG_DIR";
+/// 电脑上给 Claude Code 设的登录和服务地址，会盖过账号自己的登录。别的代理工具常设这些
+pub const CLAUDE_LOGINS: [&str; 14] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    CLAUDE_PROFILES,
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "ANTHROPIC_ORGANIZATION_ID",
+    "ANTHROPIC_PROFILE",
+    "ANTHROPIC_WORKSPACE_ID",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_VERTEX",
+];
 /// 只放行本机，访问本机服务不经过内核
 pub const NO_PROXY: &str = "localhost,127.0.0.1";
 /// 普通连接留在子 Shell 里的来源标记，只用于显示和避免重复嵌套，不代表受管
 pub const CONNECTION: &str = "IOSWITCH_CONNECTION";
 /// 启动脚本用的内部变量。脚本用完就删，新环境构造时也清掉，不让子进程继承
-pub const INTERNAL: [&str; 9] = [
+pub const INTERNAL: [&str; 11] = [
     "IOSWITCH_CHECK",
     "IOSWITCH_REPORT",
     "IOSWITCH_TICKET",
@@ -51,7 +73,9 @@ pub const INTERNAL: [&str; 9] = [
     "IOSWITCH_RC",
     "IOSWITCH_SSH",
     "IOSWITCH_TZ",
+    "IOSWITCH_CLAUDE",
     "IOSWITCH_CODEX",
+    commands::LATER,
 ];
 
 pub fn proxy_url(port: u16) -> String {
@@ -106,7 +130,7 @@ pub fn all_names() -> Vec<String> {
     names
 }
 
-fn is_proxy_name(key: &str) -> bool {
+pub(crate) fn is_proxy_name(key: &str) -> bool {
     SET.iter()
         .chain(CLEARED.iter())
         .any(|name| key.eq_ignore_ascii_case(name))
@@ -179,8 +203,12 @@ where
             && !is_git_config(&key)
             && !key.eq_ignore_ascii_case(CARGO_REVOCATION)
             && !key.eq_ignore_ascii_case(CODEX_SQLITE)
-            && !key.eq_ignore_ascii_case(agy::HOME)
+            && !CLAUDE_LOGINS
+                .iter()
+                .any(|name| key.eq_ignore_ascii_case(name))
+            && !account::is_own(&key)
             && !key.eq_ignore_ascii_case(vscode::NODE)
+            && !key.eq_ignore_ascii_case(vscode::INSIDE)
     });
     env.extend(git);
     env.push((CARGO_REVOCATION.into(), "false".into()));
@@ -522,6 +550,7 @@ mod tests {
             ("ioswitch_ticket", "x"),
             ("PIP_PROXY", "http://wrong:3"),
             ("cargo_http_check_revoke", "true"),
+            ("Anthropic_Api_Key", "x"),
             ("JAVA_HOME", "C:\\jdk"),
         ]);
         let env: Vec<_> = build(base, 7890)

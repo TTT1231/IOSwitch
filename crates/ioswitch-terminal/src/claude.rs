@@ -11,7 +11,7 @@ use std::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    env::{NO_PROXY, proxy_url, value},
+    env::{NO_PROXY, proxy_url},
     ssh::other_dirs,
 };
 
@@ -31,6 +31,80 @@ const FIRST_ONLY: [&str; 10] = [
     "stop",
 ];
 
+/// 关掉后台会话的变量
+pub const NO_BACKGROUND: &str = "CLAUDE_CODE_DISABLE_AGENT_VIEW";
+/// 指定项目的配置在哪，读和写都换过去。官方文档没有写，要是以后没了，`claude` 会报错，
+/// 不会读到原来的。只用 `--setting-sources` 不行：选了「不再询问」，还是会写进当前文件夹
+pub const ROOT: &str = "--project-config-root";
+/// 只看或停掉已有的后台会话，在哪个文件夹里运行都一样
+const VIEWS: [&str; 7] = ["attach", "daemon", "logs", "ps", "respawn", "rm", "stop"];
+/// 会另外启动后台服务，它自己读当前文件夹的设置，参数传不过去
+const SERVICES: [&str; 6] = [
+    "agents",
+    "rc",
+    "remote-control",
+    "self-hosted-runner",
+    "--bg",
+    "--background",
+];
+
+/// 当前文件夹是用户目录时，Claude Code 会把用户原来的 `.claude` 当成项目的配置读进来，
+/// 里面可能写着别的登录和代理
+pub fn at_home(cwd: &Path, home: &Path) -> bool {
+    let same = |a: &Path, b: &Path| {
+        let real = |path: &Path| path.canonicalize().ok();
+        real(a).is_some_and(|a| Some(a) == real(b))
+    };
+    same(cwd, home) || same(&cwd.join(".claude"), &home.join(".claude"))
+}
+
+/// 在用户目录里怎么运行
+#[derive(Debug, PartialEq, Eq)]
+pub enum Home {
+    /// 项目的配置换到 [`root`]，在前面加上这个参数
+    Here,
+    /// 换个文件夹运行，参数不变
+    Elsewhere,
+    Refused,
+}
+
+/// 在用户目录里，项目的配置读写都在这里。`config` 是账号的数据目录
+pub fn root(config: &Path) -> PathBuf {
+    config.join(r"ioswitch\home")
+}
+
+/// 桌面应用启动的 Claude Code 会不会读当前文件夹的配置。它的参数我们改不了
+pub fn reads_project(args: &[String]) -> bool {
+    const SOURCES: &str = "--setting-sources";
+    let mut all = args.iter();
+    let sources = all.find_map(|arg| match arg.strip_prefix(SOURCES)? {
+        "" => Some(""),
+        rest => rest.strip_prefix('='),
+    });
+    let sources = match sources {
+        Some("") => all.next().map_or("", String::as_str),
+        Some(sources) => sources,
+        None => return false,
+    };
+    let project = sources
+        .split(',')
+        .any(|one| one == "project" || one == "local");
+    project && !args.iter().any(|arg| arg == ROOT)
+}
+
+pub fn home_plan(args: &[OsString]) -> Home {
+    let first = args.first();
+    if first.is_some_and(|arg| VIEWS.iter().any(|name| arg == name)) {
+        return Home::Elsewhere;
+    }
+    let mut own = args.iter().take_while(|arg| *arg != "--");
+    let service = own.any(|arg| {
+        let known = SERVICES.iter().any(|name| arg == name);
+        known && (first == Some(arg) || arg.to_string_lossy().starts_with("--"))
+    });
+    if service { Home::Refused } else { Home::Here }
+}
+
 /// `cli/claude`，和 ioswitch.exe 放在一起
 pub fn dir(cli: &Path) -> PathBuf {
     cli.with_file_name(NAME)
@@ -48,22 +122,6 @@ pub fn find(path: &OsStr, home: &OsStr, skip: &Path) -> Option<PathBuf> {
         .chain(Some(Path::new(home).join(r".local\bin")).filter(|dir| dir.is_absolute()))
         .flat_map(|dir| FILES.map(|file| dir.join(file)))
         .find(|program| program.is_file())
-}
-
-/// 装了 Claude Code 就把 `cli/claude` 放到 PATH 最前。没装时不放，免得看起来像装了
-pub fn attach(env: &mut Vec<(OsString, OsString)>, dir: &Path) {
-    let path = value(env, "PATH").to_owned();
-    if !dir.join("claude.exe").is_file()
-        || std::env::split_paths(&path).any(|item| item == dir)
-        || find(&path, value(env, "USERPROFILE"), dir).is_none()
-    {
-        return;
-    }
-    let mut front = dir.as_os_str().to_owned();
-    front.push(";");
-    front.push(path);
-    env.retain(|(key, _)| !key.eq_ignore_ascii_case("PATH"));
-    env.push(("PATH".into(), front));
 }
 
 /// 会给 Claude Code 设环境变量的文件：用户的，以及当前目录里项目的。实测它不找上级目录
@@ -196,6 +254,46 @@ mod tests {
     }
 
     #[test]
+    fn the_users_own_folder_is_not_a_project() {
+        for here in [
+            &[][..],
+            &["-p", "agents"],
+            &["mcp", "list"],
+            &["-p", "--", "--bg"],
+        ] {
+            assert_eq!(home_plan(&args(here)), Home::Here, "{here:?}");
+        }
+        for view in [&["attach", "x"][..], &["stop"]] {
+            assert_eq!(home_plan(&args(view)), Home::Elsewhere, "{view:?}");
+        }
+        for service in [
+            &["agents"][..],
+            &["remote-control"],
+            &["-n", "x", "--bg", "hi"],
+        ] {
+            assert_eq!(home_plan(&args(service)), Home::Refused, "{service:?}");
+        }
+
+        let text = |items: &[&str]| items.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for (given, reads) in [
+            (&["-p", "--setting-sources=user,project,local"][..], true),
+            (&["--setting-sources", "user,local"], true),
+            (&["--setting-sources", "user", "sandbox"], false),
+            (&["--setting-sources="], false),
+            (&[ROOT, "x", "--setting-sources=project"], false),
+            (&["-p"], false),
+        ] {
+            assert_eq!(reads_project(&text(given)), reads, "{given:?}");
+        }
+
+        let root = std::env::temp_dir().join(format!("ioswitch-at-home-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(r"me\proj")).unwrap();
+        let me = root.join("me");
+        assert!(at_home(&me.join(r"proj\.."), &me) && !at_home(&me.join("proj"), &me));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn some_commands_must_come_first() {
         assert!(unsupported(&args(&["remote-control", "--name", "x"])));
         for fine in [&[][..], &["-p", "logs"], &["auth", "login"], &["修复 bug"]] {
@@ -204,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn attaches_only_when_claude_is_installed() {
+    fn the_program_npm_installed_is_used_directly() {
         let root = std::env::temp_dir().join(format!("ioswitch-claude-{}", std::process::id()));
         let (own, user) = (root.join("claude"), root.join("npm"));
         let nested = user.join(r"node_modules\@anthropic-ai\claude-code\bin");
@@ -213,27 +311,13 @@ mod tests {
         }
         std::fs::write(own.join("claude.exe"), "").unwrap();
         let home = root.join("home");
-        let base: Vec<(OsString, OsString)> = vec![
-            ("Path".into(), user.clone().into()),
-            ("USERPROFILE".into(), home.clone().into()),
-        ];
-        let mut env = base.clone();
-        attach(&mut env, &own);
-        assert_eq!(env, base, "没装时也放进了 PATH");
-
+        let path = std::env::join_paths([&own, &user]).unwrap();
+        let found = || find(&path, home.as_os_str(), &own);
+        assert_eq!(found(), None, "把自己当成了用户装的");
         std::fs::write(user.join("claude.cmd"), "").unwrap();
-        attach(&mut env, &own);
-        let path = value(&env, "PATH").to_owned();
-        let dirs: Vec<_> = std::env::split_paths(&path).collect();
-        assert_eq!(dirs, [own.clone(), user.clone()]);
-        let once = env.clone();
-        attach(&mut env, &own);
-        assert_eq!(env, once, "嵌套时越加越多");
-
-        let found = || find(&path, home.as_os_str(), &own).unwrap();
-        assert_eq!(found(), user.join("claude.cmd"));
+        assert_eq!(found(), Some(user.join("claude.cmd")));
         std::fs::write(nested.join("claude.exe"), "").unwrap();
-        assert_eq!(found(), nested.join("claude.exe"));
+        assert_eq!(found(), Some(nested.join("claude.exe")));
         let _ = std::fs::remove_dir_all(root);
     }
 }
