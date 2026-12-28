@@ -20,13 +20,13 @@ mod ssh;
 mod status;
 mod vscode;
 
-use std::{ffi::OsString, process::ExitCode, time::Duration};
+use std::{ffi::OsString, path::Path, process::ExitCode, time::Duration};
 
 use args::Command;
 #[cfg(test)]
 use clean_env as _;
 use ioswitch_terminal::{
-    direct, env, fence,
+    direct, env, erase, fence,
     pipe::Wait,
     process::{self, Refused},
     protocol::{Reply, Request},
@@ -65,6 +65,10 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::from(!matches!(done, Some(Ok(())))));
         }
         Some("__close") => return close::run(&args[1..]),
+        Some(erase::COMMAND) if args.len() == 3 => {
+            let done = erase::accounts(Path::new(&args[1]), Path::new(&args[2]));
+            return ExitCode::from(u8::from(done.is_err()));
+        }
         // 构建时生成 cli/ssh 和旁边的 cli/claude、cli/codex、cli/agy、cli/code
         Some("__shims") if args.len() == 2 => {
             return match ssh::install(std::path::Path::new(&args[1])) {
