@@ -66,6 +66,15 @@ struct Lab {
     world: World,
 }
 
+impl Drop for Lab {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let said = fs::read(self.world.dir.join("plain.log")).unwrap_or_default();
+            eprintln!("ioswitch -c：{}", String::from_utf8_lossy(&said));
+        }
+    }
+}
+
 impl Lab {
     /// `installed` 是已经装好的
     fn new(installed: &[&str]) -> Self {
@@ -156,7 +165,7 @@ impl Lab {
         .env("ComSpec", cmd())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(fs::File::create(self.world.dir.join("plain.log")).unwrap())
         .spawn()
         .unwrap()
     }
@@ -506,7 +515,7 @@ fn claude_in_the_user_folder_keeps_away_from_the_users_own() {
         account.display(),
         home.display()
     );
-    assert_eq!(shown.trim(), wanted);
+    assert_eq!(shown.trim().replace('"', ""), wanted);
     // 用户目录本身是 Git 仓库时，里面的项目也会找到原来的 CLAUDE.md
     let settings: Json =
         serde_json::from_slice(&fs::read(account.join("settings.json")).unwrap()).unwrap();

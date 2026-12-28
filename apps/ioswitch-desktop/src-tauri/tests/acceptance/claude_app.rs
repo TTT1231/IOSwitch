@@ -392,7 +392,9 @@ fn claude_real_code_ignores_the_users_own_settings() {
             line.any(|arg| arg == "daemon" || arg == "--bg-pty-host")
         });
         mine.map(|process| process.pid().as_u32())
-            .filter(|pid| fence::marked(&Process::open_query(*pid).unwrap()).unwrap_or(false))
+            .filter(|pid| {
+                Process::open_query(*pid).is_ok_and(|own| fence::marked(&own).unwrap_or(false))
+            })
             .collect::<Vec<_>>()
     };
     assert!(wait_long(|| !services().is_empty()), "没有开后台会话");

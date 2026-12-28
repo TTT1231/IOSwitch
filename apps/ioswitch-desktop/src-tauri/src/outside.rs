@@ -92,7 +92,9 @@ impl Look {
             .collect();
         let mut stopped = false;
         if links && old.is_some() {
-            stopped = fresh.iter().any(|pid| self.hand_over(core, *pid, on));
+            for pid in &fresh {
+                stopped |= self.hand_over(core, *pid, on);
+            }
         }
         if !on {
             return stopped;

@@ -11,7 +11,7 @@ use std::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ioswitch_terminal::{fence, process::Refused};
@@ -176,6 +176,8 @@ pub struct Core {
     /// 建和删账号的 Codex 数据互斥，见 `use_codex`
     pub(crate) codex: Mutex<()>,
     pub(crate) uses: Mutex<cli::Uses>,
+    /// 网页版里最近一次点的「打开应用」
+    pub(crate) app_link: Mutex<Option<(String, Instant)>>,
     /// 各账号的额度。需要同时持有时先锁 `inner`
     pub(crate) quotas: Mutex<Quotas>,
     /// 各账号的用量。需要同时持有时先锁 `inner`
@@ -671,6 +673,7 @@ impl Core {
             web_data: RwLock::new(()),
             codex: Mutex::new(()),
             uses: Mutex::default(),
+            app_link: Mutex::default(),
             quotas: Mutex::default(),
             usage: Mutex::default(),
             inner: Mutex::new(Inner {
