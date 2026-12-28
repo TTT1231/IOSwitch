@@ -10,6 +10,8 @@ use serde_json::Value;
 
 /// 放账号数据的文件夹，在用户目录下或用户自己选的位置里
 pub const FOLDER: &str = ".ioswitch";
+/// 单独开的 VS Code 的数据，也在用户目录下的那个里
+const EDITOR: &str = "vscode";
 /// 正在删的账号，编号后面加上它
 pub const DELETING: &str = "deleting";
 /// `ioswitch __erase <用户目录下的 .ioswitch> <profiles.json>`：卸载时勾了删除数据
@@ -65,8 +67,10 @@ fn is_folder(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// 全部账号的数据。用户目录下的整个删，自己选的位置里只删账号的文件夹。
-/// 有删不掉的也接着删别的，返回第一个错误
+/// 全部账号的数据。用户目录下的整个删，自己选的位置里只删账号的文件夹；用户目录下的是链接时，
+/// 是为了省 C 盘空间搬走的，和自己选的一样。有删不掉的也接着删别的，返回第一个错误。
+///
+/// 放 `profiles.json` 的文件夹由安装程序自己用 `RmDir /r` 删，先去掉里面的链接
 pub fn accounts(home: &Path, profiles: &Path) -> io::Result<()> {
     if !home.is_absolute() || !ours(home) {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -77,22 +81,28 @@ pub fn accounts(home: &Path, profiles: &Path) -> io::Result<()> {
             first = result;
         }
     };
-    if let Some(dir) = moved(profiles).filter(|dir| dir != home) {
+    let linked = fs::symlink_metadata(home).is_ok_and(|data| data.file_type().is_symlink());
+    let chosen = moved(profiles).filter(|dir| dir != home);
+    for dir in chosen.into_iter().chain(linked.then(|| home.into())) {
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let path = entry.path();
             let id = path.file_stem().unwrap_or_default().to_string_lossy();
-            let known = path.extension().is_none_or(|end| end == DELETING) && valid_id(&id);
-            if known && is_folder(&path).unwrap_or(false) {
+            let account = path.extension().is_none_or(|end| end == DELETING) && valid_id(&id);
+            let editor = linked && dir == home && path.ends_with(EDITOR);
+            if (account || editor) && is_folder(&path).unwrap_or(false) {
                 note(delete(&path));
             }
         }
-        // 只删得掉空的
+        // 只删得掉空的和链接
         let _ = fs::remove_dir(dir);
     }
     match is_folder(home) {
         Ok(true) => note(delete(home)),
         Ok(false) => {}
         Err(error) => note(Err(error)),
+    }
+    if let Some(data) = profiles.parent().filter(|dir| dir.is_dir()) {
+        note(unlink(data));
     }
     first
 }
@@ -138,7 +148,10 @@ mod tests {
         link(&home.join(r"01234567\node_modules"), &project);
         link(&other.join(r"89abcdef\node_modules"), &project);
         link(&other.join("76543210"), &project);
-        let profiles = root.join("profiles.json");
+        let data = root.join("data");
+        fs::create_dir(&data).unwrap();
+        link(&data.join("link"), &project);
+        let profiles = data.join("profiles.json");
         let save = |dir: &Path| {
             let text = serde_json::json!({ "browsers_dir": dir }).to_string();
             fs::write(&profiles, text).unwrap();
@@ -155,7 +168,18 @@ mod tests {
         assert!(!other.join("89abcdef").exists() && !other.join("89abcde0.deleting").exists());
         assert!(other.join(r"my files\keep.txt").exists());
         assert!(project.join("keep.txt").exists(), "顺着链接删到了别处");
+        assert!(!data.join("link").exists());
         fs::remove_dir(other.join("76543210")).unwrap();
+
+        // 用户自己把 .ioswitch 搬到别的盘，原处留一个链接
+        file(r"disk\.ioswitch\01234567\.codex\auth.json");
+        file(r"disk\.ioswitch\vscode\User\settings.json");
+        fs::remove_file(&profiles).unwrap();
+        link(&home, &other);
+        accounts(&home, &profiles).unwrap();
+        assert!(fs::symlink_metadata(&home).is_err(), "链接留下了");
+        assert!(!other.join("01234567").exists() && !other.join("vscode").exists());
+        assert!(other.join(r"my files\keep.txt").exists());
         fs::remove_dir_all(root).unwrap();
     }
 }

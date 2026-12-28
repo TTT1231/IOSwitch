@@ -1,7 +1,7 @@
 {
     "$schema": "https://schema.tauri.app/config/2",
     "build": {
-        "beforeBuildCommand": "pnpm build && pnpm build:cli release"
+        "beforeBuildCommand": "node ../../scripts/check-core.ts && pnpm build && pnpm build:cli release"
     },
     "bundle": {
         "resources": {
@@ -10,8 +10,9 @@
             "target/release/cli/claude/": "cli/claude/",
             "target/release/cli/codex/": "cli/codex/",
             "target/release/cli/agy/": "cli/agy/",
-            "target/release/cli/code/": "cli/code/"
+            "target/release/cli/code/": "cli/code/",
+            "windows/licenses/": "licenses/"
         },
-        "windows": { "nsis": { "installerHooks": "windows/hooks.nsh" } }
+        "windows": { "nsis": { "installerHooks": "windows/hooks.nsh", "languages": ["SimpChinese"] } }
     }
 }
