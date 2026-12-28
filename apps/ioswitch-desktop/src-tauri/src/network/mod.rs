@@ -155,6 +155,8 @@ pub struct Settings {
     pub node_rules: bool,
     /// 同版的 ioswitch.exe：受管终端的窗口助手和启动脚本里的检查程序
     pub cli: Option<PathBuf>,
+    /// 后来才装的命令，包装程序放哪。见 `ioswitch_terminal::commands`
+    pub later: Option<PathBuf>,
     /// 测试用：替换断网保护的核对
     pub fence: Option<Fence>,
     /// 账号网页版的浏览器
@@ -207,6 +209,7 @@ impl Settings {
             check_retry: Duration::from_secs(60 * 60),
             node_rules: true,
             cli: None,
+            later: None,
             fence: None,
             browser: crate::browser::Options::default(),
             desktop: DesktopOptions::default(),
@@ -311,11 +314,10 @@ pub(crate) enum Answers {
     Gemini(antigravity::Answer),
 }
 
-/// 终端里的 `codex` 和 `agy` 用哪个目录
+/// 终端打开时给命令行工具设的数据目录
 #[derive(Clone)]
 pub struct Homes {
     pub codex: PathBuf,
-    pub agy: PathBuf,
 }
 
 /// 参数是档案编号
@@ -653,7 +655,7 @@ impl Manager {
         *lock(&self.0.linker) = Some(linker);
     }
 
-    /// 受管终端里的 `codex` 和 `agy` 用哪个数据目录。没设时不动用户的变量
+    /// 受管终端里命令行工具的数据目录。没设时不动用户的变量
     pub fn set_homes(&self, homes: FindHomes) {
         *lock(&self.0.homes) = Some(homes);
     }
@@ -898,14 +900,28 @@ impl Manager {
 
     /// 进程是否在当前运行的某个受管终端里。按终端的作业判断，不看代理变量、进程名或父进程
     pub fn owns(&self, process: &ioswitch_terminal::process::Process) -> bool {
+        self.inside(process, |app| {
+            app.kind == Kind::Terminal && app.stage == Stage::Running
+        })
+    }
+
+    /// 进程能不能问账号：在受管终端或桌面应用里。启动脚本里也可能敲 `codex`，不用等终端打开完
+    pub fn holds(&self, process: &ioswitch_terminal::process::Process) -> bool {
+        self.inside(process, |app| {
+            matches!(app.kind, Kind::Terminal | Kind::Desktop)
+        })
+    }
+
+    fn inside(
+        &self,
+        process: &ioswitch_terminal::process::Process,
+        which: impl Fn(&RunningApp) -> bool,
+    ) -> bool {
         let inner = lock(&self.0.inner);
         inner.session.as_ref().is_some_and(|session| {
             let contains = || {
-                session.children.iter().any(|app| {
-                    app.kind == Kind::Terminal
-                        && app.stage == Stage::Running
-                        && app.job.contains(process).unwrap_or(false)
-                })
+                let mut apps = session.children.iter().filter(|app| which(app));
+                apps.any(|app| app.job.contains(process).unwrap_or(false))
             };
             // 终端里再打开的商店版 PowerShell，它启动的程序不在作业里。
             // 刚启动的可能还没轮到运行监视收进来，先收一次再判断
@@ -1140,7 +1156,7 @@ impl Manager {
         };
         let mut command = Command::new(program);
         command.args(args);
-        apply_proxy_env(&mut command, at, self.0.settings.cli.as_deref());
+        apply_proxy_env(&mut command, at, &self.0.settings);
         run_observed(command, timeout, || self.state().status == Status::Running)
     }
 
@@ -2071,7 +2087,7 @@ impl Shared {
             return Err(Error::App("当前没有激活的档案".into()));
         };
         let (pid, child, job) = if app.console {
-            let env = profile_env(session.endpoint, self.settings.cli.as_deref());
+            let env = profile_env(session.endpoint, &self.settings);
             let (child, job) = session
                 .apps
                 .launch(|job| {
@@ -2091,7 +2107,7 @@ impl Shared {
             if let Some(cwd) = &app.cwd {
                 command.current_dir(cwd);
             }
-            apply_proxy_env(&mut command, session.endpoint, self.settings.cli.as_deref());
+            apply_proxy_env(&mut command, session.endpoint, &self.settings);
             command
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -2235,19 +2251,19 @@ fn provider_index(line: &str) -> Option<usize> {
     rest[..end].parse().ok()
 }
 
-fn apply_proxy_env(command: &mut Command, at: Endpoint, cli: Option<&Path>) {
-    command.env_clear().envs(profile_env(at, cli));
+fn apply_proxy_env(command: &mut Command, at: Endpoint, settings: &Settings) {
+    command.env_clear().envs(profile_env(at, settings));
 }
 
 /// 以 ioswitch 自己的环境为底，只改代理相关的变量，再接上 SSH 和几个命令行工具。规则和受管终端、普通连接共用
-fn profile_env(at: Endpoint, cli: Option<&Path>) -> Vec<(OsString, OsString)> {
+fn profile_env(at: Endpoint, settings: &Settings) -> Vec<(OsString, OsString)> {
+    use ioswitch_terminal::commands;
     let mut env = ioswitch_terminal::env::build(std::env::vars_os(), at.proxy_port);
-    let ssh = cli.map(ioswitch_terminal::ssh::dir);
+    let ssh = settings.cli.as_deref().map(ioswitch_terminal::ssh::dir);
     if let Some(ssh) = ssh.filter(|dir| dir.join("ssh.exe").is_file()) {
-        ioswitch_terminal::agy::attach(&mut env, &ioswitch_terminal::agy::dir(&ssh));
-        ioswitch_terminal::codex::attach(&mut env, &ioswitch_terminal::codex::dir(&ssh));
-        ioswitch_terminal::claude::attach(&mut env, &ioswitch_terminal::claude::dir(&ssh));
-        ioswitch_terminal::ssh::attach(&mut env, &ssh);
+        let names = commands::NAMES.map(|name| (name != "code").then_some(name));
+        let names: Vec<_> = names.into_iter().flatten().collect();
+        commands::attach(&mut env, &ssh, settings.later.as_deref(), &names);
     }
     env
 }

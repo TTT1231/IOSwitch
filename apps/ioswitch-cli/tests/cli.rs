@@ -13,6 +13,7 @@ use std::{
 };
 
 use clean_env as _;
+use desktop::Desktop;
 use ioswitch_terminal::{
     pipe::{self, Listener, Wait},
     protocol::{
@@ -20,6 +21,9 @@ use ioswitch_terminal::{
         ProfileStatus, Reply, Request, Shell, Status, Validity,
     },
 };
+
+#[path = "support/desktop.rs"]
+mod desktop;
 
 const PORT: u16 = 47890;
 /// 会删断网保护的用例不能同时跑
@@ -146,56 +150,6 @@ fn status() -> Status {
     }
 }
 
-/// 扮演桌面端：按顺序回复每条请求，记下收到的请求
-struct Desktop {
-    name: String,
-    seen: Arc<Mutex<Vec<Request>>>,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl Desktop {
-    fn new(answer: impl Fn(&Request) -> Option<Reply> + Send + 'static) -> Self {
-        let name = format!(
-            "{}-test-cli-{}",
-            pipe::default_name().unwrap(),
-            protocol::ticket()
-        );
-        let listener = Listener::bind(&name).unwrap();
-        let seen = Arc::new(Mutex::new(vec![]));
-        let record = seen.clone();
-        let thread = thread::spawn(move || {
-            while let Ok(pipe) = listener.accept(Wait::up_to(Duration::from_secs(60))) {
-                while let Ok(request) =
-                    pipe.receive::<Request>(Wait::up_to(Duration::from_secs(60)))
-                {
-                    record.lock().unwrap().push(request.clone());
-                    if let Some(reply) = answer(&request)
-                        && pipe.send(&reply).is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-        });
-        Self {
-            name,
-            seen,
-            thread: Some(thread),
-        }
-    }
-
-    fn seen(&self) -> Vec<Request> {
-        self.seen.lock().unwrap().clone()
-    }
-}
-
-impl Drop for Desktop {
-    fn drop(&mut self) {
-        // 监听线程最多等 60 秒，测试结束不等它
-        drop(self.thread.take());
-    }
-}
-
 fn prepared() -> Reply {
     Reply::Prepared(Prepared {
         profile: "档案 A".into(),
@@ -204,7 +158,7 @@ fn prepared() -> Reply {
         marker: protocol::marker("p1", "r1"),
         timezone: Some("Asia/Tokyo".into()),
         codex: r"C:\账号\.codex".into(),
-        agy: r"C:\账号".into(),
+        later: None,
     })
 }
 

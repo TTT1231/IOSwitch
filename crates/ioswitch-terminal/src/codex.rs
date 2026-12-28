@@ -1,6 +1,6 @@
 //! Codex 在 Windows 上用 PATH 里的第一个 `pwsh` 执行命令。微软商店版的在它不要管理员的沙箱里
 //! 启动不了（`CreateProcessAsUserW failed: 5`），而受管终端里只能用这种沙箱，另一种断网保护管不到。
-//! 所以第一个是商店版时，把 `cli/codex` 放到 PATH 前面：换成能用的，再启动用户原来的 codex。
+//! 所以第一个是商店版时，`cli/codex` 换成能用的，再启动用户原来的 codex。
 //! 只改 Codex 自己看到的 PATH，用户敲 `pwsh` 还是原来的。
 //! 这里只算用什么，不启动进程；命令行的 `codex` 模块负责执行。
 
@@ -9,7 +9,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{env::value, npm};
+use crate::{
+    env::value,
+    npm::{self, store},
+};
 
 pub const NAME: &str = "codex";
 /// ChatGPT 桌面应用自带的，在用户目录下
@@ -25,12 +28,7 @@ pub fn find(path: &OsStr, skip: &Path) -> Option<(PathBuf, Vec<OsString>)> {
     npm::find(NAME, r"node_modules\@openai\codex\bin\codex.js", path, skip)
 }
 
-/// 微软商店装的程序放在这里，里面是一种特殊的链接，不能用 `is_file` 查
-fn store(dir: &Path) -> bool {
-    dir.components()
-        .any(|part| part.as_os_str().eq_ignore_ascii_case("WindowsApps"))
-}
-
+/// 商店版的是一种特殊的链接，不能用 `is_file` 查
 fn has_pwsh(dir: &Path) -> bool {
     dir.is_absolute() && dir.join("pwsh.exe").symlink_metadata().is_ok()
 }
@@ -58,16 +56,6 @@ pub fn path(env: &[(OsString, OsString)]) -> Option<OsString> {
             .collect(),
     };
     std::env::join_paths(dirs).ok()
-}
-
-/// 装了 Codex，又会用到商店版时，才把 `cli/codex` 放到 PATH 最前
-pub fn attach(env: &mut Vec<(OsString, OsString)>, dir: &Path) {
-    if dir.join("codex.exe").is_file()
-        && path(env).is_some()
-        && find(value(env, "PATH"), dir).is_some()
-    {
-        npm::front(env, dir);
-    }
 }
 
 #[cfg(test)]
@@ -100,7 +88,7 @@ mod tests {
             let path = path(env).unwrap();
             std::env::split_paths(&path).collect::<Vec<_>>()
         };
-        let mut now = env(&[&apps, &npm]);
+        let now = env(&[&apps, &npm]);
         // 只有商店版，藏起来
         assert_eq!(first(&now), std::slice::from_ref(&npm));
         // ChatGPT 自带的，再是安装包装的，再是 PATH 里靠后的
@@ -116,17 +104,6 @@ mod tests {
         assert_eq!(first(&env(&[&apps, &zip]))[0], zip);
         assert!(path(&env(&[&zip, &apps])).is_none(), "本来就能用的不改");
 
-        attach(&mut now, &own);
-        let shown = value(&now, "PATH").to_owned();
-        assert_eq!(shown, std::env::join_paths([&own, &apps, &npm]).unwrap());
-        attach(&mut now, &own);
-        assert_eq!(value(&now, "PATH"), shown, "放了两次");
-        for mut other in [env(&[&zip, &apps, &npm]), env(&[&apps])] {
-            let before = other.clone();
-            attach(&mut other, &own);
-            assert_eq!(other, before, "用不着时不放");
-        }
-
         let found = |dirs: &[&PathBuf]| find(&std::env::join_paths(dirs).unwrap(), &own);
         let script = (npm.join("codex.cmd"), vec![]);
         assert_eq!(found(&[&own, &npm]), Some(script));
@@ -134,10 +111,19 @@ mod tests {
         file(r"node\node.exe");
         let main = npm.join(r"node_modules\@openai\codex\bin\codex.js");
         let node = dir("node");
-        assert_eq!(
-            found(&[&own, &npm, &node]),
-            Some((node.join("node.exe"), vec![main.into()]))
-        );
+        let direct = |main: &Path| Some((node.join("node.exe"), vec![main.into()]));
+        assert_eq!(found(&[&own, &npm, &node]), direct(&main));
+        // pnpm 装的，脚本在别处
+        file(r"pnpm\global\5\node_modules\@openai\codex\bin\codex.js");
+        let pnpm = dir("pnpm");
+        let text = r#"@IF EXIST "%~dp0\node.exe" ("%~dp0\node.exe" "%~dp0\global\5\node_modules\@openai\codex\bin\codex.js" %*)"#;
+        fs::write(pnpm.join("codex.cmd"), text).unwrap();
+        let main = pnpm.join(r"global\5\node_modules\@openai\codex\bin\codex.js");
+        assert_eq!(found(&[&own, &pnpm, &node]), direct(&main));
+        // 微软商店装的
+        file(r"Microsoft\WindowsApps\codex.exe");
+        let store = Some((apps.join("codex.exe"), vec![]));
+        assert_eq!(found(&[&own, &apps, &npm]), store);
         fs::remove_dir_all(root).unwrap();
     }
 }

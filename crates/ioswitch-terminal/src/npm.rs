@@ -16,19 +16,43 @@ pub fn find(name: &str, main: &str, path: &OsStr, skip: &Path) -> Option<(PathBu
     };
     other_dirs(path, skip).find_map(|dir| {
         let program = dir.join(format!("{name}.exe"));
-        if program.is_file() {
+        // 微软商店装的是一种特殊的链接，不能用 `is_file` 查
+        if program.is_file() || (store(&dir) && program.symlink_metadata().is_ok()) {
             return Some((program, vec![]));
         }
         let script = dir.join(format!("{name}.cmd"));
         if !script.is_file() {
             return None;
         }
-        let main = dir.join(main);
-        match node(&dir).filter(|_| main.is_file()) {
+        let usual = Some(dir.join(main)).filter(|main| main.is_file());
+        let Some(main) = usual.or_else(|| target(&script, main)) else {
+            return Some((script, vec![]));
+        };
+        match node(&dir) {
             Some(node) => Some((node, vec![main.into()])),
             None => Some((script, vec![])),
         }
     })
+}
+
+/// pnpm 和 yarn 装在别的文件夹里，位置写在脚本中：`"%~dp0\global\5\node_modules\…"`
+fn target(script: &Path, main: &str) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(script).ok()?;
+    let main = main.rsplit('\\').next()?;
+    let dir = script.parent()?;
+    text.split('"').find_map(|part| {
+        let rest = ["%~dp0", "%dp0%"]
+            .iter()
+            .find_map(|start| part.strip_prefix(start))?;
+        let path = dir.join(rest.trim_start_matches('\\'));
+        (path.ends_with(main) && path.is_file()).then_some(path)
+    })
+}
+
+/// 微软商店装的程序放在这里
+pub(crate) fn store(dir: &Path) -> bool {
+    dir.components()
+        .any(|part| part.as_os_str().eq_ignore_ascii_case("WindowsApps"))
 }
 
 /// 把 `dir` 放到 PATH 最前，已经有了就不再放

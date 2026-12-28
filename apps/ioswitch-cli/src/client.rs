@@ -7,6 +7,7 @@ use std::{
 };
 
 use ioswitch_terminal::{
+    commands,
     pipe::{self, Pipe, Wait},
     process::{self, Process},
     protocol::{self, Code, DecodeError, Failure, Reply, Request},
@@ -53,13 +54,21 @@ fn pipe_name() -> io::Result<String> {
     }
 }
 
-/// 桌面端的位置：CLI 在桌面端旁边的 cli 目录里
+/// 桌面端的位置：CLI 在桌面端旁边的 cli 目录里，包装程序在它的子目录或 [`commands`] 放的地方
 fn expected_desktop() -> Option<PathBuf> {
     if let Some(path) = overridden("IOSWITCH_DESKTOP") {
         return Some(PathBuf::from(path));
     }
     let exe = std::env::current_exe().ok()?;
-    Some(exe.parent()?.parent()?.join("ioswitch-desktop.exe"))
+    let wrapper = commands::NAMES.iter().any(|name| {
+        exe.file_stem()
+            .is_some_and(|own| own.eq_ignore_ascii_case(name))
+    });
+    let cli = match wrapper {
+        true => commands::cli_dir(&exe)?,
+        false => exe.parent()?.to_owned(),
+    };
+    Some(cli.parent()?.join("ioswitch-desktop.exe"))
 }
 
 /// 核对管道另一端的进程：同一登录会话、同一权限级别，必要时还要是指定的程序

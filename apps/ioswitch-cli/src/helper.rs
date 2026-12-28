@@ -19,7 +19,7 @@ use std::{
 
 use ioswitch_terminal::{
     check::EXPIRED,
-    env, links,
+    commands, env, links,
     pipe::{self, Wait},
     process,
     protocol::{Launch, LaunchReply, StartPlan},
@@ -143,7 +143,8 @@ pub fn run(args: &[OsString]) -> ExitCode {
 fn spawn(plan: &StartPlan, ssh: &Path) -> std::io::Result<process::Suspended> {
     let shell = detect::kind(&plan.program);
     let mut environment = env::build(std::env::vars_os(), plan.proxy_port);
-    attach(&mut environment, ssh);
+    commands::refresh(&mut environment);
+    attach(&mut environment, ssh, plan.later.as_deref());
     match shell {
         Some(shell) => shell::finish_env(shell, &mut environment, &plan.extra),
         None => env::overlay(&mut environment, &plan.extra),

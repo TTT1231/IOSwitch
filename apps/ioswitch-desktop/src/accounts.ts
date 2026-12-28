@@ -2,6 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 import { browserLogo, browserName, browserPicker, defaultBrowser } from "./browsers";
+import { type Switched, switchedText } from "./cli";
 import { offerFence } from "./fence";
 import type { BrowserId, ManagerState, Platform, Profile, Quota, SavedAccount, Snapshot, WebState } from "./types";
 import {
@@ -444,8 +445,11 @@ function heirs(profile: Profile, account: Account): string {
 
 async function setCli(profile: Profile, account: Account) {
     if (saving) return;
-    const problem = await call("set_cli_account", { profile: profile.id, id: account.id });
-    toast(problem || `新打开的终端里，${COMMANDS[account.kind]} 用 ${account.name}`, Boolean(problem));
+    let switched: Switched = { using: [], sign_in: null };
+    const problem = await call("set_cli_account", { profile: profile.id, id: account.id }, (result: Switched) => {
+        switched = result;
+    });
+    toast(problem || switchedText(account.name, switched), Boolean(problem));
 }
 
 /** 弹窗里正在选的浏览器。`used` 是这个账号用过的，换到没用过的要重新登录 */
@@ -517,11 +521,12 @@ const currentProfile = () => {
 };
 
 /** 保存后读回新的快照，返回报错，成功时为空 */
-async function call(command: string, args: Record<string, unknown>): Promise<string> {
+async function call<T>(command: string, args: Record<string, unknown>, done?: (result: T) => void): Promise<string> {
     saving = true;
     let problem = "";
     try {
-        await invoke(command, args);
+        const result = await invoke<T>(command, args);
+        done?.(result);
     } catch (error) {
         problem = String(error);
     }

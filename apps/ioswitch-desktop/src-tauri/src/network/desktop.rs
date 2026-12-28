@@ -284,7 +284,7 @@ impl Shared {
         launch: &Launch,
         at: Endpoint,
     ) -> impl FnOnce() -> io::Result<Suspended> + use<> {
-        let mut vars = browser::without_compat(profile_env(at, self.settings.cli.as_deref()));
+        let mut vars = browser::without_compat(profile_env(at, &self.settings));
         env::overlay(&mut vars, &launch.vars);
         let program = launch.program.clone();
         let mut args = args(launch, at.proxy_port);

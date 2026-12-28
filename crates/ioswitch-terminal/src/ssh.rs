@@ -120,11 +120,14 @@ fn stem(program: &str) -> String {
     name.strip_suffix(".exe").unwrap_or(&name).to_string()
 }
 
-/// PATH 里除了 `skip` 之外的目录
+/// PATH 里除了 `skip` 和包装程序之外的目录
 pub(crate) fn other_dirs(path: &OsStr, skip: &Path) -> impl Iterator<Item = PathBuf> {
     let skip = skip.canonicalize().ok();
-    std::env::split_paths(path)
-        .filter(move |dir| dir.is_absolute() && (skip.is_none() || dir.canonicalize().ok() != skip))
+    std::env::split_paths(path).filter(move |dir| {
+        dir.is_absolute()
+            && (skip.is_none() || dir.canonicalize().ok() != skip)
+            && !crate::commands::is_own(dir)
+    })
 }
 
 /// 用户原来会用的程序：PATH 里除了 `skip` 之外的第一个

@@ -40,7 +40,7 @@ fn launch(args: Vec<OsString>) -> Result<i32, String> {
         &home,
         own.parent().unwrap_or(Path::new(".")),
     )
-    .ok_or("没有找到 claude，请先安装 Claude Code")?;
+    .ok_or("没有找到 claude")?;
     // 用户在这个终端里去掉了代理时，和别的程序一样不管
     let args = match profile_port(&variable("http_proxy")) {
         Some(port) if other_proxy(&args, Path::new(&home)) => with_profile(args, port),

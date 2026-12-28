@@ -459,7 +459,7 @@ impl Shared {
             .as_ref()
             .filter(|session| session.run_id == ticket.run)?
             .endpoint;
-        let env = without_compat(profile_env(endpoint, self.settings.cli.as_deref()));
+        let env = without_compat(profile_env(endpoint, &self.settings));
         let own = self.settings.browser.args.iter();
         let args: Vec<_> = args.iter().chain(own).cloned().chain(last).collect();
         let program = launch.program.clone();

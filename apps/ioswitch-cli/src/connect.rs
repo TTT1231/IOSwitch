@@ -179,7 +179,7 @@ fn start(
             cwd: Some(cwd),
             zone: prepared.timezone.as_deref(),
             codex: Some(&prepared.codex),
-            agy: Some(&prepared.agy),
+            later: prepared.later.as_deref(),
             temp: &temp,
         },
     );
@@ -189,7 +189,7 @@ fn start(
         std::fs::write(path, text).map_err(|error| error.to_string())?;
     }
     let mut environment = env::build(std::env::vars_os(), prepared.proxy_port);
-    attach(&mut environment, &shims()?);
+    attach(&mut environment, &shims()?, prepared.later.as_deref());
     environment.push((env::CONNECTION.into(), prepared.marker.clone().into()));
     shell::finish_env(detected.shell, &mut environment, &launch.extra);
     links::set_browser(&mut environment, &check);

@@ -107,7 +107,8 @@ export function toast(text: string, bad = false) {
     toastEl.classList.toggle("bad", bad);
     if (!toastEl.matches(":popover-open")) toastEl.showPopover();
     clearTimeout(toastTimer);
-    toastTimer = window.setTimeout(() => toastEl.hidePopover(), bad ? 6000 : 2400);
+    // 说了几件事的要多留一会儿才看得完
+    toastTimer = window.setTimeout(() => toastEl.hidePopover(), bad || text.length > 30 ? 6000 : 2400);
 }
 
 /** `heading` 是标题要排版时的内容，默认就是 `title` */

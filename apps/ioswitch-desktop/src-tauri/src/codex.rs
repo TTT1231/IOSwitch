@@ -12,12 +12,11 @@ use std::{
 };
 
 use ioswitch_terminal::process::{self, Process};
-use tauri::State;
 use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::{
-    accounts::{Account, Platform},
-    app::{Core, SavedProfile, blocking, lock},
+    accounts::Platform,
+    app::{Core, lock},
     network::Homes,
     quota::sessions,
     sqlite,
@@ -398,44 +397,13 @@ fn real(path: &Path) -> Option<PathBuf> {
     Some(full.strip_prefix(r"\\?\").unwrap_or(&full).into())
 }
 
-impl SavedProfile {
-    /// 这个平台的默认 CLI 账号记在哪。Claude Code 还没接上
-    pub(crate) fn cli_slot(&mut self, kind: Platform) -> Option<&mut Option<String>> {
-        match kind {
-            Platform::Gpt => Some(&mut self.cli),
-            Platform::Gemini => Some(&mut self.gemini_cli),
-            Platform::Claude => None,
-        }
-    }
-
-    pub(crate) fn cli_id(&self, kind: Platform) -> Option<&str> {
-        match kind {
-            Platform::Gpt => self.cli.as_deref(),
-            Platform::Gemini => self.gemini_cli.as_deref(),
-            Platform::Claude => None,
-        }
-    }
-
-    /// 这个平台的默认 CLI 账号
-    pub(crate) fn cli_account(&self, kind: Platform) -> Option<&Account> {
-        self.of_kind(self.cli_id(kind)?, kind).ok()
-    }
-
-    pub(crate) fn of_kind(&self, id: &str, kind: Platform) -> Result<&Account, String> {
-        self.accounts
-            .iter()
-            .find(|account| account.id == id && account.kind == kind)
-            .ok_or_else(|| "这个账号已经不存在".into())
-    }
-}
-
 impl Core {
     /// 建目录和删目录互斥，免得账号刚删掉又被建出来。先拿浏览器数据的锁，再拿它，最后锁 `inner`
     pub(crate) fn use_codex(&self) -> MutexGuard<'_, ()> {
         lock(&self.codex)
     }
 
-    /// 这个档案的终端用的 `CODEX_HOME`。没有默认账号时是一个不存在的目录
+    /// 终端打开时的 `CODEX_HOME`，给不经过 `cli/codex` 的用，例如 `npx`。没有默认账号时是一个不存在的目录
     pub fn codex_home(&self, profile: &str) -> PathBuf {
         let _data = self.use_web_data();
         let _codex = self.use_codex();
@@ -456,18 +424,6 @@ impl Core {
             let _ = prepare(&home(&root, &id));
         }
         home(&root, &id)
-    }
-
-    /// 换档案里这个账号所属平台的默认 CLI 账号。之后新开的终端用它，已经开着的不变
-    pub fn set_cli_account(&self, profile: &str, id: &str) -> Result<(), String> {
-        const GONE: &str = "这个账号已经不存在";
-        lock(&self.inner).edit(&self.profiles_file, |saved| {
-            let saved = saved.find_mut(profile)?;
-            let mut accounts = saved.accounts.iter();
-            let kind = accounts.find(|account| account.id == id).ok_or(GONE)?.kind;
-            *saved.cli_slot(kind).ok_or(GONE)? = Some(id.into());
-            Ok(())
-        })
     }
 
     pub(crate) fn stop_codex_services(&self) {
@@ -497,26 +453,16 @@ impl Core {
         });
     }
 
-    /// 终端打开时从这里问 `codex` 和 `agy` 用哪个目录
+    /// 终端打开时从这里问 `CODEX_HOME` 设成什么
     pub(crate) fn serve_homes(self: &Arc<Self>) {
         let core = Arc::downgrade(self);
         self.manager.set_homes(Arc::new(move |profile: &str| {
             let core = core.upgrade()?;
             Some(Homes {
                 codex: core.codex_home(profile),
-                agy: core.agy_home(profile),
             })
         }));
     }
-}
-
-#[tauri::command]
-pub async fn set_cli_account(
-    core: State<'_, Arc<Core>>,
-    profile: String,
-    id: String,
-) -> Result<(), String> {
-    blocking(core, move |core| core.set_cli_account(&profile, &id)).await
 }
 
 #[cfg(test)]

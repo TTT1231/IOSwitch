@@ -13,20 +13,36 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    env::{proxy_url, value},
-    npm,
+    account::{Account, Tool},
+    env::proxy_url,
     ssh::other_dirs,
 };
 
 pub const NAME: &str = "code";
 /// 节点的标识，留在终端里给 `cli/code` 写进窗口标题
 pub const NODE: &str = "IOSWITCH_NODE";
+/// 在这个 VS Code 里面
+pub const INSIDE: &str = "IOSWITCH_VSCODE";
 /// 不写节点名时的标识
 pub const PLAIN: &str = "IOSwitch";
 const EXE: &str = "Code.exe";
 const DATA_DIR: &str = "--user-data-dir";
 /// 不开窗口、也不认数据目录的子命令
 const OTHERS: [&str; 3] = ["tunnel", "serve-web", "agent"];
+/// 只查东西、装插件，不开窗口的
+const QUIET: [&str; 11] = [
+    "-h",
+    "--help",
+    "-v",
+    "--version",
+    "-s",
+    "--status",
+    "--list-extensions",
+    "--install-extension",
+    "--uninstall-extension",
+    "--update-extensions",
+    "--locate-shell-integration-path",
+];
 /// VS Code 在 Windows 上默认的窗口标题
 const TITLE: &str = "${dirty}${activeEditorShort}${separator}${rootName}${separator}${profileName}${separator}${appName}";
 /// Git Bash 每次显示提示符前运行：前面没有节点标识就加上，用户的配置后来改了提示符也一样。
@@ -72,15 +88,6 @@ pub fn find(path: &OsStr, local: &OsStr, skip: &Path) -> Option<PathBuf> {
     (usual.is_absolute() && usual.is_file()).then_some(usual)
 }
 
-/// 装了 VS Code 才放
-pub fn attach(env: &mut Vec<(OsString, OsString)>, dir: &Path) {
-    if dir.join("code.exe").is_file()
-        && find(value(env, "PATH"), value(env, "LOCALAPPDATA"), dir).is_some()
-    {
-        npm::front(env, dir);
-    }
-}
-
 /// 用户自己指定了数据目录，或者不开窗口的，原样启动
 pub fn untouched(args: &[OsString]) -> bool {
     let first = args.first().and_then(|arg| arg.to_str());
@@ -90,6 +97,14 @@ pub fn untouched(args: &[OsString]) -> bool {
             .any(|arg| arg.to_string_lossy().starts_with(DATA_DIR))
 }
 
+/// 不会开窗口的，开着的是哪个账号都不影响
+pub fn quiet(args: &[OsString]) -> bool {
+    args.iter().any(|arg| {
+        let text = arg.to_string_lossy();
+        QUIET.contains(&text.split('=').next().unwrap_or_default())
+    })
+}
+
 /// 插件目录不用指定，它不跟着数据目录走，和外面的共用
 pub fn args(data: &Path, port: u16) -> [OsString; 2] {
     let mut dir = OsString::from(format!("{DATA_DIR}="));
@@ -97,10 +112,21 @@ pub fn args(data: &Path, port: u16) -> [OsString; 2] {
     [dir, format!("--proxy-server={}", proxy_url(port)).into()]
 }
 
+/// 打开它时用的线路和账号。里面的插件和终端一直用这几个账号，全部关掉再打开才换
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Record {
-    port: u16,
-    node: String,
+pub struct Record {
+    pub port: u16,
+    pub node: String,
+    #[serde(default)]
+    pub accounts: Vec<(Tool, Account)>,
+}
+
+impl Record {
+    pub fn account(&self, tool: Tool) -> Option<&Account> {
+        let mut all = self.accounts.iter();
+        all.find(|(own, _)| *own == tool)
+            .map(|(_, account)| account)
+    }
 }
 
 fn record(data: &Path) -> Record {
@@ -110,15 +136,32 @@ fn record(data: &Path) -> Record {
         .unwrap_or_default()
 }
 
-/// 用这个目录开着的 VS Code 的进程号。它异常退出时文件会留着，要再看进程在不在
-pub fn lock(data: &Path) -> Option<u32> {
+/// 用这个目录的 VS Code 开着时，它的线路和账号。它异常退出时文件会留着，进程号可能已经给了别的程序，
+/// 要看是不是它
+#[cfg(windows)]
+pub fn opened(data: &Path) -> Option<Record> {
+    use crate::process::Process;
     let text = fs::read_to_string(data.join("code.lock")).ok()?;
-    text.trim().parse().ok()
+    let process = Process::open_query(text.trim().parse().ok()?).ok()?;
+    let image = process.image().ok()?;
+    let own = image
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(EXE));
+    (own && process.alive()).then(|| record(data))
 }
 
-/// 已经开着的那个用的是不是同一条线路。换过线路还开着的，新窗口交给它会一直连不上
-pub fn same_line(data: &Path, port: u16) -> bool {
-    record(data).port == port
+/// 装没装用这个账号的插件。插件和外面的 VS Code 共用
+pub fn plugged(tool: Tool, home: &OsStr) -> bool {
+    let Some(plugin) = tool.plugin() else {
+        return false;
+    };
+    let found = fs::read_dir(Path::new(home).join(r".vscode\extensions"));
+    found.into_iter().flatten().flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        // 后面是版本号
+        name.strip_prefix(plugin)
+            .is_some_and(|rest| rest.starts_with('-'))
+    })
 }
 
 /// 内置终端从环境变量里认得节点标识：Cmd 和 Git Bash 的提示符。PowerShell 不认，写在设置里
@@ -198,10 +241,10 @@ fn profiles(text: &str, integration: Option<&Path>) -> String {
 pub fn prepare(
     data: &Path,
     usual: &Path,
-    node: &str,
-    port: u16,
+    next: &Record,
     integration: Option<&Path>,
 ) -> io::Result<()> {
+    let (node, port) = (&*next.node, next.port);
     let user = data.join("User");
     let settings = user.join("settings.json");
     if !data.join(RECORD).is_file() {
@@ -231,11 +274,7 @@ pub fn prepare(
     if new != old {
         fs::write(&settings, new)?;
     }
-    let next = Record {
-        port,
-        node: node.into(),
-    };
-    fs::write(data.join(RECORD), serde_json::to_string(&next)?)
+    fs::write(data.join(RECORD), serde_json::to_string(next)?)
 }
 
 fn copy(from: &Path, to: &Path) -> io::Result<()> {
@@ -411,20 +450,13 @@ mod tests {
             find(&path, local.as_os_str(), &own)
         };
         let (bin, other) = (code.join("bin"), cursor.join("bin"));
+        assert!(quiet(&["--install-extension=x".into()]) && !quiet(&[".".into()]));
         assert_eq!(search(&[&own, &bin]), Some(script.clone()));
         assert_eq!(search(&[&own, &code, &bin]), Some(script.clone()));
         assert_eq!(search(&[&own, &other, &bin]), None);
         assert_eq!(search(&[&own]), None);
         let usual = temp.file(r"local\Programs\Microsoft VS Code\bin\code.cmd");
         assert_eq!(search(&[&own]), Some(usual));
-
-        let mut env: Vec<(OsString, OsString)> = vec![("Path".into(), bin.clone().into())];
-        attach(&mut env, &own);
-        let path = std::env::join_paths([&own, &bin]).unwrap();
-        assert_eq!(value(&env, "PATH"), path);
-        let mut env: Vec<(OsString, OsString)> = vec![("Path".into(), other.clone().into())];
-        attach(&mut env, &own);
-        assert_eq!(value(&env, "PATH"), other, "别的编辑器的也换了");
     }
 
     #[test]
@@ -551,7 +583,12 @@ mod tests {
         temp.file(r"usual\snippets\a.json");
         fs::write(usual.join("settings.json"), "{\"editor.fontSize\": 15}").unwrap();
         fs::write(usual.join("keybindings.json"), "[]").unwrap();
-        prepare(&data, &usual, "US01", 7890, None).unwrap();
+        let line = |node: &str, port| Record {
+            port,
+            node: node.into(),
+            accounts: vec![(Tool::Codex, Account::default())],
+        };
+        prepare(&data, &usual, &line("US01", 7890), None).unwrap();
         let settings = data.join(r"User\settings.json");
         let read = || fs::read_to_string(&settings).unwrap();
         assert!(read().contains("\"editor.fontSize\": 15"));
@@ -567,15 +604,20 @@ mod tests {
             "terminal.integrated.persistentSessionReviveProcess",
         );
         assert_eq!(revive.as_deref(), Some("never"));
-        assert!(same_line(&data, 7890) && !same_line(&data, 7891));
+        assert_eq!(record(&data), line("US01", 7890));
 
         fs::write(&settings, read().replace("15", "20")).unwrap();
-        prepare(&data, &usual, "JP02", 7891, None).unwrap();
+        prepare(&data, &usual, &line("JP02", 7891), None).unwrap();
         assert!(read().contains("\"editor.fontSize\": 20"));
         assert!(get(&read(), "window.title").unwrap().starts_with("JP02 $"));
-        assert!(same_line(&data, 7891));
+        assert_eq!(record(&data).port, 7891);
         // 平时没用过 VS Code 的也能开
         let (new, none) = (temp.0.join("new"), temp.0.join("none"));
-        prepare(&new, &none, "US01", 7890, None).unwrap();
+        prepare(&new, &none, &line("US01", 7890), None).unwrap();
+        assert!(!plugged(Tool::Codex, temp.0.as_os_str()));
+        temp.file(r".vscode\extensions\openai.chatgpt-0.5.1-win32-x64\package.json");
+        assert!(
+            plugged(Tool::Codex, temp.0.as_os_str()) && !plugged(Tool::Agy, temp.0.as_os_str())
+        );
     }
 }

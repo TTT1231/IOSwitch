@@ -7,7 +7,7 @@ use std::{
     thread,
 };
 
-use ioswitch_terminal::env::CODEX_HOME;
+use ioswitch_terminal::account::{self, Tool};
 use tauri::State;
 
 use crate::{
@@ -21,6 +21,18 @@ use crate::{
 /// 窗口自己的数据，和这个账号的浏览器数据并排。名字和它们平时用的一样
 const CHATGPT: &str = "Codex";
 const ANTIGRAVITY: &str = "Antigravity";
+
+/// 在它里面敲同一个平台的命令，用的也是这个账号，不看默认的是谁
+fn pinned(tool: Tool, id: &str, dir: &Path) -> Vec<(String, String)> {
+    let account = account::Account {
+        id: id.into(),
+        name: String::new(),
+        dir: dir.into(),
+    };
+    let vars = tool.vars(&account).into_iter();
+    vars.filter_map(|(name, value)| Some((name.into(), value?.into_string().ok()?)))
+        .collect()
+}
 
 impl Core {
     /// 打开当前档案里一个账号的桌面应用。已经打开时回到原来的窗口
@@ -57,14 +69,15 @@ impl Core {
             match account.kind {
                 Platform::Gpt => {
                     let (home, data) = (codex::home(&root, &account.id), own.join(CHATGPT));
-                    let vars = vec![
-                        (CODEX_HOME.into(), text(&home)),
-                        ("CODEX_ELECTRON_USER_DATA_PATH".into(), text(&data)),
-                    ];
+                    let mut vars = pinned(Tool::Codex, &account.id, &home);
+                    vars.push(("CODEX_ELECTRON_USER_DATA_PATH".into(), text(&data)));
                     codex::prepare_desktop(&home).map(|()| (data, vars))
                 }
-                _ => gemini::prepare(&own)
-                    .map(|()| (own.join(ANTIGRAVITY), gemini::desktop_vars(&own))),
+                _ => gemini::prepare(&own).map(|()| {
+                    let mut vars = gemini::desktop_vars(&own);
+                    vars.extend(pinned(Tool::Agy, &account.id, &own.join(gemini::FOLDER)));
+                    (own.join(ANTIGRAVITY), vars)
+                }),
             }
             .map_err(|_| "账号的数据目录不能用，请重试")?
         };

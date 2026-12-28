@@ -1,11 +1,19 @@
-//! `cli/codex/codex.exe`：也是 ioswitch.exe 的副本。换成 Codex 的沙箱能启动的 PowerShell，
-//! 再启动用户原来的 codex。怎么选见 `ioswitch_terminal::codex`。
+//! `cli/codex/codex.exe`：也是 ioswitch.exe 的副本。换成默认账号的数据，和 Codex 的沙箱能启动的
+//! PowerShell，再启动用户原来的 codex。PowerShell 怎么选见 `ioswitch_terminal::codex`。
 
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-use ioswitch_terminal::codex::{self, NAME};
+use ioswitch_terminal::{
+    account::Tool,
+    codex::{self, NAME},
+    env::{CODEX_HOME, profile_port},
+    tools,
+};
 
-use crate::ssh::start;
+use crate::{
+    account,
+    ssh::{start, variable},
+};
 
 pub fn invoked() -> bool {
     std::env::current_exe().is_ok_and(|exe| {
@@ -27,11 +35,20 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
 
 fn launch(args: Vec<OsString>) -> Result<i32, String> {
     let own = std::env::current_exe().map_err(|error| error.to_string())?;
-    let env: Vec<_> = std::env::vars_os().collect();
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let (program, mut all) = codex::find(&path, own.parent().unwrap_or(Path::new(".")))
-        .ok_or("没有找到 codex，请先安装 Codex CLI")?;
+    let (program, mut all) =
+        codex::find(&path, own.parent().unwrap_or(Path::new("."))).ok_or("没有找到 codex")?;
     all.extend(args);
+    let opened = std::env::var_os(CODEX_HOME);
+    let account = account::ask(Tool::Codex)?;
+    if opened.as_deref() != Some(account.dir.as_os_str())
+        && let Some(port) = profile_port(&variable("http_proxy"))
+        && let Some(text) = tools::text(&tools::codex(&account.dir, port))
+    {
+        eprintln!("{text}");
+    }
+    account::apply(Tool::Codex, &account);
+    let env: Vec<_> = std::env::vars_os().collect();
     if let Some(path) = codex::path(&env) {
         // SAFETY: 这时还没有别的线程
         unsafe { std::env::set_var("PATH", path) };

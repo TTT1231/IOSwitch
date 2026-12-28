@@ -27,7 +27,7 @@ use crate::{
     badge,
     browser::Browser,
     browser::files,
-    links,
+    cli, links,
     network::{
         self, App, Manager, Profile, Settings, State as NetworkState, Status, clash, latency,
     },
@@ -171,6 +171,7 @@ pub struct Core {
     pub(crate) web_data: RwLock<()>,
     /// 建和删账号的 Codex 数据互斥，见 `use_codex`
     pub(crate) codex: Mutex<()>,
+    pub(crate) uses: Mutex<cli::Uses>,
     /// 各账号的额度。需要同时持有时先锁 `inner`
     pub(crate) quotas: Mutex<Quotas>,
     /// 各账号的用量。需要同时持有时先锁 `inner`
@@ -628,11 +629,12 @@ impl Core {
         data_dir: PathBuf,
         default: Option<PathBuf>,
         clash_dir: Option<PathBuf>,
-        settings: Settings,
+        mut settings: Settings,
     ) -> Arc<Self> {
         // 每次打开都查一遍：旧版本留下的和别的程序后来开的权限也要去掉。
         // 改不了时照常打开，这时文件和以前一样能用
         let _ = crate::private::tighten(&data_dir);
+        settings.later = Some(data_dir.join("commands"));
         let log_file = settings.log_file.clone();
         let profiles_file = data_dir.join("profiles.json");
         let saved = Saved::load(&profiles_file);
@@ -660,6 +662,7 @@ impl Core {
             line: Mutex::new(()),
             web_data: RwLock::new(()),
             codex: Mutex::new(()),
+            uses: Mutex::default(),
             quotas: Mutex::default(),
             usage: Mutex::default(),
             inner: Mutex::new(Inner {

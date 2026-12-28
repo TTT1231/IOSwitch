@@ -11,7 +11,7 @@ use std::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    env::{NO_PROXY, proxy_url, value},
+    env::{NO_PROXY, proxy_url},
     ssh::other_dirs,
 };
 
@@ -48,22 +48,6 @@ pub fn find(path: &OsStr, home: &OsStr, skip: &Path) -> Option<PathBuf> {
         .chain(Some(Path::new(home).join(r".local\bin")).filter(|dir| dir.is_absolute()))
         .flat_map(|dir| FILES.map(|file| dir.join(file)))
         .find(|program| program.is_file())
-}
-
-/// 装了 Claude Code 就把 `cli/claude` 放到 PATH 最前。没装时不放，免得看起来像装了
-pub fn attach(env: &mut Vec<(OsString, OsString)>, dir: &Path) {
-    let path = value(env, "PATH").to_owned();
-    if !dir.join("claude.exe").is_file()
-        || std::env::split_paths(&path).any(|item| item == dir)
-        || find(&path, value(env, "USERPROFILE"), dir).is_none()
-    {
-        return;
-    }
-    let mut front = dir.as_os_str().to_owned();
-    front.push(";");
-    front.push(path);
-    env.retain(|(key, _)| !key.eq_ignore_ascii_case("PATH"));
-    env.push(("PATH".into(), front));
 }
 
 /// 会给 Claude Code 设环境变量的文件：用户的，以及当前目录里项目的。实测它不找上级目录
@@ -204,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn attaches_only_when_claude_is_installed() {
+    fn the_program_npm_installed_is_used_directly() {
         let root = std::env::temp_dir().join(format!("ioswitch-claude-{}", std::process::id()));
         let (own, user) = (root.join("claude"), root.join("npm"));
         let nested = user.join(r"node_modules\@anthropic-ai\claude-code\bin");
@@ -213,27 +197,13 @@ mod tests {
         }
         std::fs::write(own.join("claude.exe"), "").unwrap();
         let home = root.join("home");
-        let base: Vec<(OsString, OsString)> = vec![
-            ("Path".into(), user.clone().into()),
-            ("USERPROFILE".into(), home.clone().into()),
-        ];
-        let mut env = base.clone();
-        attach(&mut env, &own);
-        assert_eq!(env, base, "没装时也放进了 PATH");
-
+        let path = std::env::join_paths([&own, &user]).unwrap();
+        let found = || find(&path, home.as_os_str(), &own);
+        assert_eq!(found(), None, "把自己当成了用户装的");
         std::fs::write(user.join("claude.cmd"), "").unwrap();
-        attach(&mut env, &own);
-        let path = value(&env, "PATH").to_owned();
-        let dirs: Vec<_> = std::env::split_paths(&path).collect();
-        assert_eq!(dirs, [own.clone(), user.clone()]);
-        let once = env.clone();
-        attach(&mut env, &own);
-        assert_eq!(env, once, "嵌套时越加越多");
-
-        let found = || find(&path, home.as_os_str(), &own).unwrap();
-        assert_eq!(found(), user.join("claude.cmd"));
+        assert_eq!(found(), Some(user.join("claude.cmd")));
         std::fs::write(nested.join("claude.exe"), "").unwrap();
-        assert_eq!(found(), nested.join("claude.exe"));
+        assert_eq!(found(), Some(nested.join("claude.exe")));
         let _ = std::fs::remove_dir_all(root);
     }
 }

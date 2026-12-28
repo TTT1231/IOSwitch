@@ -2,6 +2,7 @@ pub mod accounts;
 pub mod app;
 mod badge;
 pub mod browser;
+pub mod cli;
 mod codex;
 mod desktop;
 mod gemini;
@@ -63,6 +64,7 @@ pub fn run() {
                 let _ = handle.emit_to("main", "refresh", ());
                 tray::show(&handle);
             });
+            core.watch_commands();
             core.watch_outside();
             core.watch_quotas();
             core.watch_usage();
@@ -112,7 +114,7 @@ pub fn run() {
             accounts::set_webrtc_guard,
             accounts::open_web,
             accounts::used_browsers,
-            codex::set_cli_account,
+            cli::set_cli_account,
             desktop::open_desktop,
             desktop::close_desktop,
             outside::set_guard_app,

@@ -1,6 +1,7 @@
 //! `ioswitch`：IOSwitch 的命令行。和桌面端同版安装，不另存档案，也不启动内核。
 //! 帮助、版本和状态写标准输出，错误和提醒写标准错误，不混进业务命令的输出。
 
+mod account;
 mod agy;
 mod args;
 mod check;

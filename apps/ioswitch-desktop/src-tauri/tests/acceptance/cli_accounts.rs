@@ -1,0 +1,430 @@
+//! 换默认账号：同一个终端里退出再敲就是新的，正在跑的不变。终端、包装程序和管道都是真的，
+//! `codex` 和 `agy` 用脚本和改了名字的 Cmd 代替，把自己用的是哪份数据写进一个文件。
+
+use std::process::{Child, Command, Stdio};
+
+use ioswitch_desktop_lib::{
+    accounts::Platform,
+    app::Core,
+    browser::Browser,
+    cli::{Switched, Using},
+    network::Shell,
+};
+
+use super::terminal_cli::{
+    Desktop, bash, bash_home, cmd, desktop, read_when_ready, shell_app, type_into, without_proxies,
+};
+use super::*;
+
+/// `wait` 等到有 `go` 文件再敲一次同一个命令，`leave` 留下一个这样的后台任务就退出
+const CODEX: &str = r#"@echo off
+if "%1"=="leave" (start "" /b cmd /d /c ""%~f0" wait" & exit /b 0)
+>>"%IOSWITCH_TEST_LOG%" echo codex-%1 [%CODEX_HOME%][%CODEX_SQLITE_HOME%]
+if not "%1"=="wait" exit /b 0
+:loop
+if not exist "%IOSWITCH_TEST_LOG%.go" (ping -n 2 127.0.0.1 >nul & goto loop)
+codex nested
+"#;
+/// `agy.exe` 是 Cmd，它的命令行里有数据目录
+const AGY: &str = r#"@echo off
+>>"%IOSWITCH_TEST_LOG%" echo agy-%1 [%CMDCMDLINE%]
+if not "%1"=="wait" exit /b 0
+:loop
+if not exist "%IOSWITCH_TEST_LOG%.go" (ping -n 2 127.0.0.1 >nul & goto loop)
+agy /d /c call agylog nested
+"#;
+/// 窗口由用例自己开，这里只看它带着哪个账号，再像里面的终端那样敲一次 `codex` 和 `code`
+const CODE: &str = r#"@echo off
+>>"%IOSWITCH_TEST_LOG%" echo code-%4 [%CODEX_HOME%]
+if "%4"=="inside" exit /b 0
+start "" /b cmd /d /c "%~dp0inside.cmd"
+"#;
+const INSIDE: &str = r#"@echo off
+:loop
+if not exist "%IOSWITCH_TEST_LOG%.go" (ping -n 2 127.0.0.1 >nul & goto loop)
+codex plugin
+code inside
+"#;
+
+struct Lab {
+    desktop: Desktop,
+    profile: String,
+    other: String,
+    log: PathBuf,
+    world: World,
+}
+
+impl Lab {
+    /// `installed` 是已经装好的
+    fn new(installed: &[&str]) -> Self {
+        let mut world = World::new();
+        let log = world.dir.join("used.txt");
+        let home = world.dir.join("home");
+        for own in [".codex", ".gemini"] {
+            fs::create_dir_all(home.join(own)).unwrap();
+        }
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let bin = world.dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        // SAFETY: nextest 每个用例一个进程，设置时还没有别的线程读环境
+        unsafe {
+            std::env::set_var("PATH", std::env::join_paths([&bin, &system]).unwrap());
+            std::env::set_var("USERPROFILE", &home);
+            std::env::set_var("APPDATA", home.join("roaming"));
+            std::env::set_var("LOCALAPPDATA", home.join("local"));
+            std::env::set_var("IOSWITCH_TEST_LOG", &log);
+            std::env::set_var("CODEX_HOME", home.join(".codex"));
+            std::env::set_var("CODEX_SQLITE_HOME", home.join(".codex"));
+        }
+        let (desktop, profile, other) = desktop(&mut world);
+        let lab = Self {
+            desktop,
+            profile,
+            other,
+            log,
+            world,
+        };
+        installed.iter().for_each(|name| lab.install(name));
+        lab
+    }
+
+    fn core(&self) -> &Core {
+        &self.desktop.core
+    }
+
+    fn install(&self, name: &str) {
+        let bin = self.world.dir.join("bin");
+        match name {
+            "codex" => fs::write(bin.join("codex.cmd"), CODEX).unwrap(),
+            "agy" => {
+                fs::write(bin.join("agylog.cmd"), AGY).unwrap();
+                fs::copy(cmd(), bin.join("agy.exe")).unwrap();
+            }
+            _ => {
+                let own = self
+                    .world
+                    .dir
+                    .join(r"home\local\Programs\Microsoft VS Code");
+                fs::create_dir_all(own.join("bin")).unwrap();
+                fs::write(own.join(r"bin\code.cmd"), CODE).unwrap();
+                fs::write(own.join(r"bin\inside.cmd"), INSIDE).unwrap();
+                fs::copy(cmd(), own.join("Code.exe")).unwrap();
+            }
+        }
+    }
+
+    fn add(&self, kind: Platform, name: &str) -> String {
+        self.core()
+            .add_account(&self.profile, kind, name, Browser::Edge)
+            .unwrap()
+    }
+
+    fn switch(&self, id: &str) -> Switched {
+        self.core().set_cli_account(&self.profile, id).unwrap()
+    }
+
+    fn terminal(&self, name: &str) -> u32 {
+        let app = shell_app(name, cmd(), &self.world.dir);
+        let network = self.core().network();
+        network
+            .launch_terminal(&app, Shell::Cmd, None, None)
+            .unwrap()
+    }
+
+    fn plain(&self) -> Child {
+        without_proxies(
+            Command::new(&self.desktop.cli)
+                .arg("-c")
+                .current_dir(&self.world.dir),
+        )
+        .env("ComSpec", cmd())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+    }
+
+    /// 等 `mark` 那一行写出来，返回它用的数据目录里的账号编号
+    fn used(&self, mark: &str) -> String {
+        let line = |shown: &str| {
+            let mut lines = shown.lines().filter(|line| line.ends_with(']'));
+            lines
+                .find(|line| line.starts_with(&format!("{mark} [")))
+                .map(String::from)
+        };
+        let shown = read_when_ready(&self.log, |shown| line(shown).is_some());
+        let line = line(&shown).unwrap();
+        assert!(!line.contains(r"\home\.codex"), "用了原来的：{line}");
+        let root = format!("{}\\", self.world.dir.join("browsers").display());
+        let id = line.split(&*root).nth(1);
+        id.unwrap_or_else(|| panic!("不是账号的数据：{line}"))[..8].into()
+    }
+
+    /// 命令跑完以后写的一句话
+    fn said(&self, name: &str) -> String {
+        let file = self.world.dir.join(format!("{name}.txt"));
+        read_when_ready(&file, |shown| shown.contains("[end]"))
+    }
+
+    fn go(&self) {
+        fs::write(format!("{}.go", self.log.display()), "").unwrap();
+    }
+}
+
+/// 敲一个命令，它在标准错误里说的写进 `name`
+fn say(command: &str, name: &str) -> String {
+    format!("{command} 2> {name}.txt & echo [end]>> {name}.txt")
+}
+
+fn nothing(sign_in: Option<&'static str>) -> Switched {
+    Switched {
+        using: vec![],
+        sign_in,
+    }
+}
+
+/// `codex` 和 `agy` 在同一个终端里来回换，每次都是现在的默认账号；换过的说一句，没换过的不说。
+/// 没登录过的说要登录。受管终端和 `ioswitch -c` 一样，两个平台互不影响
+#[test]
+fn switching_takes_effect_on_the_next_command() {
+    let lab = Lab::new(&["codex", "agy"]);
+    let [a, b] = ["一号", "二号"].map(|name| lab.add(Platform::Gpt, name));
+    let [x, y] = ["甲", "乙"].map(|name| lab.add(Platform::Gemini, name));
+    let managed = lab.terminal("cmd");
+    let mut plain = lab.plain();
+    let mut input = plain.stdin.take().unwrap();
+    let mut enter = |line: &str| {
+        write!(input, "{line}\r\n").unwrap();
+        input.flush().unwrap();
+    };
+
+    type_into(managed, &say("codex 1", "first"));
+    enter("codex p1");
+    type_into(managed, &say("agy /d /c call agylog 1", "agy1"));
+    assert_eq!([lab.used("codex-1"), lab.used("codex-p1")], [&*a, &a]);
+    assert_eq!(lab.used("agy-1"), x);
+    assert!(!lab.said("first").contains("IOSwitch"), "没换过也说了");
+
+    assert_eq!(lab.switch(&b), nothing(Some("codex")));
+    type_into(managed, &say("codex 2", "second"));
+    enter("codex p2");
+    type_into(managed, "agy /d /c call agylog 2");
+    assert_eq!([lab.used("codex-2"), lab.used("codex-p2")], [&*b, &b]);
+    assert_eq!(lab.used("agy-2"), x, "GPT 换了，Gemini 也跟着换");
+    assert!(lab.said("second").contains("现在用的是 二号"));
+    type_into(managed, &say("codex 3", "third"));
+    assert_eq!(lab.used("codex-3"), b);
+    assert!(!lab.said("third").contains("IOSwitch"), "又说了一遍");
+
+    // 登录过的换回来不提登录
+    let codex = |id: &str| lab.world.dir.join("browsers").join(id).join(".codex");
+    fs::write(codex(&a).join("auth.json"), "").unwrap();
+    assert_eq!(lab.switch(&a), nothing(None));
+    assert_eq!(lab.switch(&y), nothing(Some("agy")));
+    type_into(managed, "codex 4");
+    type_into(managed, &say("agy /d /c call agylog 4", "agy4"));
+    enter("agy /d /c call agylog p4");
+    assert_eq!(lab.used("codex-4"), a);
+    assert_eq!([lab.used("agy-4"), lab.used("agy-p4")], [&*y, &y]);
+    assert!(lab.said("agy4").contains("现在用的是 乙"));
+
+    // 用户原来的都没动
+    let home = lab.world.dir.join("home");
+    for own in [".codex", ".gemini"] {
+        assert_eq!(fs::read_dir(home.join(own)).unwrap().count(), 0, "{own}");
+    }
+    enter("exit");
+    plain.wait().unwrap();
+}
+
+/// 换的时候正在跑的不断，它自己又启动的、留下的后台任务，始终是原来的账号
+#[test]
+fn running_commands_keep_their_account() {
+    let lab = Lab::new(&["codex", "agy"]);
+    let [a, b] = ["一号", "二号"].map(|name| lab.add(Platform::Gpt, name));
+    let [x, y] = ["甲", "乙"].map(|name| lab.add(Platform::Gemini, name));
+    let one = lab.terminal("one");
+    let two = lab.terminal("two");
+    type_into(one, "codex wait");
+    assert_eq!(lab.used("codex-wait"), a);
+    type_into(two, "agy /d /c call agylog wait");
+    assert_eq!(lab.used("agy-wait"), x);
+    let using = |name: &str, terminals| Using {
+        name: name.into(),
+        terminals,
+        vscode: false,
+    };
+    assert_eq!(lab.switch(&b).using, [using("一号", 1)]);
+    assert_eq!(lab.switch(&y).using, [using("甲", 1)]);
+    lab.go();
+    assert_eq!(lab.used("codex-nested"), a, "中途换了账号");
+    assert_eq!(lab.used("agy-nested"), x, "中途换了账号");
+    type_into(one, "codex after");
+    assert_eq!(lab.used("codex-after"), b);
+    assert_eq!(lab.switch(&a).using, [], "已经退出的还算");
+
+    // 命令退出了，后台任务还在
+    fs::remove_file(format!("{}.go", lab.log.display())).unwrap();
+    fs::remove_file(&lab.log).unwrap();
+    type_into(one, "codex leave");
+    assert_eq!(lab.used("codex-wait"), a);
+    lab.switch(&b);
+    type_into(one, "codex now");
+    assert_eq!(lab.used("codex-now"), b);
+    lab.go();
+    assert_eq!(lab.used("codex-nested"), a, "后台任务换了账号");
+}
+
+/// VS Code 整个关掉再打开才换。开着时里面的一直是原来的账号，在外面敲 `code` 说明还在用谁
+#[test]
+fn vscode_keeps_its_accounts_until_it_is_closed() {
+    let lab = Lab::new(&["codex", "code"]);
+    let [a, b] = ["一号", "二号"].map(|name| lab.add(Platform::Gpt, name));
+    let terminal = lab.terminal("cmd");
+    type_into(terminal, "code open");
+    assert_eq!(lab.used("code-open"), a);
+    let own = lab.world.dir.join("home");
+    let mut window = Command::new(own.join(r"local\Programs\Microsoft VS Code\Code.exe"))
+        .args(["/d", "/k"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .spawn()
+        .unwrap();
+    let lock = own.join(r".ioswitch\vscode\code.lock");
+    fs::write(&lock, window.id().to_string()).unwrap();
+    type_into(terminal, "code same");
+    assert_eq!(lab.used("code-same"), a, "没换过的照旧打开");
+
+    let using = Using {
+        name: "一号".into(),
+        terminals: 0,
+        vscode: true,
+    };
+    assert_eq!(lab.switch(&b).using, [using]);
+    type_into(terminal, &say("code no", "refused"));
+    let shown = lab.said("refused");
+    assert!(
+        shown.contains("VS Code 还在用 一号，全部关掉后再敲 code"),
+        "{shown}"
+    );
+    lab.go();
+    assert_eq!(lab.used("codex-plugin"), a, "里面的终端换了账号");
+    assert_eq!(lab.used("code-inside"), a, "里面敲 code 换了账号");
+    assert!(!fs::read_to_string(&lab.log).unwrap().contains("code-no"));
+
+    window.kill().unwrap();
+    window.wait().unwrap();
+    type_into(terminal, "code again");
+    assert_eq!(lab.used("code-again"), b);
+}
+
+/// 没有默认账号、连接已经失效、IOSwitch 没开时都不启动，说清楚怎么办
+#[test]
+fn commands_refuse_to_run_without_an_account() {
+    let mut lab = Lab::new(&["codex", "agy"]);
+    let managed = lab.terminal("cmd");
+    type_into(managed, &say("codex no", "none"));
+    let shown = lab.said("none");
+    assert!(shown.contains("没有默认的 GPT 账号"), "{shown}");
+    type_into(managed, &say("agy /d /c call agylog no", "none-agy"));
+    assert!(lab.said("none-agy").contains("没有默认的 Gemini 账号"));
+    // 加了就能用，不用新开终端
+    let a = lab.add(Platform::Gpt, "一号");
+    type_into(managed, "codex 1");
+    assert_eq!(lab.used("codex-1"), a);
+    // 删掉了，又没人接替
+    lab.core().remove_account(&lab.profile, &a, None).unwrap();
+    type_into(managed, &say("codex no", "removed"));
+    assert!(lab.said("removed").contains("没有默认的 GPT 账号"));
+
+    let b = lab.add(Platform::Gpt, "二号");
+    let core = lab.desktop.core.clone();
+    core.add_account(&lab.other, Platform::Gpt, "别的档案", Browser::Edge)
+        .unwrap();
+    let mut plain = lab.plain();
+    let mut input = plain.stdin.take().unwrap();
+    write!(input, "codex p1\r\n").unwrap();
+    assert_eq!(lab.used("codex-p1"), b);
+    core.activate(&lab.other).unwrap();
+    write!(input, "{}\r\n", say("codex no", "stale")).unwrap();
+    let shown = lab.said("stale");
+    assert!(
+        shown.contains("重新") || shown.contains("再执行 ioswitch -c"),
+        "{shown}"
+    );
+    lab.desktop.close();
+    write!(input, "{}\r\n", say("codex no", "closed")).unwrap();
+    let shown = lab.said("closed");
+    assert!(shown.contains("IOSwitch 没有运行"), "{shown}");
+    assert!(!fs::read_to_string(&lab.log).unwrap().contains("-no "));
+    write!(input, "exit\r\n").unwrap();
+    plain.wait().unwrap();
+}
+
+/// 没装的敲了和普通终端一样找不到，也能设默认账号，提示里不提。开着的时候装上，原来的终端也用默认账号
+#[test]
+fn commands_installed_later_use_the_default_account() {
+    let lab = Lab::new(&[]);
+    let core = lab.core();
+    let [a, b] = ["一号", "二号"].map(|name| lab.add(Platform::Gpt, name));
+    let managed = lab.terminal("cmd");
+    core.look_commands();
+    let missing = "where codex agy code & codex no & code no";
+    type_into(
+        managed,
+        &format!("({missing}) > found.txt 2>&1 & echo [end]>> found.txt"),
+    );
+    let shown = lab.said("found");
+    assert!(
+        !shown.contains("IOSwitch") && !shown.contains(".exe"),
+        "看起来像装了：{shown}"
+    );
+    assert_eq!(lab.switch(&b), nothing(None));
+
+    // 换过默认账号以后才装，打开终端时的账号已经旧了
+    lab.install("codex");
+    core.look_commands();
+    type_into(managed, "codex later");
+    assert_eq!(lab.used("codex-later"), b);
+    lab.switch(&a);
+    let fresh = lab.terminal("fresh");
+    type_into(fresh, "codex fresh");
+    assert_eq!(lab.used("codex-fresh"), a);
+    type_into(managed, &say("where agy", "still"));
+    assert!(!lab.said("still").contains("agy.exe"));
+
+    fs::remove_file(lab.world.dir.join(r"bin\codex.cmd")).unwrap();
+    core.look_commands();
+    type_into(
+        managed,
+        "where codex > gone.txt 2>nul & echo [end]>> gone.txt",
+    );
+    assert_eq!(lab.said("gone").trim(), "[end]", "卸载了还在");
+}
+
+/// 装在只有启动配置才加进 PATH 的地方，例如 fnm，也看默认账号
+#[test]
+fn commands_added_by_the_shell_profile_use_the_default_account() {
+    let lab = Lab::new(&[]);
+    let [a, b] = ["一号", "二号"].map(|name| lab.add(Platform::Gpt, name));
+    let fnm = lab.world.dir.join("fnm");
+    fs::create_dir_all(&fnm).unwrap();
+    fs::write(fnm.join("codex.cmd"), CODEX).unwrap();
+    let path = fnm.to_string_lossy().replace('\\', "/");
+    bash_home(
+        &lab.world,
+        &format!("export PATH=\"$PATH:$(cygpath '{path}')\"\n"),
+    );
+    let app = shell_app("bash", bash(), &lab.world.dir);
+    let network = lab.core().network();
+    let pid = network
+        .launch_terminal(&app, Shell::Bash, None, None)
+        .unwrap();
+    type_into(pid, "codex 1");
+    assert_eq!(lab.used("codex-1"), a);
+    lab.switch(&b);
+    type_into(pid, "codex 2");
+    assert_eq!(lab.used("codex-2"), b);
+}
