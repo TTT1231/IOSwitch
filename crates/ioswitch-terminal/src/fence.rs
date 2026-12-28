@@ -275,7 +275,7 @@ fn claude_programs() -> Vec<When> {
         When::Program(r"\claude.exe"),
         // exe 安装的桌面应用由它下载更新
         When::Program(r"\anthropicclaude\update.exe"),
-        // Cowork 里的程序由它代为联网
+        // Cowork 的后台服务。新任务都在云端跑，以前留在本机的任务由它代为联网
         When::Program(r"\cowork-svc.exe"),
         When::NotLoopback,
     ]
