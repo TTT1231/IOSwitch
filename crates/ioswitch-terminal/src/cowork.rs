@@ -72,8 +72,9 @@ pub fn follow(places: &[PathBuf], data: &Path) {
     }
 }
 
-/// 删掉窗口数据已经没了的那些。虚拟机关掉后一分钟内还占着文件，没删掉的下次再删
-pub fn sweep(places: &[PathBuf]) {
+/// 删掉窗口数据已经没了的那些，返回是不是都删掉了。虚拟机关掉后一分钟内还占着文件，没删掉的下次再删
+pub fn sweep(places: &[PathBuf]) -> bool {
+    let mut done = true;
     for entry in places
         .iter()
         .flat_map(|place| fs::read_dir(place).into_iter().flatten().flatten())
@@ -94,11 +95,11 @@ pub fn sweep(places: &[PathBuf]) {
         if owner.is_absolute() && drive && gone {
             // 记号留到最后，不然下次认不出来
             let files = home.join(FILES);
-            if !files.exists() || fs::remove_dir_all(&files).is_ok() {
-                let _ = fs::remove_dir_all(&home);
-            }
+            done &= (!files.exists() || fs::remove_dir_all(&files).is_ok())
+                && fs::remove_dir_all(&home).is_ok();
         }
     }
+    done
 }
 
 /// 让空文件夹 `at` 指向 `to`。符号链接要管理员才能建，这种不用
@@ -223,10 +224,9 @@ mod tests {
             .share_mode(0)
             .open(&held)
             .unwrap();
-        sweep(&places);
-        assert!(held.exists());
+        assert!(!sweep(&places) && held.exists());
         drop(open);
-        sweep(&places);
+        assert!(sweep(&places));
         assert!(!places[0].join("Claude-01234567").exists());
         assert!(places[0].join("Claude-89abcdef").exists());
         assert!(places[0].join("Claude-00000000").exists() && usual.exists());

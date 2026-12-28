@@ -84,14 +84,19 @@
     ${Else}
       !insertmacro IOSWITCH_CLOSE uninstall
       ; 卸载时勾了删除数据，账号的也删掉。位置记在 profiles.json 里，后面就删了，所以放在这里。
-      ; 不能用 RmDir /r：它会顺着里面的链接，删掉别处的项目
+      ; 不能用 RmDir /r：它会顺着里面的链接，删掉别处的项目。
+      ; Cowork 的虚拟机刚关掉时，要等它放开文件，最多一分半
       ${If} $DeleteAppDataCheckboxState = 1
+        DetailPrint "正在删除账号数据，可能要一两分钟"
         nsExec::ExecToLog '"${IOSWITCH_MAINT}" __erase "$PROFILE\.ioswitch" "$LOCALAPPDATA\${BUNDLEID}\profiles.json"'
         Pop $0
         ${If} $0 != "0"
         ${AndIfNot} ${Silent}
           StrCpy $1 "卸载 IOSwitch"
           StrCpy $2 "有些账号数据没有删掉，里面可能还有登录信息。卸载完请手动删除 $PROFILE\.ioswitch"
+          ${If} $0 == "2"
+            StrCpy $2 "账号数据已经删掉，但 Claude 虚拟机的文件还被占着，可能有几个 GB。$\n$\n重启电脑后，在 $LOCALAPPDATA\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming 或 $APPDATA 里，删掉名字是「Claude-」加 8 位编号的文件夹。"
+          ${EndIf}
           ; MB_ICONEXCLAMATION
           System::Call 'user32::MessageBoxW(p $HWNDPARENT, w r2, w r1, i 0x30) i .r0'
         ${EndIf}

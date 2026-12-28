@@ -5,8 +5,16 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
+#[cfg(windows)]
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 
 use serde_json::Value;
+
+#[cfg(windows)]
+use crate::cowork;
 
 /// 放账号数据的文件夹，在用户目录下或用户自己选的位置里
 pub const FOLDER: &str = ".ioswitch";
@@ -107,6 +115,40 @@ pub fn accounts(home: &Path, profiles: &Path) -> io::Result<()> {
     first
 }
 
+/// 卸载时没删掉的
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum Left {
+    Accounts,
+    /// 只剩 Cowork 虚拟机的文件
+    Machines,
+}
+
+/// 卸载时勾了删除数据：先删账号的数据，再删 Cowork 虚拟机的文件，那边看账号的数据没了才删。
+/// `places` 是可能放着虚拟机的位置。虚拟机刚关掉时还占着文件，以后没有机会再删，所以最多等 `wait`
+#[cfg(windows)]
+pub fn everything(
+    home: &Path,
+    profiles: &Path,
+    places: &[PathBuf],
+    wait: Duration,
+) -> Result<(), Left> {
+    let accounts = accounts(home, profiles);
+    let end = Instant::now() + wait;
+    let machines = loop {
+        let done = cowork::sweep(places);
+        if done || Instant::now() >= end {
+            break done;
+        }
+        thread::sleep(Duration::from_millis(500));
+    };
+    match (accounts, machines) {
+        (Err(_), _) => Err(Left::Accounts),
+        (Ok(()), false) => Err(Left::Machines),
+        (Ok(()), true) => Ok(()),
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use std::process::Command;
@@ -180,6 +222,52 @@ mod tests {
         assert!(fs::symlink_metadata(&home).is_err(), "链接留下了");
         assert!(!other.join("01234567").exists() && !other.join("vscode").exists());
         assert!(other.join(r"my files\keep.txt").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 虚拟机的文件在账号数据外面，账号删掉后才跟着删，刚关掉还占着的等它放开。
+    /// 平时的 Claude 和账号还在的不动
+    #[test]
+    fn machines_go_with_their_accounts() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = std::env::temp_dir().join(format!("ioswitch-machines-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (home, place) = (root.join(r"me\.ioswitch"), root.join("Roaming"));
+        let kept = root.join(r"elsewhere\89abcdef\Claude-89abcdef");
+        let data = home.join(r"01234567\Claude-01234567");
+        for data in [&data, &kept] {
+            fs::create_dir_all(data).unwrap();
+            cowork::prepare(&place, data).unwrap();
+            fs::write(data.join(r"vm_bundles\rootfs.vhdx"), "image").unwrap();
+        }
+        for usual in ["Claude", "Claude-3p", "Claude-00000000"] {
+            let files = place.join(usual).join("vm_bundles");
+            fs::create_dir_all(&files).unwrap();
+            fs::write(files.join("rootfs.vhdx"), "image").unwrap();
+        }
+        let disk = |name: &str| place.join(name).join(r"vm_bundles\rootfs.vhdx");
+        let hold = || {
+            let mut file = fs::File::options();
+            file.read(true).share_mode(0);
+            file.open(disk("Claude-01234567")).unwrap()
+        };
+        let places = [place.clone(), root.join("nowhere")];
+        let erase = |wait| everything(&home, &root.join("profiles.json"), &places, wait);
+
+        let held = hold();
+        assert_eq!(erase(Duration::ZERO), Err(Left::Machines));
+        assert!(!home.exists() && disk("Claude-01234567").exists());
+        let wait = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(700));
+            drop(held);
+        });
+        assert_eq!(erase(Duration::from_secs(20)), Ok(()));
+        wait.join().unwrap();
+        assert!(!place.join("Claude-01234567").exists());
+        for name in ["Claude-89abcdef", "Claude", "Claude-3p", "Claude-00000000"] {
+            assert!(disk(name).exists(), "{name} 不该删");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }
