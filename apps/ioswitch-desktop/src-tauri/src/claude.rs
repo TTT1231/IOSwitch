@@ -227,12 +227,12 @@ mod tests {
         let own = "11111111-2222-3333-4444-555555555555";
         let index = json!({ "appliedId": own, "entries": [{ "id": own, "name": "我的" }] });
         fs::write(dir.join("_meta.json"), index.to_string()).unwrap();
-        let mine = json!({ "egressProxyPacUrl": "x", "disableAutoUpdates": true });
+        let mine = json!({ "egressProxyPacUrl": "x", "disableAutoUpdates": false, "a": 1 });
         fs::write(dir.join(format!("{own}.json")), mine.to_string()).unwrap();
         pin_proxy(&local, 7892).unwrap();
         assert_eq!(read("_meta.json"), index);
-        let wanted =
-            json!({ "disableAutoUpdates": true, "egressProxyUrl": "http://127.0.0.1:7892" });
+        let url = "http://127.0.0.1:7892";
+        let wanted = json!({ "a": 1, "disableAutoUpdates": true, "egressProxyUrl": url });
         assert_eq!(used(), wanted);
         fs::remove_dir_all(local).unwrap();
     }
