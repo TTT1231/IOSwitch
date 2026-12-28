@@ -113,9 +113,15 @@ pub fn powershell_args(port: u16) -> Vec<String> {
 
 /// Cmd 的 `/k` 命令，原样接在命令行后面，不能再加引号。全是 ASCII 指令，
 /// 路径和标识经环境变量展开。Cmd 先执行 AutoRun，再解析这一行。
+/// 开头先换成短标题，检查程序前面不加 `call`：标题到 255 个字左右，Cmd 会在提示符前报
+/// `Not enough memory resources...`。窗口助手的命令行就是原来的标题，本来就长，
+/// `call` 还会把要运行的命令接在标题后面，不改回去。
 /// 没有标识时不改提示符：值为空的变量 Cmd 当作没定义，`%IOSWITCH_BADGE%` 会原样显示
 pub fn cmd_line(port: u16, badge: bool) -> String {
-    let mut parts = vec![r#"call "%IOSWITCH_CHECK%" __check profile || exit 1"#.to_string()];
+    let mut parts = vec![
+        "title Cmd".to_string(),
+        r#""%IOSWITCH_CHECK%" __check profile || exit 1"#.into(),
+    ];
     parts.extend(CLEARED.iter().map(|name| format!("set \"{name}=\"")));
     parts.extend(
         env::targets(port)
@@ -136,7 +142,7 @@ pub fn cmd_line(port: u16, badge: bool) -> String {
         // 用带引号的 set：prompt 命令会把 & 前的空格也算进提示符
         parts.push(r#"set "PROMPT=%IOSWITCH_BADGE% %PROMPT%""#.into());
     }
-    parts.push(r#"call "%IOSWITCH_CHECK%" __check final || exit 1"#.into());
+    parts.push(r#""%IOSWITCH_CHECK%" __check final || exit 1"#.into());
     parts.extend(INTERNAL.iter().map(|name| format!("set \"{name}=\"")));
     format!("/k {}", parts.join(" & "))
 }
@@ -424,7 +430,8 @@ mod tests {
     fn scripts_only_embed_the_port() {
         let cmd = cmd_line(7890, true);
         assert!(cmd.is_ascii());
-        assert!(cmd.starts_with("/k call "));
+        // `/k` 后面第一个字符是引号时，Cmd 会把它去掉
+        assert!(cmd.starts_with("/k title Cmd & "));
         assert!(cmd.contains(r#"set "http_proxy=http://127.0.0.1:7890""#));
         let ps = powershell_script(7890, &POWERSHELL_PROFILES);
         assert!(ps.contains("$env:https_proxy = 'http://127.0.0.1:7890'"));

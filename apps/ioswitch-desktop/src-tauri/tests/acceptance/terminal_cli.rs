@@ -26,7 +26,7 @@ use windows_sys::Win32::System::Console::{
 };
 
 pub use super::console::type_into;
-use super::console::{attach, detach};
+use super::console::{attach, detach, screen};
 use super::*;
 
 /// 本轮构建的 ioswitch.exe，复制到用例自己的目录，按桌面端的布局放在 cli 子目录
@@ -1544,6 +1544,56 @@ fn terminal_cli_prompt_badge_is_added_only_when_there_is_one() {
             None => assert_eq!(shown, "[mine$ ]", "没有标识时 Git Bash 的提示符被改了"),
         }
     }
+}
+
+/// Cmd 打开后，第一个提示符前没有多余的文字。原来的窗口标题很长时，
+/// Cmd 会多报一句 `Not enough memory resources...`
+#[test]
+fn terminal_cli_cmd_shows_nothing_before_the_first_prompt() {
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    // SAFETY: 同上，nextest 每个用例一个进程
+    unsafe { std::env::remove_var("PROMPT") };
+    // 去掉空白，长的行在屏幕上会折成几行
+    let shown = |pid: u32, badge: &str| {
+        let mut shown = String::new();
+        let ready = wait_long(|| {
+            shown = screen(pid).split_whitespace().collect();
+            shown.contains(badge) && shown.ends_with('>')
+        });
+        assert!(ready, "没有等到提示符：{shown}");
+        shown
+    };
+
+    let managed = desktop
+        .core
+        .network()
+        .launch_terminal(
+            &shell_app("Cmd", cmd(), &world.dir),
+            Shell::Cmd,
+            None,
+            Some("US01"),
+        )
+        .unwrap();
+    let text = shown(managed, "US01");
+    assert!(text.starts_with("US01"), "提示符前有多余的文字：{text}");
+
+    let parent = spawn_hidden_console(&format!("\"{}\" /d /k", cmd().display()), &world.dir);
+    // SAFETY: 句柄是进程句柄
+    let pid =
+        unsafe { windows_sys::Win32::System::Threading::GetProcessId(parent.as_raw_handle()) };
+    thread::sleep(Duration::from_millis(500));
+    type_into(pid, &format!("title {}", "T".repeat(240)));
+    type_into(pid, &format!("\"{}\" -c", desktop.cli.display()));
+    let text = shown(pid, "(IOSwitch)");
+    assert!(
+        text.contains("返回原终端。(IOSwitch)"),
+        "提示符前有多余的文字：{text}"
+    );
+    // 先退出子 Shell 再退出原 Shell，否则它们还占着临时目录
+    type_into(pid, "exit");
+    type_into(pid, "exit");
+    assert!(wait(|| !alive(pid)), "Cmd 没有退出");
 }
 
 /// 以管理员身份运行程序，会弹出 UAC，要人点「是」。`wait` 时等程序结束。
