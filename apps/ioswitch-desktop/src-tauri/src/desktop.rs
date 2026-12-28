@@ -120,9 +120,10 @@ impl Core {
     pub(crate) fn take_app_link(self: &Arc<Self>, id: &str, kind: Platform, url: &str) {
         const TWICE: Duration = Duration::from_secs(1);
         let now = Instant::now();
-        // 两处都在看着，可能都收到
+        // Claude 有两种安装包，两处都在看着，可能都收到
         let last = lock(&self.app_link).replace((url.into(), now));
-        if last.is_some_and(|(last, at)| last == url && now.duration_since(at) < TWICE) {
+        let again = last.is_some_and(|(last, at)| last == url && now.duration_since(at) < TWICE);
+        if again && kind == Platform::Claude {
             return;
         }
         let own = {
