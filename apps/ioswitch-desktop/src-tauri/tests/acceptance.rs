@@ -286,6 +286,34 @@ impl Drop for World {
     }
 }
 
+fn left(dir: &Path) -> Vec<PathBuf> {
+    let mut files = vec![];
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            match entry.path().is_dir() {
+                true => dirs.push(entry.path()),
+                false => files.push(entry.path()),
+            }
+        }
+    }
+    files.truncate(20);
+    files
+}
+
+/// 当前文件夹在里面，或者命令行提到它的进程
+fn holders(dir: &Path) -> Vec<String> {
+    let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+    let all = processes();
+    let mine = all.processes().values().filter_map(|process| {
+        let at = ioswitch_terminal::links::folder(process.pid().as_u32()).unwrap_or_default();
+        let line = format!("{:?}", process.cmd());
+        let own = at.to_string_lossy().contains(&name) || line.contains(&name);
+        own.then(|| format!("{:?} 在 {} {line}", process.pid(), at.display()))
+    });
+    mine.collect()
+}
+
 /// 进程刚退出时文件可能还被占用，删一次会留下一半。目录里有环境变量，不能留在本机
 fn remove(dir: &Path) {
     let gone = wait(|| {
@@ -295,8 +323,10 @@ fn remove(dir: &Path) {
     // 测试已经失败时保留原来的错误
     assert!(
         gone || thread::panicking(),
-        "临时目录没有删掉：{}",
-        dir.display()
+        "临时目录没有删掉：{}，还剩 {:?}，可能占着它的：{:?}",
+        dir.display(),
+        left(dir),
+        holders(dir)
     );
 }
 
@@ -383,7 +413,9 @@ fn processes() -> System {
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
-        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+        ProcessRefreshKind::nothing()
+            .with_cmd(UpdateKind::Always)
+            .with_exe(UpdateKind::Always),
     );
     system
 }
