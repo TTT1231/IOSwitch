@@ -34,7 +34,7 @@ jobs:
               with: { fetch-depth: 2, persist-credentials: false }
             - id: diff
               run: |
-                  files=$(git diff --name-only HEAD^1 HEAD -- apps/ioswitch-desktop/src-tauri apps/ioswitch-cli crates scripts/test-rust.ts scripts/run-tests.ts scripts/aside.ts scripts/turn.ts scripts/build-cli.ts apps/ioswitch-desktop/package.json package.json pnpm-lock.yaml .github/workflows/ci.yml)
+                  files=$(git diff --name-only HEAD^1 HEAD -- apps/ioswitch-desktop/src-tauri apps/ioswitch-cli crates scripts/test-rust.ts scripts/run-tests.ts scripts/aside.ts scripts/turn.ts scripts/build-cli.ts scripts/check-core.ts apps/ioswitch-desktop/package.json package.json pnpm-lock.yaml .github/workflows/ci.yml)
                   echo "$files"
                   echo "rust=$([ -n "$files" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
@@ -106,6 +106,8 @@ jobs:
                   if ((Get-FileHash mihomo.zip).Hash -ne $env:SHA256) { throw 'Mihomo 校验失败' }
                   Expand-Archive mihomo.zip .
                   Move-Item mihomo-windows-amd64-v1.exe mihomo-x86_64-pc-windows-msvc.exe
+                  node ../../../../scripts/check-core.ts
+                  if ($LASTEXITCODE) { exit 1 }
             # test-rust.ts 先构建本轮的 ioswitch.exe 并装上断网保护，这台机器本来就是管理员，不用确认
             - name: Desktop Rust tests
               env: { IOSWITCH_SKIP_CRATES: "1" }

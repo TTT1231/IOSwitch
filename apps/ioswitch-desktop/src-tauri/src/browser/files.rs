@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use ioswitch_terminal::erase::DELETING;
+pub use ioswitch_terminal::erase::{delete, valid_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -542,14 +544,7 @@ fn write(file: &Path, text: &str) -> io::Result<()> {
     rename(&temp, file)
 }
 
-/// 删除账号数据时先改成这个后缀，改名成功说明没有程序在用
-const DELETING: &str = "deleting";
 const RELEASE: Duration = Duration::from_secs(3);
-
-/// 账号目录的名字就是账号编号，只认 IOSwitch 生成的格式，避免拼出别的路径
-pub fn valid_id(id: &str) -> bool {
-    id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
-}
 
 /// 准备删除一个账号的全部浏览器数据。还有文件被占用时整体失败，什么都不删
 pub fn retire(root: &Path, id: &str) -> io::Result<Option<PathBuf>> {
@@ -564,6 +559,7 @@ pub fn retire(root: &Path, id: &str) -> io::Result<Option<PathBuf>> {
         Ok(meta) if !meta.is_dir() => return Err(io::Error::other("账号目录不是普通文件夹")),
         Ok(_) => {}
     }
+    // 改名成功说明没有程序在用
     let gone = dir.with_extension(DELETING);
     rename(&dir, &gone)?;
     Ok(Some(gone))
@@ -693,31 +689,6 @@ fn copy(from: &Path, to: &Path) -> io::Result<()> {
 /// 把 `retire` 改过名的目录放回去
 pub fn unretire(gone: &Path) {
     let _ = fs::rename(gone, gone.with_extension(""));
-}
-
-/// 删掉整个账号目录。Windows 会在 Antigravity 的用户目录里建 `INetCache\Content.IE5` 这种链接，
-/// 不让列出里面的内容，`remove_dir_all` 碰到就停下，登录数据会留在后面，所以要先单独去掉链接
-pub fn delete(dir: &Path) -> io::Result<()> {
-    fs::remove_dir_all(dir).or_else(|_| {
-        unlink(dir)?;
-        fs::remove_dir_all(dir)
-    })
-}
-
-/// 去掉目录里的全部链接，不动它们指向的内容
-fn unlink(dir: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let (path, kind) = {
-            let entry = entry?;
-            (entry.path(), entry.file_type()?)
-        };
-        if kind.is_symlink() {
-            fs::remove_dir(&path).or_else(|_| fs::remove_file(&path))?;
-        } else if kind.is_dir() {
-            unlink(&path)?;
-        }
-    }
-    Ok(())
 }
 
 /// 上次没删完的，打开软件时接着删

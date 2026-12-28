@@ -15,6 +15,7 @@ pub mod cowork;
 #[cfg(windows)]
 pub mod direct;
 pub mod env;
+pub mod erase;
 #[cfg(windows)]
 pub mod fence;
 #[cfg(windows)]

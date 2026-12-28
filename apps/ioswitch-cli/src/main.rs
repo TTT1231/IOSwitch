@@ -20,13 +20,15 @@ mod ssh;
 mod status;
 mod vscode;
 
-use std::{ffi::OsString, process::ExitCode, time::Duration};
+use std::{ffi::OsString, path::Path, process::ExitCode, time::Duration};
 
 use args::Command;
 #[cfg(test)]
 use clean_env as _;
 use ioswitch_terminal::{
-    direct, env, fence,
+    cowork, direct, env,
+    erase::{self, Left},
+    fence,
     pipe::Wait,
     process::{self, Refused},
     protocol::{Reply, Request},
@@ -65,6 +67,20 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::from(!matches!(done, Some(Ok(())))));
         }
         Some("__close") => return close::run(&args[1..]),
+        Some(erase::COMMAND) if args.len() == 3 => {
+            // 虚拟机关掉后一分钟内还占着文件
+            const WAIT: Duration = Duration::from_secs(90);
+            let places: Vec<_> = [cowork::store(), cowork::own()]
+                .into_iter()
+                .flatten()
+                .collect();
+            let (home, profiles) = (Path::new(&args[1]), Path::new(&args[2]));
+            return ExitCode::from(match erase::everything(home, profiles, &places, WAIT) {
+                Ok(()) => 0,
+                Err(Left::Accounts) => 1,
+                Err(Left::Machines) => 2,
+            });
+        }
         // 构建时生成 cli/ssh 和旁边的 cli/claude、cli/codex、cli/agy、cli/code
         Some("__shims") if args.len() == 2 => {
             return match ssh::install(std::path::Path::new(&args[1])) {

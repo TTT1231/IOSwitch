@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ioswitch_terminal::cowork;
+use ioswitch_terminal::{cowork, erase};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -118,15 +118,14 @@ fn find<'a>(profile: &'a SavedProfile, id: &str) -> Result<&'a Account, String> 
 
 /// 在用户选的文件夹里单独建一个，不和里面别的东西混在一起
 fn own_folder(chosen: &Path) -> Result<PathBuf, String> {
-    const NAME: &str = ".ioswitch";
     // 浏览器的数据放在网络位置会损坏
     if !chosen.is_absolute() || chosen.to_string_lossy().starts_with(r"\\") {
         return Err("只能放在本机硬盘上，换一个".into());
     }
-    if chosen.file_name().is_some_and(|name| name == NAME) {
+    if chosen.file_name().is_some_and(|name| name == erase::FOLDER) {
         return Ok(chosen.into());
     }
-    Ok(chosen.join(NAME))
+    Ok(chosen.join(erase::FOLDER))
 }
 
 /// 选好就查，不等到关掉正在用的程序以后才报错
