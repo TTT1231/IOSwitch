@@ -78,7 +78,7 @@ fn claude_keeps_accounts_apart() {
         let data = apps.dir(id).join(".claude");
         let expected = format!("[{}][http://127.0.0.1:{port}][]", data.display());
         assert_eq!(shown.trim(), expected);
-        let roots = apps.using(&apps.dir(id).join("Claude"));
+        let roots = apps.using(&window(&apps, id));
         assert_eq!(roots.len(), 1, "窗口数据没有分开");
         assert!(fence::marked(&Process::open_query(roots[0]).unwrap()).unwrap());
     }
@@ -270,6 +270,11 @@ fn claude_app_cannot_work_in_the_user_folder() {
     assert_eq!(apps.open_ones(), [id]);
 }
 
+/// 窗口的数据。最后一段的名字每个账号不同，Cowork 的虚拟机靠它分开
+fn window(apps: &Apps, id: &str) -> PathBuf {
+    apps.dir(id).join(format!("Claude-{id}"))
+}
+
 /// 没有 `--type=` 的 Claude 桌面应用进程
 fn windows_of_claude() -> Vec<(u32, String)> {
     let all = processes();
@@ -297,7 +302,7 @@ fn claude_real_app_runs_side_by_side() {
     let ids = ["一号", "二号"].map(|name| apps.add(Platform::Claude, name));
     let roots = ids.each_ref().map(|id| {
         core.open_desktop(id).unwrap();
-        let found = apps.using(&apps.dir(id).join("Claude"));
+        let found = apps.using(&window(&apps, id));
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(fence::marked(&Process::open_query(found[0]).unwrap()).unwrap());
         found[0]
@@ -313,7 +318,7 @@ fn claude_real_app_runs_side_by_side() {
     thread::sleep(Duration::from_secs(4));
     assert!(alive(roots[0]), "点 × 退出了");
     core.open_desktop(&ids[0]).unwrap();
-    assert_eq!(apps.using(&apps.dir(&ids[0]).join("Claude")), [roots[0]]);
+    assert_eq!(apps.using(&window(&apps, &ids[0])), [roots[0]]);
 
     // 没开着的那个也由网页版里的链接打开
     core.close_desktop(&ids[1]);

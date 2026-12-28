@@ -22,7 +22,9 @@ use crate::{
 /// 窗口自己的数据，和这个账号的浏览器数据并排。名字和它们平时用的一样
 const CHATGPT: &str = "Codex";
 const ANTIGRAVITY: &str = "Antigravity";
-const CLAUDE: &str = "Claude";
+/// Claude 的后台服务全电脑只有一个，Cowork 的虚拟机按这个文件夹的名字分，不看完整路径。
+/// 名字一样，几个账号和从外面打开的会用同一个虚拟机，所以带上编号
+const CLAUDE: &str = "Claude-";
 
 /// 在它里面敲同一个平台的命令，用的也是这个账号，不看默认的是谁
 fn pinned(tool: Tool, id: &str, dir: &Path) -> Vec<(String, String)> {
@@ -79,7 +81,8 @@ impl Core {
                 Platform::Claude => {
                     let home = claude::home(&root, &account.id);
                     let vars = pinned(Tool::Claude, &account.id, &home);
-                    claude::prepare(&home).map(|()| (own.join(CLAUDE), vars))
+                    claude::prepare(&home)
+                        .map(|()| (own.join(format!("{CLAUDE}{}", account.id)), vars))
                 }
                 Platform::Gemini => gemini::prepare(&own).map(|()| {
                     let mut vars = gemini::desktop_vars(&own);
