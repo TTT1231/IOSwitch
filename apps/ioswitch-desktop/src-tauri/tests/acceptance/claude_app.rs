@@ -352,7 +352,9 @@ fn claude_real_code_ignores_the_users_own_settings() {
         .add_account(&profile, Platform::Claude, "一号", Browser::Edge)
         .unwrap();
     let account = world.dir.join("browsers").join(&id).join(".claude");
-    sign_in(&account, &[&home]);
+    let project = home.join("proj");
+    fs::create_dir_all(&project).unwrap();
+    sign_in(&account, &[&home, &project]);
     let app = super::terminal_cli::shell_app("cmd", cmd(), &home);
     let network = core.network();
     let pid = network
@@ -380,6 +382,22 @@ fn claude_real_code_ignores_the_users_own_settings() {
         assert_eq!(now, own);
     }
     assert!(!home.join(".claude.json").exists());
+
+    // 后台会话脱离了终端，停止档案时也要一起关掉，不然它一直用着旧线路
+    super::terminal_cli::type_into(pid, "cd proj & claude --bg hi");
+    let services = || {
+        let all = processes();
+        let mine = all.processes().values().filter(|process| {
+            let mut line = process.cmd().iter();
+            line.any(|arg| arg == "daemon" || arg == "--bg-pty-host")
+        });
+        mine.map(|process| process.pid().as_u32())
+            .filter(|pid| fence::marked(&Process::open_query(*pid).unwrap()).unwrap_or(false))
+            .collect::<Vec<_>>()
+    };
+    assert!(wait_long(|| !services().is_empty()), "没有开后台会话");
+    core.stop().unwrap();
+    assert!(wait(|| services().is_empty()), "停了档案还在");
 }
 
 /// 只在测试里用的插件：打开 Claude 的面板

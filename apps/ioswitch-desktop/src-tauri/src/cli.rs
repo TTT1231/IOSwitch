@@ -83,7 +83,8 @@ pub(crate) struct Uses {
 struct Running {
     tool: Tool,
     account: String,
-    terminal: String,
+    /// 在终端里敲的才有。VS Code 和桌面应用里的、它自己又启动的没有
+    terminal: Option<String>,
     /// 包装程序，和它启动的命令一起退出
     process: Process,
 }
@@ -224,21 +225,28 @@ impl Core {
             }
         };
         let account = self.tool_account(tool, &own)?;
-        let (None, Some(terminal)) = (pinned, terminal) else {
-            return Ok((account, false));
-        };
+        let terminal = terminal.filter(|_| pinned.is_none()).map(String::from);
         let mut uses = lock(&self.uses);
-        let last = uses.last.insert((terminal.into(), tool), own.id.clone());
+        let last = terminal
+            .clone()
+            .and_then(|terminal| uses.last.insert((terminal, tool), own.id.clone()));
         uses.running.retain(|running| running.process.alive());
         if let Ok(process) = caller.try_clone() {
             uses.running.push(Running {
                 tool,
                 account: own.id.clone(),
-                terminal: terminal.into(),
+                terminal,
                 process,
             });
         }
         Ok((account, last.is_some_and(|last| last != own.id)))
+    }
+
+    /// 这个账号的命令还在跑。它们不一定一直占着文件，光看文件会把数据删掉又被建回来
+    pub(crate) fn running_tools(&self, id: &str) -> bool {
+        let mut uses = lock(&self.uses);
+        uses.running.retain(|running| running.process.alive());
+        uses.running.iter().any(|running| running.account == id)
     }
 
     /// 打开 VS Code 时用的几个账号。没有默认账号的，位置放在一个文件下面，谁也建不出来，
@@ -324,7 +332,7 @@ impl Core {
                 .iter()
                 .filter(|running| running.tool == tool && running.account != now);
             others
-                .map(|running| (running.account.clone(), running.terminal.clone()))
+                .filter_map(|running| Some((running.account.clone(), running.terminal.clone()?)))
                 .collect()
         };
         running.sort();

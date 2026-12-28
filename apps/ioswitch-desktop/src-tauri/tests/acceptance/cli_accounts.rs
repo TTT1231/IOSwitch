@@ -306,6 +306,8 @@ fn running_commands_keep_their_account() {
     assert_eq!(lab.switch(&b).using, [using("一号", 1)]);
     assert_eq!(lab.switch(&y).using, [using("甲", 1)]);
     assert_eq!(lab.switch(&d).using, [using("子", 2)]);
+    let error = lab.core().remove_account(&lab.profile, &a, None);
+    assert!(error.unwrap_err().contains("正在使用"), "正在跑的也删了");
     lab.go();
     assert_eq!(lab.used("codex-nested"), a, "中途换了账号");
     assert_eq!(lab.used("claude-nested"), c, "中途换了账号");
