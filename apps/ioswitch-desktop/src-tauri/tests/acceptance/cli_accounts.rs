@@ -1,5 +1,6 @@
 //! 换默认账号：同一个终端里退出再敲就是新的，正在跑的不变。终端、包装程序和管道都是真的，
-//! `codex` 和 `agy` 用脚本和改了名字的 Cmd 代替，把自己用的是哪份数据写进一个文件。
+//! `codex` 和 `agy` 用脚本和改了名字的 Cmd 代替，把自己用的是哪份数据写进文件。
+//! 每条命令写自己的：两个终端同时往一个文件里追加，Windows 只让一个打开，另一个就丢了。
 
 use std::process::{Child, Command, Stdio};
 
@@ -19,30 +20,32 @@ use super::*;
 /// `wait` 等到有 `go` 文件再敲一次同一个命令，`leave` 留下一个这样的后台任务就退出
 const CODEX: &str = r#"@echo off
 if "%1"=="leave" (start "" /b cmd /d /c ""%~f0" wait" & exit /b 0)
->>"%IOSWITCH_TEST_LOG%" echo codex-%1 [%CODEX_HOME%][%CODEX_SQLITE_HOME%]
-if not "%1"=="wait" exit /b 0
+>"%IOSWITCH_TEST_LOG%\codex-%1.txt" echo codex-%1 [%CODEX_HOME%][%CODEX_SQLITE_HOME%]
+set way=%1
+if not "%way:~0,4%"=="wait" exit /b 0
 :loop
-if not exist "%IOSWITCH_TEST_LOG%.go" (ping -n 2 127.0.0.1 >nul & goto loop)
+if not exist "%IOSWITCH_TEST_LOG%\go" (ping -n 2 127.0.0.1 >nul & goto loop)
 codex nested
 "#;
 /// `agy.exe` 是 Cmd，它的命令行里有数据目录
 const AGY: &str = r#"@echo off
->>"%IOSWITCH_TEST_LOG%" echo agy-%1 [%CMDCMDLINE%]
-if not "%1"=="wait" exit /b 0
+>"%IOSWITCH_TEST_LOG%\agy-%1.txt" echo agy-%1 [%CMDCMDLINE%]
+set way=%1
+if not "%way:~0,4%"=="wait" exit /b 0
 :loop
-if not exist "%IOSWITCH_TEST_LOG%.go" (ping -n 2 127.0.0.1 >nul & goto loop)
+if not exist "%IOSWITCH_TEST_LOG%\go" (ping -n 2 127.0.0.1 >nul & goto loop)
 agy /d /c call agylog nested
 "#;
 /// 窗口由用例自己开，这里只看它带着哪个账号，再像里面的终端那样敲一次 `codex` 和 `code`
 const CODE: &str = r#"@echo off
 for %%a in (%*) do set last=%%a
->>"%IOSWITCH_TEST_LOG%" echo code-%last% [%CODEX_HOME%]
+>"%IOSWITCH_TEST_LOG%\code-%last%.txt" echo code-%last% [%CODEX_HOME%]
 if "%last%"=="inside" exit /b 0
 start "" /b cmd /d /c "%~dp0inside.cmd"
 "#;
 const INSIDE: &str = r#"@echo off
 :loop
-if not exist "%IOSWITCH_TEST_LOG%.go" (ping -n 2 127.0.0.1 >nul & goto loop)
+if not exist "%IOSWITCH_TEST_LOG%\go" (ping -n 2 127.0.0.1 >nul & goto loop)
 codex plugin
 code inside
 "#;
@@ -59,7 +62,8 @@ impl Lab {
     /// `installed` 是已经装好的
     fn new(installed: &[&str]) -> Self {
         let mut world = World::new();
-        let log = world.dir.join("used.txt");
+        let log = world.dir.join("used");
+        fs::create_dir_all(&log).unwrap();
         let home = world.dir.join("home");
         for own in [".codex", ".gemini"] {
             fs::create_dir_all(home.join(own)).unwrap();
@@ -146,20 +150,25 @@ impl Lab {
         .unwrap()
     }
 
-    /// 等 `mark` 那一行写出来，返回它用的数据目录里的账号编号
+    /// 等 `mark` 这条命令写好，返回它用的数据目录里的账号编号
     fn used(&self, mark: &str) -> String {
-        let line = |shown: &str| {
-            let mut lines = shown.lines().filter(|line| line.ends_with(']'));
-            lines
-                .find(|line| line.starts_with(&format!("{mark} [")))
-                .map(String::from)
-        };
-        let shown = read_when_ready(&self.log, |shown| line(shown).is_some());
-        let line = line(&shown).unwrap();
+        let file = self.log.join(format!("{mark}.txt"));
+        let shown = read_when_ready(&file, |shown| shown.trim_end().ends_with(']'));
+        let line = shown.trim_end();
         assert!(!line.contains(r"\home\.codex"), "用了原来的：{line}");
         let root = format!("{}\\", self.world.dir.join("browsers").display());
         let id = line.split(&*root).nth(1);
         id.unwrap_or_else(|| panic!("不是账号的数据：{line}"))[..8].into()
+    }
+
+    /// 忘掉前面的，再用一样的名字
+    fn clear(&self) {
+        fs::remove_dir_all(&self.log).unwrap();
+        fs::create_dir_all(&self.log).unwrap();
+    }
+
+    fn ran(&self, mark: &str) -> bool {
+        self.log.join(format!("{mark}.txt")).exists()
     }
 
     /// 命令跑完以后写的一句话
@@ -169,7 +178,7 @@ impl Lab {
     }
 
     fn go(&self) {
-        fs::write(format!("{}.go", self.log.display()), "").unwrap();
+        fs::write(self.log.join("go"), "").unwrap();
     }
 }
 
@@ -272,8 +281,7 @@ fn running_commands_keep_their_account() {
     assert_eq!(lab.switch(&a).using, [], "已经退出的还算");
 
     // 命令退出了，后台任务还在
-    fs::remove_file(format!("{}.go", lab.log.display())).unwrap();
-    fs::remove_file(&lab.log).unwrap();
+    lab.clear();
     type_into(one, "codex leave");
     assert_eq!(lab.used("codex-wait"), a);
     lab.switch(&b);
@@ -319,7 +327,7 @@ fn vscode_keeps_its_accounts_until_it_is_closed() {
     lab.go();
     assert_eq!(lab.used("codex-plugin"), a, "里面的终端换了账号");
     assert_eq!(lab.used("code-inside"), a, "里面敲 code 换了账号");
-    assert!(!fs::read_to_string(&lab.log).unwrap().contains("code-no"));
+    assert!(!lab.ran("code-no"));
 
     window.kill().unwrap();
     window.wait().unwrap();
@@ -339,8 +347,9 @@ fn commands_refuse_to_run_without_an_account() {
     assert!(lab.said("none-agy").contains("没有默认的 Gemini 账号"));
     // 加了就能用，不用新开终端
     let a = lab.add(Platform::Gpt, "一号");
-    type_into(managed, "codex 1");
+    type_into(managed, &say("codex 1", "added"));
     assert_eq!(lab.used("codex-1"), a);
+    lab.said("added");
     // 删掉了，又没人接替
     lab.core().remove_account(&lab.profile, &a, None).unwrap();
     type_into(managed, &say("codex no", "removed"));
@@ -365,7 +374,7 @@ fn commands_refuse_to_run_without_an_account() {
     write!(input, "{}\r\n", say("codex no", "closed")).unwrap();
     let shown = lab.said("closed");
     assert!(shown.contains("IOSwitch 没有运行"), "{shown}");
-    assert!(!fs::read_to_string(&lab.log).unwrap().contains("-no "));
+    assert!(!lab.ran("codex-no") && !lab.ran("agy-no"));
     write!(input, "exit\r\n").unwrap();
     plain.wait().unwrap();
 }
