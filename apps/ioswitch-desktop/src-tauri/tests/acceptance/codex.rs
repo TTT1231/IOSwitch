@@ -41,7 +41,10 @@ fn codex_in_every_terminal_uses_the_default_account() {
     unsafe {
         std::env::set_var("CODEX_HOME", &own);
         std::env::set_var("CODEX_SQLITE_HOME", &own);
+        std::env::set_var("USERPROFILE", world.dir.join("home"));
     }
+    fs::create_dir_all(world.dir.join(r"home\.codex")).unwrap();
+    fs::write(world.dir.join(r"home\.codex\config.toml"), "").unwrap();
     let (desktop, a, b) = desktop(&mut world);
     let core: &Core = &desktop.core;
     bash_home(

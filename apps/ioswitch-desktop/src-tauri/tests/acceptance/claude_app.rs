@@ -237,9 +237,10 @@ fn claude_opened_outside_is_stopped() {
     survives("关掉开关还在拦");
 }
 
-/// Code 页直接打开用户目录时，会把原来的 `.claude` 当成项目的配置：结束那次会话，说一声。别的文件夹照常
+/// Code 页直接打开用户目录时，会把原来的 `.claude` 当成项目的配置：里面有东西就结束那次会话，说一声。
+/// 没有东西，或者是别的文件夹，照常
 #[test]
-fn claude_app_cannot_work_in_the_user_folder() {
+fn claude_app_cannot_read_the_users_own_settings() {
     let mut home = PathBuf::new();
     let apps = Apps::with(|world| {
         home = world.dir.join("home");
@@ -252,6 +253,13 @@ fn claude_app_cannot_work_in_the_user_folder() {
     let id = apps.add(Platform::Claude, "一号");
     core.open_desktop(&id).unwrap();
     let dir = apps.dir(&id);
+    let ran = dir.join("home-ran.txt");
+    fs::write(dir.join("home"), "").unwrap();
+    assert!(wait_long(|| ran.exists()), "没有原来的也不行");
+    assert_eq!(core.snapshot().web_failures.len(), 0);
+    fs::remove_file(&ran).unwrap();
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::write(home.join(r".claude\CLAUDE.md"), "").unwrap();
     fs::write(dir.join("home"), "").unwrap();
     let told = || {
         let failures = core.snapshot().web_failures;
@@ -265,7 +273,7 @@ fn claude_app_cannot_work_in_the_user_folder() {
         wait_long(|| dir.join("project-ran.txt").exists()),
         "别的文件夹也不行了"
     );
-    assert!(!dir.join("home-ran.txt").exists(), "还在用户目录里运行");
+    assert!(!ran.exists(), "还在用户目录里运行");
     assert_eq!(core.snapshot().web_failures.len(), 1);
     assert_eq!(apps.open_ones(), [id]);
 }

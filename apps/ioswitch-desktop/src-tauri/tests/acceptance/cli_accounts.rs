@@ -12,6 +12,7 @@ use ioswitch_desktop_lib::{
     network::Shell,
 };
 
+use super::console::screen;
 use super::terminal_cli::{
     Desktop, bash, bash_home, cmd, desktop, read_when_ready, shell_app, type_into, without_proxies,
 };
@@ -541,4 +542,97 @@ fn claude_in_the_user_folder_keeps_away_from_the_users_own() {
     assert_eq!(fs::read_dir(home.join(".claude")).unwrap().count(), 1);
     let kept = fs::read_to_string(home.join(r".claude\settings.json")).unwrap();
     assert_eq!(kept, own);
+}
+
+/// 写完整路径，或者像 `npx` 那样从别处启动的，看不了默认账号：不让运行，说明直接敲。
+/// 直接敲的，和它自己又启动的，照常
+#[test]
+fn commands_started_around_the_wrapper_are_refused() {
+    let lab = Lab::new(&[]);
+    let id = lab.add(Platform::Claude, "一号");
+    lab.add(Platform::Gpt, "二号");
+    lab.add(Platform::Gemini, "三号");
+    let other = lab.world.dir.join("other x");
+    fs::create_dir_all(&other).unwrap();
+    for name in ["claude", "codex", "agy"] {
+        fs::copy(cmd(), other.join(format!("{name}.exe"))).unwrap();
+    }
+    // 过一会儿才写，没拦住时看得出来
+    let run = |name: &str, mark: &str| {
+        let exe = other.join(format!("{name}.exe"));
+        format!(
+            "\"{}\" /d /c \"ping -n 3 127.0.0.1 >nul & echo x> %IOSWITCH_TEST_LOG%\\{mark}.txt\"",
+            exe.display()
+        )
+    };
+    let shim = |file: &Path, lines: &[String]| {
+        fs::write(file, format!("@echo off\r\n{}\r\n", lines.join("\r\n"))).unwrap();
+    };
+    let bin = lab.world.dir.join("bin");
+    // npm 装的就是这样从脚本里启动 exe
+    let account = "echo claude-own [%CLAUDE_CONFIG_DIR%]>\"%IOSWITCH_TEST_LOG%\\claude-own.txt\"";
+    shim(
+        &bin.join("claude.cmd"),
+        &[
+            account.into(),
+            run("claude", "inner"),
+            run("codex", "inner-codex"),
+        ],
+    );
+    let npx = lab.world.dir.join("npx.cmd");
+    shim(&npx, &[run("claude", "npx-claude")]);
+
+    let managed = lab.terminal("cmd");
+    let mut plain = lab.plain();
+    let mut input = plain.stdin.take().unwrap();
+    for name in ["claude", "codex", "agy"] {
+        let script = lab.world.dir.join(format!("full-{name}.cmd"));
+        for (at, mark) in ["managed", "plain"].into_iter().enumerate() {
+            shim(&script, &[run(name, &format!("{mark}-{name}"))]);
+            let line = format!(
+                "(call \"{}\" && echo ran || echo refused) > {mark}-{name}.txt & echo [end]>> {mark}-{name}.txt",
+                script.display()
+            );
+            if at == 0 {
+                type_into(managed, &line);
+            } else {
+                write!(input, "{line}\r\n").unwrap();
+                input.flush().unwrap();
+            }
+            let shown = lab.said(&format!("{mark}-{name}"));
+            assert!(shown.contains("refused"), "{mark} {name}：{shown}");
+        }
+        // 桌面端没有控制台，借终端的写
+        assert!(
+            wait_long(|| screen(managed).contains(&format!("请直接敲 {name}"))),
+            "没有说明：{}",
+            screen(managed)
+        );
+    }
+    let said = fs::read(lab.world.dir.join("plain.log")).unwrap();
+    let said = String::from_utf8_lossy(&said).into_owned();
+    for name in ["claude", "codex", "agy"] {
+        assert!(said.contains(&format!("请直接敲 {name}")), "{said}");
+    }
+    type_into(managed, "call npx.cmd & echo [end]> npx.txt");
+    lab.said("npx");
+
+    type_into(managed, "claude 1 & echo [end]> typed.txt");
+    assert_eq!(lab.used("claude-own"), id);
+    lab.said("typed");
+    assert!(lab.ran("inner"), "直接敲的也拦了");
+    for mark in [
+        "managed-claude",
+        "managed-codex",
+        "managed-agy",
+        "plain-claude",
+        "plain-codex",
+        "plain-agy",
+        "npx-claude",
+        "inner-codex",
+    ] {
+        assert!(!lab.ran(mark), "{mark} 还是运行了");
+    }
+    drop(input);
+    plain.wait().unwrap();
 }

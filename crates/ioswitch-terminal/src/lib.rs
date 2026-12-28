@@ -10,12 +10,15 @@ pub mod check;
 pub mod claude;
 pub mod codex;
 pub mod commands;
+#[cfg(windows)]
+pub mod direct;
 pub mod env;
 #[cfg(windows)]
 pub mod fence;
 #[cfg(windows)]
 pub mod links;
 pub mod npm;
+pub mod own;
 #[cfg(windows)]
 pub mod pipe;
 #[cfg(windows)]

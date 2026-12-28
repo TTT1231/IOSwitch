@@ -214,7 +214,7 @@ impl Shared {
         }
         let job = ticket
             .job()
-            .share_shell(&helper, linker)
+            .share_shell(&helper, linker, &cli)
             .map_err(|error| failed(&format!("无法接管终端窗口：{error}")))?;
         let helper_created = helper.created().unwrap_or(since);
         let helper_pid = helper.id();

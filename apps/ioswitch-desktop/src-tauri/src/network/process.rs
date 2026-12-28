@@ -21,7 +21,7 @@ use std::{
 
 use super::Linker;
 use ioswitch_terminal::{
-    links,
+    direct, links,
     process::{Job as ShellJob, Process as Peer, Suspended, packaged},
 };
 use windows_sys::Wdk::System::SystemInformation::{
@@ -215,11 +215,18 @@ impl Job {
     /// 另建一个空作业放受管终端的 Shell。微软商店版 PowerShell 创建时自带作业，
     /// Windows 不许它再进已经有窗口助手的作业，空的可以。返回给助手用的句柄，
     /// 助手创建 Shell 后立即放进去，之后任何一方消失都不会留下 Shell。
-    /// 给了 `linker` 就拦下里面打开外部网页的日常浏览器
-    pub fn share_shell(&self, helper: &Peer, linker: Option<Linker>) -> io::Result<u64> {
+    /// 里面打开外部网页的日常浏览器交给 `linker`，绕过包装程序启动的 `claude` 等也拦下，由 `cli` 说明
+    pub fn share_shell(
+        &self,
+        helper: &Peer,
+        linker: Option<Linker>,
+        cli: &Path,
+    ) -> io::Result<u64> {
         let job = ShellJob::new()?;
+        let cli = cli.to_path_buf();
+        let refuse = move |pid, tool| direct::tell(&cli, pid, tool);
         let watch = linker
-            .map(|linker| links::watch(job.as_handle(), move |url| linker(&url)))
+            .map(|linker| links::watch_shell(job.as_handle(), move |url| linker(&url), refuse))
             .transpose()?;
         let handle = job.share(helper)?;
         self.2

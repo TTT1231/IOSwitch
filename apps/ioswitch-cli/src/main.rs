@@ -26,7 +26,7 @@ use args::Command;
 #[cfg(test)]
 use clean_env as _;
 use ioswitch_terminal::{
-    env, fence,
+    direct, env, fence,
     pipe::Wait,
     process::{self, Refused},
     protocol::{Reply, Request},
@@ -59,6 +59,11 @@ fn main() -> ExitCode {
         Some("__check") => return check::run(&args[1..]),
         Some(fence::COMMAND) => return fence_run(&args[1..]),
         Some("__path") => return path::run(&args[1..]),
+        Some(direct::COMMAND) if args.len() == 3 => {
+            let pid = args[1].to_str().and_then(|pid| pid.parse().ok());
+            let done = pid.map(|pid| direct::say(pid, &args[2].to_string_lossy()));
+            return ExitCode::from(u8::from(!matches!(done, Some(Ok(())))));
+        }
         Some("__close") => return close::run(&args[1..]),
         // 构建时生成 cli/ssh 和旁边的 cli/claude、cli/codex、cli/agy、cli/code
         Some("__shims") if args.len() == 2 => {

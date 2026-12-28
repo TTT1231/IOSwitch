@@ -36,7 +36,7 @@ use windows_sys::Win32::{
     UI::Shell::{ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE, AssocQueryStringW, CommandLineToArgvW},
 };
 
-use crate::process::Process;
+use crate::{account::Tool, direct, process::Process};
 
 /// 让认它的程序直接调用 `ioswitch.exe <网址>`
 const BROWSER: &str = "BROWSER";
@@ -331,14 +331,19 @@ pub fn open_new(pid: u32) -> io::Result<Process> {
     Process::open_with(pid, Process::CONTROL | PROCESS_SUSPEND_RESUME)
 }
 
-/// 结束刚启动的程序。先停住它，启动它的程序走完创建步骤后才结束，不然对方会报错
-pub fn stop_new(process: Process) {
+/// 停住 [`open_new`] 打开的程序
+pub(crate) fn pause(process: &Process) {
     // 第一次可能早于主线程创建，隔一会儿再停一次
     for _ in 0..3 {
         // SAFETY: 句柄具有挂起权限
         unsafe { NtSuspendProcess(process.raw()) };
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// 结束刚启动的程序。先停住它，启动它的程序走完创建步骤后才结束，不然对方会报错
+pub fn stop_new(process: Process) {
+    pause(&process);
     thread::spawn(move || {
         thread::sleep(SETTLE);
         process.kill(0);
@@ -358,6 +363,23 @@ impl Drop for Watch {
         // SAFETY: 端口在 self 存活期间有效
         unsafe { PostQueuedCompletionStatus(self.0.0.as_raw_handle(), 0, QUIT, ptr::null()) };
     }
+}
+
+/// 终端的 Shell 所在的作业：除了 [`watch`] 做的，绕过包装程序启动的 `claude` 等也结束，
+/// `refuse` 负责说明
+pub fn watch_shell(
+    job: impl AsHandle,
+    open: impl Fn(String) + Send + 'static,
+    refuse: impl Fn(u32, Tool) + Clone + Send + 'static,
+) -> io::Result<Watch> {
+    let default = default_browser();
+    watch_new(job, move |pid| {
+        if let Some(url) = intercept(pid, default.as_deref()) {
+            open(url);
+        } else if let Some(found) = direct::find(pid) {
+            found.refuse(refuse.clone());
+        }
+    })
 }
 
 /// 拦下作业里打开的日常浏览器，网址交给 `open`。要在作业里有进程之前调用

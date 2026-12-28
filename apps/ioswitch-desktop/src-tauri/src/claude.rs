@@ -130,7 +130,7 @@ impl Core {
         }
     }
 
-    /// 终端打开时的 `CLAUDE_CONFIG_DIR`，给不经过 `cli/claude` 的用，例如 `npx`。
+    /// 终端打开时的 `CLAUDE_CONFIG_DIR`，给不经过 `cli/claude` 又没拦住的用。
     /// 没有默认账号时放在一个文件下面，谁也建不出来
     pub fn claude_home(&self, profile: &str) -> PathBuf {
         let _data = self.use_web_data();

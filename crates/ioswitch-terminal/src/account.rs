@@ -20,6 +20,8 @@ pub enum Tool {
 
 /// 哪个终端，在里面再开的 Shell 也算它。VS Code 和桌面应用里没有
 pub const TERMINAL: &str = "IOSWITCH_TERMINAL";
+/// 包装程序启动过哪几个命令，用逗号隔开。里面没有的是绕过包装程序启动的，见 `direct`
+pub const STARTED: &str = "IOSWITCH_STARTED";
 /// 文件名里不能有它，用来隔开编号和位置
 const SPLIT: char = '*';
 
@@ -92,9 +94,23 @@ pub fn unpin(text: &str) -> Option<Account> {
     })
 }
 
+pub fn has_started(started: &str, tool: Tool) -> bool {
+    started.split(',').any(|name| name == tool.name())
+}
+
+/// 在 [`STARTED`] 里加上 `tool`
+pub fn add_started(started: &str, tool: Tool) -> String {
+    match started {
+        "" => tool.name().into(),
+        _ if has_started(started, tool) => started.into(),
+        _ => format!("{started},{}", tool.name()),
+    }
+}
+
 /// 新的环境里不能留着的
 pub(crate) fn is_own(key: &str) -> bool {
     key.eq_ignore_ascii_case(TERMINAL)
+        || key.eq_ignore_ascii_case(STARTED)
         || Tool::ALL
             .iter()
             .any(|tool| key.eq_ignore_ascii_case(tool.pin()))
@@ -116,6 +132,9 @@ mod tests {
         assert_eq!(unpin(text.to_str().unwrap()), Some(account));
         assert_eq!(unpin(""), None);
         assert!(vars.contains(&(env::CODEX_SQLITE, None)));
+        let started = add_started(&add_started("", Tool::Claude), Tool::Agy);
+        assert_eq!(add_started(&started, Tool::Claude), "claude,agy");
+        assert!(has_started(&started, Tool::Agy) && !has_started(&started, Tool::Codex));
         for (name, _) in vars.iter().take(1) {
             assert!(is_own(&name.to_lowercase()));
         }

@@ -17,7 +17,7 @@ use std::{
 };
 
 use ioswitch_terminal::{
-    claude, env, links,
+    claude, env, links, own,
     process::{Process, Suspended, same_file, spawn_app},
     webrtc,
 };
@@ -433,7 +433,8 @@ impl Shared {
     }
 }
 
-/// Claude 的 Code 页打开了用户目录，它启动的 Claude Code 会把用户原来的 `.claude` 当成项目的配置
+/// Claude 的 Code 页打开了用户目录，它启动的 Claude Code 会把用户原来的 `.claude` 当成项目的配置。
+/// 里面没有东西就不管
 fn working_at_home(pid: u32) -> Option<Process> {
     let process = links::open_new(pid).ok()?;
     let named = process.image().is_ok_and(|image| {
@@ -444,7 +445,8 @@ fn working_at_home(pid: u32) -> Option<Process> {
     let home = PathBuf::from(std::env::var_os("USERPROFILE")?);
     (named
         && claude::reads_project(&links::first_arguments(&process)?)
-        && claude::at_home(&links::folder(pid)?, &home))
+        && claude::at_home(&links::folder(pid)?, &home)
+        && own::claude(&home))
     .then_some(process)
 }
 

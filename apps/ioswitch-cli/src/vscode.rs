@@ -4,7 +4,7 @@
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
 use ioswitch_terminal::{
-    account::{Account, TERMINAL, Tool},
+    account::{Account, STARTED, TERMINAL, Tool},
     commands,
     env::profile_port,
     vscode::{self, NAME, Record},
@@ -112,6 +112,8 @@ fn use_accounts(accounts: &[(Tool, Account)], inside: bool) {
             std::env::set_var(vscode::INSIDE, "1");
         }
         std::env::remove_var(TERMINAL);
+        // 里面的终端也要直接敲
+        std::env::remove_var(STARTED);
     }
 }
 

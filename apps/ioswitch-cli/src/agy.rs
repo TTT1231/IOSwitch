@@ -34,7 +34,7 @@ fn launch(args: Vec<OsString>) -> Result<i32, String> {
     let skip = own.parent().unwrap_or(Path::new("."));
     let program = agy::find(&var("PATH"), &var("LOCALAPPDATA"), skip).ok_or("没有找到 agy")?;
     let account = account::ask(Tool::Agy)?;
-    account::apply(Tool::Agy, &account);
+    account::begin(Tool::Agy, &account);
     let mut all = vec![agy::data(&account.dir)];
     all.extend(args);
     start(&program, &all)

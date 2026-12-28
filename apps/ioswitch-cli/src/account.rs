@@ -6,7 +6,7 @@ use std::{
 };
 
 use ioswitch_terminal::{
-    account::{Account, TERMINAL, Tool, unpin},
+    account::{Account, STARTED, TERMINAL, Tool, add_started, unpin},
     env,
     pipe::Wait,
     protocol::{Code, Failure, Reply, Request},
@@ -86,6 +86,14 @@ pub fn defaults() -> Result<Vec<(Tool, Account)>, String> {
         Ok(_) => Err(client::INVALID_REPLY.into()),
         Err(error) => Err(unavailable(&error, connected)),
     }
+}
+
+/// 用这个账号启动 `tool`
+pub fn begin(tool: Tool, account: &Account) {
+    apply(tool, account);
+    let started = add_started(&variable(STARTED), tool);
+    // SAFETY: 这时还没有别的线程
+    unsafe { std::env::set_var(STARTED, started) };
 }
 
 /// 之后启动的程序都用这个账号

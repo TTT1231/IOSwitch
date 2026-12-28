@@ -11,7 +11,10 @@ use std::{
     time::Duration,
 };
 
-use ioswitch_terminal::process::{self, Process};
+use ioswitch_terminal::{
+    own,
+    process::{self, Process},
+};
 use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::{
@@ -49,42 +52,72 @@ pub(crate) fn fits(root: &Path) -> bool {
     home(root, "01234567").join(SOCKET).to_string_lossy().len() <= 107
 }
 
-/// 新账号的配置。`user` 是用户目录
-fn config(user: Option<&Path>) -> String {
+/// 新账号的配置
+fn config() -> String {
     // MCP 的登录默认存在 Windows 凭据管理器里，不分目录，几个账号会共用
-    let mut text = String::from(
-        "cli_auth_credentials_store = \"file\"\nmcp_oauth_credentials_store = \"file\"\n",
-    );
-    // 终端默认在用户目录打开。`codex` 会把当前文件夹下的 `.codex` 当成项目配置，
-    // 信任了用户目录，就把原来的 `.codex` 读进来了
-    if let Some(user) = user {
-        let user = user.to_string_lossy().replace('\\', r"\\");
-        text.push_str(&format!(
-            "\n[projects.\"{user}\"]\ntrust_level = \"untrusted\"\n"
-        ));
-    }
-    text.push_str(&format!("\n[windows]\nsandbox = \"{SANDBOX}\"\n"));
-    text
+    format!(
+        "cli_auth_credentials_store = \"file\"\nmcp_oauth_credentials_store = \"file\"\n\
+         \n[windows]\nsandbox = \"{SANDBOX}\"\n"
+    )
 }
 
-/// 目录不存在时 `codex` 不肯启动，要先建好。已经有的配置只管沙箱那一项
+/// 目录不存在时 `codex` 不肯启动，要先建好。已经有的配置只管沙箱和信不信任用户目录
 pub(crate) fn prepare(home: &Path) -> io::Result<()> {
+    let user = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    prepare_for(home, user.as_deref())
+}
+
+fn prepare_for(home: &Path, user: Option<&Path>) -> io::Result<()> {
+    let file = home.join("config.toml");
     fs::create_dir_all(home)?;
     let mut options = fs::File::options();
-    match options
-        .write(true)
-        .create_new(true)
-        .open(home.join("config.toml"))
-    {
-        Ok(mut file) => {
-            let user = std::env::var_os("USERPROFILE").map(PathBuf::from);
-            file.write_all(config(user.as_deref()).as_bytes())
-        }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            plain_sandbox(&home.join("config.toml"))
-        }
-        Err(error) => Err(error),
+    match options.write(true).create_new(true).open(&file) {
+        Ok(mut file) => file.write_all(config().as_bytes())?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => plain_sandbox(&file)?,
+        Err(error) => return Err(error),
     }
+    match user {
+        Some(user) => distrust(&file, user, own::codex(user)),
+        None => Ok(()),
+    }
+}
+
+/// 终端默认在用户目录打开。`codex` 会把当前文件夹下的 `.codex` 当成项目配置，信任了用户目录，
+/// 就把原来的 `.codex` 读进来了，所以里面有东西时不信任。没有东西时去掉这一项，由用户自己选
+fn distrust(file: &Path, user: &Path, used: bool) -> io::Result<()> {
+    const LEVEL: &str = "trust_level";
+    const NO: &str = "untrusted";
+    // 没有要去掉的，不能多建一个空的表
+    if !used && !fs::read_to_string(file)?.contains(NO) {
+        return Ok(());
+    }
+    let user = user.to_string_lossy();
+    edit(file, "projects", |projects| {
+        // Codex 自己记的是小写
+        let mut known: Vec<String> = projects
+            .iter()
+            .map(|(key, _)| key.to_owned())
+            .filter(|key| key.to_lowercase() == user.to_lowercase())
+            .collect();
+        if known.is_empty() && used {
+            known.push(user.clone().into_owned());
+        }
+        let mut changed = false;
+        for key in known {
+            let level = projects.get(&key).and_then(|item| item.get(LEVEL));
+            let level = level.and_then(Item::as_str);
+            if used && level != Some(NO) {
+                let mut own = toml_edit::Table::new();
+                own.insert(LEVEL, toml_edit::value(NO));
+                projects.insert(&key, Item::Table(own));
+                changed = true;
+            } else if !used && level == Some(NO) {
+                projects.remove(&key);
+                changed = true;
+            }
+        }
+        Ok(changed)
+    })
 }
 
 /// 打开 ChatGPT 前用，比终端多设工作文件夹。用户在 ChatGPT 里自己换过的不动，
@@ -483,7 +516,7 @@ mod tests {
         let file = dir.join("config.toml");
         let after = |text: &str| {
             fs::write(&file, text).unwrap();
-            prepare(&dir).unwrap();
+            prepare_for(&dir, None).unwrap();
             fs::read_to_string(&file).unwrap()
         };
         let kept = "# 我的\nmodel = \"x\"\n";
@@ -502,10 +535,49 @@ mod tests {
             assert_eq!(after(broken), broken);
         }
         fs::remove_file(&file).unwrap();
-        prepare(&dir).unwrap();
+        prepare_for(&dir, None).unwrap();
         let fresh = fs::read_to_string(&file).unwrap();
         assert_eq!(after(&fresh), fresh, "新配置里已经有了");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_user_folder_is_not_trusted_while_it_has_its_own_codex() {
+        let root = std::env::temp_dir().join(format!("ioswitch-trust-{}", std::process::id()));
+        let (dir, user) = (root.join("a.b"), root.join("me"));
+        fs::create_dir_all(user.join(".codex")).unwrap();
+        let file = dir.join("config.toml");
+        let level = |key: &Path| {
+            prepare_for(&dir, Some(&user)).unwrap();
+            let text = fs::read_to_string(&file).unwrap();
+            let config: DocumentMut = text.parse().unwrap();
+            let own = config.get("projects")?.get(&*key.to_string_lossy())?;
+            Some(own["trust_level"].as_str().unwrap().to_owned())
+        };
+        assert_eq!(level(&user), None, "原来的是空的也不信任");
+        assert!(!fs::read_to_string(&file).unwrap().contains("projects"));
+
+        let own = user.join(r".codex\config.toml");
+        fs::write(&own, "").unwrap();
+        assert_eq!(level(&user).as_deref(), Some("untrusted"));
+        let text = fs::read_to_string(&file).unwrap();
+        level(&user);
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        fs::remove_file(&own).unwrap();
+        assert_eq!(level(&user), None);
+
+        // 用户后来选了信任，原来的 `.codex` 才有东西。别的项目不动
+        let lower = PathBuf::from(user.to_string_lossy().to_lowercase());
+        let trusted = format!(
+            "[projects.'{}']\ntrust_level = \"trusted\"\n\n[projects.'d:\\x']\ntrust_level = \"untrusted\"\n",
+            lower.display()
+        );
+        fs::write(&file, trusted).unwrap();
+        assert_eq!(level(&lower).as_deref(), Some("trusted"));
+        fs::write(&own, "").unwrap();
+        assert_eq!(level(&lower).as_deref(), Some("untrusted"));
+        assert_eq!(level(Path::new(r"d:\x")).as_deref(), Some("untrusted"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

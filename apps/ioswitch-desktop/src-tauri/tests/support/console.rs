@@ -11,8 +11,9 @@ use std::{
 use windows_sys::Win32::{
     Foundation::ERROR_INVALID_FUNCTION,
     System::Console::{
-        AttachConsole, ENABLE_VIRTUAL_TERMINAL_INPUT, FreeConsole, GetConsoleMode, INPUT_RECORD,
-        KEY_EVENT, SetConsoleCtrlHandler, WriteConsoleInputW,
+        AttachConsole, COORD, ENABLE_VIRTUAL_TERMINAL_INPUT, FreeConsole, GetConsoleMode,
+        GetConsoleScreenBufferInfo, INPUT_RECORD, KEY_EVENT, ReadConsoleOutputCharacterW,
+        SetConsoleCtrlHandler, WriteConsoleInputW,
     },
 };
 
@@ -87,6 +88,43 @@ pub fn type_into(pid: u32, line: &str) {
     };
     assert!(ok != 0, "输入失败：{}", std::io::Error::last_os_error());
     detach();
+}
+
+/// 终端里现在显示的字，到光标那一行为止
+pub fn screen(pid: u32) -> String {
+    attach(pid);
+    let output = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("CONOUT$")
+        .unwrap();
+    let handle = output.as_raw_handle();
+    let mut shown = String::new();
+    // SAFETY: 句柄是控制台输出，缓冲区长度如实传入
+    unsafe {
+        let mut info = std::mem::zeroed();
+        assert!(GetConsoleScreenBufferInfo(handle, &mut info) != 0);
+        for row in 0..=info.dwCursorPosition.Y {
+            let mut line = vec![0u16; info.dwSize.X as usize];
+            let (at, mut read) = (COORD { X: 0, Y: row }, 0);
+            ReadConsoleOutputCharacterW(
+                handle,
+                line.as_mut_ptr(),
+                line.len() as u32,
+                at,
+                &mut read,
+            );
+            let mut line: Vec<char> = String::from_utf16_lossy(&line[..read as usize])
+                .chars()
+                .collect();
+            // 汉字占两格，有的系统两格都给
+            line.dedup_by(|a, b| a == b && !a.is_ascii());
+            shown.extend(line);
+            shown.push('\n');
+        }
+    }
+    detach();
+    shown
 }
 
 /// 等命令写好 `done`，之后 200 毫秒里控制台有没有停在 Git Bash 程序用的输入模式。

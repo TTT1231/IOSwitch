@@ -47,7 +47,7 @@ fn launch(args: Vec<OsString>) -> Result<i32, String> {
     {
         eprintln!("{text}");
     }
-    account::apply(Tool::Codex, &account);
+    account::begin(Tool::Codex, &account);
     let env: Vec<_> = std::env::vars_os().collect();
     if let Some(path) = codex::path(&env) {
         // SAFETY: 这时还没有别的线程

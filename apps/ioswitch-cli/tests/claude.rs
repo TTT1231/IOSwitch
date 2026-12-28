@@ -207,6 +207,29 @@ fn the_user_folder_is_opened_without_its_settings() {
     assert_eq!(world.received_in("home/proj", &["--bg"]).1, ["--bg"]);
 }
 
+/// 用户目录里没有原来的设置，或者只有安装时自动建的，就没有什么会读错，后台会话照常开
+#[test]
+fn an_untouched_user_folder_is_not_restricted() {
+    let world = World::new();
+    let bg = || world.received_in("home", &["--bg", "x"]);
+    let same = ("home".to_owned(), vec!["--bg".to_owned(), "x".to_owned()]);
+    assert_eq!(bg(), same);
+    std::fs::create_dir_all(world.0.join("home/.claude/skills")).unwrap();
+    assert_eq!(bg(), same);
+    world.write(
+        "home/.claude/settings.json",
+        r#"{"autoUpdatesChannel":"latest"}"#,
+    );
+    assert_eq!(bg(), same);
+    // 平常的会话选了不再询问，还是记在账号自己的数据里
+    let (_, got) = world.received_in("home", &["-p", "x"]);
+    assert_eq!(got[0], "--project-config-root");
+    // 几个账号会一起用到
+    world.write("home/.claude/skills/a/SKILL.md", "");
+    let output = world.run_in("home", &["--bg", "x"]);
+    assert_eq!(output.status.code(), Some(1));
+}
+
 /// 卸载了 Claude Code 但终端还开着
 #[test]
 fn a_missing_claude_is_explained() {

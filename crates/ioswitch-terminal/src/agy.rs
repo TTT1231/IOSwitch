@@ -14,14 +14,17 @@ pub const FILES: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
 /// 账号目录里放数据的
 pub const FOLDER: &str = ".gemini";
 
+/// 指定数据目录的参数。官方文档没有写，要是以后没了，`agy` 会报错，不会用错账号
+pub const DATA: &str = "--gemini_dir=";
+
 /// `cli/agy`，和 ioswitch.exe 放在一起
 pub fn dir(cli: &Path) -> PathBuf {
     cli.with_file_name(NAME)
 }
 
-/// 指定数据目录，要放在子命令前面。官方文档没有写，要是以后没了，`agy` 会报错，不会用错账号
+/// 用 `dir` 里的数据，要放在子命令前面
 pub fn data(dir: &Path) -> OsString {
-    let mut arg = OsString::from("--gemini_dir=");
+    let mut arg = OsString::from(DATA);
     arg.push(dir);
     arg
 }
