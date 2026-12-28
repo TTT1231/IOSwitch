@@ -17,7 +17,7 @@ use crate::{
 /// `ioswitch __direct <进程> <命令>`：在那个进程的窗口里说一句。桌面端自己没有控制台
 pub const COMMAND: &str = "__direct";
 /// 只看版本和安装，用不到账号的数据。安装脚本会这样启动它们
-const HARMLESS: [&str; 6] = ["--version", "-v", "-V", "--help", "-h", "install"];
+pub const HARMLESS: [&str; 6] = ["--version", "-v", "-V", "--help", "-h", "install"];
 
 /// 刚启动、已经停住的程序
 pub struct Direct {

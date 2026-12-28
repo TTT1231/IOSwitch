@@ -3,7 +3,7 @@
 //! VS Code 的 Claude 插件也从这里启动。参数怎么算见 `ioswitch_terminal::claude`。
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -11,7 +11,8 @@ use std::{
 use ioswitch_terminal::{
     account::Tool,
     claude::{self, Home, NAME},
-    env::{profile_port, targets},
+    direct,
+    env::{self, profile_port, targets},
     vscode,
 };
 
@@ -53,6 +54,10 @@ fn launch(mut args: Vec<OsString>) -> Result<i32, String> {
         )
         .ok_or("没有找到 claude")?,
     };
+    let first = args.first().map(|arg| arg.to_string_lossy());
+    if !first.is_some_and(|arg| direct::HARMLESS.contains(&&*arg)) {
+        supervised(&home)?;
+    }
     let account = account::ask(Tool::Claude)?;
     account::begin(Tool::Claude, &account);
     // 项目的配置从哪里读
@@ -86,6 +91,21 @@ fn launch(mut args: Vec<OsString>) -> Result<i32, String> {
         args.splice(0..0, [claude::ROOT.into(), root.into()]);
     }
     start(&program, &args)
+}
+
+/// `ioswitch -c` 打开前不看节点适不适合 Claude，停止档案、IP 变了也不关，所以不让用。
+/// VS Code 看第一次从哪里打开的，之后的窗口都在那一个里
+fn supervised(home: &OsStr) -> Result<(), String> {
+    let vscode = !variable(vscode::INSIDE).is_empty();
+    match vscode::opened(&vscode::data(home)).filter(|_| vscode) {
+        Some(opened) if opened.plain => Err(
+            "这个 VS Code 是从 ioswitch -c 打开的，用不了 Claude Code。全部关掉，再从受管终端敲 code".into(),
+        ),
+        None if !variable(env::CONNECTION).is_empty() => {
+            Err("这里用不了 claude。执行 ioswitch -c --managed 打开受管终端，再敲 claude".into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// VS Code 的插件把它自带的 Claude Code 放在第一个参数

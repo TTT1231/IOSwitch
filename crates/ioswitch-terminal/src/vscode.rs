@@ -119,6 +119,9 @@ pub struct Record {
     pub node: String,
     #[serde(default)]
     pub accounts: Vec<(Tool, Account)>,
+    /// 从 `ioswitch -c` 里打开的。停止档案、IP 变了都不会关，里面不能用 Claude Code
+    #[serde(default)]
+    pub plain: bool,
 }
 
 impl Record {
@@ -691,6 +694,7 @@ mod tests {
             port,
             node: node.into(),
             accounts: vec![(Tool::Codex, Account::default())],
+            plain: false,
         };
         let claude = Path::new(r"C:\cli\claude\claude.exe");
         prepare(&data, &usual, &line("US01", 7890), None, claude).unwrap();

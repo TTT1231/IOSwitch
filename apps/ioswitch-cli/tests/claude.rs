@@ -77,6 +77,10 @@ impl World {
     }
 
     fn run_in(&self, cwd: &str, args: &[&str]) -> Output {
+        self.run_with(cwd, args, &[])
+    }
+
+    fn run_with(&self, cwd: &str, args: &[&str], vars: &[(&str, &str)]) -> Output {
         let own = self.0.join(r"cli\claude");
         let rest = std::env::var_os("PATH").unwrap_or_default();
         let dirs = [own.clone(), self.0.join("npm")];
@@ -90,7 +94,9 @@ impl World {
             .env("IOSWITCH_DESKTOP", std::env::current_exe().unwrap())
             .env_remove("IOSWITCH_CLAUDE_ACCOUNT")
             .env_remove("IOSWITCH_VSCODE")
+            .env_remove("IOSWITCH_CONNECTION")
             .env("http_proxy", PROXY)
+            .envs(vars.iter().copied())
             .current_dir(self.0.join(cwd))
             .creation_flags(NO_WINDOW)
             .output()
@@ -205,6 +211,47 @@ fn the_user_folder_is_opened_without_its_settings() {
     }
     std::fs::create_dir_all(world.0.join("home/proj")).unwrap();
     assert_eq!(world.received_in("home/proj", &["--bg"]).1, ["--bg"]);
+}
+
+/// `ioswitch -c` 里不让用，从它打开的 VS Code 里的插件和终端也一样。从受管终端打开的照常
+#[test]
+fn claude_needs_a_managed_terminal() {
+    let world = World::new();
+    let plain = ("IOSWITCH_CONNECTION", "v1:a:b");
+    let refused = |vars: &[(&str, &str)], part: &str| {
+        let output = world.run_with("work", &["-p", "x"], vars);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let shown = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(shown.contains(part), "{shown}");
+    };
+    refused(&[plain], "ioswitch -c --managed");
+    let version = world.run_with("work", &["--version"], &[plain]);
+    assert_eq!(version.status.code(), Some(3), "只看版本的不拦");
+
+    // 当作开着的 VS Code，按文件名认
+    let program = world.0.join("Code.exe");
+    std::fs::copy(std::env::var_os("ComSpec").unwrap(), &program).unwrap();
+    let mut opened = Command::new(&program)
+        .args(["/d", "/k"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .creation_flags(NO_WINDOW)
+        .spawn()
+        .unwrap();
+    world.write("home/.ioswitch/vscode/code.lock", &opened.id().to_string());
+    let record = |plain: bool| {
+        let text = format!(r#"{{"port":7890,"node":"US01","plain":{plain}}}"#);
+        world.write("home/.ioswitch/vscode/ioswitch.json", &text);
+    };
+    let inside = ("IOSWITCH_VSCODE", "1");
+    record(true);
+    refused(&[inside], "从受管终端敲 code");
+    record(false);
+    // 后来从 `ioswitch -c` 里敲 code 开的窗口，也在受管的那一个里
+    let output = world.run_with("work", &["-p", "x"], &[inside, plain]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    opened.kill().unwrap();
+    opened.wait().unwrap();
 }
 
 /// 卸载了 Claude Code 但终端还开着

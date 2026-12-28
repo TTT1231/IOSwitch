@@ -6,7 +6,7 @@ use std::{ffi::OsString, path::Path, process::ExitCode};
 use ioswitch_terminal::{
     account::{Account, STARTED, TERMINAL, Tool},
     commands,
-    env::profile_port,
+    env::{self, profile_port},
     vscode::{self, NAME, Record},
 };
 
@@ -67,6 +67,10 @@ fn launch(args: Vec<OsString>) -> Result<i32, String> {
                 home: &home,
                 local: &var("LOCALAPPDATA"),
             };
+            // 从 `ioswitch -c` 打开的里面用不了 Claude Code
+            if tool == Tool::Claude && opened.plain {
+                return false;
+            }
             vscode::plugged(tool, &home) || commands::find(tool.name(), &places, skip).is_some()
         };
         if !vscode::quiet(&args)
@@ -81,6 +85,7 @@ fn launch(args: Vec<OsString>) -> Result<i32, String> {
             port,
             node: std::env::var(vscode::NODE).unwrap_or_else(|_| vscode::PLAIN.into()),
             accounts: now,
+            plain: !variable(env::CONNECTION).is_empty(),
         };
         let usual = Path::new(&var("APPDATA")).join(r"Code\User");
         let integration = vscode::integration(&program);

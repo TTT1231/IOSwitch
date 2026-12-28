@@ -352,6 +352,8 @@ impl Core {
             && !account.id.is_empty()
             && account.id != now
             && (installed || vscode::plugged(tool, &home))
+            // 从 `ioswitch -c` 打开的里面用不了 Claude Code
+            && !(opened.plain && tool == Tool::Claude)
         {
             add(account.name.clone(), 0, true);
         }

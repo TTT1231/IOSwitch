@@ -232,7 +232,7 @@ fn nothing(sign_in: Option<&'static str>) -> Switched {
 }
 
 /// `claude`、`codex` 和 `agy` 在同一个终端里来回换，每次都是现在的默认账号；换过的说一句，没换过的不说。
-/// 没登录过的说要登录。受管终端和 `ioswitch -c` 一样，几个平台互不影响
+/// 没登录过的说要登录。受管终端和 `ioswitch -c` 一样，只是后者不让用 `claude`。几个平台互不影响
 #[test]
 fn switching_takes_effect_on_the_next_command() {
     let lab = Lab::new(&["claude", "codex", "agy"]);
@@ -256,8 +256,15 @@ fn switching_takes_effect_on_the_next_command() {
     assert_eq!([lab.used("codex-1"), lab.used("codex-p1")], [&*a, &a]);
     assert_eq!(lab.used("agy-1"), x);
     type_into(managed, &say("claude 1", "claude1"));
+    assert_eq!(lab.used("claude-1"), c);
     enter("claude p1");
-    assert_eq!([lab.used("claude-1"), lab.used("claude-p1")], [&*c, &c]);
+    assert!(!lab.ran("claude-p1"), "ioswitch -c 里也能用 claude");
+    assert!(lab.said("plain-claudep1").contains("--managed"));
+    // 照提示做，在里面就能打开，不用先退出
+    let open = format!("@\"{}\" -c --managed\r\n", lab.desktop.cli.display());
+    fs::write(lab.world.dir.join("open.cmd"), open).unwrap();
+    enter("open.cmd");
+    assert!(lab.said("plain-open.cmd").contains("已打开受管终端"));
     lab.said("claude1");
     assert!(!lab.said("first").contains("IOSwitch"), "没换过也说了");
 
@@ -287,8 +294,7 @@ fn switching_takes_effect_on_the_next_command() {
 
     assert_eq!(lab.switch(&d), nothing(Some("claude")));
     type_into(managed, &say("claude 2", "claude2"));
-    enter("claude p2");
-    assert_eq!([lab.used("claude-2"), lab.used("claude-p2")], [&*d, &d]);
+    assert_eq!(lab.used("claude-2"), d);
     assert!(lab.said("claude2").contains("现在用的是 丑"));
     let login = lab.world.dir.join("browsers").join(&c);
     fs::write(login.join(r".claude\.credentials.json"), "").unwrap();
