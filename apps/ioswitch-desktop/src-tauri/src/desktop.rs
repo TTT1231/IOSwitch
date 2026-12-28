@@ -104,6 +104,8 @@ impl Core {
                 url,
                 link: self.own_browser(&account.id),
                 at_home: (account.kind == Platform::Claude).then(|| self.tell_at_home(&account.id)),
+                unguarded: (account.kind == Platform::Claude)
+                    .then(|| self.tell_unguarded(&account.id)),
                 account: account.id,
             })
             .map_err(|error| error.to_string())
@@ -161,6 +163,18 @@ impl Core {
             }
             if let Some(core) = core.upgrade() {
                 core.report_failure(Failed::Home, id.clone(), "换一个文件夹".into());
+                core.show();
+            }
+        })
+    }
+
+    fn tell_unguarded(self: &Arc<Self>, id: &str) -> Arc<dyn Fn() + Send + Sync> {
+        let core: Weak<Self> = Arc::downgrade(self);
+        let id = id.to_owned();
+        Arc::new(move || {
+            if let Some(core) = core.upgrade() {
+                let why = "「直连Claude防护」没有开着".into();
+                core.report_failure(Failed::Unguarded, id.clone(), why);
                 core.show();
             }
         })

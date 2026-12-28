@@ -289,7 +289,12 @@ export interface Snapshot {
     browsers_dir: string;
     browsers_moved: boolean;
     /** 自动打开时没能打开的：网页版、桌面应用，和桌面应用里点开的网页。`seq` 递增 */
-    web_failures: { seq: number; what: "web" | "desktop" | "link" | "home"; account: string; message: string }[];
+    web_failures: {
+        seq: number;
+        what: "web" | "desktop" | "link" | "home" | "unguarded";
+        account: string;
+        message: string;
+    }[];
     /** 终端里打开的网页，等用户选账号。认不出平台时 `kind` 为空，只是打开浏览器时 `host` 是空的 */
     link: { seq: number; host: string; path: string; kind: Platform | null } | null;
     /** 最近一次拦下从外面打开的桌面应用，`seq` 递增 */

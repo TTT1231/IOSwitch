@@ -44,7 +44,7 @@ pub(crate) use config::WEB_HOST;
 pub use config::render;
 pub(crate) use desktop::scheme;
 pub use desktop::{DesktopState, Guard, Launch as DesktopLaunch, Options as DesktopOptions};
-use ioswitch_terminal::fence::{Fence, Problem, Watch};
+use ioswitch_terminal::fence::{Fence, Problem, Watch, claude_blocked};
 pub use ioswitch_terminal::protocol::Shell;
 use ioswitch_terminal::zone::Keeper;
 use process::{Apps, Job};
@@ -160,6 +160,8 @@ pub struct Settings {
     pub later: Option<PathBuf>,
     /// 测试用：替换断网保护的核对
     pub fence: Option<Fence>,
+    /// 「直连Claude防护」开着没有
+    pub claude_guard: Arc<dyn Fn() -> bool + Send + Sync>,
     /// 账号网页版的浏览器
     pub browser: crate::browser::Options,
     /// ChatGPT 桌面应用
@@ -214,6 +216,7 @@ impl Settings {
             cli: None,
             later: None,
             fence: None,
+            claude_guard: Arc::new(|| claude_blocked() == Some(true)),
             browser: crate::browser::Options::default(),
             desktop: DesktopOptions::default(),
             antigravity: DesktopOptions::default(),

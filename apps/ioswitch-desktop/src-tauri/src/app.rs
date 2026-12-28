@@ -978,8 +978,19 @@ impl Core {
         })
     }
 
-    /// 请求管理员确认，打开或关掉对直连 Claude 的拦截
+    /// 请求管理员确认，打开或关掉对直连 Claude 的拦截。Claude 桌面应用要靠它，开着时不让关
     pub fn set_block_claude(&self, on: bool) -> Result<(), String> {
+        let open = self.manager.state().desktop;
+        let used = || {
+            let inner = lock(&self.inner);
+            let mut accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
+            accounts.any(|account| {
+                account.kind == Platform::Claude && open.iter().any(|own| own.account == account.id)
+            })
+        };
+        if !on && used() {
+            return Err("请先关掉打开着的 Claude 桌面应用".into());
+        }
         fence::request_block_claude(self.cli()?, on).map_err(|refused| match refused {
             Refused::Cancelled => "没有管理员确认，没有更改".into(),
             Refused::Failed(_) => "没有改成，请重试".into(),
