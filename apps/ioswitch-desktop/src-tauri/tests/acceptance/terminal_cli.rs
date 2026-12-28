@@ -1581,8 +1581,10 @@ fn terminal_cli_cmd_shows_nothing_before_the_first_prompt() {
         text.contains("返回原终端。(IOSwitch)"),
         "提示符前有多余的文字：{text}"
     );
-    // SAFETY: 结束测试自己启动的原 Shell
-    unsafe { windows_sys::Win32::System::Threading::TerminateProcess(parent.as_raw_handle(), 0) };
+    // 先退出子 Shell 再退出原 Shell，否则它们还占着临时目录
+    type_into(pid, "exit");
+    type_into(pid, "exit");
+    assert!(wait(|| !alive(pid)), "Cmd 没有退出");
 }
 
 /// 以管理员身份运行程序，会弹出 UAC，要人点「是」。`wait` 时等程序结束。
