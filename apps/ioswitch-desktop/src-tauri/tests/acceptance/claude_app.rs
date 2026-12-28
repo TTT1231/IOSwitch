@@ -17,8 +17,6 @@ use super::{
     *,
 };
 
-const LINK: &str = "claude://login/done";
-
 /// 第一次启动后一直开着；再启动只记下链接就退出，和真的一样。放了 `home` 就像 Code 页那样，
 /// 在用户目录里启动 Claude Code，放了 `project` 就在别的文件夹里
 fn stand_in(world: &World) -> DesktopOptions {
@@ -105,26 +103,33 @@ fn claude_links_in_the_web_go_to_the_account() {
     });
     let core = &apps.core;
     let fake = apps.world.dir.join("Claude.exe");
-    let args = format!("/d /k rem {LINK}");
     let (claude, gpt) = (
         apps.add(Platform::Claude, "一号"),
         apps.add(Platform::Gpt, "一号"),
     );
-    let click = |id: &str| {
+    // 每次登录的链接都不一样。同一个的，一秒内只算一次
+    let click = |id: &str, link: &str| {
         core.open_web(id).unwrap();
         let web = apps.dir(id).join(Browser::Edge.folder());
         assert!(wait(|| !apps.using(&web).is_empty()));
         // 先让它看过一遍已经开着的
         thread::sleep(Duration::from_millis(300));
-        let started = spawn_under(apps.using(&web)[0], &fake, &args);
+        let started = spawn_under(apps.using(&web)[0], &fake, &format!("/d /k rem {link}"));
         assert!(wait(|| !started.alive()), "真的运行起来了");
     };
     let link = apps.dir(&claude).join("link.txt");
-    let handed = || fs::read_to_string(&link).is_ok_and(|text| text.trim() == format!("-- {LINK}"));
     for guard in [true, false] {
         core.set_guard_app(Platform::Claude, guard).unwrap();
-        click(&claude);
-        assert!(wait_long(handed), "链接没有交给账号的窗口");
+        let own = format!("claude://login/{guard}");
+        click(&claude, &own);
+        let handed =
+            || fs::read_to_string(&link).is_ok_and(|text| text.trim() == format!("-- {own}"));
+        assert!(
+            wait_long(handed),
+            "链接没有交给账号的窗口：{:?} {:?}",
+            core.snapshot().outside,
+            core.snapshot().web_failures.len()
+        );
         assert!(wait(|| apps.open_ones() == [claude.clone()]));
         fs::remove_file(&link).unwrap();
     }
@@ -132,7 +137,7 @@ fn claude_links_in_the_web_go_to_the_account() {
     assert!(core.snapshot().web_failures.is_empty());
 
     core.set_guard_app(Platform::Claude, true).unwrap();
-    click(&gpt);
+    click(&gpt, "claude://login/other");
     let told = || core.snapshot().outside.map(|outside| outside.kind);
     assert!(wait(|| told() == Some(Platform::Claude)), "没有说一声");
     assert!(!link.exists());
