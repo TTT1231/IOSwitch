@@ -17,7 +17,7 @@ use std::{
 };
 
 use ioswitch_terminal::{
-    claude, env, links,
+    claude, cowork, env, links,
     process::{Process, Suspended, same_file, spawn_app},
     webrtc,
 };
@@ -60,6 +60,8 @@ pub struct Options {
     pub close: Duration,
     /// 拦哪些不从 IOSwitch 打开的。测试默认不拦，免得关掉电脑上开着的
     pub guard: Guard,
+    /// Cowork 虚拟机的文件放在哪，测试用。为空时看 Claude 是怎么装的
+    pub cowork: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +143,7 @@ impl Default for Options {
             args: vec![],
             close: Duration::from_secs(5),
             guard: Guard::Off,
+            cowork: None,
         }
     }
 }
@@ -165,6 +168,27 @@ impl Options {
             }),
         };
         self.program.clone().or_else(installed)
+    }
+
+    /// `program` 的 Cowork 虚拟机文件要放在哪
+    pub(crate) fn cowork(&self, program: &Path) -> Option<PathBuf> {
+        let store = program.to_string_lossy().to_lowercase();
+        let usual = match store.contains(r"\windowsapps\") {
+            true => cowork::store(),
+            false => cowork::own(),
+        };
+        self.cowork.clone().or(usual)
+    }
+
+    /// 可能放过 Cowork 虚拟机文件的地方
+    pub(crate) fn coworks(&self) -> Vec<PathBuf> {
+        match &self.cowork {
+            Some(place) => vec![place.clone()],
+            None => [cowork::store(), cowork::own()]
+                .into_iter()
+                .flatten()
+                .collect(),
+        }
     }
 }
 

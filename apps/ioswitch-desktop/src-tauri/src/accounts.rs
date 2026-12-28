@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ioswitch_terminal::erase;
+use ioswitch_terminal::{cowork, erase};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -262,6 +262,13 @@ impl Core {
         }
         moved.finish();
         clean(&old);
+        let places = self.manager.settings().claude.coworks();
+        for id in ids {
+            cowork::follow(
+                &places,
+                &new.join(&id).join(format!("{}{id}", cowork::NAME)),
+            );
+        }
         Ok(())
     }
 
@@ -270,6 +277,12 @@ impl Core {
         self.stop_claude_services();
         self.stop_codex_services();
         files::sweep(&self.browsers_dir());
+        self.sweep_cowork();
+    }
+
+    /// 已经删掉的 Claude 账号，它的 Cowork 虚拟机的文件
+    pub(crate) fn sweep_cowork(&self) {
+        cowork::sweep(&self.manager.settings().claude.coworks());
     }
 
     pub(crate) fn browser_entries(saved: &Saved) -> Vec<BrowserEntry> {
@@ -388,7 +401,10 @@ impl Core {
         if let Some(gone) = gone {
             match result {
                 // 没删完的下次打开软件时接着删
-                Ok(()) => drop(files::delete(&gone)),
+                Ok(()) => {
+                    let _ = files::delete(&gone);
+                    self.sweep_cowork();
+                }
                 Err(_) => files::unretire(&gone),
             }
         }

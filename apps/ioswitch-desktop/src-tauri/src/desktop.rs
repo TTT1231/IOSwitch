@@ -8,7 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ioswitch_terminal::account::{self, Tool};
+use ioswitch_terminal::{
+    account::{self, Tool},
+    cowork,
+};
 use tauri::State;
 
 use crate::{
@@ -24,7 +27,7 @@ const CHATGPT: &str = "Codex";
 const ANTIGRAVITY: &str = "Antigravity";
 /// Claude 的后台服务全电脑只有一个，Cowork 的虚拟机按这个文件夹的名字分，不看完整路径。
 /// 名字一样，几个账号和从外面打开的会用同一个虚拟机，所以带上编号
-const CLAUDE: &str = "Claude-";
+const CLAUDE: &str = cowork::NAME;
 
 /// 在它里面敲同一个平台的命令，用的也是这个账号，不看默认的是谁
 fn pinned(tool: Tool, id: &str, dir: &Path) -> Vec<(String, String)> {
@@ -55,8 +58,8 @@ impl Core {
                 .cloned()
                 .ok_or("这个账号已经不存在")?
         };
-        let program = self.manager.settings().desktop_of(account.kind);
-        let program = program.find(account.kind).ok_or(match account.kind {
+        let options = self.manager.settings().desktop_of(account.kind);
+        let program = options.find(account.kind).ok_or(match account.kind {
             Platform::Gpt => "没有找到 ChatGPT，请先从微软商店安装",
             Platform::Claude => "没有找到 Claude，请先安装",
             Platform::Gemini => "没有找到 Antigravity，请先安装",
@@ -82,8 +85,12 @@ impl Core {
                     let home = claude::home(&root, &account.id);
                     let mut vars = pinned(Tool::Claude, &account.id, &home);
                     vars.push(("LOCALAPPDATA".into(), text(&claude::local(&own))));
-                    claude::prepare(&home)
-                        .map(|()| (own.join(format!("{CLAUDE}{}", account.id)), vars))
+                    let data = own.join(format!("{CLAUDE}{}", account.id));
+                    if let Some(place) = options.cowork(&program) {
+                        // 放不了时只是 Cowork 的虚拟机启动不了，别的照常用
+                        let _ = cowork::prepare(&place, &data);
+                    }
+                    claude::prepare(&home).map(|()| (data, vars))
                 }
                 Platform::Gemini => gemini::prepare(&own).map(|()| {
                     let mut vars = gemini::desktop_vars(&own);

@@ -1156,6 +1156,7 @@ impl Core {
             // 没删完的下次打开软件时接着删
             let _ = files::delete(&dir);
         }
+        self.sweep_cowork();
         Ok(())
     }
 
