@@ -211,6 +211,14 @@ impl Core {
         if new.starts_with(&old) || old.starts_with(&new) {
             return Err(UNUSABLE.into());
         }
+        let ids: Vec<_> = {
+            let inner = lock(&self.inner);
+            let accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
+            accounts.map(|account| account.id.clone()).collect()
+        };
+        if ids.iter().any(|id| self.running_tools(id)) {
+            return Err(BUSY.into());
+        }
         self.drop_codex_services();
         // 自己选的位置别的 Windows 用户可能读得到，只留给当前用户
         let made = match custom {
@@ -354,6 +362,9 @@ impl Core {
         let root = self.ready_browsers_dir()?;
         self.manager.close_browser(id);
         self.manager.close_desktop(id);
+        if self.running_tools(id) {
+            return Err(BUSY.into());
+        }
         codex::stop_service(&root, id);
         let gone = files::retire(&root, id).map_err(|_| BUSY.to_string())?;
         let result = self.update(|saved| {
@@ -382,6 +393,9 @@ impl Core {
         let accounts = lock(&self.inner).saved.find(profile)?.accounts.clone();
         if accounts.is_empty() {
             return Ok(vec![]);
+        }
+        if accounts.iter().any(|own| self.running_tools(&own.id)) {
+            return Err(BUSY.into());
         }
         let root = self.ready_browsers_dir()?;
         let mut gone = vec![];

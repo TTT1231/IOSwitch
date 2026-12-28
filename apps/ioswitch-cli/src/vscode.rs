@@ -119,8 +119,8 @@ fn differs(
     used: impl Fn(Tool) -> bool,
 ) -> Option<String> {
     let (tool, next) = now.iter().find(|(tool, next)| {
-        let same = |old: &Account| old.id == next.id;
-        !opened.account(*tool).is_some_and(same) && used(*tool)
+        let old = opened.account(*tool).map_or("", |old| &old.id);
+        old != next.id && used(*tool)
     })?;
     Some(match opened.account(*tool) {
         Some(old) if !old.id.is_empty() => {
