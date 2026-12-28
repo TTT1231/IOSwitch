@@ -135,7 +135,8 @@ fn agy_real_answers_with_a_lent_login() {
     assert!(!started.exists(), "启动了用户配的 MCP 程序");
 }
 
-/// 真的 `agy`，没登录：在受管终端里敲，数据放进默认账号的目录，登录网页问用哪个账号打开
+/// 真的 `agy`，没登录：在受管终端里敲，数据放进默认账号的目录，登录网页问用哪个账号打开。
+/// 就在用户目录里敲，原来的 `.gemini` 里有登录，也不用、不改
 #[test]
 #[ignore = "要装 agy"]
 fn agy_real_signs_in_through_the_account_page() {
@@ -153,10 +154,17 @@ fn agy_real_signs_in_through_the_account_page() {
     let (desktop, profile, _) = desktop(&mut world);
     let core: &Core = &desktop.core;
     core.set_webrtc_guard(false).unwrap();
+    let home = world.dir.join("home");
+    let own = home.join(r".gemini\antigravity-cli");
+    fs::create_dir_all(&own).unwrap();
+    let old = own.join("antigravity-oauth-token");
+    fs::write(&old, "原来的").unwrap();
+    // SAFETY: nextest 每个用例一个进程，桌面端把自己的环境交给终端
+    unsafe { std::env::set_var("USERPROFILE", &home) };
     let id = core
         .add_account(&profile, Platform::Gemini, "一号", Browser::Edge)
         .unwrap();
-    let app = shell_app("cmd", cmd(), &world.dir);
+    let app = shell_app("cmd", cmd(), &home);
     let network = core.network();
     let pid = network
         .launch_terminal(&app, Shell::Cmd, None, None)
@@ -178,4 +186,8 @@ fn agy_real_signs_in_through_the_account_page() {
     let data = world.dir.join("browsers").join(&id);
     assert!(data.join(r".gemini\antigravity-cli").is_dir());
     core.stop().unwrap();
+    assert_eq!(fs::read_to_string(old).unwrap(), "原来的");
+    for dir in [&own, own.parent().unwrap()] {
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1, "动了原来的");
+    }
 }
