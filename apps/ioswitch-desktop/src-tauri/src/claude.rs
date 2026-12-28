@@ -52,6 +52,16 @@ pub(crate) fn prepare(home: &Path) -> io::Result<()> {
     }
 }
 
+/// 记着完整路径的文件：装了哪些插件、在哪，和设置里写的程序。换数据的位置后要跟着改，不然插件用不了
+pub(crate) fn records(account: &Path) -> Vec<PathBuf> {
+    let home = account.join(FOLDER);
+    let mut files = vec![home.join("settings.json"), home.join(".claude.json")];
+    let plugins = fs::read_dir(home.join("plugins")).into_iter().flatten();
+    files.extend(plugins.flatten().map(|entry| entry.path()));
+    files.retain(|file| file.is_file() && file.extension().is_some_and(|ext| ext == "json"));
+    files
+}
+
 /// 是后台服务，或者它开的控制台。会话由它们启动
 fn is_service(args: &[String]) -> bool {
     args.first().is_some_and(|arg| arg == "daemon") || args.iter().any(|arg| arg == "--bg-pty-host")

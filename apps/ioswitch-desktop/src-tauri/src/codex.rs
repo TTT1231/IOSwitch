@@ -17,6 +17,7 @@ use toml_edit::{DocumentMut, Item, TableLike};
 use crate::{
     accounts::Platform,
     app::{Core, lock},
+    claude,
     network::Homes,
     quota::sessions,
     sqlite,
@@ -366,7 +367,7 @@ fn repath_databases(home: &Path, old: &str, new: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// 账号数据从 `from` 搬到 `to` 以后，改 Codex 和 ChatGPT 记着的位置。它们记的是完整路径，
+/// 账号数据从 `from` 搬到 `to` 以后，改 Codex、ChatGPT 和 Claude Code 记着的位置。它们记的是完整路径，
 /// 不改的话项目找不到，接着聊以前的对话时还在旧文件夹里干活
 pub(crate) fn repath(from: &Path, to: &Path) -> io::Result<()> {
     let own = |root: &Path, id: &std::ffi::OsStr| root.join(id).to_string_lossy().into_owned();
@@ -379,6 +380,9 @@ pub(crate) fn repath(from: &Path, to: &Path) -> io::Result<()> {
             let old = own(from, &id);
             repath_databases(&home, &old, &new)?;
             repath_files(&home, &old, &new)?;
+            for file in claude::records(&account.path()) {
+                repath_file(&file, &old, &new)?;
+            }
         }
     }
     Ok(())
@@ -660,7 +664,8 @@ mod tests {
         let new = home(&to, id);
         let chats = new.join(r"sessions\2026\12\27");
         let suggest = new.join(r"ambient-suggestions\x");
-        for dir in [&chats, &suggest, &new.join(r"plugins\a\b")] {
+        let claude = to.join(id).join(r".claude\plugins");
+        for dir in [&chats, &suggest, &new.join(r"plugins\a\b"), &claude] {
             fs::create_dir_all(dir).unwrap();
         }
         // 各种写法都有：普通的、JSON 里的、再套一层的、斜杠的、带前缀的、大小写不同的
@@ -680,6 +685,8 @@ mod tests {
             new.join(r"plugins\a\b\.mcp.json"),
             suggest.join("ambient-suggestions.json"),
             chats.join("rollout-a.jsonl"),
+            to.join(id).join(".claude/settings.json"),
+            to.join(id).join(".claude/plugins/installed_plugins.json"),
         ];
         for file in &files {
             fs::write(file, &before).unwrap();
@@ -732,9 +739,8 @@ mod tests {
         // 搬不成要退回去时，再改回来
         fs::rename(&to, &from).unwrap();
         repath(&to, &from).unwrap();
-        let back = home(&from, id);
         for file in &files {
-            let file = back.join(file.strip_prefix(&new).unwrap());
+            let file = from.join(id).join(file.strip_prefix(to.join(id)).unwrap());
             assert_eq!(fs::read_to_string(file).unwrap(), before);
         }
         fs::rename(&from, &to).unwrap();
