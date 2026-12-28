@@ -195,9 +195,12 @@ fn switching_takes_effect_on_the_next_command() {
     let managed = lab.terminal("cmd");
     let mut plain = lab.plain();
     let mut input = plain.stdin.take().unwrap();
+    // 等它退出：还没退出的，换账号时会算成还在用
     let mut enter = |line: &str| {
-        write!(input, "{line}\r\n").unwrap();
+        let name = format!("plain-{}", line.replace([' ', '/'], ""));
+        write!(input, "{}\r\n", say(line, &name)).unwrap();
         input.flush().unwrap();
+        lab.said(&name);
     };
 
     type_into(managed, &say("codex 1", "first"));
@@ -210,9 +213,10 @@ fn switching_takes_effect_on_the_next_command() {
     assert_eq!(lab.switch(&b), nothing(Some("codex")));
     type_into(managed, &say("codex 2", "second"));
     enter("codex p2");
-    type_into(managed, "agy /d /c call agylog 2");
+    type_into(managed, &say("agy /d /c call agylog 2", "agy2"));
     assert_eq!([lab.used("codex-2"), lab.used("codex-p2")], [&*b, &b]);
     assert_eq!(lab.used("agy-2"), x, "GPT 换了，Gemini 也跟着换");
+    lab.said("agy2");
     assert!(lab.said("second").contains("现在用的是 二号"));
     type_into(managed, &say("codex 3", "third"));
     assert_eq!(lab.used("codex-3"), b);
@@ -223,7 +227,7 @@ fn switching_takes_effect_on_the_next_command() {
     fs::write(codex(&a).join("auth.json"), "").unwrap();
     assert_eq!(lab.switch(&a), nothing(None));
     assert_eq!(lab.switch(&y), nothing(Some("agy")));
-    type_into(managed, "codex 4");
+    type_into(managed, &say("codex 4", "fourth"));
     type_into(managed, &say("agy /d /c call agylog 4", "agy4"));
     enter("agy /d /c call agylog p4");
     assert_eq!(lab.used("codex-4"), a);
@@ -235,7 +239,7 @@ fn switching_takes_effect_on_the_next_command() {
     for own in [".codex", ".gemini"] {
         assert_eq!(fs::read_dir(home.join(own)).unwrap().count(), 0, "{own}");
     }
-    enter("exit");
+    drop(input);
     plain.wait().unwrap();
 }
 
