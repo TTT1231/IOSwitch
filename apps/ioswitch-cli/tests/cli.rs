@@ -158,6 +158,7 @@ fn prepared() -> Reply {
         marker: protocol::marker("p1", "r1"),
         timezone: Some("Asia/Tokyo".into()),
         codex: r"C:\账号\.codex".into(),
+        claude: r"C:\账号\.claude".into(),
         later: None,
     })
 }

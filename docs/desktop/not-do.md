@@ -10,7 +10,7 @@
 - 不改 Windows 的系统代理、DNS、路由、IPv6 或防火墙设置，不改安全日志的开关和位置。
 - 不设备用线路，不按域名分流。下载、更新和业务走同一个出口，断线时才不会悄悄换到别的 IP。
 - 线路暂时不通时不停应用，只要求请求失败。
-- 不管不是从 IOSwitch 启动的程序，只有[直连 Claude 的和 Claude 自己的程序](behavior-core.md#直连-claude-防护)、从外面打开的 [ChatGPT](behavior-core.md#chatgpt-桌面应用)、[Antigravity](behavior-core.md#antigravity-桌面应用) 例外。从 IOSwitch 启动的都在范围内，能走代理的必须走，走不了的要连不上，不能直连。不认代理设置的程序、终端里的程序自己发的 UDP/QUIC 属于走不了的。以管理员身份启动的程序、WSL、Docker（包括拉镜像）和 `ioswitch -c` 里按 Ctrl 点击的链接除外：它们用的是[本机网络](behavior-core.md#断网保护)，不开 TUN 就不去干扰，这是正常现象，不算不足。还没做的见[已知不足](behavior-core.md#已知不足)。
+- 不管不是从 IOSwitch 启动的程序，只有[直连 Claude 的和 Claude 自己的程序](behavior-core.md#直连-claude-防护)、从外面打开的 [ChatGPT](behavior-core.md#chatgpt-桌面应用)、[Claude](behavior-core.md#claude-桌面应用)、[Antigravity](behavior-core.md#antigravity-桌面应用) 例外。从 IOSwitch 启动的都在范围内，能走代理的必须走，走不了的要连不上，不能直连。不认代理设置的程序、终端里的程序自己发的 UDP/QUIC 属于走不了的。以管理员身份启动的程序、WSL、Docker（包括拉镜像）和 `ioswitch -c` 里按 Ctrl 点击的链接除外：它们用的是[本机网络](behavior-core.md#断网保护)，不开 TUN 就不去干扰，这是正常现象，不算不足。还没做的见[已知不足](behavior-core.md#已知不足)。
 
 ## 不处理的用法
 
@@ -26,7 +26,3 @@
 - 桌面端不为了验收阻止切档、启动应用或更新订阅，打开时也不采集本机网络快照。
 - Agent 不操作已登录的客户端，也不读取其账号和配置。
 - 不检测 ECS（DNS 查询里附带的提问者网段）。业务域名由节点解析，内核自己解析时也经档案线路，带出去的只会是节点那边的网段。程序在本机解析域名才会带出真实网段，由本机 DNS 检查覆盖。
-
-## 下期再做
-
-- Claude 桌面应用，接上时用同一套断网保护。

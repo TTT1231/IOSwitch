@@ -232,9 +232,12 @@ impl Shared {
                 extra: zone
                     .map(|zone| ("TZ".into(), zone))
                     .into_iter()
-                    .chain(homes.iter().map(|homes| {
-                        let codex = homes.codex.to_string_lossy().into_owned();
-                        (env::CODEX_HOME.into(), codex)
+                    .chain(homes.iter().flat_map(|homes| {
+                        [
+                            (env::CODEX_HOME, &homes.codex),
+                            (env::CLAUDE_HOME, &homes.claude),
+                        ]
+                        .map(|(name, home)| (name.into(), home.to_string_lossy().into_owned()))
                     }))
                     .chain([(account::TERMINAL.into(), token.clone())])
                     .collect(),
@@ -258,6 +261,7 @@ impl Shared {
                     cwd: app.cwd.as_deref(),
                     zone: zone.as_deref(),
                     codex: homes.as_ref().map(|homes| &*homes.codex),
+                    claude: homes.as_ref().map(|homes| &*homes.claude),
                     later: self.settings.later.as_deref(),
                     temp: &temp,
                 },

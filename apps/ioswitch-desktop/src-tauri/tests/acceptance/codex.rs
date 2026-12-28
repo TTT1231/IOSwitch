@@ -159,7 +159,7 @@ fn codex_in_every_terminal_uses_the_default_account() {
     assert_eq!(fs::read_dir(&own).unwrap().count(), 0, "动了原来的目录");
 }
 
-/// 只有 GPT 账号能当默认，删除时可以指定接替的。数据被占用时账号、数据和默认都不变
+/// 只由同类的接替，几类账号的默认互不影响。数据被占用时账号、数据和默认都不变
 #[test]
 fn codex_default_account_changes_and_removal() {
     let world = World::new();
@@ -170,7 +170,8 @@ fn codex_default_account_changes_and_removal() {
         .add_account(&profile, Platform::Claude, "别家", Browser::Edge)
         .unwrap();
     assert_eq!(cli_of(&core, &profile), None);
-    assert!(core.set_cli_account(&profile, &claude).is_err());
+    core.set_cli_account(&profile, &claude).unwrap();
+    assert_eq!(cli_of(&core, &profile), None);
     let first = add(&core, &profile, "一号");
     let second = add(&core, &profile, "二号");
     let home = core.codex_home(&profile);

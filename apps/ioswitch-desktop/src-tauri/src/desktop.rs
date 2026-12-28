@@ -1,10 +1,11 @@
-//! 账号的桌面应用：打开、停止，和它点开的网页。GPT 是 ChatGPT，Gemini 是 Antigravity。
+//! 账号的桌面应用：打开、停止，和它点开的网页。GPT 是 ChatGPT，Claude 是 Claude，Gemini 是 Antigravity。
 //! 启动和关闭在 `network/desktop.rs`。
 
 use std::{
     path::Path,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
     thread,
+    time::{Duration, Instant},
 };
 
 use ioswitch_terminal::account::{self, Tool};
@@ -14,13 +15,14 @@ use crate::{
     accounts::{Failed, Platform},
     app::{Core, blocking, lock},
     browser::files,
-    codex, gemini,
+    claude, codex, gemini,
     network::{DesktopLaunch, Linker},
 };
 
 /// 窗口自己的数据，和这个账号的浏览器数据并排。名字和它们平时用的一样
 const CHATGPT: &str = "Codex";
 const ANTIGRAVITY: &str = "Antigravity";
+const CLAUDE: &str = "Claude";
 
 /// 在它里面敲同一个平台的命令，用的也是这个账号，不看默认的是谁
 fn pinned(tool: Tool, id: &str, dir: &Path) -> Vec<(String, String)> {
@@ -42,19 +44,20 @@ impl Core {
 
     /// `url` 是网页里点「打开应用」时交给它的链接
     fn open_desktop_at(self: &Arc<Self>, id: &str, url: Option<String>) -> Result<(), String> {
-        let (account, app) = {
+        let account = {
             let inner = lock(&self.inner);
             let current = inner.saved.current.as_deref().unwrap_or_default();
             let mut accounts = inner.saved.find(current)?.accounts.iter();
             accounts
                 .find(|account| account.id == id)
-                .and_then(|account| Some((account.clone(), account.kind.app()?)))
+                .cloned()
                 .ok_or("这个账号已经不存在")?
         };
         let program = self.manager.settings().desktop_of(account.kind);
         let program = program.find(account.kind).ok_or(match account.kind {
             Platform::Gpt => "没有找到 ChatGPT，请先从微软商店安装",
-            _ => "没有找到 Antigravity，请先安装",
+            Platform::Claude => "没有找到 Claude，请先安装",
+            Platform::Gemini => "没有找到 Antigravity，请先安装",
         })?;
         if !files::valid_id(&account.id) {
             return Err("账号记录不对，请删除后重新添加".into());
@@ -73,7 +76,12 @@ impl Core {
                     vars.push(("CODEX_ELECTRON_USER_DATA_PATH".into(), text(&data)));
                     codex::prepare_desktop(&home).map(|()| (data, vars))
                 }
-                _ => gemini::prepare(&own).map(|()| {
+                Platform::Claude => {
+                    let home = claude::home(&root, &account.id);
+                    let vars = pinned(Tool::Claude, &account.id, &home);
+                    claude::prepare(&home).map(|()| (own.join(CLAUDE), vars))
+                }
+                Platform::Gemini => gemini::prepare(&own).map(|()| {
                     let mut vars = gemini::desktop_vars(&own);
                     vars.extend(pinned(Tool::Agy, &account.id, &own.join(gemini::FOLDER)));
                     (own.join(ANTIGRAVITY), vars)
@@ -85,42 +93,65 @@ impl Core {
             .open_desktop(&DesktopLaunch {
                 label: format!("{} · {}", account.kind.name(), account.name),
                 platform: account.kind,
-                app,
+                app: account.kind.app(),
                 program,
                 data,
                 vars,
                 url,
                 link: self.own_browser(&account.id),
+                at_home: (account.kind == Platform::Claude).then(|| self.tell_at_home(&account.id)),
                 account: account.id,
             })
             .map_err(|error| error.to_string())
     }
 
-    /// 账号的网页版里点了「打开 Antigravity」，例如刚登录完。不接住的话，会用用户平时那份数据
-    /// 另开一个。是 Gemini 账号就交给它自己的窗口，别的账号没有，当成从外面打开的
+    /// 账号的网页版里点了「打开 Antigravity」或「打开 Claude」，例如刚登录完。不接住的话，会用用户
+    /// 平时那份数据另开一个。是同一个平台的账号就交给它自己的窗口，别的账号没有，当成从外面打开的
     pub(crate) fn take_app_links(self: &Arc<Self>) {
         let core = Arc::downgrade(self);
         self.manager
-            .set_app_linker(Arc::new(move |id: &str, url: &str| {
-                let Some(core) = core.upgrade() else {
-                    return;
-                };
-                let own = {
-                    let inner = lock(&core.inner);
-                    let mut accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
-                    accounts.any(|account| account.id == id && account.kind == Platform::Gemini)
-                };
-                if !own {
-                    return core.tell_outside(Platform::Gemini);
+            .set_app_linker(Arc::new(move |id: &str, kind: Platform, url: &str| {
+                if let Some(core) = core.upgrade() {
+                    core.take_app_link(id, kind, url);
                 }
-                let (id, url) = (id.to_owned(), url.to_owned());
-                // 可能要先打开它，不能挡着后面的
-                thread::spawn(move || {
-                    if let Err(message) = core.open_desktop_at(&id, Some(url)) {
-                        core.report_failure(Failed::Desktop, id, message);
-                    }
-                });
             }));
+    }
+
+    pub(crate) fn take_app_link(self: &Arc<Self>, id: &str, kind: Platform, url: &str) {
+        let own = {
+            let inner = lock(&self.inner);
+            let mut accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
+            accounts.any(|account| account.id == id && account.kind == kind)
+        };
+        if !own {
+            return self.tell_outside(kind);
+        }
+        let (core, id, url) = (self.clone(), id.to_owned(), url.to_owned());
+        // 可能要先打开它，不能挡着后面的
+        thread::spawn(move || {
+            if let Err(message) = core.open_desktop_at(&id, Some(url)) {
+                core.report_failure(Failed::Desktop, id, message);
+            }
+        });
+    }
+
+    /// 它会重试几次，只说一遍
+    fn tell_at_home(self: &Arc<Self>, id: &str) -> Arc<dyn Fn() + Send + Sync> {
+        const REPEAT: Duration = Duration::from_secs(5);
+        let core: Weak<Self> = Arc::downgrade(self);
+        let id = id.to_owned();
+        let last: Mutex<Option<Instant>> = Mutex::new(None);
+        Arc::new(move || {
+            let now = Instant::now();
+            let before = lock(&last).replace(now);
+            if before.is_some_and(|at| now.duration_since(at) < REPEAT) {
+                return;
+            }
+            if let Some(core) = core.upgrade() {
+                core.report_failure(Failed::Home, id.clone(), "换一个文件夹".into());
+                core.show();
+            }
+        })
     }
 
     pub fn close_desktop(&self, id: &str) {

@@ -6175,6 +6175,9 @@ mod codex;
 #[path = "acceptance/agy.rs"]
 mod agy;
 
+#[path = "acceptance/claude_app.rs"]
+mod claude_app;
+
 #[path = "acceptance/cli_accounts.rs"]
 mod cli_accounts;
 

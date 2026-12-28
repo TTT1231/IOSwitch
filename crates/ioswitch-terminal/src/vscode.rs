@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::{
     account::{Account, Tool},
-    env::proxy_url,
+    env::{CLAUDE_HOME, CLAUDE_LOGINS, is_proxy_name, proxy_url},
     ssh::other_dirs,
 };
 
@@ -237,12 +237,53 @@ fn profiles(text: &str, integration: Option<&Path>) -> String {
     set(text, KEY, &all)
 }
 
+/// Claude 插件自己带着 Claude Code，不经过 PATH。让它从 `cli/claude` 启动，账号和代理才由我们定。
+/// 设置里给插件写的登录、数据目录和代理去掉，复制来的可能是平时用的那份
+fn plugins(text: &str, claude: &Path) -> String {
+    const VARS: &str = "claudeCode.environmentVariables";
+    let path = Value::from(&*claude.to_string_lossy()).to_string();
+    let text = set(text, "claudeCode.claudeProcessWrapper", &path);
+    let Some(at) = member(&text, VARS) else {
+        return text;
+    };
+    let Ok(Value::Array(mut all)) = serde_json::from_str(&text[at]) else {
+        return set(&text, VARS, "[]");
+    };
+    let count = all.len();
+    all.retain(|item| {
+        let name = item["name"].as_str().unwrap_or_default();
+        let taken = CLAUDE_LOGINS.iter().chain([&CLAUDE_HOME]);
+        !is_proxy_name(name) && !taken.into_iter().any(|own| name.eq_ignore_ascii_case(own))
+    });
+    match all.len() == count {
+        true => text,
+        false => set(&text, VARS, &Value::Array(all).to_string()),
+    }
+}
+
+/// 改 JSON 设置里最外层的一个列表，没有这一项就加上，其他文字不动。写坏了的返回空
+pub fn include(text: &str, key: &str, item: &str) -> Option<String> {
+    if !text.trim().is_empty() && !serde_json::from_str::<Value>(text).ok()?.is_object() {
+        return None;
+    }
+    let mut all: Vec<Value> = match member(text, key) {
+        Some(at) => serde_json::from_str(&text[at]).ok()?,
+        None => vec![],
+    };
+    if all.iter().any(|own| own == item) {
+        return Some(text.into());
+    }
+    all.push(item.into());
+    Some(set(text, key, &Value::Array(all).to_string()))
+}
+
 /// 启动前写好设置。第一次从用户平时用的 `usual` 复制一份，之后只改代理、窗口标题和终端的提示符
 pub fn prepare(
     data: &Path,
     usual: &Path,
     next: &Record,
     integration: Option<&Path>,
+    claude: &Path,
 ) -> io::Result<()> {
     let (node, port) = (&*next.node, next.port);
     let user = data.join("User");
@@ -265,6 +306,7 @@ pub fn prepare(
     };
     let new = adjust(&old, &record(data).node, node, port);
     let new = profiles(&new, integration);
+    let new = plugins(&new, claude);
     // 恢复的终端照上次的环境变量启动，换过线路就还是旧的代理和节点标识
     let new = set(
         &new,
@@ -502,6 +544,31 @@ mod tests {
     }
 
     #[test]
+    fn claude_plugin_runs_through_the_wrapper() {
+        let own = r#"{"claudeCode.environmentVariables": [{"name": "A", "value": "1"}, {"name": "https_proxy", "value": "x"}, {"name": "CLAUDE_CONFIG_DIR", "value": "x"}], "b": 1 // 我的
+}"#;
+        let new = plugins(own, Path::new(r"C:\a b\claude.exe"));
+        assert_eq!(
+            get(&new, "claudeCode.claudeProcessWrapper").as_deref(),
+            Some(r"C:\a b\claude.exe")
+        );
+        assert!(new.contains(r#"[{"name":"A","value":"1"}]"#), "{new}");
+        assert!(new.contains("// 我的"));
+        assert_eq!(plugins(&new, Path::new(r"C:\a b\claude.exe")), new);
+    }
+
+    #[test]
+    fn lists_in_settings_are_extended_once() {
+        let first = include("", "x", "a").unwrap();
+        assert_eq!(include(&first, "x", "a").as_ref(), Some(&first));
+        let both = include("{\"y\": 1, \"x\": [\"b\"]}", "x", "a").unwrap();
+        assert_eq!(both, "{\"y\": 1, \"x\": [\"b\",\"a\"]}");
+        for broken in ["{", "[]", "{\"x\": 1}"] {
+            assert_eq!(include(broken, "x", "a"), None, "{broken}");
+        }
+    }
+
+    #[test]
     fn title_follows_the_node() {
         let title = |text: &str| get(text, "window.title").unwrap();
         let first = adjust("", "", "US01", 7890);
@@ -588,7 +655,8 @@ mod tests {
             node: node.into(),
             accounts: vec![(Tool::Codex, Account::default())],
         };
-        prepare(&data, &usual, &line("US01", 7890), None).unwrap();
+        let claude = Path::new(r"C:\cli\claude\claude.exe");
+        prepare(&data, &usual, &line("US01", 7890), None, claude).unwrap();
         let settings = data.join(r"User\settings.json");
         let read = || fs::read_to_string(&settings).unwrap();
         assert!(read().contains("\"editor.fontSize\": 15"));
@@ -607,13 +675,13 @@ mod tests {
         assert_eq!(record(&data), line("US01", 7890));
 
         fs::write(&settings, read().replace("15", "20")).unwrap();
-        prepare(&data, &usual, &line("JP02", 7891), None).unwrap();
+        prepare(&data, &usual, &line("JP02", 7891), None, claude).unwrap();
         assert!(read().contains("\"editor.fontSize\": 20"));
         assert!(get(&read(), "window.title").unwrap().starts_with("JP02 $"));
         assert_eq!(record(&data).port, 7891);
         // 平时没用过 VS Code 的也能开
         let (new, none) = (temp.0.join("new"), temp.0.join("none"));
-        prepare(&new, &none, &line("US01", 7890), None).unwrap();
+        prepare(&new, &none, &line("US01", 7890), None, claude).unwrap();
         assert!(!plugged(Tool::Codex, temp.0.as_os_str()));
         temp.file(r".vscode\extensions\openai.chatgpt-0.5.1-win32-x64\package.json");
         assert!(

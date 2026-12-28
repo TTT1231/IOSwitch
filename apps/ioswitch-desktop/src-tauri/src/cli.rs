@@ -1,4 +1,4 @@
-//! 默认 CLI 账号：终端里敲 `codex`、`agy` 时用谁。每次敲都来问，换了以后退出再敲就是新的。
+//! 默认 CLI 账号：终端里敲 `claude`、`codex`、`agy` 时用谁。每次敲都来问，换了以后退出再敲就是新的。
 //! 正在跑的不动，它自己又启动的同一个命令也还是原来的账号，编号由包装程序带过来。
 
 use std::{collections::HashMap, ffi::OsString, path::PathBuf, sync::Arc, thread, time::Duration};
@@ -15,7 +15,7 @@ use tauri::State;
 use crate::{
     accounts::{Account, Platform},
     app::{Core, SavedProfile, blocking, lock},
-    codex, gemini,
+    claude, codex, gemini,
 };
 
 /// 多久看一次有没有装上或卸载
@@ -23,17 +23,18 @@ const LOOK: Duration = Duration::from_secs(2);
 const GONE: &str = "这个账号已经不存在";
 
 impl Platform {
-    /// 终端里用这个平台账号的命令。Claude Code 还没接上
-    pub(crate) fn tool(self) -> Option<Tool> {
+    /// 终端里用这个平台账号的命令
+    pub(crate) fn tool(self) -> Tool {
         match self {
-            Self::Gpt => Some(Tool::Codex),
-            Self::Gemini => Some(Tool::Agy),
-            Self::Claude => None,
+            Self::Gpt => Tool::Codex,
+            Self::Claude => Tool::Claude,
+            Self::Gemini => Tool::Agy,
         }
     }
 
     fn of_tool(tool: Tool) -> Self {
         match tool {
+            Tool::Claude => Self::Claude,
             Tool::Codex => Self::Gpt,
             Tool::Agy => Self::Gemini,
         }
@@ -42,19 +43,19 @@ impl Platform {
 
 impl SavedProfile {
     /// 这个平台的默认 CLI 账号记在哪
-    pub(crate) fn cli_slot(&mut self, kind: Platform) -> Option<&mut Option<String>> {
+    pub(crate) fn cli_slot(&mut self, kind: Platform) -> &mut Option<String> {
         match kind {
-            Platform::Gpt => Some(&mut self.cli),
-            Platform::Gemini => Some(&mut self.gemini_cli),
-            Platform::Claude => None,
+            Platform::Gpt => &mut self.cli,
+            Platform::Claude => &mut self.claude_cli,
+            Platform::Gemini => &mut self.gemini_cli,
         }
     }
 
     pub(crate) fn cli_id(&self, kind: Platform) -> Option<&str> {
         match kind {
             Platform::Gpt => self.cli.as_deref(),
+            Platform::Claude => self.claude_cli.as_deref(),
             Platform::Gemini => self.gemini_cli.as_deref(),
-            Platform::Claude => None,
         }
     }
 
@@ -168,6 +169,11 @@ impl Core {
             }
         }
         let dir = match tool {
+            Tool::Claude => {
+                let home = claude::home(&root, &own.id);
+                claude::prepare(&home).map_err(|_| BROKEN)?;
+                home
+            }
             Tool::Codex => {
                 let home = codex::home(&root, &own.id);
                 codex::prepare(&home).map_err(|_| BROKEN)?;
@@ -262,7 +268,7 @@ impl Core {
             .collect()
     }
 
-    fn nowhere(&self, tool: Tool) -> PathBuf {
+    pub(crate) fn nowhere(&self, tool: Tool) -> PathBuf {
         self.profiles_file
             .join(format!("no-default-{}-account", tool.name()))
     }
@@ -271,6 +277,7 @@ impl Core {
     fn signed_in(&self, tool: Tool, id: &str) -> bool {
         let own = self.browsers_root(&lock(&self.inner).saved).join(id);
         match tool {
+            Tool::Claude => own.join(claude::FOLDER).join(".credentials.json").is_file(),
             Tool::Codex => own.join(codex::FOLDER).join("auth.json").is_file(),
             Tool::Agy => gemini::agy_signed_in(&own),
         }
@@ -282,8 +289,8 @@ impl Core {
             let saved = saved.find_mut(profile)?;
             let mut accounts = saved.accounts.iter();
             let kind = accounts.find(|account| account.id == id).ok_or(GONE)?.kind;
-            *saved.cli_slot(kind).ok_or(GONE)? = Some(id.into());
-            kind.tool().ok_or_else(|| GONE.into())
+            *saved.cli_slot(kind) = Some(id.into());
+            Ok(kind.tool())
         })?;
         let installed = self.installed(tool.name());
         Ok(Switched {

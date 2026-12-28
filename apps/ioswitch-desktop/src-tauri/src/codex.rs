@@ -453,7 +453,7 @@ impl Core {
         });
     }
 
-    /// 终端打开时从这里问 `CODEX_HOME` 设成什么
+    /// 终端打开时从这里问 `CODEX_HOME` 和 `CLAUDE_CONFIG_DIR` 设成什么
     pub(crate) fn serve_homes(self: &Arc<Self>) {
         let core = Arc::downgrade(self);
         self.manager.set_homes(Arc::new(move |profile: &str| {
@@ -461,6 +461,7 @@ impl Core {
             core.look_commands();
             Some(Homes {
                 codex: core.codex_home(profile),
+                claude: core.claude_home(profile),
             })
         }));
     }

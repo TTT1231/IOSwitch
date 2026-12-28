@@ -25,6 +25,14 @@ if not "%1"=="wait" exit /b 0
 if not exist "%IOSWITCH_TEST_LOG%.go" (ping -n 2 127.0.0.1 >nul & goto loop)
 codex nested
 "#;
+const CLAUDE: &str = r#"@echo off
+if "%1"=="leave" (start "" /b cmd /d /c ""%~f0" wait" & exit /b 0)
+>>"%IOSWITCH_TEST_LOG%" echo claude-%1 [%CLAUDE_CONFIG_DIR%][%ANTHROPIC_API_KEY%%ANTHROPIC_BASE_URL%]
+if not "%1"=="wait" exit /b 0
+:loop
+if not exist "%IOSWITCH_TEST_LOG%.go" (ping -n 2 127.0.0.1 >nul & goto loop)
+claude nested
+"#;
 /// `agy.exe` 是 Cmd，它的命令行里有数据目录
 const AGY: &str = r#"@echo off
 >>"%IOSWITCH_TEST_LOG%" echo agy-%1 [%CMDCMDLINE%]
@@ -47,6 +55,9 @@ codex plugin
 code inside
 "#;
 
+/// 用户原来的数据，都不能动
+const OWN: [&str; 3] = [".claude", ".codex", ".gemini"];
+
 struct Lab {
     desktop: Desktop,
     profile: String,
@@ -61,7 +72,7 @@ impl Lab {
         let mut world = World::new();
         let log = world.dir.join("used.txt");
         let home = world.dir.join("home");
-        for own in [".codex", ".gemini"] {
+        for own in OWN {
             fs::create_dir_all(home.join(own)).unwrap();
         }
         let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
@@ -76,6 +87,9 @@ impl Lab {
             std::env::set_var("IOSWITCH_TEST_LOG", &log);
             std::env::set_var("CODEX_HOME", home.join(".codex"));
             std::env::set_var("CODEX_SQLITE_HOME", home.join(".codex"));
+            std::env::set_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
+            std::env::set_var("ANTHROPIC_API_KEY", "own-key");
+            std::env::set_var("ANTHROPIC_BASE_URL", "http://127.0.0.1:1");
         }
         let (desktop, profile, other) = desktop(&mut world);
         let lab = Self {
@@ -97,6 +111,7 @@ impl Lab {
         let bin = self.world.dir.join("bin");
         match name {
             "codex" => fs::write(bin.join("codex.cmd"), CODEX).unwrap(),
+            "claude" => fs::write(bin.join("claude.cmd"), CLAUDE).unwrap(),
             "agy" => {
                 fs::write(bin.join("agylog.cmd"), AGY).unwrap();
                 fs::copy(cmd(), bin.join("agy.exe")).unwrap();
@@ -156,7 +171,16 @@ impl Lab {
         };
         let shown = read_when_ready(&self.log, |shown| line(shown).is_some());
         let line = line(&shown).unwrap();
-        assert!(!line.contains(r"\home\.codex"), "用了原来的：{line}");
+        for own in OWN {
+            assert!(
+                !line.contains(&format!(r"\home\{own}")),
+                "用了原来的：{line}"
+            );
+        }
+        assert!(
+            !line.contains("own-key") && !line.contains(":1]"),
+            "用了原来的登录：{line}"
+        );
         let root = format!("{}\\", self.world.dir.join("browsers").display());
         let id = line.split(&*root).nth(1);
         id.unwrap_or_else(|| panic!("不是账号的数据：{line}"))[..8].into()
@@ -185,13 +209,14 @@ fn nothing(sign_in: Option<&'static str>) -> Switched {
     }
 }
 
-/// `codex` 和 `agy` 在同一个终端里来回换，每次都是现在的默认账号；换过的说一句，没换过的不说。
-/// 没登录过的说要登录。受管终端和 `ioswitch -c` 一样，两个平台互不影响
+/// `claude`、`codex` 和 `agy` 在同一个终端里来回换，每次都是现在的默认账号；换过的说一句，没换过的不说。
+/// 没登录过的说要登录。受管终端和 `ioswitch -c` 一样，几个平台互不影响
 #[test]
 fn switching_takes_effect_on_the_next_command() {
-    let lab = Lab::new(&["codex", "agy"]);
+    let lab = Lab::new(&["claude", "codex", "agy"]);
     let [a, b] = ["一号", "二号"].map(|name| lab.add(Platform::Gpt, name));
     let [x, y] = ["甲", "乙"].map(|name| lab.add(Platform::Gemini, name));
+    let [c, d] = ["子", "丑"].map(|name| lab.add(Platform::Claude, name));
     let managed = lab.terminal("cmd");
     let mut plain = lab.plain();
     let mut input = plain.stdin.take().unwrap();
@@ -205,6 +230,9 @@ fn switching_takes_effect_on_the_next_command() {
     type_into(managed, &say("agy /d /c call agylog 1", "agy1"));
     assert_eq!([lab.used("codex-1"), lab.used("codex-p1")], [&*a, &a]);
     assert_eq!(lab.used("agy-1"), x);
+    type_into(managed, "claude 1");
+    enter("claude p1");
+    assert_eq!([lab.used("claude-1"), lab.used("claude-p1")], [&*c, &c]);
     assert!(!lab.said("first").contains("IOSwitch"), "没换过也说了");
 
     assert_eq!(lab.switch(&b), nothing(Some("codex")));
@@ -230,9 +258,20 @@ fn switching_takes_effect_on_the_next_command() {
     assert_eq!([lab.used("agy-4"), lab.used("agy-p4")], [&*y, &y]);
     assert!(lab.said("agy4").contains("现在用的是 乙"));
 
+    assert_eq!(lab.switch(&d), nothing(Some("claude")));
+    type_into(managed, &say("claude 2", "claude2"));
+    enter("claude p2");
+    assert_eq!([lab.used("claude-2"), lab.used("claude-p2")], [&*d, &d]);
+    assert!(lab.said("claude2").contains("现在用的是 丑"));
+    let login = lab.world.dir.join("browsers").join(&c);
+    fs::write(login.join(r".claude\.credentials.json"), "").unwrap();
+    assert_eq!(lab.switch(&c), nothing(None));
+    type_into(managed, "claude 3");
+    assert_eq!(lab.used("claude-3"), c);
+
     // 用户原来的都没动
     let home = lab.world.dir.join("home");
-    for own in [".codex", ".gemini"] {
+    for own in OWN {
         assert_eq!(fs::read_dir(home.join(own)).unwrap().count(), 0, "{own}");
     }
     enter("exit");
@@ -242,15 +281,23 @@ fn switching_takes_effect_on_the_next_command() {
 /// 换的时候正在跑的不断，它自己又启动的、留下的后台任务，始终是原来的账号
 #[test]
 fn running_commands_keep_their_account() {
-    let lab = Lab::new(&["codex", "agy"]);
+    let lab = Lab::new(&["claude", "codex", "agy"]);
     let [a, b] = ["一号", "二号"].map(|name| lab.add(Platform::Gpt, name));
     let [x, y] = ["甲", "乙"].map(|name| lab.add(Platform::Gemini, name));
+    let [c, d] = ["子", "丑"].map(|name| lab.add(Platform::Claude, name));
     let one = lab.terminal("one");
     let two = lab.terminal("two");
     type_into(one, "codex wait");
     assert_eq!(lab.used("codex-wait"), a);
     type_into(two, "agy /d /c call agylog wait");
     assert_eq!(lab.used("agy-wait"), x);
+    // 同一个账号在两个终端里
+    let three = [lab.terminal("three"), lab.terminal("four")];
+    for pid in three {
+        type_into(pid, "claude wait");
+    }
+    let waiting = |shown: &str| shown.matches("claude-wait").count() == 2;
+    read_when_ready(&lab.log, waiting);
     let using = |name: &str, terminals| Using {
         name: name.into(),
         terminals,
@@ -258,8 +305,10 @@ fn running_commands_keep_their_account() {
     };
     assert_eq!(lab.switch(&b).using, [using("一号", 1)]);
     assert_eq!(lab.switch(&y).using, [using("甲", 1)]);
+    assert_eq!(lab.switch(&d).using, [using("子", 2)]);
     lab.go();
     assert_eq!(lab.used("codex-nested"), a, "中途换了账号");
+    assert_eq!(lab.used("claude-nested"), c, "中途换了账号");
     assert_eq!(lab.used("agy-nested"), x, "中途换了账号");
     type_into(one, "codex after");
     assert_eq!(lab.used("codex-after"), b);
@@ -275,6 +324,9 @@ fn running_commands_keep_their_account() {
     assert_eq!(lab.used("codex-now"), b);
     lab.go();
     assert_eq!(lab.used("codex-nested"), a, "后台任务换了账号");
+    fs::remove_file(&lab.log).unwrap();
+    type_into(two, "claude leave");
+    assert_eq!(lab.used("claude-nested"), d);
 }
 
 /// VS Code 整个关掉再打开才换。开着时里面的一直是原来的账号，在外面敲 `code` 说明还在用谁
@@ -372,7 +424,7 @@ fn commands_installed_later_use_the_default_account() {
     let [a, b] = ["一号", "二号"].map(|name| lab.add(Platform::Gpt, name));
     let managed = lab.terminal("cmd");
     core.look_commands();
-    let missing = "where codex agy code & codex no & code no";
+    let missing = "where claude codex agy code & claude no & codex no & code no";
     type_into(
         managed,
         &format!("({missing}) > found.txt 2>&1 & echo [end]>> found.txt"),
@@ -428,4 +480,37 @@ fn commands_added_by_the_shell_profile_use_the_default_account() {
     lab.switch(&b);
     type_into(pid, "codex 2");
     assert_eq!(lab.used("codex-2"), b);
+}
+
+/// 受管终端默认就在用户目录里打开，在这里敲 `claude` 也不碰原来的 `.claude`
+#[test]
+fn claude_in_the_user_folder_keeps_away_from_the_users_own() {
+    let lab = Lab::new(&["claude"]);
+    let id = lab.add(Platform::Claude, "一号");
+    let home = lab.world.dir.join("home");
+    let own = r#"{"env":{"HTTPS_PROXY":"http://127.0.0.1:1"}}"#;
+    fs::write(home.join(r".claude\settings.json"), own).unwrap();
+    fs::write(home.join(".claude.json"), "{}").unwrap();
+    let script =
+        "@echo off\r\n>>\"%IOSWITCH_TEST_LOG%\" echo %* [%CLAUDE_CONFIG_DIR%][%CD%][end]\r\n";
+    fs::write(lab.world.dir.join(r"bin\claude.cmd"), script).unwrap();
+    let terminal = lab.terminal("cmd");
+    type_into(terminal, "cd /d %USERPROFILE% & claude 1");
+    let shown = read_when_ready(&lab.log, |shown| shown.contains("[end]"));
+    let account = lab.world.dir.join("browsers").join(&id).join(".claude");
+    let wanted = format!(
+        "--project-config-root {} 1 [{}][{}][end]",
+        account.join(r"ioswitch\home").display(),
+        account.display(),
+        home.display()
+    );
+    assert_eq!(shown.trim(), wanted);
+    // 用户目录本身是 Git 仓库时，里面的项目也会找到原来的 CLAUDE.md
+    let settings: Json =
+        serde_json::from_slice(&fs::read(account.join("settings.json")).unwrap()).unwrap();
+    let skipped = format!("{}/.claude/**", home.display()).replace('\\', "/");
+    assert_eq!(settings["claudeMdExcludes"][0], skipped);
+    assert_eq!(fs::read_dir(home.join(".claude")).unwrap().count(), 1);
+    let kept = fs::read_to_string(home.join(r".claude\settings.json")).unwrap();
+    assert_eq!(kept, own);
 }

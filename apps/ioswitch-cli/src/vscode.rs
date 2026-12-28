@@ -84,7 +84,10 @@ fn launch(args: Vec<OsString>) -> Result<i32, String> {
         };
         let usual = Path::new(&var("APPDATA")).join(r"Code\User");
         let integration = vscode::integration(&program);
-        vscode::prepare(&data, &usual, &next, integration.as_deref())
+        let claude = commands::cli_dir(&own)
+            .unwrap_or_default()
+            .join(r"claude\claude.exe");
+        vscode::prepare(&data, &usual, &next, integration.as_deref(), &claude)
             .map_err(|error| format!("写不了 VS Code 的设置，没有打开：{error}"))?;
         let prompts = vscode::prompts(&next.node, &variable("PROMPT"), &variable("PROMPT_COMMAND"));
         for (name, value) in prompts {

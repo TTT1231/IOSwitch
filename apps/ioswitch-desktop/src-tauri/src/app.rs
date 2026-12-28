@@ -65,6 +65,9 @@ pub struct SavedProfile {
     /// 同上，`agy` 用的
     #[serde(default)]
     pub gemini_cli: Option<String>,
+    /// 同上，`claude` 用的
+    #[serde(default)]
+    pub claude_cli: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -112,6 +115,7 @@ pub struct Snapshot {
     pub outside: Option<Outside>,
     pub guard_chatgpt: bool,
     pub guard_antigravity: bool,
+    pub guard_claude: bool,
     /// GPT 账号的邮箱、套餐和额度
     pub quotas: HashMap<String, Quota>,
 }
@@ -280,6 +284,9 @@ pub(crate) struct Saved {
     /// 不拦从外面打开的 Antigravity
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub antigravity_free: bool,
+    /// 不拦从外面打开的 Claude
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claude_free: bool,
     /// 用户选的浏览器数据位置，没选过时放在 IOSwitch 自己的目录里
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browsers_dir: Option<PathBuf>,
@@ -411,7 +418,7 @@ impl Saved {
         match kind {
             Platform::Gpt => !self.chatgpt_free,
             Platform::Gemini => !self.antigravity_free,
-            Platform::Claude => false,
+            Platform::Claude => !self.claude_free,
         }
     }
 
@@ -553,6 +560,7 @@ impl Core {
             )));
             settings.desktop.guard = network::Guard::Store;
             settings.antigravity.guard = network::Guard::Antigravity;
+            settings.claude.guard = network::Guard::Claude;
             // 和 GPT 的 `.codex` 一样放在用户目录下，路径短。
             // 不能用 AppData\Local\IOSwitch，那是安装目录
             settings.accounts_dir = app.path().home_dir().ok().map(|dir| dir.join(".ioswitch"));
@@ -768,6 +776,7 @@ impl Core {
             outside: inner.outside,
             guard_chatgpt: inner.saved.guards(Platform::Gpt),
             guard_antigravity: inner.saved.guards(Platform::Gemini),
+            guard_claude: inner.saved.guards(Platform::Claude),
             quotas: lock(&self.quotas).shown.clone(),
         }
     }
@@ -1054,6 +1063,7 @@ impl Core {
                     accounts: vec![],
                     cli: None,
                     gemini_cli: None,
+                    claude_cli: None,
                 });
                 if !running {
                     saved.current = Some(id.clone());

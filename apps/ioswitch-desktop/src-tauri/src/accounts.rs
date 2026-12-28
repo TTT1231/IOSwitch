@@ -35,12 +35,12 @@ impl Platform {
         }
     }
 
-    /// 账号能打开的桌面应用。没接上的为空
-    pub(crate) fn app(self) -> Option<&'static str> {
+    /// 账号能打开的桌面应用
+    pub(crate) fn app(self) -> &'static str {
         match self {
-            Self::Gpt => Some("ChatGPT"),
-            Self::Gemini => Some("Antigravity"),
-            Self::Claude => None,
+            Self::Gpt => "ChatGPT",
+            Self::Claude => "Claude",
+            Self::Gemini => "Antigravity",
         }
     }
 }
@@ -75,6 +75,8 @@ pub enum Failed {
     Desktop,
     /// 桌面应用里点开的网页
     Link,
+    /// Claude 桌面应用直接打开了用户目录
+    Home,
 }
 
 /// 自动打开时没通过的账号。没有点按钮的操作可以接住报错，放在快照里
@@ -282,7 +284,7 @@ impl Core {
     }
 
     /// 每一类分开显示，各自不重名就行。大小写不同也算重名。
-    /// 档案里第一个 GPT、Gemini 账号自动成为默认 CLI 账号，加完就能用 `codex`、`agy`
+    /// 档案里每一类的第一个账号自动成为默认 CLI 账号，加完就能用 `claude`、`codex`、`agy`
     pub fn add_account(
         &self,
         profile: &str,
@@ -323,8 +325,8 @@ impl Core {
                 name: name.into(),
                 browser,
             });
-            if first && let Some(cli) = profile.cli_slot(kind) {
-                *cli = Some(id.clone());
+            if first {
+                *profile.cli_slot(kind) = Some(id.clone());
             }
             Ok(id.clone())
         })
@@ -359,10 +361,8 @@ impl Core {
         let result = self.update(|saved| {
             let profile = saved.find_mut(profile)?;
             profile.accounts.retain(|account| account.id != id);
-            if let Some(cli) = profile
-                .cli_slot(kind)
-                .filter(|cli| cli.as_deref() == Some(id))
-            {
+            let cli = profile.cli_slot(kind);
+            if cli.as_deref() == Some(id) {
                 *cli = heir.map(Into::into);
             }
             Ok(())

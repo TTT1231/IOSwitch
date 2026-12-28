@@ -42,6 +42,7 @@ pub use browser::{Launch as BrowserLaunch, WebState};
 use clash::Download;
 pub(crate) use config::WEB_HOST;
 pub use config::render;
+pub(crate) use desktop::scheme;
 pub use desktop::{DesktopState, Guard, Launch as DesktopLaunch, Options as DesktopOptions};
 use ioswitch_terminal::fence::{Fence, Problem, Watch};
 pub use ioswitch_terminal::protocol::Shell;
@@ -165,6 +166,8 @@ pub struct Settings {
     pub desktop: DesktopOptions,
     /// Antigravity 桌面应用
     pub antigravity: DesktopOptions,
+    /// Claude 桌面应用
+    pub claude: DesktopOptions,
     /// 账号数据默认放哪。为空时放在 IOSwitch 自己的数据目录里，测试用
     pub accounts_dir: Option<PathBuf>,
     /// 测试用：代替 `codex` 的程序和参数。为空时用电脑上装的
@@ -214,6 +217,7 @@ impl Settings {
             browser: crate::browser::Options::default(),
             desktop: DesktopOptions::default(),
             antigravity: DesktopOptions::default(),
+            claude: DesktopOptions::default(),
             accounts_dir: None,
             codex: None,
             antigravity_service: None,
@@ -227,8 +231,9 @@ impl Settings {
     /// 这个平台的桌面应用
     pub fn desktop_of(&self, platform: Platform) -> &DesktopOptions {
         match platform {
+            Platform::Gpt => &self.desktop,
+            Platform::Claude => &self.claude,
             Platform::Gemini => &self.antigravity,
-            _ => &self.desktop,
         }
     }
 }
@@ -318,13 +323,14 @@ pub(crate) enum Answers {
 #[derive(Clone)]
 pub struct Homes {
     pub codex: PathBuf,
+    pub claude: PathBuf,
 }
 
 /// 参数是档案编号
 pub type FindHomes = Arc<dyn Fn(&str) -> Option<Homes> + Send + Sync>;
 
-/// 账号的网页版里点了「打开 Antigravity」。参数是账号编号和链接
-pub type AppLinker = Arc<dyn Fn(&str, &str) + Send + Sync>;
+/// 账号的网页版里点了「打开 Antigravity」或「打开 Claude」。参数是账号编号、应用的平台和链接
+pub type AppLinker = Arc<dyn Fn(&str, Platform, &str) + Send + Sync>;
 
 /// 正在使用的出口，供调用方保存
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -909,6 +915,17 @@ impl Manager {
     pub fn holds(&self, process: &ioswitch_terminal::process::Process) -> bool {
         self.inside(process, |app| {
             matches!(app.kind, Kind::Terminal | Kind::Desktop)
+        })
+    }
+
+    /// 进程在哪个账号的网页版里
+    pub(crate) fn web_of(&self, process: &ioswitch_terminal::process::Process) -> Option<String> {
+        let inner = lock(&self.0.inner);
+        let mut apps = inner.session.as_ref()?.children.iter();
+        apps.find_map(|app| {
+            let web = app.web.as_ref()?;
+            let own = app.job.contains(process).unwrap_or(false);
+            own.then(|| web.account.clone())
         })
     }
 

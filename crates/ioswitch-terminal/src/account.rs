@@ -1,4 +1,4 @@
-//! 终端里的 `codex` 和 `agy` 用哪个账号。每次敲的时候，包装程序都问一次桌面端默认账号是谁，
+//! 终端里的 `claude`、`codex` 和 `agy` 用哪个账号。每次敲的时候，包装程序都问一次桌面端默认账号是谁，
 //! 所以换了默认账号，退出再敲就是新的。
 //!
 //! 启动时把账号记在环境变量里：它自己又启动的同一个命令照着用，不会中途换人。VS Code 也这样，
@@ -8,11 +8,12 @@ use std::{ffi::OsString, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{agy, codex, env};
+use crate::{agy, claude, codex, env};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tool {
+    Claude,
     Codex,
     Agy,
 }
@@ -31,11 +32,12 @@ pub struct Account {
 }
 
 impl Tool {
-    pub const ALL: [Self; 2] = [Self::Codex, Self::Agy];
+    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Agy];
 
     /// 敲的命令
     pub fn name(self) -> &'static str {
         match self {
+            Self::Claude => claude::NAME,
             Self::Codex => codex::NAME,
             Self::Agy => agy::NAME,
         }
@@ -44,6 +46,7 @@ impl Tool {
     /// 记着账号的环境变量
     pub fn pin(self) -> &'static str {
         match self {
+            Self::Claude => "IOSWITCH_CLAUDE_ACCOUNT",
             Self::Codex => "IOSWITCH_CODEX_ACCOUNT",
             Self::Agy => "IOSWITCH_AGY_ACCOUNT",
         }
@@ -52,6 +55,7 @@ impl Tool {
     /// VS Code 里用这个账号的插件
     pub fn plugin(self) -> Option<&'static str> {
         match self {
+            Self::Claude => Some("anthropic.claude-code"),
             Self::Codex => Some("openai.chatgpt"),
             Self::Agy => None,
         }
@@ -61,6 +65,7 @@ impl Tool {
     pub fn vars(self, account: &Account) -> Vec<(&'static str, Option<OsString>)> {
         let mut vars = vec![(self.pin(), Some(pinned(account)))];
         match self {
+            Self::Claude => vars.push((env::CLAUDE_HOME, Some(account.dir.clone().into()))),
             Self::Codex => vars.extend([
                 (env::CODEX_HOME, Some(account.dir.clone().into())),
                 (env::CODEX_SQLITE, None),

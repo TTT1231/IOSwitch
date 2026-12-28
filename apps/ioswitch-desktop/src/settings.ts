@@ -139,6 +139,7 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
             <label class="row pref" data-key="timezone"><span>时区跟随出口${snapshot.timezone_failed ? '<span class="pref-bad" role="status">没能改 Windows 的时区</span>' : ""}</span><input type="checkbox" role="switch" class="switch" id="follow-timezone" ${snapshot.follow_timezone ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
             <label class="row pref" data-key="claude">直连Claude防护<span class="key-actions">${confirming ? `<span class="place" role="status">${icon("run", "spin")}等待管理员确认</span>` : ""}<input type="checkbox" role="switch" class="switch" id="block-claude" ${snapshot.block_claude ? "checked" : ""} ${saving ? "disabled" : ""} /></span></label>
             <label class="row pref" data-key="chatgpt">拦下外面打开的 ChatGPT<input type="checkbox" role="switch" class="switch" id="guard-chatgpt" ${snapshot.guard_chatgpt ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
+            <label class="row pref" data-key="guard-claude">拦下外面打开的 Claude<input type="checkbox" role="switch" class="switch" id="guard-claude" ${snapshot.guard_claude ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
             <label class="row pref" data-key="antigravity">拦下外面打开的 Antigravity<input type="checkbox" role="switch" class="switch" id="guard-antigravity" ${snapshot.guard_antigravity ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
             <label class="row pref" data-key="ipv6">IPv6<input type="checkbox" role="switch" class="switch locked" data-tip="为防止泄露，IPv6 已关闭" aria-description="为防止泄露，IPv6 已关闭" disabled /></label>
         </section>
@@ -387,6 +388,7 @@ export function bindSettings(next: Host) {
             );
         if (input.id === "guard-chatgpt") return setGuard(input, "GPT");
         if (input.id === "guard-antigravity") return setGuard(input, "Gemini");
+        if (input.id === "guard-claude") return setGuard(input, "Claude");
         if (input.id === "block-claude") {
             confirming = true;
             return setSwitch(input, "set_block_claude", on ? "已打开直连Claude防护" : "已关闭直连Claude防护");

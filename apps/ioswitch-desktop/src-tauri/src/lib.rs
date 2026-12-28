@@ -2,6 +2,7 @@ pub mod accounts;
 pub mod app;
 mod badge;
 pub mod browser;
+mod claude;
 pub mod cli;
 mod codex;
 mod desktop;

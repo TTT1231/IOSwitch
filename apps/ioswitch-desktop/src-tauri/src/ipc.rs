@@ -345,6 +345,7 @@ fn prepare(
             marker: protocol::marker(&run.profile, &run.run),
             timezone: core.manager.timezone(),
             codex: core.codex_home(&run.profile),
+            claude: core.claude_home(&run.profile),
             later: core.manager.settings().later.clone(),
         },
         run,

@@ -24,13 +24,14 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HANDLE, INVALID_HANDLE_VALUE, LocalFree},
     System::{
+        Diagnostics::Debug::ReadProcessMemory,
         IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, PostQueuedCompletionStatus},
         JobObjects::{
             JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JobObjectAssociateCompletionPortInformation,
             SetInformationJobObject,
         },
         SystemServices::JOB_OBJECT_MSG_NEW_PROCESS,
-        Threading::{INFINITE, PROCESS_SUSPEND_RESUME},
+        Threading::{INFINITE, PROCESS_QUERY_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_VM_READ},
     },
     UI::Shell::{ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE, AssocQueryStringW, CommandLineToArgvW},
 };
@@ -206,6 +207,57 @@ pub fn arguments(process: &Process) -> Option<Vec<String>> {
     }
 }
 
+/// 进程的当前文件夹。Windows 没有直接的查法，要从它自己的内存里读，只管 64 位的
+pub fn folder(pid: u32) -> Option<PathBuf> {
+    const BASIC: i32 = 0;
+    let process = Process::open_with(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ).ok()?;
+    let read = |from: usize, to: &mut [u8]| {
+        let mut done = 0;
+        // SAFETY: 目标缓冲区按长度如实传入，对方的地址读不了时返回 0
+        let ok = unsafe {
+            ReadProcessMemory(
+                process.raw(),
+                from as *const _,
+                to.as_mut_ptr().cast(),
+                to.len(),
+                &mut done,
+            )
+        };
+        (ok != 0 && done == to.len()).then_some(())
+    };
+    let pointer = |from: usize| {
+        let mut bytes = [0u8; 8];
+        read(from, &mut bytes)?;
+        Some(u64::from_le_bytes(bytes) as usize)
+    };
+    let mut basic = [0usize; 6];
+    // SAFETY: 缓冲区和 PROCESS_BASIC_INFORMATION 一样大
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process.raw(),
+            BASIC,
+            basic.as_mut_ptr().cast(),
+            size_of_val(&basic) as u32,
+            &mut 0,
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    // PEB 里的 ProcessParameters，再是其中的 CurrentDirectory.DosPath
+    let parameters = pointer(basic[1] + 0x20)?;
+    let length = pointer(parameters + 0x38)? & 0xffff;
+    let mut text = vec![0u8; length];
+    read(pointer(parameters + 0x40)?, &mut text)?;
+    let text: Vec<u16> = text
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    (!text.is_empty()).then(|| String::from_utf16_lossy(&text).into())
+}
+
 /// 新进程是日常浏览器时，结束它并返回要打开的网址或文件，没有时是空的文字
 pub fn intercept(pid: u32, default: Option<&str>) -> Option<String> {
     let process = open_new(pid).ok()?;
@@ -341,6 +393,23 @@ pub fn watch_new(job: impl AsHandle, found: impl Fn(u32) + Send + 'static) -> io
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_of_another_process_is_read() {
+        let dir = std::env::temp_dir().join(format!("ioswitch-中文-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .current_dir(&dir)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let found = folder(child.id()).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(found.canonicalize().unwrap(), dir.canonicalize().unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| arg.to_string()).collect()

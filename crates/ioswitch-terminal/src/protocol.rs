@@ -118,7 +118,7 @@ pub enum Request {
         url: String,
         connection: Option<String>,
     },
-    /// 终端里敲了 `codex` 或 `agy`，问用哪个账号
+    /// 终端里敲了 `claude`、`codex` 或 `agy`，问用哪个账号
     Account {
         tool: Tool,
         /// 它是由同一个命令启动的，或者在 VS Code、桌面应用里：接着用这个账号的编号
@@ -227,6 +227,8 @@ pub struct Prepared {
     /// 默认 CLI 账号的 Codex 数据目录，写进子 Shell 的 `CODEX_HOME`，给不经过 `cli/codex` 的用。
     /// 没有默认账号时是一个不存在的目录
     pub codex: PathBuf,
+    /// 同上，写进 `CLAUDE_CONFIG_DIR`。没有默认账号时谁也建不出来
+    pub claude: PathBuf,
     /// 见 [`crate::commands`]
     pub later: Option<PathBuf>,
 }

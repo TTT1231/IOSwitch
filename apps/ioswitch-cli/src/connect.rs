@@ -179,6 +179,7 @@ fn start(
             cwd: Some(cwd),
             zone: prepared.timezone.as_deref(),
             codex: Some(&prepared.codex),
+            claude: Some(&prepared.claude),
             later: prepared.later.as_deref(),
             temp: &temp,
         },

@@ -31,6 +31,80 @@ const FIRST_ONLY: [&str; 10] = [
     "stop",
 ];
 
+/// 关掉后台会话的变量
+pub const NO_BACKGROUND: &str = "CLAUDE_CODE_DISABLE_AGENT_VIEW";
+/// 指定项目的配置在哪，读和写都换过去。官方文档没有写，要是以后没了，`claude` 会报错，
+/// 不会读到原来的。只用 `--setting-sources` 不行：选了「不再询问」，还是会写进当前文件夹
+pub const ROOT: &str = "--project-config-root";
+/// 只看或停掉已有的后台会话，在哪个文件夹里运行都一样
+const VIEWS: [&str; 7] = ["attach", "daemon", "logs", "ps", "respawn", "rm", "stop"];
+/// 会另外启动后台服务，它自己读当前文件夹的设置，参数传不过去
+const SERVICES: [&str; 6] = [
+    "agents",
+    "rc",
+    "remote-control",
+    "self-hosted-runner",
+    "--bg",
+    "--background",
+];
+
+/// 当前文件夹是用户目录时，Claude Code 会把用户原来的 `.claude` 当成项目的配置读进来，
+/// 里面可能写着别的登录和代理
+pub fn at_home(cwd: &Path, home: &Path) -> bool {
+    let same = |a: &Path, b: &Path| {
+        let real = |path: &Path| path.canonicalize().ok();
+        real(a).is_some_and(|a| Some(a) == real(b))
+    };
+    same(cwd, home) || same(&cwd.join(".claude"), &home.join(".claude"))
+}
+
+/// 在用户目录里怎么运行
+#[derive(Debug, PartialEq, Eq)]
+pub enum Home {
+    /// 项目的配置换到 [`root`]，在前面加上这个参数
+    Here,
+    /// 换个文件夹运行，参数不变
+    Elsewhere,
+    Refused,
+}
+
+/// 在用户目录里，项目的配置读写都在这里。`config` 是账号的数据目录
+pub fn root(config: &Path) -> PathBuf {
+    config.join(r"ioswitch\home")
+}
+
+/// 桌面应用启动的 Claude Code 会不会读当前文件夹的配置。它的参数我们改不了
+pub fn reads_project(args: &[String]) -> bool {
+    const SOURCES: &str = "--setting-sources";
+    let mut all = args.iter();
+    let sources = all.find_map(|arg| match arg.strip_prefix(SOURCES)? {
+        "" => Some(""),
+        rest => rest.strip_prefix('='),
+    });
+    let sources = match sources {
+        Some("") => all.next().map_or("", String::as_str),
+        Some(sources) => sources,
+        None => return false,
+    };
+    let project = sources
+        .split(',')
+        .any(|one| one == "project" || one == "local");
+    project && !args.iter().any(|arg| arg == ROOT)
+}
+
+pub fn home_plan(args: &[OsString]) -> Home {
+    let first = args.first();
+    if first.is_some_and(|arg| VIEWS.iter().any(|name| arg == name)) {
+        return Home::Elsewhere;
+    }
+    let mut own = args.iter().take_while(|arg| *arg != "--");
+    let service = own.any(|arg| {
+        let known = SERVICES.iter().any(|name| arg == name);
+        known && (first == Some(arg) || arg.to_string_lossy().starts_with("--"))
+    });
+    if service { Home::Refused } else { Home::Here }
+}
+
 /// `cli/claude`，和 ioswitch.exe 放在一起
 pub fn dir(cli: &Path) -> PathBuf {
     cli.with_file_name(NAME)
@@ -177,6 +251,46 @@ mod tests {
         // `--` 后面是给别的程序的参数
         let mcp = args(&["mcp", "add", "x", "--", "run", "--settings", "y"]);
         assert_eq!(plan(&mcp, 7890, file).unwrap()[2..], mcp);
+    }
+
+    #[test]
+    fn the_users_own_folder_is_not_a_project() {
+        for here in [
+            &[][..],
+            &["-p", "agents"],
+            &["mcp", "list"],
+            &["-p", "--", "--bg"],
+        ] {
+            assert_eq!(home_plan(&args(here)), Home::Here, "{here:?}");
+        }
+        for view in [&["attach", "x"][..], &["stop"]] {
+            assert_eq!(home_plan(&args(view)), Home::Elsewhere, "{view:?}");
+        }
+        for service in [
+            &["agents"][..],
+            &["remote-control"],
+            &["-n", "x", "--bg", "hi"],
+        ] {
+            assert_eq!(home_plan(&args(service)), Home::Refused, "{service:?}");
+        }
+
+        let text = |items: &[&str]| items.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for (given, reads) in [
+            (&["-p", "--setting-sources=user,project,local"][..], true),
+            (&["--setting-sources", "user,local"], true),
+            (&["--setting-sources", "user", "sandbox"], false),
+            (&["--setting-sources="], false),
+            (&[ROOT, "x", "--setting-sources=project"], false),
+            (&["-p"], false),
+        ] {
+            assert_eq!(reads_project(&text(given)), reads, "{given:?}");
+        }
+
+        let root = std::env::temp_dir().join(format!("ioswitch-at-home-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(r"me\proj")).unwrap();
+        let me = root.join("me");
+        assert!(at_home(&me.join(r"proj\.."), &me) && !at_home(&me.join("proj"), &me));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
