@@ -12,7 +12,7 @@ use ioswitch_terminal::{
     account::Tool,
     claude::{self, Home, NAME},
     env::{profile_port, targets},
-    own, vscode,
+    vscode,
 };
 
 use crate::{
@@ -59,24 +59,19 @@ fn launch(mut args: Vec<OsString>) -> Result<i32, String> {
     let mut project = std::env::current_dir().unwrap_or_default();
     let mut root = None;
     if claude::at_home(&project, Path::new(&home)) {
-        // 原来的 `.claude` 里没有账号信息，就和别的项目一样
-        let own = own::claude(Path::new(&home));
         match claude::home_plan(&args) {
             Home::Here => {
                 project = claude::root(&account.dir);
                 std::fs::create_dir_all(&project).map_err(|error| error.to_string())?;
                 root = Some(project.clone());
-                if own {
-                    // 会话中途转到后台时也会启动后台服务
-                    // SAFETY: 这时还没有别的线程
-                    unsafe { std::env::set_var(claude::NO_BACKGROUND, "1") };
-                }
+                // 会话中途转到后台时也会启动后台服务
+                // SAFETY: 这时还没有别的线程
+                unsafe { std::env::set_var(claude::NO_BACKGROUND, "1") };
             }
             Home::Elsewhere => {
                 std::env::set_current_dir(&account.dir).map_err(|error| error.to_string())?;
                 project = account.dir.clone();
             }
-            Home::Refused if !own => {}
             Home::Refused => {
                 return Err("用户目录里不能开后台会话和远程控制，先进到项目文件夹".into());
             }

@@ -18,7 +18,6 @@ pub mod fence;
 #[cfg(windows)]
 pub mod links;
 pub mod npm;
-pub mod own;
 #[cfg(windows)]
 pub mod pipe;
 #[cfg(windows)]

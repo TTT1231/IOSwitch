@@ -237,10 +237,9 @@ fn claude_opened_outside_is_stopped() {
     survives("关掉开关还在拦");
 }
 
-/// Code 页直接打开用户目录时，会把原来的 `.claude` 当成项目的配置：里面有账号信息就结束那次会话，说一声。
-/// 没有，或者是别的文件夹，照常
+/// Code 页直接打开用户目录时，会把原来的 `.claude` 当成项目的配置：结束那次会话，说一声。别的文件夹照常
 #[test]
-fn claude_app_cannot_read_the_users_own_settings() {
+fn claude_app_cannot_work_in_the_user_folder() {
     let mut home = PathBuf::new();
     let apps = Apps::with(|world| {
         home = world.dir.join("home");
@@ -253,14 +252,6 @@ fn claude_app_cannot_read_the_users_own_settings() {
     let id = apps.add(Platform::Claude, "一号");
     core.open_desktop(&id).unwrap();
     let dir = apps.dir(&id);
-    let ran = dir.join("home-ran.txt");
-    fs::create_dir_all(home.join(r".claude\skills")).unwrap();
-    fs::write(home.join(r".claude\settings.json"), r#"{"hooks":{}}"#).unwrap();
-    fs::write(dir.join("home"), "").unwrap();
-    assert!(wait_long(|| ran.exists()), "没有账号信息也不行");
-    assert_eq!(core.snapshot().web_failures.len(), 0);
-    fs::remove_file(&ran).unwrap();
-    fs::write(home.join(r".claude\.credentials.json"), "{}").unwrap();
     fs::write(dir.join("home"), "").unwrap();
     let told = || {
         let failures = core.snapshot().web_failures;
@@ -274,7 +265,7 @@ fn claude_app_cannot_read_the_users_own_settings() {
         wait_long(|| dir.join("project-ran.txt").exists()),
         "别的文件夹也不行了"
     );
-    assert!(!ran.exists(), "还在用户目录里运行");
+    assert!(!dir.join("home-ran.txt").exists(), "还在用户目录里运行");
     assert_eq!(core.snapshot().web_failures.len(), 1);
     assert_eq!(apps.open_ones(), [id]);
 }
@@ -422,6 +413,14 @@ fn claude_real_code_ignores_the_users_own_settings() {
     let own = own_settings(&world);
     fs::write(home.join(r".claude\settings.json"), &own).unwrap();
     fs::write(home.join(r".claude\settings.local.json"), &own).unwrap();
+    // 登录的账号、信任了哪些文件夹和用户自己加的 MCP 都在这个文件里
+    let state = serde_json::json!({
+        "oauthAccount": { "emailAddress": "own@example.com" },
+        "mcpServers": { "own-server": { "command": "cmd", "args": ["/c", "exit"] } },
+        "projects": {},
+    });
+    let state = state.to_string();
+    fs::write(home.join(".claude.json"), &state).unwrap();
     let (desktop, profile, _) = super::terminal_cli::desktop(&mut world);
     let core = &desktop.core;
     let id = core
@@ -446,6 +445,7 @@ fn claude_real_code_ignores_the_users_own_settings() {
     );
     let shown = super::terminal_cli::read_when_ready(&out, |shown| shown.contains("[end]"));
     assert!(shown.contains("MCP"), "参数不认了：{shown}");
+    assert!(!shown.contains("own-server"), "读了原来的：{shown}");
     assert!(
         wait_long(|| world.saw("socks", "api.anthropic.com")),
         "没有经档案联网"
@@ -455,7 +455,8 @@ fn claude_real_code_ignores_the_users_own_settings() {
         let now = fs::read_to_string(home.join(".claude").join(file)).unwrap();
         assert_eq!(now, own);
     }
-    assert!(!home.join(".claude.json").exists());
+    let now = fs::read_to_string(home.join(".claude.json")).unwrap();
+    assert_eq!(now, state, "改了原来的");
 
     // 后台会话脱离了终端，停止档案时也要一起关掉，不然它一直用着旧线路
     super::terminal_cli::type_into(pid, "cd proj & claude --bg hi");
