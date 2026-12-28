@@ -210,3 +210,284 @@ fn claude_app_cannot_work_in_the_user_folder() {
     assert_eq!(core.snapshot().web_failures.len(), 1);
     assert_eq!(apps.open_ones(), [id]);
 }
+
+/// 没有 `--type=` 的 Claude 桌面应用进程
+fn windows_of_claude() -> Vec<(u32, String)> {
+    let all = processes();
+    let mine = all.processes().values().filter_map(|process| {
+        let program = process.exe()?.to_string_lossy().to_lowercase();
+        let line: Vec<_> = process
+            .cmd()
+            .iter()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        let main = Guard::Claude.matches(Path::new(&program))
+            && !line.iter().any(|arg| arg.starts_with("--type="));
+        main.then(|| (process.pid().as_u32(), line.join(" ")))
+    });
+    mine.filter(|(pid, _)| alive(*pid)).collect()
+}
+
+/// 真的 Claude，没登录：同时开两个，都带断网标记，点 × 不退出；网页版里点的链接交给同一个账号，不留下
+/// 用平时那份数据的窗口；外面打开的拦下
+#[test]
+#[ignore = "要装 Claude，会弹出两个窗口"]
+fn claude_real_app_runs_side_by_side() {
+    let apps = Apps::with(|world| world.settings.claude.guard = Guard::Claude);
+    let core = &apps.core;
+    let ids = ["一号", "二号"].map(|name| apps.add(Platform::Claude, name));
+    let roots = ids.each_ref().map(|id| {
+        core.open_desktop(id).unwrap();
+        let found = apps.using(&apps.dir(id).join("Claude"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(fence::marked(&Process::open_query(found[0]).unwrap()).unwrap());
+        found[0]
+    });
+    core.open_desktop(&ids[0]).unwrap();
+    assert!(core.snapshot().outside.is_none(), "误拦了自己打开的");
+    let close = format!("(Get-Process -Id {}).CloseMainWindow()", roots[0]);
+    let closed = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", &close])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&closed.stdout).contains("True"));
+    thread::sleep(Duration::from_secs(4));
+    assert!(alive(roots[0]), "点 × 退出了");
+    core.open_desktop(&ids[0]).unwrap();
+    assert_eq!(apps.using(&apps.dir(&ids[0]).join("Claude")), [roots[0]]);
+
+    // 没开着的那个也由网页版里的链接打开
+    core.close_desktop(&ids[1]);
+    assert!(!alive(roots[1]) && alive(roots[0]));
+    let page = apps.world.dir.join("link.html");
+    fs::write(
+        &page,
+        "<body onload=\"setTimeout(() => location = 'claude://claude.ai/new', 1500)\">",
+    )
+    .unwrap();
+    core.open_link(&page.to_string_lossy()).unwrap();
+    let seq = core.snapshot().link.unwrap().seq;
+    core.choose_link(seq, &ids[1]).unwrap();
+    assert!(
+        wait_long(|| apps.open_ones().contains(&ids[1])),
+        "链接没有交给账号的窗口：{:?}",
+        windows_of_claude()
+    );
+    let strays = || {
+        let all = windows_of_claude();
+        all.iter()
+            .any(|(_, line)| !line.contains("--user-data-dir="))
+    };
+    assert!(wait(|| !strays()), "{:?}", windows_of_claude());
+    assert!(core.snapshot().outside.is_none());
+
+    let program = DesktopOptions::default().find(Platform::Claude).unwrap();
+    let mut outside = Command::new(program).spawn().unwrap();
+    assert!(wait(|| core.snapshot().outside.is_some()), "没有拦下");
+    assert!(wait(|| outside.try_wait().unwrap().is_some() && !strays()));
+    let begin = Instant::now();
+    core.close_desktop(&ids[0]);
+    println!("停止用了 {:?}", begin.elapsed());
+    assert_eq!(apps.open_ones(), [ids[1].clone()]);
+}
+
+/// 电脑上原来的 `.claude` 写着别的代理和登录。读了就会走到模拟的另一个代理去
+fn own_settings(world: &World) -> String {
+    let other = format!("http://127.0.0.1:{}", world.port("http"));
+    serde_json::json!({ "env": { "HTTPS_PROXY": other, "HTTP_PROXY": other } }).to_string()
+}
+
+/// 假的登录，够它真的去连服务器
+fn sign_in(account: &Path, trusted: &[&Path]) {
+    fs::create_dir_all(account).unwrap();
+    let login = serde_json::json!({ "claudeAiOauth": {
+        "accessToken": "fake", "refreshToken": "fake", "expiresAt": 4_102_444_800_000_u64,
+        "scopes": ["user:inference", "user:profile", "user:sessions:claude_code"],
+        "subscriptionType": "pro",
+    } });
+    fs::write(account.join(".credentials.json"), login.to_string()).unwrap();
+    let projects: serde_json::Map<_, _> = trusted
+        .iter()
+        .map(|dir| {
+            let dir = dir.to_string_lossy().replace('\\', "/");
+            (dir, serde_json::json!({ "hasTrustDialogAccepted": true }))
+        })
+        .collect();
+    let state = serde_json::json!({ "hasCompletedOnboarding": true, "projects": projects });
+    fs::write(account.join(".claude.json"), state.to_string()).unwrap();
+}
+
+/// 找真的 Claude Code，再把用户目录换成临时的
+fn move_home(world: &World) -> PathBuf {
+    let var = |name: &str| std::env::var_os(name).unwrap_or_default();
+    let found = ioswitch_terminal::claude::find(&var("PATH"), &var("USERPROFILE"), Path::new(""));
+    let mut path = found.map_or_else(Default::default, |program| {
+        program.parent().unwrap().as_os_str().to_owned()
+    });
+    path.push(";");
+    path.push(var("PATH"));
+    let home = world.dir.join("home");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    // SAFETY: nextest 每个用例一个进程，设置时还没有别的线程读环境
+    unsafe {
+        std::env::set_var("PATH", path);
+        std::env::set_var("USERPROFILE", &home);
+        std::env::set_var("APPDATA", home.join("roaming"));
+    }
+    home
+}
+
+/// 真的 Claude Code：在用户目录里也认得那个没写进文档的参数，不读、不改原来的设置，联网经档案
+#[test]
+#[ignore = "要装 Claude Code"]
+fn claude_real_code_ignores_the_users_own_settings() {
+    let mut world = World::new();
+    let home = move_home(&world);
+    let own = own_settings(&world);
+    fs::write(home.join(r".claude\settings.json"), &own).unwrap();
+    fs::write(home.join(r".claude\settings.local.json"), &own).unwrap();
+    let (desktop, profile, _) = super::terminal_cli::desktop(&mut world);
+    let core = &desktop.core;
+    let id = core
+        .add_account(&profile, Platform::Claude, "一号", Browser::Edge)
+        .unwrap();
+    let account = world.dir.join("browsers").join(&id).join(".claude");
+    sign_in(&account, &[&home]);
+    let app = super::terminal_cli::shell_app("cmd", cmd(), &home);
+    let network = core.network();
+    let pid = network
+        .launch_terminal(&app, ioswitch_desktop_lib::network::Shell::Cmd, None, None)
+        .unwrap();
+    let out = world.dir.join("out.txt");
+    super::terminal_cli::type_into(
+        pid,
+        &format!(
+            "(claude mcp list & claude -p hi) > \"{0}\" 2>&1 & echo [end]>> \"{0}\"",
+            out.display()
+        ),
+    );
+    assert!(
+        wait_long(|| world.saw("socks", "api.anthropic.com")),
+        "没有经档案联网：{}",
+        fs::read_to_string(&out).unwrap_or_default()
+    );
+    let shown = fs::read_to_string(&out).unwrap_or_default();
+    assert!(shown.contains("MCP"), "参数不认了：{shown}");
+    assert!(!shown.contains("unknown option"), "{shown}");
+    assert!(!world.saw("http", "anthropic"), "读了用户原来的设置");
+    for file in ["settings.json", "settings.local.json"] {
+        let now = fs::read_to_string(home.join(".claude").join(file)).unwrap();
+        assert_eq!(now, own);
+    }
+    assert!(!home.join(".claude.json").exists());
+}
+
+/// 只在测试里用的插件：打开 Claude 的面板
+const PANEL: &str = r#"
+const vscode = require("vscode");
+exports.activate = async () => {
+    await vscode.extensions.getExtension("anthropic.claude-code").activate();
+    await vscode.commands.executeCommand("claude-vscode.editor.open");
+};
+"#;
+
+/// 真的 VS Code 和 Claude 插件：插件从包装程序启动，用默认账号的登录，设置里写的别的代理和数据目录都不算；
+/// 项目自己的配置照常读，直接打开用户目录时不读原来的
+#[test]
+#[ignore = "要装 VS Code 和 Claude 插件"]
+fn claude_real_vscode_plugin_uses_the_account() {
+    let mut world = World::new();
+    let extensions = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+    let extensions = extensions.join(r".vscode\extensions");
+    let plugin = fs::read_dir(&extensions).unwrap().flatten().find(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        name.starts_with("anthropic.claude-code-")
+    });
+    let plugin = plugin.expect("没有装 Claude 插件");
+    let home = move_home(&world);
+    let own = own_settings(&world);
+    fs::write(home.join(r".claude\settings.json"), &own).unwrap();
+    let usual = home.join(r"roaming\Code\User");
+    fs::create_dir_all(&usual).unwrap();
+    let other = home.join(".claude");
+    let settings = serde_json::json!({
+        "security.workspace.trust.enabled": false,
+        "claudeCode.environmentVariables": [
+            { "name": "CLAUDE_CONFIG_DIR", "value": other },
+            { "name": "HTTPS_PROXY", "value": format!("http://127.0.0.1:{}", world.port("http")) },
+        ],
+    });
+    fs::write(usual.join("settings.json"), settings.to_string()).unwrap();
+    let probe = home.join(r".vscode\extensions\ioswitch.panel-0.0.1");
+    fs::create_dir_all(&probe).unwrap();
+    fs::write(probe.join("main.js"), PANEL).unwrap();
+    let package = serde_json::json!({
+        "name": "panel", "publisher": "ioswitch", "version": "0.0.1", "main": "main.js",
+        "engines": { "vscode": "^1.80.0" }, "activationEvents": ["onStartupFinished"],
+    });
+    fs::write(probe.join("package.json"), package.to_string()).unwrap();
+    let linked = Command::new(cmd())
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(home.join(r".vscode\extensions").join(plugin.file_name()))
+        .arg(plugin.path())
+        .output()
+        .unwrap();
+    assert!(linked.status.success());
+
+    let (desktop, profile, _) = super::terminal_cli::desktop(&mut world);
+    let core = &desktop.core;
+    let id = core
+        .add_account(&profile, Platform::Claude, "一号", Browser::Edge)
+        .unwrap();
+    let account = world.dir.join("browsers").join(&id).join(".claude");
+    let project = home.join("proj");
+    fs::create_dir_all(&project).unwrap();
+    sign_in(&account, &[&home, &project]);
+    // 这份数据自己的设置里也写了别的代理
+    fs::write(account.join("settings.json"), &own).unwrap();
+    let app = super::terminal_cli::shell_app("cmd", cmd(), &home);
+    let network = core.network();
+    let pid = network
+        .launch_terminal(&app, ioswitch_desktop_lib::network::Shell::Cmd, None, None)
+        .unwrap();
+    let wrapper = desktop.cli.with_file_name(r"claude\claude.exe");
+    // 插件启动的一直开着的那个：文件夹是哪个，参数是什么
+    let sessions = || -> Vec<String> {
+        let all = processes();
+        let mine = all.processes().values().filter(|process| {
+            let bundled = process
+                .exe()
+                .is_some_and(|exe| exe.to_string_lossy().contains("native-binary"));
+            let parent = process.parent().and_then(|pid| all.process(pid));
+            bundled
+                && parent.is_some_and(|parent| {
+                    let exe = parent.exe().unwrap_or(Path::new(""));
+                    ioswitch_terminal::process::same_file(exe, &wrapper)
+                })
+        });
+        mine.map(|process| {
+            let line: Vec<_> = process
+                .cmd()
+                .iter()
+                .map(|arg| arg.to_string_lossy())
+                .collect();
+            line.join(" ")
+        })
+        .filter(|line| line.contains("stream-json"))
+        .collect()
+    };
+    for (folder, wanted) in [
+        ("proj", "--setting-sources=user,project,local"),
+        (".", "--project-config-root"),
+    ] {
+        super::terminal_cli::type_into(pid, &format!("code -n {folder}"));
+        let found = || sessions().iter().any(|line| line.contains(wanted));
+        assert!(wait_long(found), "{folder}：{:?}", sessions());
+    }
+    assert!(sessions().iter().all(|line| line.contains("--settings")));
+    assert!(wait_long(|| world.saw("socks", "api.anthropic.com")));
+    assert!(!world.saw("http", "anthropic"), "走了设置里写的代理");
+    let left = fs::read_dir(home.join(".claude")).unwrap();
+    assert_eq!(left.count(), 1, "动了用户原来的数据");
+    core.stop().unwrap();
+}
