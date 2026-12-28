@@ -226,6 +226,7 @@ export function reportFailures(snapshot: Snapshot) {
             desktop: `的${app}没有打开`,
             link: "的网页没有打开",
             home: "不能直接打开用户目录",
+            unguarded: `的${app}已关闭`,
         }[item.what];
         return `${account ? `${account.kind} · ${masked ? "****" : account.name}` : "账号"} ${what}，${item.message}`;
     });

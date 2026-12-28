@@ -78,6 +78,8 @@ pub enum Failed {
     Link,
     /// Claude 桌面应用直接打开了用户目录
     Home,
+    /// 用着的时候「直连Claude防护」没了，关掉了 Claude 桌面应用
+    Unguarded,
 }
 
 /// 自动打开时没通过的账号。没有点按钮的操作可以接住报错，放在快照里

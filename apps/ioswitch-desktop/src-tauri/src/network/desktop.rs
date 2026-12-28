@@ -34,6 +34,8 @@ const WINDOW: Duration = Duration::from_secs(60);
 /// 再启动一次，原来的窗口出来后它自己马上退出
 const SHOW: Duration = Duration::from_secs(10);
 const WATCH: Duration = Duration::from_millis(250);
+/// 隔多久看一次「直连Claude防护」还在不在
+const LOOK: Duration = Duration::from_secs(1);
 /// Antigravity 的安装程序最多等多久
 const UPDATE: Duration = Duration::from_secs(5 * 60);
 
@@ -187,6 +189,9 @@ pub struct Launch {
     pub link: Linker,
     /// 它要直接在用户目录里干活，已经结束那次会话。只有 Claude 会读到用户原来的数据
     pub at_home: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 用着的时候「直连Claude防护」没了，已经关掉它。只有 Claude 要靠它：Cowork 的虚拟机由
+    /// Claude 的后台服务代为联网，断网标记管不到
+    pub unguarded: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// 登记的实例多出来的内容
@@ -243,6 +248,9 @@ impl Shared {
             Reserved::Open(job, at) => return self.show_desktop(launch, &job, at),
             Reserved::Busy => return Ok(()),
         };
+        if launch.unguarded.is_some() && !(self.settings.claude_guard)() {
+            return Err(problem("请先在设置里打开「直连Claude防护」"));
+        }
         self.check_fence()?;
         self.confirm_exit()?;
         self.check_node(launch.platform, &|| ticket.current())?;
@@ -287,7 +295,7 @@ impl Shared {
         if !ticket.commit() {
             return Err(launch.changed());
         }
-        self.watch_desktop(&ticket);
+        self.watch_desktop(&ticket, launch.unguarded.clone());
         Ok(())
     }
 
@@ -380,12 +388,17 @@ impl Shared {
         }
     }
 
-    /// 主进程退出后，把它留下的也结束掉
-    fn watch_desktop(self: &Arc<Self>, ticket: &Ticket<'_>) {
+    /// 主进程退出后，把它留下的也结束掉。给了 `unguarded` 的，「直连Claude防护」没了也马上关
+    fn watch_desktop(
+        self: &Arc<Self>,
+        ticket: &Ticket<'_>,
+        unguarded: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
         let shared: Weak<Self> = Arc::downgrade(self);
         let (run, id, job) = (ticket.run.clone(), ticket.id, ticket.job());
         thread::spawn(move || {
             let mut update: Option<Instant> = None;
+            let (mut look, mut bare) = (Instant::now(), false);
             loop {
                 thread::sleep(WATCH);
                 let Some(shared) = shared.upgrade() else {
@@ -407,6 +420,19 @@ impl Shared {
                         .is_some_and(super::ManagedChild::is_running)
                 };
                 if alive {
+                    if let Some(tell) = &unguarded
+                        && Instant::now() >= look
+                    {
+                        look = Instant::now() + LOOK;
+                        let gone = !(shared.settings.claude_guard)();
+                        // 关掉会丢没保存的内容，连续两次都没有才算数
+                        if gone && bare {
+                            job.stop();
+                            shared.forget_app(&run, id);
+                            return tell();
+                        }
+                        bare = gone;
+                    }
                     continue;
                 }
                 // 用户点了更新：它先启动安装程序再退出。装到一半结束掉，它就打不开了
