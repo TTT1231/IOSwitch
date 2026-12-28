@@ -443,11 +443,12 @@ impl Core {
         }
     }
 
-    /// 应用全部关闭时，Codex 的后台服务也关掉
+    /// 应用全部关闭时，Codex 和 Claude Code 的后台服务也关掉
     pub(crate) fn stop_services_too(self: &Arc<Self>) {
         let core = Arc::downgrade(self);
         self.manager.set_after(move || {
             if let Some(core) = core.upgrade() {
+                core.stop_claude_services();
                 core.stop_codex_services();
             }
         });

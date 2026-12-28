@@ -138,6 +138,60 @@ fn claude_links_in_the_web_go_to_the_account() {
     assert!(!link.exists());
 }
 
+/// 后台会话由一个脱离了终端的服务带着：停档案、删账号、重新打开软件时都关掉，别处的不动
+#[test]
+fn claude_background_sessions_do_not_outlive_the_profile() {
+    let world = World::new();
+    let core = world.open();
+    let file = world.dir.join("airport.yaml");
+    fs::write(
+        &file,
+        proxies(&[node("出口", "socks5", world.port("socks"))]),
+    )
+    .unwrap();
+    let proxy = import_file(&core, &file);
+    let profile = core.create_profile("工作", &proxy, "出口").unwrap();
+    let id = core
+        .add_account(&profile, Platform::Claude, "一号", Browser::Edge)
+        .unwrap();
+    let fake = world.dir.join(r"bin\claude.exe");
+    fs::create_dir_all(fake.parent().unwrap()).unwrap();
+    fs::copy(cmd(), &fake).unwrap();
+    let own = world.dir.join("browsers").join(&id).join(".claude");
+    fs::create_dir_all(&own).unwrap();
+    // 服务下面还有它启动的会话
+    let start = |dir: &Path, first: &str| {
+        Command::new(&fake)
+            .args([first, "run", "/d", "/c", "ping -n 120 127.0.0.1 >nul"])
+            .env("CLAUDE_CONFIG_DIR", dir)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut other = start(&world.dir.join("elsewhere"), "daemon");
+    let mut front = start(&own, "chat");
+    core.activate(&profile).unwrap();
+    let mut service = start(&own, "daemon");
+    core.stop().unwrap();
+    assert!(service.try_wait().unwrap().is_some(), "停了档案还在");
+    // `ioswitch -c` 里正开着的不是后台的
+    assert!(front.try_wait().unwrap().is_none(), "关了正在用的");
+
+    let mut service = start(&own, "daemon");
+    drop(world.open());
+    assert!(service.try_wait().unwrap().is_some(), "重新打开后还在");
+    let mut service = start(&own, "daemon");
+    core.remove_account(&profile, &id, None).unwrap();
+    assert!(service.try_wait().unwrap().is_some() && !own.exists());
+    assert!(other.try_wait().unwrap().is_none(), "关了别处的");
+    for child in [&mut other, &mut front] {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &child.id().to_string()])
+            .output();
+        child.wait().unwrap();
+    }
+}
+
 /// 从外面打开的拦下并说一声，和另外两个平台的开关、账号各管各的
 #[test]
 fn claude_opened_outside_is_stopped() {
@@ -412,16 +466,9 @@ exports.activate = async () => {
 /// 真的 VS Code 和 Claude 插件：插件从包装程序启动，用默认账号的登录，设置里写的别的代理和数据目录都不算；
 /// 项目自己的配置照常读，直接打开用户目录时不读原来的
 #[test]
-#[ignore = "要装 VS Code 和 Claude 插件"]
+#[ignore = "要装 VS Code，会下载 Claude 插件"]
 fn claude_real_vscode_plugin_uses_the_account() {
     let mut world = World::new();
-    let extensions = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
-    let extensions = extensions.join(r".vscode\extensions");
-    let plugin = fs::read_dir(&extensions).unwrap().flatten().find(|entry| {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        name.starts_with("anthropic.claude-code-")
-    });
-    let plugin = plugin.expect("没有装 Claude 插件");
     let home = move_home(&world);
     let own = own_settings(&world);
     fs::write(home.join(r".claude\settings.json"), &own).unwrap();
@@ -444,13 +491,18 @@ fn claude_real_vscode_plugin_uses_the_account() {
         "engines": { "vscode": "^1.80.0" }, "activationEvents": ["onStartupFinished"],
     });
     fs::write(probe.join("package.json"), package.to_string()).unwrap();
-    let copied = Command::new("robocopy")
-        .arg(plugin.path())
-        .arg(home.join(r".vscode\extensions").join(plugin.file_name()))
-        .args(["/e", "/mt", "/njh", "/njs", "/nfl", "/ndl"])
+    // 拷过去的 VS Code 不认，要它自己装。上面那个先放好，装的时候一起登记
+    let var = |name: &str| std::env::var_os(name).unwrap_or_default();
+    let code = ioswitch_terminal::vscode::find(&var("PATH"), &var("LOCALAPPDATA"), Path::new(""));
+    let installed = Command::new(code.expect("没有装 VS Code"))
+        .arg("--extensions-dir")
+        .arg(home.join(r".vscode\extensions"))
+        .arg("--user-data-dir")
+        .arg(home.join("install"))
+        .args(["--install-extension", "anthropic.claude-code"])
         .output()
         .unwrap();
-    assert!(copied.status.code().is_some_and(|code| code < 8));
+    assert!(installed.status.success(), "{installed:?}");
 
     let (desktop, profile, _) = super::terminal_cli::desktop(&mut world);
     let core = &desktop.core;

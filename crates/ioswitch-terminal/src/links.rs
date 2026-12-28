@@ -207,55 +207,86 @@ pub fn arguments(process: &Process) -> Option<Vec<String>> {
     }
 }
 
-/// 进程的当前文件夹。Windows 没有直接的查法，要从它自己的内存里读，只管 64 位的
-pub fn folder(pid: u32) -> Option<PathBuf> {
-    const BASIC: i32 = 0;
-    let process = Process::open_with(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ).ok()?;
-    let read = |from: usize, to: &mut [u8]| {
+/// 别的进程启动时的参数块。Windows 没有直接的查法，要从它自己的内存里读，只管 64 位的
+struct Block {
+    process: Process,
+    at: usize,
+}
+
+impl Block {
+    fn open(pid: u32) -> Option<Self> {
+        const BASIC: i32 = 0;
+        let process = Process::open_with(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ).ok()?;
+        let mut basic = [0usize; 6];
+        // SAFETY: 缓冲区和 PROCESS_BASIC_INFORMATION 一样大
+        let status = unsafe {
+            NtQueryInformationProcess(
+                process.raw(),
+                BASIC,
+                basic.as_mut_ptr().cast(),
+                size_of_val(&basic) as u32,
+                &mut 0,
+            )
+        };
+        let mut block = Self { process, at: 0 };
+        // PEB 里的 ProcessParameters
+        block.at = (status >= 0)
+            .then(|| block.pointer(basic[1] + 0x20))
+            .flatten()?;
+        Some(block)
+    }
+
+    fn read(&self, from: usize, length: usize) -> Option<Vec<u8>> {
+        let mut to = vec![0u8; length];
         let mut done = 0;
         // SAFETY: 目标缓冲区按长度如实传入，对方的地址读不了时返回 0
         let ok = unsafe {
             ReadProcessMemory(
-                process.raw(),
+                self.process.raw(),
                 from as *const _,
                 to.as_mut_ptr().cast(),
-                to.len(),
+                length,
                 &mut done,
             )
         };
-        (ok != 0 && done == to.len()).then_some(())
-    };
-    let pointer = |from: usize| {
-        let mut bytes = [0u8; 8];
-        read(from, &mut bytes)?;
-        Some(u64::from_le_bytes(bytes) as usize)
-    };
-    let mut basic = [0usize; 6];
-    // SAFETY: 缓冲区和 PROCESS_BASIC_INFORMATION 一样大
-    let status = unsafe {
-        NtQueryInformationProcess(
-            process.raw(),
-            BASIC,
-            basic.as_mut_ptr().cast(),
-            size_of_val(&basic) as u32,
-            &mut 0,
-        )
-    };
-    if status < 0 {
-        return None;
+        (ok != 0 && done == length).then_some(to)
     }
-    // PEB 里的 ProcessParameters，再是其中的 CurrentDirectory.DosPath
-    let parameters = pointer(basic[1] + 0x20)?;
-    let length = pointer(parameters + 0x38)? & 0xffff;
-    let mut text = vec![0u8; length];
-    read(pointer(parameters + 0x40)?, &mut text)?;
-    let text: Vec<u16> = text
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_le_bytes(*pair))
-        .collect();
+
+    fn pointer(&self, from: usize) -> Option<usize> {
+        let bytes = self.read(from, 8)?;
+        Some(u64::from_le_bytes(bytes.try_into().ok()?) as usize)
+    }
+
+    fn text(&self, from: usize, length: usize) -> Option<Vec<u16>> {
+        let bytes = self.read(from, length)?;
+        let pairs = bytes.as_chunks::<2>().0.iter();
+        Some(pairs.map(|pair| u16::from_le_bytes(*pair)).collect())
+    }
+}
+
+/// 进程的当前文件夹
+pub fn folder(pid: u32) -> Option<PathBuf> {
+    let block = Block::open(pid)?;
+    // CurrentDirectory.DosPath
+    let length = block.pointer(block.at + 0x38)? & 0xffff;
+    let text = block.text(block.pointer(block.at + 0x40)?, length)?;
     (!text.is_empty()).then(|| String::from_utf16_lossy(&text).into())
+}
+
+/// 进程的一个环境变量，不分大小写
+pub fn variable(pid: u32, name: &str) -> Option<String> {
+    let block = Block::open(pid)?;
+    // Environment 和 EnvironmentSize
+    let (from, size) = (
+        block.pointer(block.at + 0x80)?,
+        block.pointer(block.at + 0x3f0)?,
+    );
+    let text = block.text(from, size.min(1 << 20))?;
+    text.split(|unit| *unit == 0).find_map(|item| {
+        let item = String::from_utf16_lossy(item);
+        let (key, value) = item.split_once('=')?;
+        key.eq_ignore_ascii_case(name).then(|| value.to_owned())
+    })
 }
 
 /// 新进程是日常浏览器时，结束它并返回要打开的网址或文件，没有时是空的文字
@@ -395,19 +426,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn folder_of_another_process_is_read() {
+    fn folder_and_environment_of_another_process_are_read() {
         let dir = std::env::temp_dir().join(format!("ioswitch-中文-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut child = std::process::Command::new("ping")
             .args(["-n", "30", "127.0.0.1"])
             .current_dir(&dir)
+            .env("IOSWITCH_TEST_BLOCK", "a=中文")
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let found = folder(child.id()).unwrap();
+        let value = variable(child.id(), "ioswitch_test_block");
+        assert_eq!(variable(child.id(), "IOSWITCH_TEST_NONE"), None);
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(found.canonicalize().unwrap(), dir.canonicalize().unwrap());
+        assert_eq!(value.as_deref(), Some("a=中文"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -5,9 +5,16 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
-use ioswitch_terminal::{account::Tool, vscode};
+use ioswitch_terminal::{
+    account::Tool,
+    env::CLAUDE_HOME,
+    links,
+    process::{self, Entry, Process, same_file},
+    vscode,
+};
 
 use crate::{
     accounts::Platform,
@@ -45,7 +52,74 @@ pub(crate) fn prepare(home: &Path) -> io::Result<()> {
     }
 }
 
+/// 是后台服务，或者它开的控制台。会话由它们启动
+fn is_service(args: &[String]) -> bool {
+    args.first().is_some_and(|arg| arg == "daemon") || args.iter().any(|arg| arg == "--bg-pty-host")
+}
+
+/// 关掉这些账号的后台会话。它们由一个脱离了终端的服务带着，终端全关了还在，一直用着旧线路，
+/// 数据也删不掉。运行的是用户自己装的程序，看不出是谁的，要看它启动时用的数据目录
+pub(crate) fn stop_services(homes: &[PathBuf]) {
+    let mine = |entry: &Entry| {
+        let own = || {
+            let args = links::arguments(&Process::open_query(entry.pid).ok()?)?;
+            let home = links::variable(entry.pid, CLAUDE_HOME)?;
+            let known = homes.iter().any(|own| same_file(own, Path::new(&home)));
+            Some(is_service(&args) && known)
+        };
+        entry.name.eq_ignore_ascii_case("claude.exe") && own().unwrap_or(false)
+    };
+    // 关掉一个时另一个可能刚启动，关一遍再看一遍
+    for _ in 0..3 {
+        let all = process::snapshot().unwrap_or_default();
+        let mut found: Vec<u32> = all
+            .iter()
+            .filter(|entry| mine(entry))
+            .map(|entry| entry.pid)
+            .collect();
+        if found.is_empty() {
+            return;
+        }
+        // 会话和会话启动的命令都在它们下面
+        let mut at = 0;
+        while let Some(parent) = found.get(at).copied() {
+            let children = all.iter().filter(|entry| entry.parent == parent);
+            let fresh: Vec<_> = children
+                .map(|entry| entry.pid)
+                .filter(|pid| !found.contains(pid))
+                .collect();
+            found.extend(fresh);
+            at += 1;
+        }
+        let found: Vec<_> = found
+            .into_iter()
+            .filter_map(|pid| Process::open(pid).ok())
+            .collect();
+        for process in &found {
+            process.kill(0);
+        }
+        for process in &found {
+            let _ = process.wait(Some(Duration::from_secs(2)));
+        }
+    }
+}
+
 impl Core {
+    pub(crate) fn stop_claude_services(&self) {
+        let homes: Vec<_> = {
+            let inner = lock(&self.inner);
+            let root = self.browsers_root(&inner.saved);
+            let accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
+            accounts
+                .filter(|account| account.kind == Platform::Claude)
+                .map(|account| home(&root, &account.id))
+                .collect()
+        };
+        if !homes.is_empty() {
+            stop_services(&homes);
+        }
+    }
+
     /// 终端打开时的 `CLAUDE_CONFIG_DIR`，给不经过 `cli/claude` 的用，例如 `npx`。
     /// 没有默认账号时放在一个文件下面，谁也建不出来
     pub fn claude_home(&self, profile: &str) -> PathBuf {

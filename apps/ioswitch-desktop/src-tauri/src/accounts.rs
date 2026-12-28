@@ -14,7 +14,7 @@ use tauri::State;
 use crate::{
     app::{Core, Saved, SavedProfile, blocking, lock},
     browser::{Browser, Version, files},
-    codex,
+    claude, codex,
     network::{self, BrowserLaunch},
 };
 
@@ -221,6 +221,7 @@ impl Core {
         if ids.iter().any(|id| self.running_tools(id)) {
             return Err(BUSY.into());
         }
+        self.stop_claude_services();
         self.drop_codex_services();
         // 自己选的位置别的 Windows 用户可能读得到，只留给当前用户
         let made = match custom {
@@ -262,8 +263,9 @@ impl Core {
         Ok(())
     }
 
-    /// 上次没删完的账号数据，和 IOSwitch 被强制结束时留下的 Codex 后台服务
+    /// 上次没删完的账号数据，和 IOSwitch 被强制结束时留下的后台服务
     pub(crate) fn sweep_accounts(&self) {
+        self.stop_claude_services();
         self.stop_codex_services();
         files::sweep(&self.browsers_dir());
     }
@@ -367,6 +369,9 @@ impl Core {
         if self.running_tools(id) {
             return Err(BUSY.into());
         }
+        if kind == Platform::Claude {
+            claude::stop_services(&[claude::home(&root, id)]);
+        }
         codex::stop_service(&root, id);
         let gone = files::retire(&root, id).map_err(|_| BUSY.to_string())?;
         let result = self.update(|saved| {
@@ -400,6 +405,9 @@ impl Core {
         let root = self.ready_browsers_dir()?;
         let mut gone = vec![];
         for account in accounts {
+            if account.kind == Platform::Claude {
+                claude::stop_services(&[claude::home(&root, &account.id)]);
+            }
             codex::stop_service(&root, &account.id);
             match files::retire(&root, &account.id) {
                 Ok(dir) => gone.extend(dir),
