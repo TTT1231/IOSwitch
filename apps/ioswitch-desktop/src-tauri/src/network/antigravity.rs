@@ -18,7 +18,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
 };
 
-use super::{Error, Shared, not_active, process::Job, profile_env, random_secret};
+use super::{Error, Shared, not_active, profile_env, random_secret};
 use crate::{
     accounts::Platform,
     gemini::{self, Lent, Login},
@@ -195,11 +195,9 @@ impl Shared {
         let mut all = profile_env(at, &self.settings);
         env::overlay(&mut all, &service.vars);
 
-        // 丢弃时连它启动的程序一起结束
-        let job = Job::new().map_err(broken)?;
         let (child, input, mut output) =
             spawn_piped(&service.program, &service.args, &all).map_err(broken)?;
-        let child = job.start(|| Ok(child)).map_err(broken)?;
+        let aside = self.run_aside(at, || Ok(child))?.map_err(broken)?;
         thread::spawn(move || io::copy(&mut output, &mut io::sink()));
 
         let end = Instant::now() + LIMIT;
@@ -221,45 +219,47 @@ impl Shared {
                 .ok()?;
             serde_json::from_slice(&reply.body_mut().read_to_vec().ok()?).ok()
         };
-        let signed_in = loop {
-            if let Some(reply) = ask("HasAuthToken") {
-                break reply["hasToken"] == true;
-            }
-            let alive = child.alive();
-            if !alive && login == Login::Agy {
-                break false;
-            }
-            if !alive || Instant::now() >= end {
-                return Err(failed(match login {
-                    Login::Antigravity => "Antigravity 没有回应，请稍后再试",
-                    Login::Agy => "agy 没有回应，请稍后再试",
-                }));
-            }
-            thread::sleep(Duration::from_millis(100));
-        };
-        let answer = if signed_in {
-            let text = |value: &Value| {
-                let text = value.as_str().filter(|text| !text.is_empty());
-                text.map(String::from)
+        let answer = self.while_running(at, || {
+            let signed_in = loop {
+                if let Some(reply) = ask("HasAuthToken") {
+                    break reply["hasToken"] == true;
+                }
+                let alive = aside.process.alive();
+                if !alive && login == Login::Agy {
+                    break false;
+                }
+                if !alive || Instant::now() >= end {
+                    return Err(failed(match login {
+                        Login::Antigravity => "Antigravity 没有回应，请稍后再试",
+                        Login::Agy => "agy 没有回应，请稍后再试",
+                    }));
+                }
+                thread::sleep(Duration::from_millis(100));
             };
-            let status = ask("GetUserStatus").unwrap_or_default();
-            let status = &status["userStatus"];
-            text(&status["email"])
-                .map(|email| Answer {
-                    email,
-                    plan: text(&status["userTier"]["id"]),
-                    limits: ask("RetrieveUserQuotaSummary"),
-                })
-                .ok_or_else(|| failed("没有查到账号，请稍后再试"))
-        } else {
-            Err(failed(crate::quota::SIGN_IN))
-        };
+            if signed_in {
+                let text = |value: &Value| {
+                    let text = value.as_str().filter(|text| !text.is_empty());
+                    text.map(String::from)
+                };
+                let status = ask("GetUserStatus").unwrap_or_default();
+                let status = &status["userStatus"];
+                text(&status["email"])
+                    .map(|email| Answer {
+                        email,
+                        plan: text(&status["userTier"]["id"]),
+                        limits: ask("RetrieveUserQuotaSummary"),
+                    })
+                    .ok_or_else(|| failed("没有查到账号，请稍后再试"))
+            } else {
+                Err(failed(crate::quota::SIGN_IN))
+            }
+        });
         drop(input);
         if login == Login::Antigravity {
-            let _ = child.wait(Some(QUIT));
+            let _ = aside.process.wait(Some(QUIT));
         }
         // 先结束它，再收回借给它的登录
-        job.stop();
+        drop(aside);
         answer
     }
 }

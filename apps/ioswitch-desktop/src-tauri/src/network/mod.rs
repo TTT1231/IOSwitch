@@ -432,13 +432,15 @@ struct Shared {
     /// 激活、停止和故障清理互斥，同一时间只运行一个流程
     flow: Mutex<()>,
     inner: Mutex<Inner>,
+    /// 软件正在退出，不再启动内核和应用。拿着 `inner` 的锁改
+    quitting: AtomicBool,
     /// 线路连不上时提前更新订阅。没有设置时只提示
     updater: Mutex<Option<Updater>>,
     linker: Mutex<Option<Linker>>,
     homes: Mutex<Option<FindHomes>>,
     app_linker: Mutex<Option<AppLinker>>,
     alarm: Mutex<Option<Alarm>>,
-    /// 应用都关掉以后再做的事
+    /// 应用都关掉以后、停内核之前再做的事
     after: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// 给 Chrome 写了 WebRTC 策略，还没告诉用户
     chrome_policy: AtomicBool,
@@ -663,6 +665,7 @@ impl Manager {
             block_trackers: Mutex::new(true),
             flow: Mutex::new(()),
             inner: Mutex::new(inner),
+            quitting: AtomicBool::new(false),
             updater: Mutex::new(None),
             linker: Mutex::new(None),
             homes: Mutex::new(None),
@@ -693,7 +696,7 @@ impl Manager {
         *lock(&self.0.app_linker) = Some(linker);
     }
 
-    /// 档案停下、换线路、出问题全部关闭时，应用都关掉以后调用
+    /// 档案停下、换线路、出问题全部关闭时，应用都关掉以后、停内核之前调用
     pub fn set_after(&self, after: impl Fn() + Send + 'static) {
         *lock(&self.0.after) = Some(Box::new(after));
     }
@@ -780,6 +783,7 @@ impl Manager {
     pub fn activate(&self, profile: &Profile, apps: &[App]) -> Result<Endpoint, Error> {
         let shared = &self.0;
         let _flow = lock(&shared.flow);
+        shared.not_quitting()?;
         let result = shared.clean(true).and_then(|()| {
             let mut state = State::empty(Status::Starting);
             state.profile = Some(profile.name.clone());
@@ -1022,8 +1026,12 @@ impl Manager {
         }
     }
 
-    /// 退出软件前调用。正在启动时不等它超时：此时还没有应用，内核会随本进程一起结束
+    /// 退出软件前调用，之后不能再启动。正在启动时不等它超时：此时还没有应用，内核会随本进程一起结束
     pub fn shutdown(&self) {
+        {
+            let _inner = lock(&self.0.inner);
+            self.0.quitting.store(true, Ordering::SeqCst);
+        }
         loop {
             if let Ok(_flow) = self.0.flow.try_lock() {
                 let _ = self.0.clean(true);
@@ -1497,7 +1505,26 @@ impl Inner {
 }
 
 impl Shared {
-    /// 清理当前会话：先拿走会话（未完成的终端启动随即取消），结束受管应用，再停内核。
+    fn not_quitting(&self) -> Result<(), Error> {
+        match self.quitting.load(Ordering::SeqCst) {
+            true => Err(Error::Command("IOSwitch 正在退出".into())),
+            false => Ok(()),
+        }
+    }
+
+    /// 查到一半档案停了，说的是档案停了，不是它没有回应或要重新登录
+    fn while_running<T>(
+        &self,
+        at: Endpoint,
+        ask: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        ask().map_err(|error| match self.endpoint() == Some(at) {
+            true => error,
+            false => not_active(),
+        })
+    }
+
+    /// 清理当前会话：先拿走会话（未完成的终端启动随即取消），结束受管应用和后台服务，最后停内核。
     /// 全程不请求管理接口：它可能正卡着，端口也可能已被别的程序占用，会把密钥发给对方。
     /// 即使有应用没退出也照样停内核，让残留进程断网
     /// 用户主动停档、切档、换线路时（`gentle`），先让网页版的浏览器和 ChatGPT 保存好数据自己退出
@@ -1524,22 +1551,27 @@ impl Shared {
                 });
             }
         }
-        let left = match &self.stopper {
-            Some(stop) => stop(),
+        let (left, tracked) = match &self.stopper {
+            Some(stop) => (stop(), Ok(())),
             None => {
-                let mut untracked = session.apps.track_children().map_err(core_error)?;
-                untracked.extend(session.apps.stop());
-                untracked
+                // 查不全也要把已知的都关掉，最后再报错
+                let (mut left, tracked) = match session.apps.track_children() {
+                    Ok(missing) => (missing, Ok(())),
+                    Err(error) => (vec![], Err(core_error(error))),
+                };
+                left.extend(session.apps.stop());
+                (left, tracked)
             }
         };
-        let core_pid = session.endpoint.core_pid;
-        drop(session);
         if let Some(after) = &*lock(&self.after) {
             after();
         }
+        let core_pid = session.endpoint.core_pid;
+        drop(session);
         if !left.is_empty() {
             return Err(Error::Leftover(left));
         }
+        tracked?;
         match process::listeners() {
             Ok(all) if all.iter().any(|x| x.pid == core_pid) => {
                 Err(Error::Leftover(vec![core_pid]))
@@ -2003,6 +2035,7 @@ impl Shared {
         switch_trackers(endpoint, &session.secret, &session.dir, *block)?;
         open_gate(&session)?;
         let mut inner = lock(&self.inner);
+        self.not_quitting()?;
         inner.session = Some(session);
         inner.state.status = Status::Running;
         inner.state.endpoint = Some(endpoint);
