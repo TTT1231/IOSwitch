@@ -18,14 +18,18 @@ use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION_DS, AddAce,
-        Authorization::ConvertStringSidToSidW, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-        EqualSid, GetAce, GetKernelObjectSecurity, GetLengthSid, GetSecurityDescriptorControl,
+        Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+            SDDL_REVISION_1,
+        },
+        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
+        GetKernelObjectSecurity, GetLengthSid, GetSecurityDescriptorControl,
         GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetSidIdentifierAuthority,
         GetSidSubAuthority, INHERIT_ONLY_ACE, InitializeAcl, InitializeSecurityDescriptor,
-        LookupAccountSidW, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSID,
-        SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR,
-        SetKernelObjectSecurity, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
-        SetSecurityDescriptorOwner,
+        LookupAccountSidW, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED,
+        SECURITY_DESCRIPTOR, SetKernelObjectSecurity, SetSecurityDescriptorControl,
+        SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
     },
     Storage::FileSystem::{
         FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, READ_CONTROL,
@@ -86,6 +90,99 @@ pub fn evict(root: &Path) {
             accounts.walk(&root, true, &mut Ok(()));
         }
     });
+}
+
+/// 只有本人能用：不继承上级，也不给系统和管理员。Codex 的后台服务只认这样的文件夹
+pub fn is_sole(path: &Path) -> io::Result<bool> {
+    let folder = fs::symlink_metadata(path)?.is_dir();
+    let now = read(&open_itself(path, READ_CONTROL)?)?;
+    let sole = Sole::new(folder)?;
+    // SAFETY: 两个都是完整的描述符，用完才释放
+    Ok(unsafe { only_entry(now.as_ptr().cast_mut().cast()) == only_entry(sole.0) })
+}
+
+/// 改成只有本人能用。只改它自己，里面已有的不动
+pub fn make_sole(path: &Path) -> io::Result<()> {
+    let sole = Sole::new(fs::symlink_metadata(path)?.is_dir())?;
+    let file = open_itself(path, READ_CONTROL | WRITE_DAC | WRITE_OWNER)?;
+    let parts = DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION;
+    // SAFETY: 句柄和描述符在调用期间有效
+    if unsafe { SetKernelObjectSecurity(file.as_raw_handle(), parts, sole.0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// 链接打开的是它自己
+fn open_itself(path: &Path, access: u32) -> io::Result<fs::File> {
+    fs::File::options()
+        .access_mode(access)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// 只有本人能用的权限
+struct Sole(PSECURITY_DESCRIPTOR);
+
+impl Sole {
+    fn new(folder: bool) -> io::Result<Self> {
+        let user = process::user_sid()?;
+        let inherit = if folder { "OICI" } else { "" };
+        let text: Vec<u16> = format!("O:{user}D:P(A;{inherit};FA;;;{user})")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let mut descriptor = ptr::null_mut();
+        // SAFETY: 字符串以 0 结尾，成功后由 Drop 释放
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(descriptor))
+    }
+}
+
+impl Drop for Sole {
+    fn drop(&mut self) {
+        // SAFETY: 由系统分配
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// 不继承上级、只有一条权限时，返回所有者和这一条
+///
+/// # Safety
+/// `descriptor` 要完整有效，返回的内容指在它里面
+unsafe fn only_entry<'a>(descriptor: PSECURITY_DESCRIPTOR) -> Option<(&'a [u8], &'a [u8])> {
+    let (mut control, mut revision, mut present, mut defaulted) = (0, 0, 0, 0);
+    let (mut dacl, mut owner) = (ptr::null_mut::<ACL>(), ptr::null_mut());
+    let mut ace = ptr::null_mut();
+    // SAFETY: 调用者保证描述符有效，长度由系统写在里面
+    unsafe {
+        let found = GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0
+            && control & SE_DACL_PROTECTED != 0
+            && GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) != 0
+            && present != 0
+            && !dacl.is_null()
+            && (*dacl).AceCount == 1
+            && GetAce(dacl, 0, &mut ace) != 0
+            && GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted) != 0
+            && !owner.is_null();
+        found.then(|| {
+            let size = usize::from((*ace.cast::<ACE_HEADER>()).AceSize);
+            (
+                std::slice::from_raw_parts(owner.cast::<u8>(), GetLengthSid(owner) as usize),
+                std::slice::from_raw_parts(ace.cast::<u8>(), size),
+            )
+        })
+    }
 }
 
 /// 留下谁的权限
