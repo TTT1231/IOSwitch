@@ -306,7 +306,8 @@ fn left(dir: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![dir.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            match entry.path().is_dir() {
+            // 链接不跟过去，里面是用户自己的文件
+            match entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 true => {
                     // 空文件夹也可能是删不掉的那个
                     if fs::read_dir(entry.path()).is_ok_and(|mut own| own.next().is_none()) {
@@ -335,11 +336,12 @@ fn holders(dir: &Path) -> Vec<String> {
     mine.collect()
 }
 
-/// 进程刚退出时文件可能还被占用，删一次会留下一半。目录里有环境变量，不能留在本机
+/// 进程刚退出时文件可能还被占用，删一次会留下一半。目录里有环境变量，不能留在本机。
+/// 换了用户目录的程序会让 Windows 在里面建打不开的链接，要用软件删账号的那套才删得掉
 fn remove(dir: &Path) {
     let mut why = String::new();
     let gone = wait(|| {
-        if let Err(error) = fs::remove_dir_all(dir) {
+        if let Err(error) = ioswitch_terminal::erase::delete(dir) {
             why = error.to_string();
         }
         !dir.exists()

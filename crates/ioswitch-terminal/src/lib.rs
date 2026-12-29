@@ -19,6 +19,8 @@ pub mod erase;
 #[cfg(windows)]
 pub mod fence;
 #[cfg(windows)]
+pub mod junction;
+#[cfg(windows)]
 pub mod lan;
 pub mod links;
 pub mod npm;

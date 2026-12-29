@@ -92,6 +92,7 @@ impl Core {
                     claude::prepare(&home).map(|()| (data, vars))
                 }
                 Platform::Gemini => gemini::prepare(&own).map(|()| {
+                    gemini::link_folders(&own);
                     let mut vars = gemini::desktop_vars(&own);
                     vars.extend(pinned(Tool::Agy, &account.id, &own.join(gemini::FOLDER)));
                     (own.join(ANTIGRAVITY), vars)
