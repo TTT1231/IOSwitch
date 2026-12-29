@@ -4,17 +4,20 @@
 
 use std::{
     ffi::OsString,
-    io::{BufRead as _, BufReader, Write as _},
+    io::{self, BufRead as _, BufReader, Write as _},
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
-use ioswitch_terminal::{env, process::spawn_piped};
+use ioswitch_terminal::{
+    env,
+    process::{Suspended, spawn_piped},
+};
 use serde_json::{Value, json};
 
-use super::{Endpoint, Error, Shared, Status, lock, not_active, process::Job, profile_env};
+use super::{Endpoint, Error, Shared, Status, lock, not_active, process::Aside, profile_env};
 use crate::accounts::Platform;
 
 /// 第一次要迁移数据库，网络慢时也更久
@@ -66,6 +69,18 @@ impl Shared {
             .map(|session| session.endpoint)
     }
 
+    /// 在 `at` 这条线路上临时运行一个程序。在锁里启动：档案已经停了就不再启动
+    pub(super) fn run_aside(
+        &self,
+        at: Endpoint,
+        program: impl FnOnce() -> io::Result<Suspended>,
+    ) -> Result<io::Result<Aside>, Error> {
+        let mut inner = lock(&self.inner);
+        let session = inner.session.as_mut();
+        let session = session.filter(|session| session.endpoint == at);
+        Ok(session.ok_or_else(not_active)?.apps.aside(program))
+    }
+
     pub(super) fn ask_codex(&self, home: &Path) -> Result<Answer, Error> {
         let (program, mut args) = self
             .settings
@@ -84,10 +99,8 @@ impl Shared {
         env::overlay(&mut vars, &[(env::CODEX_HOME.into(), home)]);
 
         let broken = |_| failed("没能运行 Codex，请稍后再试");
-        // 丢弃时连它启动的程序一起结束
-        let job = Job::new().map_err(broken)?;
         let (child, mut input, output) = spawn_piped(&program, &args, &vars).map_err(broken)?;
-        job.start(|| Ok(child)).map_err(broken)?;
+        let _aside = self.run_aside(at, || Ok(child))?.map_err(broken)?;
         let (send, lines) = mpsc::channel();
         thread::spawn(move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
@@ -124,15 +137,17 @@ impl Shared {
                 }
             };
         let client = json!({ "name": "ioswitch", "title": "IOSwitch", "version": env!("CARGO_PKG_VERSION") });
-        ask(1, "initialize", json!({ "clientInfo": client }))?
-            .map_err(|_| failed("Codex 版本太旧，请更新"))?;
-        let account = ask(2, "account/read", json!({ "refreshToken": false }))?
-            .map_err(|_| failed("没有查到账号，请稍后再试"))?;
-        let limits = if account["account"].is_null() {
-            Err(String::new())
-        } else {
-            ask(3, "account/rateLimits/read", Value::Null)?
-        };
-        Ok(Answer { account, limits })
+        self.while_running(at, || {
+            ask(1, "initialize", json!({ "clientInfo": client }))?
+                .map_err(|_| failed("Codex 版本太旧，请更新"))?;
+            let account = ask(2, "account/read", json!({ "refreshToken": false }))?
+                .map_err(|_| failed("没有查到账号，请稍后再试"))?;
+            let limits = if account["account"].is_null() {
+                Err(String::new())
+            } else {
+                ask(3, "account/rateLimits/read", Value::Null)?
+            };
+            Ok(Answer { account, limits })
+        })
     }
 }

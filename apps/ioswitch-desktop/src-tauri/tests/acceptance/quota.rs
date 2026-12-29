@@ -375,7 +375,17 @@ fn quota_comes_from_local_records_then_codex() {
     // 旧的本机记录不会盖过新查到的；重新打开软件后还在
     core.look_quotas();
     assert_eq!(shown(&id).at, online.at);
-    core.stop().unwrap();
+    // 查到一半停档案，查的程序一起关掉，不会留到内核停了以后
+    let before = runs(&dir).len();
+    thread::scope(|scope| {
+        let asking = scope.spawn(|| core.check_quota(&id, true));
+        assert!(wait(|| runs(&dir).len() > before), "没有查");
+        let pid = runs(&dir)[before]["pid"].as_u64().unwrap() as u32;
+        assert!(alive(pid));
+        core.stop().unwrap();
+        assert!(!alive(pid), "停了档案还在查");
+        assert_eq!(asking.join().unwrap().unwrap_err(), "当前没有激活的档案");
+    });
     drop(core);
     let core: Arc<Core> = world.open();
     core.look_quotas();

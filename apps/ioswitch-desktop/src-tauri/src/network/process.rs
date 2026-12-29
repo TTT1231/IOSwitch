@@ -553,6 +553,18 @@ impl Drop for Job {
     }
 }
 
+/// IOSwitch 自己临时运行的程序，例如查额度的。丢弃时连它启动的程序一起结束
+pub struct Aside {
+    pub process: Peer,
+    job: Arc<Job>,
+}
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        self.job.stop();
+    }
+}
+
 /// 当前档案启动的全部应用，一个实例一个作业。商店版 PowerShell 自带作业，
 /// 不能加入已经有其他程序的作业，共用一个会让第二个终端打不开。
 #[derive(Default)]
@@ -569,6 +581,12 @@ impl Apps {
         self.prune();
         self.0.push(job.clone());
         Ok((child, job))
+    }
+
+    /// 临时运行一个程序。停档时和应用一起先结束，不会比内核活得久
+    pub fn aside(&mut self, program: impl FnOnce() -> io::Result<Suspended>) -> io::Result<Aside> {
+        let (process, job) = self.launch(|job| job.start(program))?;
+        Ok(Aside { process, job })
     }
 
     /// 先建好作业再打开窗口：窗口还没报到时停档，也能按作业结束本次启动
