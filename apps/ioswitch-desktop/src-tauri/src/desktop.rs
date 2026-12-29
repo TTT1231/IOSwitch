@@ -183,7 +183,7 @@ impl Core {
             if let Some(core) = core.upgrade() {
                 let why = "「直连Claude防护」没有开着".into();
                 core.report_failure(Failed::Unguarded, id.clone(), why);
-                core.show();
+                core.raise_app_closed();
             }
         })
     }

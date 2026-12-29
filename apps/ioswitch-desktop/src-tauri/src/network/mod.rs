@@ -1,5 +1,6 @@
 //! 单档案网络：生成 Mihomo 配置、管理内核和受管应用。
 
+mod alert;
 mod antigravity;
 mod browser;
 pub mod clash;
@@ -38,6 +39,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub use alert::{Alarm, Alert, Cause};
 pub use browser::{Launch as BrowserLaunch, WebState};
 use clash::Download;
 pub(crate) use config::WEB_HOST;
@@ -160,8 +162,8 @@ pub struct Settings {
     pub later: Option<PathBuf>,
     /// 测试用：替换断网保护的核对
     pub fence: Option<Fence>,
-    /// 「直连Claude防护」开着没有
-    pub claude_guard: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// 「直连Claude防护」开着没有。用户关掉的是假，没有了是空
+    pub claude_guard: Arc<dyn Fn() -> Option<bool> + Send + Sync>,
     /// 账号网页版的浏览器
     pub browser: crate::browser::Options,
     /// ChatGPT 桌面应用
@@ -216,7 +218,7 @@ impl Settings {
             cli: None,
             later: None,
             fence: None,
-            claude_guard: Arc::new(|| claude_blocked() == Some(true)),
+            claude_guard: Arc::new(claude_blocked),
             browser: crate::browser::Options::default(),
             desktop: DesktopOptions::default(),
             antigravity: DesktopOptions::default(),
@@ -231,6 +233,10 @@ impl Settings {
 }
 
 impl Settings {
+    fn claude_guarded(&self) -> bool {
+        (self.claude_guard)() == Some(true)
+    }
+
     /// 这个平台的桌面应用
     pub fn desktop_of(&self, platform: Platform) -> &DesktopOptions {
         match platform {
@@ -422,6 +428,7 @@ struct Shared {
     linker: Mutex<Option<Linker>>,
     homes: Mutex<Option<FindHomes>>,
     app_linker: Mutex<Option<AppLinker>>,
+    alarm: Mutex<Option<Alarm>>,
     /// 应用都关掉以后再做的事
     after: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// 给 Chrome 写了 WebRTC 策略，还没告诉用户
@@ -445,6 +452,8 @@ struct Inner {
     /// 线路每恢复一次加一，用来丢弃过期的提前更新结果
     outage: u64,
     probe: Probe,
+    /// 最近一次检查时节点不适合的平台，同一个问题只说一次
+    unfit: Vec<Platform>,
 }
 
 impl Inner {
@@ -634,6 +643,7 @@ impl Manager {
             security_run: 0,
             outage: 0,
             probe: Probe::default(),
+            unfit: vec![],
         };
         Self(Arc::new(Shared {
             settings,
@@ -648,6 +658,7 @@ impl Manager {
             linker: Mutex::new(None),
             homes: Mutex::new(None),
             app_linker: Mutex::new(None),
+            alarm: Mutex::new(None),
             after: Mutex::new(None),
             chrome_policy: AtomicBool::new(false),
             zone: Mutex::new(zone::Zone::default()),
@@ -1613,7 +1624,7 @@ impl Shared {
                 .is_some_and(|session| session.fenced && session.apps.active());
             if running {
                 record_probe(&self.settings, "断网保护", "失效", &problem.message());
-                self.stop_apps("断网保护失效");
+                self.stop_apps(Cause::Fence, "断网保护失效");
             }
         }
         Err(Error::Command(problem.message()))
@@ -1715,11 +1726,18 @@ impl Shared {
     }
 
     /// 运行中发现线路不可靠，立即停掉应用和内核。调用时要拿着流程锁
-    fn stop_apps(&self, problem: &str) {
-        self.fail(match self.clean(false) {
+    fn stop_apps(&self, cause: Cause, problem: &str) {
+        // 停掉以后就不知道原来开着什么了
+        let used = lock(&self.inner).in_use();
+        let result = self.clean(false);
+        let left = result.is_err();
+        self.fail(match result {
             Ok(()) => format!("{problem}，已停止受管应用"),
             Err(error) => format!("{problem}，{error}"),
         });
+        if used {
+            self.alarm(Alert::Stopped { cause, left });
+        }
     }
 
     fn fail(&self, message: String) {
@@ -1790,9 +1808,12 @@ impl Shared {
             let found = ipcheck::run(&plan, exit, &get, &stop, &report);
             if let Some(shared) = shared.upgrade() {
                 let mut inner = lock(&shared.inner);
-                if current(&inner) {
-                    inner.check_due = Some(shared.next_check(&found));
+                if !current(&inner) {
+                    return;
                 }
+                inner.check_due = Some(shared.next_check(&found));
+                drop(inner);
+                shared.judge();
             }
         });
     }
@@ -1856,6 +1877,7 @@ impl Shared {
                 inner.state.ip_check = Some(check);
             }
             drop(inner);
+            shared.judge();
             shared.follow_zone();
         });
     }
@@ -1904,6 +1926,8 @@ impl Shared {
             if same_session && (inner.check_run, inner.security_run) == run {
                 inner.state.ip_check = inner.state.ip_check.take().map(|c| c.with_security(&part));
                 inner.security = Some(part);
+                drop(inner);
+                shared.judge();
             }
         });
     }
@@ -2431,7 +2455,7 @@ fn watch_core(shared: &Arc<Shared>, run: &str) {
             .as_ref()
             .is_some_and(|session| session.run_id == run);
         if ours {
-            shared.stop_apps("内核意外退出");
+            shared.stop_apps(Cause::Core, "内核意外退出");
         }
     });
 }
@@ -2470,7 +2494,7 @@ fn watch_fence(shared: Weak<Shared>, run: String) {
             if current {
                 let message = problem.message();
                 record_probe(&shared.settings, "断网保护", "失效", &message);
-                shared.stop_apps("断网保护失效");
+                shared.stop_apps(Cause::Fence, "断网保护失效");
             }
             return;
         }
@@ -2493,6 +2517,8 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
         // 连续几次查不到出口。每次连不上只分段测一次，恢复后重新计
         let mut exit_failures = 0;
         let mut diagnosed = false;
+        // 说过断了，恢复时才说恢复
+        let (mut cut, mut told) = (false, false);
         loop {
             thread::sleep(WATCH_INTERVAL);
             let Some(shared) = shared.upgrade() else {
@@ -2544,7 +2570,8 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                                 settled = Some(live);
                             }
                             _ if known != exit => {
-                                changed = Some(format!("出口从 {known} 变成 {exit}"));
+                                changed =
+                                    Some((Cause::Exit, format!("出口从 {known} 变成 {exit}")));
                             }
                             _ => {}
                         }
@@ -2609,11 +2636,14 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                     if let Some((_, print)) = &accepted {
                         session.exit_print = print.clone();
                     }
-                    let tampered = session.tampered().then(|| "节点配置被改动".to_string());
+                    let tampered = session
+                        .tampered()
+                        .then(|| (Cause::Config, "节点配置被改动".to_string()));
                     let problem = session
                         .healthy()
                         .err()
                         .or(controller_error)
+                        .map(|error| (Cause::Core, error))
                         .or(tampered)
                         .or(changed);
                     if updated {
@@ -2644,6 +2674,22 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
             if recovered {
                 inner.state.stalled = None;
                 inner.outage += 1;
+            }
+            let missing = |session: &Session| session.subscriptions.iter().any(|sub| sub.missing);
+            let down = inner.state.stalled.is_some() || inner.session.as_ref().is_some_and(missing);
+            if problem.is_some() {
+                // 马上全部关闭，只说那一件
+            } else if down && !cut {
+                cut = true;
+                told = inner.in_use();
+                if told {
+                    shared.alarm(Alert::Cut);
+                }
+            } else if cut && !down && exit_failures == 0 {
+                cut = false;
+                if told {
+                    shared.alarm(Alert::Back);
+                }
             }
             let mut moved = None;
             if let Some((exit, _)) = accepted {
@@ -2679,8 +2725,8 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
             if let Some((index, outage)) = early.filter(|_| problem.is_none()) {
                 shared.update_early(endpoint, run.clone(), index, outage);
             }
-            if let Some(problem) = problem {
-                shared.stop_apps(&problem);
+            if let Some((cause, problem)) = problem {
+                shared.stop_apps(cause, &problem);
                 return;
             }
         }

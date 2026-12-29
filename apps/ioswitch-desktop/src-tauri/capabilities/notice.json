@@ -1,0 +1,7 @@
+{
+    "$schema": "../gen/schemas/desktop-schema.json",
+    "identifier": "notice",
+    "description": "右下角弹窗只能收事件",
+    "windows": ["notice"],
+    "permissions": ["core:event:allow-listen"]
+}

@@ -152,7 +152,7 @@ impl World {
         // 出口检查会经节点发请求，只在专门的用例里打开，免得干扰其他用例核对的请求
         settings.ip_check = None;
         // CI 的机器没装这个
-        settings.claude_guard = std::sync::Arc::new(|| true);
+        settings.claude_guard = std::sync::Arc::new(|| Some(true));
         // 受管终端的窗口助手，由 pnpm test:rust 先构建
         settings.cli = std::env::var_os("IOSWITCH_CLI").map(PathBuf::from);
         Self {
@@ -6251,6 +6251,9 @@ mod cli_accounts;
 
 #[path = "acceptance/quota.rs"]
 mod quota;
+
+#[path = "acceptance/notices.rs"]
+mod notices;
 
 #[path = "support/console.rs"]
 mod console;

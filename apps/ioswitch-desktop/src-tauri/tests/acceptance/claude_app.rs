@@ -8,11 +8,13 @@ use ioswitch_desktop_lib::{
     accounts::{Failed, Platform},
     browser::Browser,
     network::{DesktopOptions, Guard},
+    notice::Notice,
 };
 use ioswitch_terminal::{fence, process::Process};
 
 use super::{
     antigravity::{Apps, ping, spawn_under},
+    notices::Notices,
     terminal_cli::cmd,
     *,
 };
@@ -296,9 +298,11 @@ fn claude_app_needs_the_direct_guard() {
     let apps = Apps::with(|world| {
         world.settings.claude = stand_in(world);
         let on = on.clone();
-        world.settings.claude_guard = std::sync::Arc::new(move || on.load(Ordering::SeqCst));
+        world.settings.claude_guard =
+            std::sync::Arc::new(move || on.load(Ordering::SeqCst).then_some(true));
     });
     let core = &apps.core;
+    let notices = Notices::watch(core);
     let id = apps.add(Platform::Claude, "一号");
     let error = core.open_desktop(&id).unwrap_err();
     assert!(
@@ -326,6 +330,8 @@ fn claude_app_needs_the_direct_guard() {
     };
     assert!(wait(told), "没有说一声");
     assert!(core.open_desktop(&id).is_err());
+    // 防护没了和应用关了是同一件事，只弹一次
+    notices.expect(&[Notice::App]);
 }
 
 /// 更新后不认指定的数据目录了：马上关掉，不当成打开成功

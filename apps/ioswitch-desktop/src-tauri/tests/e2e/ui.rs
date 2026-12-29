@@ -29,6 +29,8 @@ use windows_sys::{
 
 // 系统文件选择器里文件名组合框的控件编号。
 const FILE_NAME_ID: i32 = 1148;
+/// 右下角弹窗的窗口标题
+const NOTICE: &str = "IOSwitch 提示";
 pub const ADDRESS: &str = "订阅地址或文件路径";
 // 系统菜单窗口按序号选中和执行菜单项的消息。验收用的桌面不接收输入，菜单拿不到前台，
 // UI Automation 的 Invoke 会没有效果，这两个消息不受影响。
@@ -56,7 +58,7 @@ fn owned(hwnd: HWND, pid: u32) -> bool {
 
 fn window(pid: u32, class: &str) -> Option<HWND> {
     let value: Vec<_> = class.encode_utf16().chain(Some(0)).collect();
-    let (class, title) = if class == "IOSwitch" {
+    let (class, title) = if class.starts_with("IOSwitch") {
         (ptr::null(), value.as_ptr())
     } else {
         (value.as_ptr(), ptr::null())
@@ -394,6 +396,33 @@ impl Ui {
     pub fn restore(&self) -> Check {
         self.click_tray(WM_LBUTTONDOWN, WM_LBUTTONUP)?;
         self.visible(true)
+    }
+
+    /// 等右下角弹出这一条，点它。不能抢焦点，点了要收起来
+    pub fn open_notice(&self, title: &str) -> Check {
+        let notice = wait(15, "没有弹出右下角的弹窗", || {
+            // SAFETY: 只查询窗口的状态
+            window(self.pid, NOTICE).filter(|hwnd| unsafe { IsWindowVisible(*hwnd) } != 0)
+        })?;
+        // SAFETY: 只查询窗口的样式
+        let style = unsafe { GetWindowLongW(notice, GWL_EXSTYLE) } as u32;
+        if style & WS_EX_NOACTIVATE == 0 || style & WS_EX_TOPMOST == 0 {
+            return Err((Failed, "弹窗会抢焦点，或者没有盖在其他窗口上面"));
+        }
+        let card = wait(10, "弹窗里不是预期的那一条", || {
+            self.search(notice, UIA_ButtonControlTypeId, |name| {
+                name.starts_with(title)
+            })
+        })?;
+        // SAFETY: 按控件实际提供的 Invoke 模式执行
+        unsafe {
+            card.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .and_then(|invoke| invoke.Invoke())
+        }
+        .map_err(|_| (Failed, "无法点击弹窗"))?;
+        wait(5, "点了以后弹窗没有收起", || {
+            (!owned(notice, self.pid)).then_some(())
+        })
     }
 
     fn menu_index(&self, menu: HWND, name: &str) -> Option<usize> {

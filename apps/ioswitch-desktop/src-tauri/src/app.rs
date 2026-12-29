@@ -34,6 +34,7 @@ use crate::{
         self, App, Manager, Profile, Settings, State as NetworkState, Status, Traffic, clash,
         latency,
     },
+    notice::Board,
     outside::Outside,
     proxies::{Importable, Loaded, Proxy, ProxyInfo, Verge},
     quota::{Quota, Quotas},
@@ -191,6 +192,8 @@ pub struct Core {
     pub(crate) inner: Mutex<Inner>,
     /// 把主窗口显示到前面。测试里没有窗口
     pub(crate) show: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// 收在托盘时的弹窗
+    pub(crate) notices: Board,
 }
 
 pub(crate) struct Inner {
@@ -577,6 +580,11 @@ impl Core {
         settings.timeout = Duration::from_secs(15);
         settings.hide_console = cfg!(feature = "desktop-e2e");
         settings.node_rules = !cfg!(feature = "desktop-e2e");
+        // 界面验收不看开发的电脑上的防护
+        #[cfg(feature = "desktop-e2e")]
+        {
+            settings.claude_guard = Arc::new(|| Some(false));
+        }
         #[cfg(not(feature = "desktop-e2e"))]
         {
             settings.zone = Some(Arc::new(ioswitch_terminal::zone::Keeper::new(
@@ -721,6 +729,7 @@ impl Core {
                 outside: None,
             }),
             show: OnceLock::new(),
+            notices: Board::default(),
             manager: Manager::new(settings),
         });
         core.manager.set_ipapi_key(ipapi_key);
@@ -1010,20 +1019,22 @@ impl Core {
 
     /// 请求管理员确认，打开或关掉对直连 Claude 的拦截。Claude 桌面应用要靠它，开着时不让关
     pub fn set_block_claude(&self, on: bool) -> Result<(), String> {
-        let open = self.manager.state().desktop;
-        let used = || {
-            let inner = lock(&self.inner);
-            let mut accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
-            accounts.any(|account| {
-                account.kind == Platform::Claude && open.iter().any(|own| own.account == account.id)
-            })
-        };
-        if !on && used() {
+        if !on && self.claude_open() {
             return Err("请先关掉打开着的 Claude 桌面应用".into());
         }
         fence::request_block_claude(self.cli()?, on).map_err(|refused| match refused {
             Refused::Cancelled => "没有管理员确认，没有更改".into(),
             Refused::Failed(_) => "没有改成，请重试".into(),
+        })
+    }
+
+    /// 有账号的 Claude 桌面应用开着，或者正在打开
+    pub(crate) fn claude_open(&self) -> bool {
+        let open = self.manager.state().desktop;
+        let inner = lock(&self.inner);
+        let mut accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
+        accounts.any(|account| {
+            account.kind == Platform::Claude && open.iter().any(|own| own.account == account.id)
         })
     }
 
