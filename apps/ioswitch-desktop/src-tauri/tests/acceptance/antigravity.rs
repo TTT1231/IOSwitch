@@ -308,10 +308,9 @@ fn antigravity_opened_outside_is_stopped() {
             .args(["-n", "60", "127.0.0.1"])
             .stdout(Stdio::null())
             .spawn()
-            .unwrap()
     };
     let survives = |why: &str| {
-        let mut child = start();
+        let mut child = start().unwrap();
         thread::sleep(Duration::from_millis(600));
         assert!(child.try_wait().unwrap().is_none(), "{why}");
         child.kill().unwrap();
@@ -323,8 +322,7 @@ fn antigravity_opened_outside_is_stopped() {
     apps.add(Platform::Gemini, "主账号");
     core.set_guard_app(Platform::Gpt, false).unwrap();
     thread::sleep(Duration::from_millis(600));
-    let mut stopped = start();
-    assert!(wait(|| stopped.try_wait().unwrap().is_some()), "没有拦下");
+    assert!(blocked(start()), "没有拦下");
     assert!(wait(|| {
         let outside = core.snapshot().outside;
         outside.is_some_and(|outside| outside.kind == Platform::Gemini)
