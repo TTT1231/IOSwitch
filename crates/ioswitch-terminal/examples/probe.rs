@@ -55,8 +55,15 @@ fn enclose(strict: bool, args: &[String]) -> i32 {
         let mut client = [0u64; 9];
         let mut size = 72;
         assert!(CreateWellKnownSid(WinCapabilityInternetClientSid, ptr::null_mut(), client.as_mut_ptr().cast(), &mut size) != 0);
-        let mut capability = SID_AND_ATTRIBUTES { Sid: client.as_mut_ptr().cast(), Attributes: 4 };
-        let caps = SECURITY_CAPABILITIES { AppContainerSid: sid, Capabilities: &mut capability, CapabilityCount: 1, Reserved: 0 };
+        let mut all = vec![SID_AND_ATTRIBUTES { Sid: client.as_mut_ptr().cast(), Attributes: 4 }];
+        if strict {
+            for name in ["registryRead", "lpacCom"] {
+                let (mut groups, mut own, mut a, mut b) = (ptr::null_mut(), ptr::null_mut(), 0, 0);
+                assert!(DeriveCapabilitySidsFromName(wide(name).as_ptr(), &mut groups, &mut a, &mut own, &mut b) != 0);
+                all.push(SID_AND_ATTRIBUTES { Sid: *own, Attributes: 4 });
+            }
+        }
+        let caps = SECURITY_CAPABILITIES { AppContainerSid: sid, Capabilities: all.as_mut_ptr(), CapabilityCount: all.len() as u32, Reserved: 0 };
         let mut room = [0usize; 64];
         let mut bytes = size_of_val(&room);
         let list = room.as_mut_ptr().cast();

@@ -27,17 +27,16 @@ function Both($title, $line) {
     }
 }
 function Round($when) {
-    Both "$when/plain" "$probe try NOTE $to"
-    Both "$when/container" "$probe contained $probe try NOTE $to"
     Both "$when/lpac" "$probe lpac $probe try NOTE $to"
-    $box = "`"$codex`" -c features.prefer_mxc=PREFER sandbox -- $probe try NOTE $to"
+    $net = "`"$codex`" -c features.prefer_mxc=PREFER -c sandbox_mode=workspace-write -c sandbox_workspace_write.network_access=true sandbox --"
+    $box = "$net $probe try NOTE $to"
     Config true ''
-    Both "$when/codex-unelevated" $box.Replace('PREFER', 'false')
-    Both "$when/codex-prefer-mxc" $box.Replace('PREFER', 'true')
-    Config false ''
-    Both "$when/codex-prefer-mxc-nonet" $box.Replace('PREFER', 'true')
+    Both "$when/net-unelevated" $box.Replace('PREFER', 'false')
+    Both "$when/net-mxc" $box.Replace('PREFER', 'true')
+    Both "$when/shell-mxc" "$($net.Replace('PREFER', 'true')) powershell -NoProfile -Command `"Set-Content made.txt ok; 'RESULT NOTE powershell wrote ' + (Get-Content made.txt)`""
     Config true 'allow_mxc = false'
-    Both "$when/codex-allow-mxc-false" $box.Replace('PREFER', 'true')
+    Both "$when/net-allow-mxc-false" $box.Replace('PREFER', 'true')
+    Both "$when/shell-allow-mxc-false" "$($net.Replace('PREFER', 'true')) powershell -NoProfile -Command `"Set-Content made.txt ok; 'RESULT NOTE powershell wrote ' + (Get-Content made.txt)`""
 }
 Round 'norules'
 & $cli __fence install; "RESULT install exit $LASTEXITCODE"
