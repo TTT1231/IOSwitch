@@ -6,6 +6,7 @@ use std::{
     path::Path,
 };
 
+use ioswitch_terminal::lan::{self, Net};
 use serde_json::json;
 use serde_yaml_ng::{Mapping, Value};
 use sha2::{Digest, Sha256};
@@ -15,14 +16,6 @@ use super::{Error, Profile, Settings, clash::Hop, store, trackers};
 const TEMPLATE: &str = include_str!("base.yaml");
 /// 放行开关插在局域网的规则前面
 const LAN_DENY_START: &str = "DOMAIN-SUFFIX,local,REJECT";
-/// 终端可以直接访问的局域网，和断网保护放行的一致
-const LAN: [&str; 5] = [
-    "10.0.0.0/8",
-    "100.64.0.0/10",
-    "169.254.0.0/16",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-];
 /// 网页版单独一个入口，端口和终端的一样，只是换了本机地址
 pub(crate) const WEB_HOST: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 pub(super) const WEB_RULES: &str = "ioswitch-web";
@@ -34,6 +27,9 @@ const GATE_PATH: &str = "./providers/ioswitch-gate.yaml";
 /// 防广告跟踪的规则集，只有网页版的入口用。关闭时里面没有能匹配的规则
 pub(super) const TRACKERS: &str = "ioswitch-trackers";
 const TRACKERS_PATH: &str = "./providers/ioswitch-trackers.yaml";
+/// 局域网里信任的设备，只有终端的入口用
+pub(super) const TRUSTED: &str = "ioswitch-trusted";
+const TRUSTED_PATH: &str = "./providers/ioswitch-trusted.yaml";
 
 pub fn render(
     settings: &Settings,
@@ -95,6 +91,7 @@ pub fn render(
         json!({
             GATE: { "type": "file", "behavior": "classical", "format": "yaml", "path": GATE_PATH },
             TRACKERS: { "type": "file", "behavior": "classical", "format": "yaml", "path": TRACKERS_PATH },
+            TRUSTED: { "type": "file", "behavior": "classical", "format": "yaml", "path": TRUSTED_PATH },
         }),
     )?;
     bind_chain(&mut config, &profile.chain)?;
@@ -154,23 +151,49 @@ pub fn render(
     });
     rules.splice(1..1, deny);
 
-    // 网页版照上面的规则，网页访问不了局域网。终端和 ChatGPT 可以，除了 DNS：路由器会把查询转到外网
+    // 网页版照上面的规则，网页访问不了局域网。终端和桌面应用可以连信任的设备，除了 DNS：路由器会把
+    // 查询转到外网。没信任的按 TCP 拒绝，写法和网页版的不同，日志里才分得出是谁要连
     let mut web = rules.clone();
     web.insert(1, format!("RULE-SET,{TRACKERS},REJECT").into());
-    for net in LAN {
-        let deny = format!("IP-CIDR,{net},REJECT,no-resolve");
-        let at = rules
-            .iter()
-            .position(|rule| *rule == deny)
-            .ok_or_else(|| invalid("模板缺少内网拒绝规则"))?;
-        rules[at] = format!("IP-CIDR,{net},DIRECT,no-resolve").into();
-        rules.insert(
-            at,
-            format!("AND,((DST-PORT,53/853),(IP-CIDR,{net},no-resolve)),REJECT").into(),
-        );
-    }
+    let at = lan::RANGES
+        .iter()
+        .map(|net| {
+            let net = range(net);
+            let deny = format!("IP-CIDR,{net},REJECT,no-resolve");
+            rules.iter().position(|rule| *rule == deny)
+        })
+        .collect::<Option<Vec<_>>>()
+        .and_then(|all| all.into_iter().min())
+        .ok_or_else(|| invalid("模板缺少内网拒绝规则"))?;
+    let each = |head: &str| {
+        lan::RANGES
+            .map(|net| format!("AND,({head},(IP-CIDR,{},no-resolve)),REJECT", range(&net)).into())
+    };
+    let trusted = Value::from(format!("RULE-SET,{TRUSTED},DIRECT,no-resolve"));
+    let own = each("(DST-PORT,53/853)")
+        .into_iter()
+        .chain([trusted])
+        .chain(each("(NETWORK,TCP)"));
+    rules.splice(at..at, own);
     config["sub-rules"][WEB_RULES] = Value::Sequence(web);
     serde_yaml_ng::to_string(&config).map_err(yaml)
+}
+
+/// 显示的写法省掉了 /32，规则里要写全
+fn range(net: &Net) -> String {
+    format!("{}/{}", net.ip, net.prefix)
+}
+
+/// 内核日志里，终端和桌面应用要连局域网里没信任的设备，被拒绝了
+pub(super) fn refused_lan(line: &str) -> Option<Ipv4Addr> {
+    let (_, rest) = line.split_once("[TCP] ")?.1.split_once(" --> ")?;
+    let (target, rule) = rest.split_once(" match ")?;
+    let (ip, port) = target.rsplit_once(':')?;
+    let ip = ip.parse::<Ipv4Addr>().ok()?;
+    // 自动分到的地址段里有云服务器的信息接口，很多工具启动时都去探一下
+    let probed = ip.is_link_local();
+    let ours = rule.contains("Network,tcp") && rule.contains("using REJECT");
+    (ours && !["53", "853"].contains(&port) && lan::is_lan(ip) && !probed).then_some(ip)
 }
 
 /// 中转节点的名称前缀，后面跟第几跳
@@ -241,6 +264,17 @@ pub(super) fn write_trackers(dir: &Path, block: bool) -> Result<usize, Error> {
         vec!["DOMAIN,allowed.invalid".into()]
     };
     write_rules(dir, TRACKERS_PATH, &rules)?;
+    Ok(rules.len())
+}
+
+/// 写入局域网里信任的设备，返回条数
+pub(super) fn write_trusted(dir: &Path, nets: &[Net]) -> Result<usize, Error> {
+    let mut rules = vec!["DOMAIN,trusted.invalid".to_string()];
+    rules.extend(
+        nets.iter()
+            .map(|net| format!("IP-CIDR,{},no-resolve", range(net))),
+    );
+    write_rules(dir, TRUSTED_PATH, &rules)?;
     Ok(rules.len())
 }
 

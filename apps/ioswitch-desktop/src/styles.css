@@ -1711,8 +1711,24 @@ button.chip:is(.warn, .bad):hover:enabled {
 .link.danger {
     color: var(--bad);
 }
+/* 信任的设备列在这一行下面 */
+.devices {
+    margin-top: -4px;
+    padding-bottom: 12px;
+}
+.device {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    min-height: 36px;
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+}
+.device .muted {
+    margin-left: 10px;
+}
 .shell + .shell,
-:is(.pref, .key-pref) + :is(.pref, .key-pref) {
+:is(.pref, .key-pref, .lan-pref) + :is(.pref, .key-pref, .lan-pref) {
     border-top: 1px solid var(--line);
 }
 .shell-main {

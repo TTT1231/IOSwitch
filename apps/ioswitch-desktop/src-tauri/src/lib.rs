@@ -9,6 +9,7 @@ mod desktop;
 mod gemini;
 mod gemini_usage;
 pub mod ipc;
+pub mod lan;
 pub mod links;
 mod map;
 pub mod network;
@@ -133,6 +134,10 @@ pub fn run() {
             usage::usage,
             links::choose_link,
             links::dismiss_link,
+            lan::allow_lan,
+            lan::dismiss_lan,
+            lan::trust_device,
+            lan::untrust_device,
             popup::notice_ready,
             popup::open_notice,
             popup::close_notice,

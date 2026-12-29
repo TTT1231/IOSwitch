@@ -207,6 +207,8 @@ pub(crate) fn pin_proxy(local: &Path, port: u16) -> io::Result<()> {
     all.insert("egressProxyUrl".into(), proxy_url(port).into());
     // 更新由 Windows 的系统服务下载，不带断网标记，也不走上面的代理，会用真实 IP 连 Claude 的下载服务器
     all.insert("disableAutoUpdates".into(), true.into());
+    // 它可以把 Claude Code 放进 WSL 里跑，那里用的是真实 IP。SSH 的开关个人账号用不了，另外拦
+    all.insert("disableWslSessions".into(), true.into());
     write(&file, all.into())
 }
 
@@ -394,7 +396,9 @@ mod tests {
         for port in [7890, 7891] {
             pin_proxy(&local, port).unwrap();
             let url = format!("http://127.0.0.1:{port}");
-            let wanted = json!({ "egressProxyUrl": url, "disableAutoUpdates": true });
+            let wanted = json!({
+                "egressProxyUrl": url, "disableAutoUpdates": true, "disableWslSessions": true
+            });
             assert_eq!(used(), wanted);
         }
         // 用户自己存过的配置留着
@@ -406,7 +410,9 @@ mod tests {
         pin_proxy(&local, 7892).unwrap();
         assert_eq!(read("_meta.json"), index);
         let url = "http://127.0.0.1:7892";
-        let wanted = json!({ "a": 1, "disableAutoUpdates": true, "egressProxyUrl": url });
+        let wanted = json!({
+            "a": 1, "disableAutoUpdates": true, "disableWslSessions": true, "egressProxyUrl": url
+        });
         assert_eq!(used(), wanted);
         fs::remove_dir_all(local).unwrap();
     }

@@ -66,7 +66,10 @@ use windows_sys::{
     core::GUID,
 };
 
-use crate::process::{self, Process, Refused};
+use crate::{
+    lan::Net,
+    process::{self, Process, Refused},
+};
 
 /// 当标记的组：This Organization。常见的登录方式都有它，几乎没有程序拿它授权
 const MARK: &str = "S-1-5-15";
@@ -91,6 +94,8 @@ const CLAUDE_OFF: Group = Group {
     provider: GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a30),
     sublayer: GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a31),
 };
+/// 用户信任的设备各有一条，和断网保护放在一组。重装断网保护时按名字认出来留着
+const TRUSTED: &str = "IOSwitch 信任的设备";
 /// 管理员和系统可以改，登录的用户只能读，用来查规则还在不在
 const ACCESS: &str = "O:BAG:BAD:(A;;0xf07ff;;;BA)(A;;0xf07ff;;;SY)(A;;0x20080;;;AU)";
 
@@ -109,7 +114,7 @@ const PROBE_EVERY: Duration = Duration::from_secs(5 * 60);
 /// 试连没做完时隔多久再试
 const PROBE_RETRY: Duration = Duration::from_secs(60);
 
-/// 内部入口：`ioswitch __fence install|probe|claude`
+/// 内部入口：`ioswitch __fence install|probe|claude|trust|distrust`
 pub const COMMAND: &str = "__fence";
 
 #[derive(Debug)]
@@ -187,56 +192,73 @@ impl Rule {
 fn rules() -> Vec<Rule> {
     let user = |aces: &str| When::User(format!("O:SYG:SYD:{aces}{CONTAINERS}"));
     let ours = || user(&format!("(A;;CC;;;{LOCAL})"));
-    let v4 = |a, b, prefix: u32| When::V4(Ipv4Addr::new(a, b, 0, 0), prefix);
-    let v6 = |head, prefix| When::V6(Ipv6Addr::new(head, 0, 0, 0, 0, 0, 0, 0), prefix);
-    [false, true]
+    let rule = |name, v6, weight, block, when| Rule {
+        name,
+        v6,
+        weight,
+        block,
+        when,
+    };
+    let mut all: Vec<_> = [false, true]
         .into_iter()
-        .flat_map(|is_v6| {
-            let lan = match is_v6 {
-                true => vec![v6(0xfe80, 10), v6(0xfc00, 7)],
-                false => vec![
-                    v4(10, 0, 8),
-                    v4(172, 16, 12),
-                    v4(192, 168, 16),
-                    v4(169, 254, 16),
-                    // Tailscale
-                    v4(100, 64, 10),
-                ],
-            };
-            let rule = move |name, weight, block, when| Rule {
-                name,
-                v6: is_v6,
-                weight,
-                block,
-                when,
-            };
+        .flat_map(|v6| {
             [
                 // 组还启用着，或者根本没有这个组，都不是我们打开的
                 rule(
                     "IOSwitch 其他程序",
+                    v6,
                     15,
                     false,
                     vec![user(&format!("(A;;CC;;;{MARK})"))],
                 ),
                 rule(
                     "IOSwitch 系统程序",
+                    v6,
                     14,
                     false,
                     vec![user(&format!("(D;;CC;;;{MARK})(A;;CC;;;WD)"))],
                 ),
-                rule("IOSwitch 本机", 12, false, vec![When::Loopback]),
-                // 路由器会把域名查询转到外网
-                rule(
-                    "IOSwitch 局域网里的 DNS",
-                    11,
-                    true,
-                    vec![ours(), When::Port(53), When::Port(853)],
-                ),
-                rule("IOSwitch 局域网", 10, false, lan),
-                rule("IOSwitch 外网", 1, true, vec![ours()]),
+                rule("IOSwitch 本机", v6, 12, false, vec![When::Loopback]),
+                rule("IOSwitch 外网和局域网", v6, 1, true, vec![ours()]),
             ]
         })
-        .collect()
+        .collect();
+    // 下面两条管的是信任的设备，权重比 `trust` 高。没信任的本来就拦着
+    all.extend([
+        // 路由器会把域名查询转到外网
+        rule(
+            "IOSwitch 局域网里的 DNS",
+            false,
+            11,
+            true,
+            vec![ours(), When::Port(53), When::Port(853)],
+        ),
+        // 桌面应用自带的 SSH 会把 AI 放到对面跑，见 `remote`。SSH 只能经 `cli/ssh` 连，由它看是谁启动的。
+        // 应用的主程序也拦，以后换成自己连的也过不去。Claude 桌面应用的由下面的 `claude_programs` 拦
+        rule(
+            "IOSwitch 桌面应用的 SSH",
+            false,
+            11,
+            true,
+            vec![
+                ours(),
+                When::Program(r"\ssh.exe"),
+                When::Program(r"\chatgpt.exe"),
+                When::Program(r"\antigravity.exe"),
+            ],
+        ),
+    ]);
+    all
+}
+
+fn trust(net: Net) -> Rule {
+    Rule {
+        name: TRUSTED,
+        v6: false,
+        weight: 10,
+        block: false,
+        when: vec![When::V4(net.ip, net.prefix.into())],
+    }
 }
 
 /// Claude 的服务器地址，不管哪个程序、什么协议。来自官方公布的 Inbound IP addresses：
@@ -371,9 +393,10 @@ impl Engine {
         result
     }
 
-    /// 删掉这一组的全部规则，包括别的版本装的
-    fn clear(&self, group: &Group) -> io::Result<()> {
+    /// 删掉这一组的全部规则，包括别的版本装的。返回里面信任的设备
+    fn clear(&self, group: &Group) -> io::Result<Vec<Net>> {
         let mut keys = vec![];
+        let mut trusted = vec![];
         let mut list = ptr::null_mut();
         // SAFETY: 枚举得到的数组由 FwpmFreeMemory0 释放，枚举句柄用完关闭
         unsafe {
@@ -387,6 +410,7 @@ impl Engine {
                 for filter in std::slice::from_raw_parts(found, count as usize) {
                     if same(&(**filter).subLayerKey, &group.sublayer) {
                         keys.push((**filter).filterKey);
+                        trusted.extend(trusted_net(&**filter));
                     }
                 }
                 FwpmFreeMemory0((&raw mut found).cast());
@@ -407,13 +431,14 @@ impl Engine {
             gone(
                 FwpmProviderDeleteByKey0(self.0, &group.provider),
                 FWP_E_PROVIDER_NOT_FOUND,
-            )
+            )?;
         }
+        Ok(trusted)
     }
 
-    /// 换成这些规则，已有的先删掉
+    /// 换成这些规则，已有的先删掉，信任的设备留着
     fn put(&self, group: &Group, rules: &[Rule]) -> io::Result<()> {
-        self.clear(group)?;
+        let trusted = self.clear(group)?;
         let (access, _) = descriptor(ACCESS)?;
         let mut name = wide(group.name);
         // SAFETY: 全 0 是有效的空结构体
@@ -435,6 +460,7 @@ impl Engine {
         }
         rules
             .iter()
+            .chain(&trusted.into_iter().map(trust).collect::<Vec<_>>())
             .try_for_each(|rule| self.add(group, rule, access.0))
     }
 
@@ -549,10 +575,57 @@ impl Engine {
     }
 }
 
+/// 规则里信任的设备，不是这种规则的没有
+///
+/// # Safety
+/// `filter` 是系统查出来的，里面的指针都有效
+unsafe fn trusted_net(filter: &FWPM_FILTER0) -> Option<Net> {
+    // SAFETY: 名字以 0 结尾；条件的个数如实写着，类型对得上才读
+    unsafe {
+        let name = filter.displayData.name;
+        let named = !name.is_null()
+            && wide(TRUSTED)
+                .iter()
+                .enumerate()
+                .all(|(at, char)| *name.add(at) == *char);
+        if !named || filter.numFilterConditions != 1 {
+            return None;
+        }
+        let value = &(*filter.filterCondition).conditionValue;
+        if value.r#type != FWP_V4_ADDR_MASK {
+            return None;
+        }
+        let net = &*value.Anonymous.v4AddrMask;
+        Net::around(net.addr.into(), net.mask.count_ones() as u8)
+    }
+}
+
 /// 装上断网保护，已有的先删掉。长期有效，要管理员
 pub fn install() -> io::Result<()> {
     let engine = Engine::open()?;
     engine.change(|| engine.put(&FENCE, &rules()))
+}
+
+/// 能不能直接连局域网里的这台设备。长期有效，要管理员，要先装好断网保护
+pub fn set_trusted(net: Net, on: bool) -> io::Result<()> {
+    let engine = Engine::open()?;
+    let (rule, (access, _)) = (trust(net), descriptor(ACCESS)?);
+    engine.change(|| {
+        // SAFETY: 编号在调用期间有效
+        let code = unsafe { FwpmFilterDeleteByKey0(engine.0, &rule.key()) };
+        if code != FWP_E_FILTER_NOT_FOUND as u32 {
+            check(code)?;
+        }
+        match on {
+            true => engine.add(&FENCE, &rule, access.0),
+            false => Ok(()),
+        }
+    })
+}
+
+/// 规则里有没有这台设备。普通权限就能查
+pub fn trusted(net: Net) -> io::Result<bool> {
+    all_in_place(&[trust(net)])
 }
 
 /// 拦不拦直连 Claude 的。长期有效，要管理员
@@ -576,7 +649,7 @@ pub fn remove() -> io::Result<()> {
     engine.change(|| {
         [&FENCE, &CLAUDE, &CLAUDE_OFF]
             .into_iter()
-            .try_for_each(|group| engine.clear(group))
+            .try_for_each(|group| engine.clear(group).map(|_| ()))
     })
 }
 
@@ -956,10 +1029,14 @@ impl Watch {
     }
 }
 
-/// 请求管理员确认后装上断网保护，`claude` 是连直连 Claude 的也拦。都装好了的不再确认。
-/// 用户取消时返回 [`Refused::Cancelled`]
-pub fn request_install(cli: &Path, claude: bool) -> Result<(), Refused> {
-    let ready = || io::Result::Ok(installed()? && !(claude && claude_blocked().is_none()));
+/// 请求管理员确认后装上断网保护，`claude` 是连直连 Claude 的也拦，`nets` 是信任的设备。
+/// 都装好了的不再确认。用户取消时返回 [`Refused::Cancelled`]
+pub fn request_install(cli: &Path, claude: bool, nets: &[Net]) -> Result<(), Refused> {
+    let missing = || nets.iter().filter(|net| !trusted(**net).unwrap_or(false));
+    let ready = || {
+        let claude = claude && claude_blocked().is_none();
+        io::Result::Ok(installed()? && !claude && missing().next().is_none())
+    };
     if ready().unwrap_or(false) {
         return Ok(());
     }
@@ -970,10 +1047,31 @@ pub fn request_install(cli: &Path, claude: bool) -> Result<(), Refused> {
         if claude && claude_blocked().is_none() {
             block_claude(true)?;
         }
+        for net in missing() {
+            set_trusted(*net, true)?;
+        }
         return Ok(());
     }
-    let also = if claude { " claude" } else { "" };
-    elevate(cli, &format!("install{also}"), ready)
+    let mut args = String::from("install");
+    if claude {
+        args.push_str(" claude");
+    }
+    for net in nets {
+        args.push_str(&format!(" {net}"));
+    }
+    elevate(cli, &args, ready)
+}
+
+/// 请求管理员确认后放行或不再放行这台设备
+pub fn request_trust(cli: &Path, net: Net, on: bool) -> Result<(), Refused> {
+    if trusted(net)? == on {
+        return Ok(());
+    }
+    if process::current_elevated() {
+        return Ok(set_trusted(net, on)?);
+    }
+    let word = if on { "trust" } else { "distrust" };
+    elevate(cli, &format!("{word} {net}"), || Ok(trusted(net)? == on))
 }
 
 /// 请求管理员确认后打开或关掉对直连 Claude 的拦截
@@ -1001,9 +1099,11 @@ mod tests {
 
     #[test]
     fn every_rule_has_its_own_key() {
+        let net = |text: &str| trust(text.parse().unwrap());
         let mut keys: Vec<_> = rules()
             .iter()
             .chain(&claude_rules())
+            .chain(&[net("192.168.1.0/24"), net("192.168.1.0"), net("10.0.0.1")])
             .map(|rule| {
                 let key = rule.key();
                 (key.data1, key.data2, key.data3, key.data4)
@@ -1012,7 +1112,7 @@ mod tests {
         let count = keys.len();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!((keys.len(), count), (16, 16));
+        assert_eq!((keys.len(), count), (17, 17));
     }
 
     /// 不要管理员就能打标记，子进程再启动的程序也带着

@@ -6,7 +6,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, Read, Write},
-    net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs},
+    net::{IpAddr, Ipv4Addr, Shutdown, TcpStream, ToSocketAddrs},
     os::windows::{
         io::{AsHandle, OwnedHandle},
         process::CommandExt,
@@ -14,20 +14,26 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     thread,
+    time::Duration,
 };
 
 use ioswitch_terminal::{
-    agy, claude, codex, commands,
+    agy, claude, codex, commands, env, lan,
+    pipe::Wait,
     process::{Job, Process},
+    protocol::{Reply, Request},
+    remote,
     ssh::{self, BASH_ENV, GIT, NAMES, PLAN, TUNNEL, Tools},
     vscode,
 };
 use windows_sys::Win32::System::{Console::GetConsoleCP, Threading::CREATE_NO_WINDOW};
 
-use crate::{ctrl, curl};
+use crate::{client, ctrl, curl};
 
 /// 转发时一次最多读多少字节
 const BUFFER: usize = 64 * 1024;
+/// 用户决定信不信任一台设备最多等多久，桌面端先到时间
+const DECIDE: Duration = Duration::from_secs(150);
 const SCRIPT: &str = include_str!("../shims/ssh.sh");
 const BASH_SCRIPT: &str = include_str!("../shims/bash-env.sh");
 
@@ -87,6 +93,9 @@ pub fn run(name: &str, args: &[OsString]) -> ExitCode {
         }
     }
     let result = match first {
+        _ if first != Some(TUNNEL) && by_app(args) => {
+            Err("已拦下应用自带的 SSH，它会在那台机器上用真实 IP 登录账号".into())
+        }
         Some(TUNNEL) => tunnel(&args[1..]).map(|()| 0),
         Some(PLAN) => prepare(name, &args[1..]).map(|(program, args)| {
             let words: Vec<String> = std::iter::once(unix(&program))
@@ -106,6 +115,22 @@ pub fn run(name: &str, args: &[OsString]) -> ExitCode {
             eprintln!("IOSwitch：{message}");
             ExitCode::from(255)
         }
+    }
+}
+
+/// 桌面应用自带的 SSH 功能启动的。只看配置的不算
+fn by_app(args: &[OsString]) -> bool {
+    !ssh::offline(args) && remote::started_by(&Process::current(), remote::is_app)
+}
+
+/// 问用户信不信任局域网里的这台设备。问不到桌面端时接着连，例如在 Codex 的沙箱里：没信任的内核会拒绝
+fn permit(ip: Ipv4Addr) -> Result<(), String> {
+    let connection = Some(variable(env::CONNECTION)).filter(|text| !text.is_empty());
+    let request = Request::Lan { ip, connection };
+    let reply = client::open().and_then(|desktop| desktop.ask(&request, Wait::up_to(DECIDE)));
+    match reply {
+        Ok(Reply::Failed(failure)) => Err(failure.message),
+        _ => Ok(()),
     }
 }
 
@@ -158,7 +183,7 @@ fn prepare(name: &str, args: &[OsString]) -> Result<(PathBuf, Vec<OsString>), St
         tunnel: &tunnel,
         proxy: &proxy,
     };
-    let args = ssh::plan(&args, &tools, || shown(&program, &args), lookup)?;
+    let args = ssh::plan(&args, &tools, || shown(&program, &args), lookup, permit)?;
     Ok((program, args))
 }
 
@@ -314,6 +339,11 @@ fn tunnel(args: &[OsString]) -> Result<(), String> {
         if output.write_all(&buffer[..size]).is_err() {
             break;
         }
+    }
+    if !received && host.parse().is_ok_and(lan::is_lan) {
+        return Err(format!(
+            "连不上 {target}。局域网里的设备要先在 IOSwitch 里信任"
+        ));
     }
     if !received {
         return Err(format!("经档案线路连不上 {target}，节点可能不放行这个端口"));

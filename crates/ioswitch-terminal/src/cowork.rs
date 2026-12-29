@@ -3,18 +3,11 @@
 //! 登录和对话仍在账号自己的数据里。
 
 use std::{
-    ffi::OsStr,
     fs, io,
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
-    ptr,
 };
 
-use windows_sys::Win32::{
-    Foundation::GENERIC_WRITE,
-    Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT},
-    System::IO::DeviceIoControl,
-};
+use crate::junction;
 
 /// 窗口数据的文件夹名，后面是账号编号
 pub const NAME: &str = "Claude-";
@@ -40,26 +33,14 @@ pub fn prepare(place: &Path, data: &Path) -> io::Result<()> {
     let (files, link) = (home.join(FILES), data.join(FILES));
     fs::create_dir_all(&home)?;
     fs::write(home.join(OWNER), data.as_os_str().as_encoded_bytes())?;
-    match fs::symlink_metadata(&link) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            if files.is_dir() && fs::read_link(&link).is_ok_and(|to| to == files) {
-                return Ok(());
-            }
-            fs::remove_dir(&link)?;
-        }
-        // 直接下载在这里的，服务从来没有用上过。搬不过去就重新下载
-        Ok(_) if files.exists() || fs::rename(&link, &files).is_err() => {
-            fs::remove_dir_all(&link)?;
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+    // 直接下载在这里的，服务从来没有用上过。搬不过去就重新下载
+    if fs::symlink_metadata(&link).is_ok_and(|meta| meta.is_dir())
+        && (files.exists() || fs::rename(&link, &files).is_err())
+    {
+        fs::remove_dir_all(&link)?;
     }
     fs::create_dir_all(&files)?;
-    fs::create_dir_all(&link)?;
-    junction(&link, &files).inspect_err(|_| {
-        let _ = fs::remove_dir(&link);
-    })
+    junction::point(&link, &files)
 }
 
 /// 窗口数据搬到了 `data`，名字没变
@@ -102,54 +83,10 @@ pub fn sweep(places: &[PathBuf]) -> bool {
     done
 }
 
-/// 让空文件夹 `at` 指向 `to`。符号链接要管理员才能建，这种不用
-fn junction(at: &Path, to: &Path) -> io::Result<()> {
-    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
-    const MOUNT_POINT: u32 = 0xA000_0003;
-    let folder = fs::File::options()
-        .access_mode(GENERIC_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(at)?;
-    let bytes =
-        |text: &OsStr| -> Vec<u8> { text.encode_wide().flat_map(u16::to_le_bytes).collect() };
-    let shown = bytes(to.as_os_str());
-    let real = [bytes(OsStr::new(r"\??\")), shown.clone()].concat();
-    let size = |text: usize| u16::try_from(text).map_err(|_| io::ErrorKind::InvalidInput);
-    // 两个路径的位置和长度，再是路径，都以 0 结尾
-    let head = [
-        0,
-        size(real.len())?,
-        size(real.len() + 2)?,
-        size(shown.len())?,
-    ];
-    let rest = [&real[..], &[0, 0], &shown[..], &[0, 0]].concat();
-    let mut data = MOUNT_POINT.to_le_bytes().to_vec();
-    data.extend(size(8 + rest.len())?.to_le_bytes());
-    data.extend([0, 0]);
-    data.extend(head.into_iter().flat_map(u16::to_le_bytes));
-    data.extend(rest);
-    let mut returned = 0;
-    // SAFETY: 句柄有效，输入缓冲区的长度如实传入，没有输出
-    let done = unsafe {
-        DeviceIoControl(
-            folder.as_raw_handle(),
-            FSCTL_SET_REPARSE_POINT,
-            data.as_ptr().cast(),
-            data.len() as u32,
-            ptr::null_mut(),
-            0,
-            &mut returned,
-            ptr::null_mut(),
-        )
-    };
-    match done {
-        0 => Err(io::Error::last_os_error()),
-        _ => Ok(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::os::windows::fs::OpenOptionsExt;
+
     use super::*;
 
     struct Temp(PathBuf);

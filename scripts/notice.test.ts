@@ -15,6 +15,12 @@ test("弹窗的文字和定稿的一致", () => {
         [{ scene: "cut" }, "节点连不上", "暂时不能联网"],
         [{ scene: "unfit", platforms: ["Claude"] }, "节点不适合 Claude", "建议换一个节点"],
         [{ scene: "back" }, "节点恢复了", "可以继续用了"],
+        [
+            { scene: "remote", platform: "Claude", wsl: false },
+            "已拦下 Claude 桌面应用的 SSH",
+            "它会在那台机器上用真实 IP 登录",
+        ],
+        [{ scene: "remote", platform: "GPT", wsl: true }, "已拦下 ChatGPT 的 WSL", "它会在 WSL 里用真实 IP 登录"],
     ];
     for (const [notice, title, why] of cases) assert.deepEqual(words(notice), [title, why]);
 });

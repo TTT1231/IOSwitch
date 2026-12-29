@@ -159,19 +159,30 @@ fn cleanup(sid: Option<&str>) -> Result<(), Refused> {
 }
 
 /// 断网保护：`install` 自己请求管理员确认，已经装好的不再确认，加上 `claude` 连直连 Claude 的也拦；
-/// `claude on|off` 单独开关这一项；`probe` 由带标记的本程序执行，结果看退出码
+/// 后面可以跟信任的设备；`claude on|off` 单独开关这一项；`trust`、`distrust` 改一台设备；`probe` 由带标记的本程序执行，结果看退出码
 fn fence_run(args: &[OsString]) -> ExitCode {
     let exe = std::env::current_exe().unwrap_or_default();
     let args: Vec<_> = args.iter().filter_map(|arg| arg.to_str()).collect();
-    let done = match args[..] {
-        ["install"] => fence::request_install(&exe, false).is_ok(),
-        ["install", "claude"] => fence::request_install(&exe, true).is_ok(),
+    let done = match &args[..] {
+        ["install", "claude", nets @ ..] => install(&exe, true, nets),
+        ["install", nets @ ..] => install(&exe, false, nets),
+        ["trust", net] => net
+            .parse()
+            .is_ok_and(|net| fence::set_trusted(net, true).is_ok()),
+        ["distrust", net] => net
+            .parse()
+            .is_ok_and(|net| fence::set_trusted(net, false).is_ok()),
         ["claude", "on"] => fence::request_block_claude(&exe, true).is_ok(),
         ["claude", "off"] => fence::request_block_claude(&exe, false).is_ok(),
         ["probe"] => return ExitCode::from(fence::attempt().code()),
         _ => false,
     };
     ExitCode::from(u8::from(!done))
+}
+
+fn install(exe: &Path, claude: bool, nets: &[&str]) -> bool {
+    let nets: Result<Vec<_>, _> = nets.iter().map(|net| net.parse()).collect();
+    nets.is_ok_and(|nets| fence::request_install(exe, claude, &nets).is_ok())
 }
 
 fn status() -> ExitCode {

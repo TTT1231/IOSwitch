@@ -150,3 +150,57 @@ fn terminal_cli_git_over_ssh_restores_the_console() {
         assert!(world.saw("socks", &format!("round{round}.test:22")));
     }
 }
+
+/// 连局域网里的设备：等用户在主窗口里允许，允许后接着连，不用重新敲。终端和 `ioswitch -c` 里都一样
+#[test]
+fn terminal_cli_ssh_waits_for_the_users_word_on_the_lan() {
+    let ip = lan_ip();
+    let device = TcpListener::bind((ip, 0)).unwrap();
+    device.set_nonblocking(true).unwrap();
+    let port = device.local_addr().unwrap().port();
+    let mut world = World::new();
+    let (desktop, _, _) = desktop(&mut world);
+    let core = &desktop.core;
+    let ssh = format!("ssh {QUIET} -p {port} x@{ip}");
+    let (asked, reached) = (|| core.snapshot().lan, || device.accept().is_ok());
+
+    let managed = world.dir.join("managed.txt");
+    let app = shell_app("cmd", cmd(), &world.dir);
+    let pid = core
+        .network()
+        .launch_terminal(&app, Shell::Cmd, None, None)
+        .unwrap();
+    type_into(pid, &format!("{ssh} 2> {}", managed.display()));
+    assert!(wait_long(|| asked().is_some()), "没有问");
+    core.dismiss_lan(asked().unwrap().seq);
+    let shown = read_when_ready(&managed, |shown| shown.contains("IOSwitch"));
+    assert!(shown.contains("没有信任"), "{shown}");
+    assert!(!reached(), "没允许就连上了");
+
+    // 说过不要的一段时间内不问，在设置里添加
+    core.trust_device(&ip.to_string()).unwrap();
+    type_into(pid, &ssh);
+    assert!(wait_long(reached), "信任了还连不上");
+    core.untrust_device(ioswitch_terminal::lan::Net::one(ip).unwrap())
+        .unwrap();
+    while reached() {}
+
+    let other: Ipv4Addr = "10.255.255.7".parse().unwrap();
+    let mut plain = without_proxies(Command::new(cmd()).current_dir(&world.dir))
+        .arg("/c")
+        .arg(&desktop.cli)
+        .arg("-c")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = plain.stdin.take().unwrap();
+    write!(input, "ssh {QUIET} x@{other} < nul\r\nexit\r\n").unwrap();
+    drop(input);
+    assert!(wait_long(|| asked().is_some()), "ioswitch -c 里没有问");
+    core.dismiss_lan(asked().unwrap().seq);
+    let output = plain.wait_with_output().unwrap();
+    let shown = String::from_utf8_lossy(&output.stderr);
+    assert!(shown.contains(&format!("没有信任 {other}")), "{shown}");
+}

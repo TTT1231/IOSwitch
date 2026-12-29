@@ -11,6 +11,7 @@ use ioswitch_terminal::{
     pipe::{self, Pipe, Wait},
     process::{self, Process},
     protocol::{self, Code, DecodeError, Failure, Reply, Request},
+    ssh,
 };
 
 pub const INVALID_REPLY: &str = "IOSwitch 的回复无效，请更新 IOSwitch";
@@ -60,7 +61,7 @@ fn expected_desktop() -> Option<PathBuf> {
         return Some(PathBuf::from(path));
     }
     let exe = std::env::current_exe().ok()?;
-    let wrapper = commands::NAMES.iter().any(|name| {
+    let wrapper = commands::NAMES.iter().chain(&ssh::NAMES).any(|name| {
         exe.file_stem()
             .is_some_and(|own| own.eq_ignore_ascii_case(name))
     });

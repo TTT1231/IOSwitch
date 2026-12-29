@@ -1923,13 +1923,14 @@ fn autorun_cmd_runs_once_before_the_check() {
 }
 
 /// Windows PowerShell 5.1 的联网命令默认不读代理变量。受管终端和普通连接里都要经过档案，
-/// 局域网和本机照常能用
+/// 信任的局域网设备和本机照常能用
 #[test]
 fn terminal_cli_windows_powershell_requests_use_the_profile() {
     use std::io::Write as _;
     let ip = lan_ip();
     let mut world = World::with_lan(Some(ip));
     let (desktop, _, _) = desktop(&mut world);
+    desktop.core.trust_device(&ip.to_string()).unwrap();
     let script = |out: &Path| {
         format!(
             "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Net.Http

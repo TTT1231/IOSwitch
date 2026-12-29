@@ -21,6 +21,7 @@ use ioswitch_terminal::{
         self, Code, Connected, ConnectionStatus, CoreState, DecodeError, Failure, LineState, Mode,
         Prepared, ProfileStatus, Reply, Request, Status, Validity,
     },
+    ssh,
 };
 
 use crate::{
@@ -116,7 +117,7 @@ fn failed(code: Code, message: &str) -> Reply {
 /// 是同版的 ioswitch.exe，或者它的包装程序
 fn known(image: &Path, cli: &Path, later: Option<&Path>) -> bool {
     process::same_file(image, cli)
-        || commands::NAMES.iter().any(|name| {
+        || commands::NAMES.iter().chain(&ssh::NAMES).any(|name| {
             let file = Path::new(name).join(name).with_extension("exe");
             [cli.parent(), later]
                 .into_iter()
@@ -205,6 +206,15 @@ fn handle(core: &Arc<Core>, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
                     Ok(run) => core.tool_accounts(&run.profile).map_or_else(
                         |message| failed(Code::NoAccount, &message),
                         |accounts| Reply::Accounts { accounts },
+                    ),
+                    Err(reply) => *reply,
+                }
+            }
+            Request::Lan { ip, connection } => {
+                match running(core, &caller, connection.as_deref()) {
+                    Ok(_) => core.permit_lan(ip).map_or_else(
+                        |message| failed(Code::Untrusted, &message),
+                        |()| Reply::Trusted,
                     ),
                     Err(reply) => *reply,
                 }

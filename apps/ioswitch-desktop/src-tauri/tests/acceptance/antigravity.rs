@@ -225,6 +225,12 @@ fn antigravity_keeps_accounts_apart_and_lets_updates_finish() {
         assert_eq!(shown.trim(), expected);
         assert!(apps.dir(id).join(".gemini").is_dir());
         assert!(!apps.dir(id).join(".codex").exists());
+        // 选项目文件夹时默认打开桌面，要是用户真的那个
+        let user = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        if user.join("Desktop").is_dir() {
+            let desktop = fs::read_link(apps.dir(id).join("Desktop")).unwrap();
+            assert_eq!(desktop, user.join("Desktop"));
+        }
     }
     let mut names = core.running_apps();
     names.sort();

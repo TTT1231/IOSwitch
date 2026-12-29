@@ -301,7 +301,7 @@ fn user_config_still_applies() {
     }
 }
 
-/// 本机和局域网不经过档案；去掉代理变量后和普通 ssh 一样
+/// 本机不经过档案；去掉代理变量后和普通 ssh 一样
 #[test]
 fn local_hosts_are_not_sent_to_the_profile() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -332,6 +332,50 @@ fn local_hosts_are_not_sent_to_the_profile() {
     }
     assert_eq!(*hits.lock().unwrap(), 4);
     assert!(world.seen().is_empty(), "{:?}", world.seen());
+}
+
+/// 局域网的也经过入口，由内核看信不信任。没连上时说要先信任
+#[test]
+fn lan_hosts_go_through_the_listener() {
+    for path in both() {
+        let world = World::new();
+        finish(world.shim("ssh", &path).args(QUIET).arg("192.168.1.9"));
+        assert_eq!(world.proxy.targets(1), ["192.168.1.9:22"], "{path:?}");
+    }
+}
+
+/// 桌面应用自带的 SSH 功能用不了，看配置可以；它里面的 Shell 敲的照常
+#[test]
+fn ssh_started_by_a_desktop_app_is_refused() {
+    let world = World::new();
+    let app = world.root.join("ChatGPT.exe");
+    let cmd = std::env::var_os("ComSpec").unwrap();
+    std::fs::copy(cmd, &app).unwrap();
+    let run = |line: &str| {
+        let shim = world.shim("ssh", &windows_ssh());
+        let mut command = Command::new(&app);
+        for (name, value) in shim.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        let line = line.replace("ssh", &format!("\"{}\"", shim.get_program().display()));
+        command
+            .raw_arg(format!("/d /q /s /c \"{line}\""))
+            .creation_flags(NO_WINDOW);
+        finish(&mut command)
+    };
+    let quiet = QUIET.join(" ");
+    let output = run(&format!("ssh {quiet} mac.test codex app-server"));
+    let shown = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(255), "{shown}");
+    assert!(shown.contains("已拦下应用自带的 SSH"), "{shown}");
+    assert!(world.seen().is_empty());
+    let output = run("ssh -F none -G mac.test");
+    assert!(text(&output.stdout).contains("hostname mac.test"));
+    run(&format!("cmd /d /c ssh {quiet} mac.test"));
+    assert_eq!(world.proxy.targets(1), ["mac.test:22"]);
 }
 
 /// 连不上时说清楚原因，不改成直连

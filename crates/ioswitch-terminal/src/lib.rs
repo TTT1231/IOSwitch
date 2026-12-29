@@ -19,6 +19,9 @@ pub mod erase;
 #[cfg(windows)]
 pub mod fence;
 #[cfg(windows)]
+pub mod junction;
+#[cfg(windows)]
+pub mod lan;
 pub mod links;
 pub mod npm;
 #[cfg(windows)]
@@ -26,6 +29,7 @@ pub mod pipe;
 #[cfg(windows)]
 pub mod process;
 pub mod protocol;
+pub mod remote;
 pub mod shell;
 pub mod ssh;
 pub mod tools;

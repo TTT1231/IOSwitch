@@ -2,11 +2,24 @@
 //! 终端里的 `agy` 和 Antigravity 都用它，但各登各的。用户目录下的 `.gemini` 不读也不改。
 
 use std::{
+    ffi::OsString,
     fs, io,
+    os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
+    ptr, slice,
 };
 
-use ioswitch_terminal::agy;
+use ioswitch_terminal::{agy, junction};
+use windows_sys::{
+    Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{
+            FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, KF_FLAG_DEFAULT,
+            SHGetKnownFolderPath,
+        },
+    },
+    core::GUID,
+};
 
 pub(crate) const FOLDER: &str = agy::FOLDER;
 /// `agy` 的数据，在 `.gemini` 里
@@ -117,6 +130,43 @@ pub(crate) fn desktop_vars(account: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Windows 按用户目录找桌面、文档和下载，换掉以后就找不到了：选项目文件夹时默认打开桌面，会报
+/// 「位置不可用」。在账号目录里各留一个指向原来位置的链接。建不了也能用，只是还会报错
+pub(crate) fn link_folders(account: &Path) {
+    if let Some(user) = std::env::var_os("USERPROFILE") {
+        link(account, Path::new(&user), &folders());
+    }
+}
+
+/// 不在用户目录里的，例如搬到了别的盘，Windows 照样找得到
+fn link(account: &Path, user: &Path, folders: &[PathBuf]) {
+    for folder in folders {
+        let own = folder.strip_prefix(user).ok();
+        if let Some(own) = own.filter(|own| own.components().next().is_some()) {
+            let _ = junction::point(&account.join(own), folder);
+        }
+    }
+}
+
+/// 用户的桌面、文档和下载，没有的不算
+fn folders() -> Vec<PathBuf> {
+    let known = [&FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Downloads];
+    let find = |id: &GUID| {
+        let mut text = ptr::null_mut();
+        // SAFETY: 成功时得到以 0 结尾的字符串，成不成功都要释放
+        unsafe {
+            let code = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, ptr::null_mut(), &mut text);
+            let path = (code == 0).then(|| {
+                let size = (0..).take_while(|&at| *text.add(at) != 0).count();
+                PathBuf::from(OsString::from_wide(slice::from_raw_parts(text, size)))
+            });
+            CoTaskMemFree(text.cast());
+            path
+        }
+    };
+    known.into_iter().filter_map(find).collect()
+}
+
 /// 用户自己设过的不动，没有的不用指
 fn tools(user: Option<&Path>, set: impl Fn(&str) -> bool) -> Vec<(String, String)> {
     let found = TOOLS.iter().filter(|(name, _)| !set(name));
@@ -183,5 +233,66 @@ mod tests {
         );
         assert!(tools(None, |_| false).is_empty());
         fs::remove_dir_all(user).unwrap();
+    }
+
+    /// 链接指向用户真的桌面，删账号时只能去掉链接
+    #[test]
+    fn folders_lead_to_the_real_ones_and_survive_removal() {
+        let temp = std::env::temp_dir().join(format!("ioswitch-folders-{}", std::process::id()));
+        let (user, account) = (temp.join("user"), temp.join("account"));
+        let elsewhere = temp.join("elsewhere");
+        let folders = [
+            user.join("Desktop"),
+            user.join("Documents"),
+            user.join(r"OneDrive\下载"),
+            elsewhere.clone(),
+            user.clone(),
+        ];
+        for folder in &folders {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("mine.txt"), "").unwrap();
+        }
+        // 以前自己存进账号目录里的不动
+        fs::create_dir_all(account.join("Documents")).unwrap();
+        fs::write(account.join(r"Documents\old.txt"), "").unwrap();
+        // 空的换成链接
+        fs::create_dir_all(account.join("Desktop")).unwrap();
+        for _ in 0..2 {
+            link(&account, &user, &folders);
+            assert!(account.join(r"Desktop\mine.txt").is_file());
+            assert!(account.join(r"OneDrive\下载\mine.txt").is_file());
+            assert!(!account.join(r"Documents\mine.txt").exists());
+            assert!(account.join(r"Documents\old.txt").is_file());
+            assert!(!account.join("elsewhere").exists());
+        }
+        ioswitch_terminal::erase::delete(&account).unwrap();
+        assert!(!account.exists());
+        for folder in &folders {
+            assert!(folder.join("mine.txt").is_file(), "删到用户的文件了");
+        }
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// 选文件夹的窗口默认打开桌面，也是这样找的
+    #[test]
+    fn windows_finds_the_desktop_of_an_account() {
+        let temp = std::env::temp_dir().join(format!("ioswitch-desktop-{}", std::process::id()));
+        let (user, account) = (temp.join("user"), temp.join("account"));
+        let real = user.join("Desktop");
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(&account).unwrap();
+        let desktop = || {
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg("[Environment]::GetFolderPath('Desktop').Replace($env:USERPROFILE, '')")
+                .env("USERPROFILE", &account)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        assert_eq!(desktop(), "");
+        link(&account, &user, &[real]);
+        assert_eq!(desktop(), r"\Desktop");
+        fs::remove_dir_all(temp).unwrap();
     }
 }

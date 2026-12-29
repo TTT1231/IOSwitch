@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     thread,
@@ -29,7 +29,7 @@ use crate::{
     badge,
     browser::Browser,
     browser::files,
-    cli, links,
+    cli, lan, links,
     network::{
         self, App, Manager, Profile, Settings, State as NetworkState, Status, Traffic, clash,
         latency,
@@ -125,6 +125,10 @@ pub struct Snapshot {
     pub web_failures: Vec<WebFailure>,
     /// 终端里打开的网页，等用户选账号
     pub link: Option<links::Pending>,
+    /// 局域网里信任的设备
+    pub trusted: Vec<lan::Device>,
+    /// 终端或桌面应用要连局域网里的一台设备，等用户决定
+    pub lan: Option<lan::Ask>,
     /// 最近一次拦下从外面打开的桌面应用
     pub outside: Option<Outside>,
     pub guard_chatgpt: bool,
@@ -201,6 +205,8 @@ pub struct Core {
     pub(crate) show: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// 收在托盘时的弹窗
     pub(crate) notices: Board,
+    /// 用户决定了信不信任一台设备，和 `inner` 一起用
+    pub(crate) decided: Condvar,
 }
 
 pub(crate) struct Inner {
@@ -221,6 +227,7 @@ pub(crate) struct Inner {
     pub web_failures: Vec<WebFailure>,
     pub web_seq: u64,
     pub links: links::Links,
+    pub lan: lan::Lan,
     pub outside: Option<Outside>,
 }
 
@@ -313,6 +320,9 @@ pub(crate) struct Saved {
     pub edge: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chrome: Option<PathBuf>,
+    /// 局域网里信任的设备
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted: Vec<lan::Device>,
 }
 
 /// 设置页和“终端”菜单里的终端
@@ -431,6 +441,10 @@ pub struct ShellPatch {
 }
 
 impl Saved {
+    pub(crate) fn trusts(&self, ip: Ipv4Addr) -> bool {
+        self.trusted.iter().any(|own| own.net.contains(ip))
+    }
+
     /// 拦不拦从外面打开的这个平台的应用
     pub(crate) fn guards(&self, kind: Platform) -> bool {
         match kind {
@@ -632,6 +646,7 @@ impl Core {
         core.take_links();
         core.serve_homes();
         core.take_app_links();
+        core.watch_lan();
         core.stop_services_too();
         Ok(core)
     }
@@ -648,6 +663,7 @@ impl Core {
         core.take_links();
         core.serve_homes();
         core.take_app_links();
+        core.watch_lan();
         core.stop_services_too();
         Ok(core)
     }
@@ -705,6 +721,7 @@ impl Core {
         }
         let follow_timezone = !saved.timezone_off;
         let block_trackers = !saved.trackers_off;
+        let trusted = saved.trusted.iter().map(|own| own.net).collect();
         let core = Arc::new(Self {
             clash_dir,
             download_timeout: settings.download_timeout,
@@ -736,14 +753,17 @@ impl Core {
                 web_failures: vec![],
                 web_seq: 0,
                 links: links::Links::default(),
+                lan: lan::Lan::default(),
                 outside: None,
             }),
             show: OnceLock::new(),
             notices: Board::default(),
+            decided: Condvar::new(),
             manager: Manager::new(settings),
         });
         core.manager.set_ipapi_key(ipapi_key);
         let _ = core.manager.set_block_trackers(block_trackers);
+        let _ = core.manager.set_trusted(trusted);
         let _ = core.manager.follow_timezone(follow_timezone);
         core.sweep_accounts();
         // 账号的登录就在里面。文件很多，平时只看一眼，真有别的账户能读才在后台逐个收回
@@ -825,6 +845,8 @@ impl Core {
             browsers_moved: inner.saved.browsers_dir.is_some(),
             web_failures: inner.web_failures.clone(),
             link: inner.links.pending.clone(),
+            trusted: inner.saved.trusted.clone(),
+            lan: inner.lan.asks.first().cloned(),
             outside: inner.outside,
             guard_chatgpt: inner.saved.guards(Platform::Gpt),
             guard_antigravity: inner.saved.guards(Platform::Gemini),
@@ -1021,7 +1043,9 @@ impl Core {
 
     /// 请求管理员确认，装上断网保护
     pub fn install_fence(&self) -> Result<(), String> {
-        fence::request_install(self.cli()?, true).map_err(|refused| match refused {
+        let trusted = lock(&self.inner).saved.trusted.clone();
+        let nets: Vec<_> = trusted.iter().map(|own| own.net).collect();
+        fence::request_install(self.cli()?, true, &nets).map_err(|refused| match refused {
             Refused::Cancelled => "没有管理员确认，断网保护没有安装".into(),
             Refused::Failed(_) => "断网保护没有装上，请重试".into(),
         })
@@ -1048,7 +1072,7 @@ impl Core {
         })
     }
 
-    fn cli(&self) -> Result<&Path, String> {
+    pub(crate) fn cli(&self) -> Result<&Path, String> {
         let cli = self.manager.settings().cli.as_deref();
         cli.ok_or_else(|| "缺少 ioswitch.exe，请重新安装 IOSwitch".into())
     }

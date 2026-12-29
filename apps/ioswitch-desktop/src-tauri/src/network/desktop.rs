@@ -19,6 +19,7 @@ use std::{
 use ioswitch_terminal::{
     claude, cowork, env, links,
     process::{Process, Suspended, same_file, spawn_app},
+    remote::{self, Way, is_antigravity, is_claude},
     webrtc,
 };
 use serde::Serialize;
@@ -95,17 +96,6 @@ impl Guard {
     }
 }
 
-/// 命令行的 Claude Code 也叫 `claude.exe`，要看它在哪
-fn is_claude(image: &Path) -> bool {
-    let path = image.to_string_lossy().to_lowercase();
-    let store = path.contains(r"\windowsapps\claude_") && path.ends_with(r"\app\claude.exe");
-    let own = path.rsplit_once(r"\anthropicclaude\app-");
-    store
-        || own.is_some_and(|(_, rest)| {
-            rest.ends_with(r"\claude.exe") && rest.matches('\\').count() == 1
-        })
-}
-
 /// 版本最新的那个
 fn installed_claude(folder: &Path) -> Option<PathBuf> {
     let version = |name: &str| -> Option<Vec<u32>> {
@@ -134,12 +124,6 @@ pub(crate) fn scheme(platform: Platform) -> &'static str {
 }
 
 /// 用户可能装在别处，按文件名认
-pub(super) fn is_antigravity(image: &Path) -> bool {
-    image
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("Antigravity.exe"))
-}
-
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -220,6 +204,8 @@ pub struct Launch {
     /// 用着的时候「直连Claude防护」没了，已经关掉它。只有 Claude 要靠它：Cowork 的虚拟机由
     /// Claude 的后台服务代为联网，断网标记管不到
     pub unguarded: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 拦下了它自带的 SSH 或 WSL 功能
+    pub remote: Arc<dyn Fn(Way) + Send + Sync>,
 }
 
 /// 登记的实例多出来的内容
@@ -286,6 +272,7 @@ impl Shared {
         // 它启动时读 Windows 的时区，要先改好
         self.follow_zone();
         let (link, at_home) = (launch.link.clone(), launch.at_home.clone());
+        let (remote, program) = (launch.remote.clone(), launch.program.clone());
         let default = links::default_browser();
         // 要在作业里有进程之前看着
         let watch = links::watch_new(ticket.job().as_handle(), move |pid| {
@@ -296,6 +283,11 @@ impl Shared {
             {
                 links::stop_new(process);
                 at_home();
+            } else if let Some(found) = remote::find(pid, |image| {
+                remote::is_app(image) || same_file(image, &program)
+            }) {
+                remote(found.way);
+                found.stop();
             }
         })
         .map_err(|_| launch.broken())?;
