@@ -19,6 +19,7 @@ use crate::{
     app::{Core, lock},
     claude,
     network::Homes,
+    private,
     quota::sessions,
     sqlite,
 };
@@ -26,6 +27,9 @@ use crate::{
 pub(crate) const FOLDER: &str = ".codex";
 /// 后台服务运行的程序，在 `.codex` 里
 const SERVICE: &str = r"packages\app-server-daemon";
+/// 后台服务的状态和套接字。不是只给本人的，`codex` 报 `path is not private to the current user`
+/// 就退出，自己不会改回来。换到别的盘、从备份恢复都会变
+const SOLE: [&str; 2] = ["app-server-daemon", "app-server-control"];
 /// ChatGPT 新建的项目和不选项目的对话放哪。它默认放在用户的「文档」里，不看 `CODEX_HOME`，
 /// 不设的话几个账号和从外面打开的会混在一起
 const WORK: [(&str, &str); 2] = [
@@ -67,6 +71,14 @@ pub(crate) fn prepare(home: &Path) -> io::Result<()> {
 fn prepare_for(home: &Path, user: Option<&Path>) -> io::Result<()> {
     let file = home.join("config.toml");
     fs::create_dir_all(home)?;
+    for dir in SOLE.map(|name| home.join(name)) {
+        // 还没有的由 `codex` 自己建。改不了时它会自己报错
+        if fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir())
+            && !private::is_sole(&dir).unwrap_or(false)
+        {
+            let _ = private::make_sole(&dir);
+        }
+    }
     let mut options = fs::File::options();
     match options.write(true).create_new(true).open(&file) {
         Ok(mut file) => file.write_all(config().as_bytes())?,
@@ -528,6 +540,23 @@ mod tests {
         let fresh = fs::read_to_string(&file).unwrap();
         assert_eq!(after(&fresh), fresh, "新配置里已经有了");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_service_folders_are_only_for_the_user() {
+        let home = std::env::temp_dir().join(format!("ioswitch-sole-{}", std::process::id()));
+        fs::create_dir_all(home.join(SOLE[0])).unwrap();
+        fs::write(home.join(SOLE[0]).join("daemon.pid"), "x").unwrap();
+        assert!(!private::is_sole(&home.join(SOLE[0])).unwrap());
+        prepare_for(&home, None).unwrap();
+        assert!(private::is_sole(&home.join(SOLE[0])).unwrap());
+        assert_eq!(
+            fs::read(home.join(SOLE[0]).join("daemon.pid")).unwrap(),
+            b"x"
+        );
+        assert!(!home.join(SOLE[1]).exists(), "没有的不用建");
+        assert!(!private::is_sole(&home).unwrap(), "别的不动");
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

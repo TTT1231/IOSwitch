@@ -19,6 +19,7 @@ use super::{
     icons::{self, Icon},
     locale,
 };
+use crate::private;
 
 /// 核对时先挪开的标签页记录
 const ASIDE: &str = "Sessions.ioswitch";
@@ -670,9 +671,15 @@ fn relocate_with(
     }
 }
 
-/// 复制整个目录。链接不跟过去
+/// 复制整个目录。链接不跟过去。只给本人的还是只给本人，不然 `codex` 不肯用
 fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    let keep = |from: &Path, to: &Path| match private::is_sole(from) {
+        Ok(true) => private::make_sole(to),
+        _ => Ok(()),
+    };
     fs::create_dir_all(to)?;
+    // 先改好，里面新建的才跟着它
+    keep(from, to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
@@ -680,7 +687,8 @@ fn copy(from: &Path, to: &Path) -> io::Result<()> {
         if kind.is_dir() {
             copy(&entry.path(), &target)?;
         } else if kind.is_file() {
-            fs::copy(entry.path(), target)?;
+            fs::copy(entry.path(), &target)?;
+            keep(&entry.path(), &target)?;
         }
     }
     Ok(())
@@ -1184,6 +1192,12 @@ mod tests {
                 fs::create_dir_all(cookies(&from, id).parent().unwrap()).unwrap();
                 fs::write(cookies(&from, id), id).unwrap();
             }
+            let sole = ["service", "service/key"].map(|name| Path::new(IDS[0]).join(name));
+            fs::create_dir(from.join(&sole[0])).unwrap();
+            fs::write(from.join(&sole[1]), "").unwrap();
+            for path in &sole {
+                private::make_sole(&from.join(path)).unwrap();
+            }
             fs::create_dir_all(from.join("别的文件夹")).unwrap();
             fs::create_dir_all(&to).unwrap();
             let run = || {
@@ -1210,6 +1224,10 @@ mod tests {
             run().unwrap().finish();
             assert!(whole(&to) && !IDS.iter().any(|id| from.join(id).exists()));
             assert!(from.join("别的文件夹").exists());
+            for path in &sole {
+                assert!(private::is_sole(&to.join(path)).unwrap(), "{name}");
+            }
+            assert!(!private::is_sole(&to.join(IDS[1])).unwrap());
         }
         let temp = Temp::new("move-none");
         assert!(relocate(&temp.0.join("没有"), &temp.0).is_ok());
