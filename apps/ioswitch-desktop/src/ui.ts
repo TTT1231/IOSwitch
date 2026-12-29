@@ -14,6 +14,7 @@ const ICONS: Record<string, string> = {
     idle: '<circle cx="12" cy="12" r="9"/><path d="M8 12h8"/>',
     file: '<path d="M6 3h8l4 4v14H6zM14 3v4h4"/>',
     term: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/>',
+    clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/>',
     sync: '<path d="M20 11a8 8 0 0 0-14.5-3.5L4 9M4 4v5h5M4 13a8 8 0 0 0 14.5 3.5L20 15M20 20v-5h-5"/>',
     play: '<path d="M7 4.5v15l12-7.5z" fill="currentColor"/>',
     check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
@@ -145,26 +146,32 @@ export function formatAgo(ms: number | null): string {
     return formatDate(ms);
 }
 
+/** 超过 1 小时没更新的写过去多久，不然会当成现在的 */
+export function formatStale(ms: number | null): string {
+    const hours = ms === null ? 0 : Math.floor((Date.now() - ms) / 3_600_000);
+    if (hours < 1) return "";
+    return hours < 24 ? `${hours} 小时前` : `${Math.floor(hours / 24)} 天前`;
+}
+
 /** 正在运行、正在使用的统一标签 */
 export const liveTag = (text: string) => `<span class="tag on enter" data-key="on"><i class="dot"></i>${text}</span>`;
 
-/** 80% 变黄提醒留意，90% 变橙，用完变红 */
-export function usageLevel(used: number): [level: string, note: string] {
-    if (used >= 100) return ["full", "，已用完"];
-    if (used >= 90) return ["low", "，即将用完"];
-    if (used >= 80) return ["high", "，用量较高"];
-    return ["", ""];
+/** 用到 80% 变黄提醒留意，90% 变橙，用完变红 */
+export function usageLevel(used: number): string {
+    if (used >= 100) return "full";
+    if (used >= 90) return "low";
+    return used >= 80 ? "high" : "";
 }
 
 const clock = (at: Date) => `${two(at.getHours())}:${two(at.getMinutes())}`;
 
-/** 5 小时额度的恢复时间和还要多久，例如 22:42 · 1h50m */
+/** 还有多久恢复，例如 1小时50分 */
 export function formatReset(ms: number): string {
     const left = Math.ceil((ms - Date.now()) / 60_000);
     if (left <= 0) return "";
     const hours = Math.floor(left / 60);
     const rest = left % 60;
-    return `${clock(new Date(ms))} · ${hours ? `${hours}h` : ""}${rest || !hours ? `${rest}m` : ""}`;
+    return `${hours ? `${hours}小时` : ""}${rest || !hours ? `${rest}分` : ""}`;
 }
 
 export function formatDay(ms: number): string {

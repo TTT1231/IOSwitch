@@ -8,8 +8,10 @@ import {
     askLink,
     bindAccounts,
     checkQuotas,
+    cliMenu,
     isMasked,
     pickAccountMenu,
+    pickCliMenu,
     reportFailures,
     reportOutside,
 } from "./accounts";
@@ -66,7 +68,7 @@ const PAGES = ["profiles", "proxies", "usage", "protection", "settings"] as cons
 type Page = (typeof PAGES)[number];
 
 /** 就地展开的列表：档案、代理、某个代理的节点、新建档案时选代理、终端、账号的更多操作，以及设置里终端的窗口 */
-type MenuKind = "profile" | "proxy" | "node" | "setup-proxy" | "terminal" | "account" | "window" | "program";
+type MenuKind = "profile" | "proxy" | "node" | "setup-proxy" | "terminal" | "account" | "cli" | "window" | "program";
 
 interface UiState {
     snapshot: Snapshot | null;
@@ -371,6 +373,7 @@ function menuItems(snapshot: Snapshot, menu: NonNullable<UiState["menu"]>): Menu
     }
     if (menu.kind === "terminal") return TERMINALS.map(item => ({ ...item, icon: "term", used: false }));
     if (menu.kind === "account") return current ? accountMenu(current, menu.owner) : [];
+    if (menu.kind === "cli") return current ? cliMenu(current, menu.owner) : [];
     if (menu.kind === "window") return windowChoices(snapshot, menu.owner);
     if (menu.kind === "program") return programChoices(snapshot, menu.owner);
     const chosen = menu.kind === "proxy" ? current?.proxy : S.setup?.proxy;
@@ -463,6 +466,7 @@ function pick(snapshot: Snapshot, value: string) {
         return draw();
     }
     if (used) return;
+    if (kind === "cli") return pickCliMenu(findProfile(snapshot, snapshot.current), value);
     if (kind === "proxy") openNodes(value);
     // 换节点会断开正在用的连接，总是先确认
     else if (kind === "node" || snapshot.manager.apps.length) confirmPick(snapshot, kind, value, owner);
@@ -1128,6 +1132,7 @@ function bindEvents() {
             else if (action === "pick-window") openMenu("window", target, target.dataset.shell);
             else if (action === "pick-program") openMenu("program", target, target.dataset.shell);
             else if (action === "pick-account") openMenu("account", target, id);
+            else if (action === "pick-cli") openMenu("cli", target, id);
             else openNodes(findProfile(snapshot, snapshot.current)?.proxy ?? "");
         } else if (action === "pick") pick(snapshot, id);
         else if (action === "confirm-create") void createProfile();
@@ -1294,10 +1299,10 @@ async function measureSpeed() {
 window.setInterval(() => void measureSpeed(), SPEED_EVERY);
 // “几分钟前”随时间变化
 window.setInterval(() => draw(), 60_000);
-// 看着账号时额度才联网查，缩到托盘后不查
+// 打开 IOSwitch 后看到账号时才联网查额度，每个账号一次，缩到托盘后不查
 window.setInterval(() => {
     if (!document.hidden && S.page === "profiles") checkQuotas();
-}, 15_000);
+}, 3_000);
 window.setInterval(() => {
     if (!document.hidden && S.page === "usage") void refreshUsage();
 }, 5_000);

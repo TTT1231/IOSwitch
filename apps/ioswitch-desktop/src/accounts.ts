@@ -13,6 +13,7 @@ import {
     formatAgo,
     formatDay,
     formatReset,
+    formatStale,
     icon,
     iconButton,
     openDialog,
@@ -30,10 +31,13 @@ export const appName = (kind: Kind) => APPS[kind];
 
 /** 终端里用默认 CLI 账号的命令 */
 const COMMANDS: Record<Kind, string> = { GPT: "codex", Claude: "claude", Gemini: "agy" };
+/** VS Code 里的插件也跟着它，Gemini 没有插件 */
+const cliTip = (kind: Kind) =>
+    `终端里的 ${COMMANDS[kind]} ${kind === "Gemini" ? "" : "和 VS Code 里的插件都"}用这个账号，点击更换`;
 const cliOf = (profile: Profile | undefined, kind: Kind) =>
     (profile && { GPT: profile.cli, Claude: profile.claude_cli, Gemini: profile.gemini_cli }[kind]) ?? null;
 
-/** Codex 给的套餐代号对应的名字。企业和教育版有好几种代号，按开头认 */
+/** Codex 和 Claude Code 给的套餐代号对应的名字。企业和教育版有好几种代号，按开头认 */
 const PLANS: [code: string, name: string][] = [
     ["free", "Free"],
     ["go", "Go"],
@@ -41,6 +45,7 @@ const PLANS: [code: string, name: string][] = [
     ["prolite", "Pro Lite"],
     ["promax", "Pro Max"],
     ["pro", "Pro"],
+    ["max", "Max"],
     ["team", "Team"],
     ["business", "Business"],
     ["self_serve_business", "Business"],
@@ -111,21 +116,21 @@ let masked = false;
 /** 报错里提到的另一个账号 */
 const hideName = (text: string) => (masked ? text.replace(/和「.+?」登录/, "和「****」登录") : text);
 
-/** Claude 的邮箱和额度还没接上，按没登录显示 */
 const accountsOf = (profile: Profile | undefined): Account[] =>
     (profile?.accounts ?? []).map(saved => {
         const quota = host?.snapshot()?.quotas[saved.id];
         const signedIn = quota?.signed_in === true;
-        const known = (quota?.windows ?? []).map(item =>
-            // 过了恢复时间，在查到新的之前就是没用过
-            item.reset !== null && item.reset <= Date.now() ? { ...item, used: 0, reset: null } : item,
-        );
-        const unknown = [300, WEEK].map(minutes => ({ minutes, used: signedIn ? null : 0, reset: null }));
+        const known = (quota?.windows ?? []).map(item => {
+            // 过了恢复时间，在查到新的之前就是没用过。不知道恢复时间的，最晚过了这么久也恢复了
+            const end = item.reset ?? (quota?.at ?? Date.now()) + item.minutes * 60_000;
+            return end <= Date.now() ? { ...item, used: 0, reset: null } : item;
+        });
+        const unknown = [300, WEEK].map(minutes => ({ minutes, used: null, reset: null }));
         return {
             ...saved,
             signedIn,
             email: quota?.email ?? null,
-            plan: signedIn ? planName(saved.kind, quota.plan) : "Free",
+            plan: signedIn ? planName(saved.kind, quota.plan) : "",
             windows: known.length ? known : unknown,
             quota,
         };
@@ -135,12 +140,17 @@ const accountsOf = (profile: Profile | undefined): Account[] =>
 function quotaNote({ kind, quota, signedIn }: Account): string {
     if (!quota || !signedIn) return "";
     if (quota.checking) return "正在查额度";
-    const none = kind === "GPT" ? "还没有额度，用过一次就有了" : "还没查过额度";
+    if (quota.at === null && quota.problem) return quota.problem;
+    const none = {
+        GPT: "还没有额度，用过一次就有了",
+        Claude: "还没有额度，打开 Claude 桌面应用后会自己更新",
+        Gemini: "还没查过额度",
+    }[kind];
     const at = quota.at === null ? none : `额度更新于 ${formatAgo(quota.at)}`;
     return quota.problem ? `${quota.problem} · ${at}` : at;
 }
 
-/** 正在显示账号时定时调用，旧了才会真的去查 */
+/** 正在显示账号时定时调用，打开 IOSwitch 后每个账号只会真的查一次 */
 export function checkQuotas() {
     const snapshot = host?.snapshot();
     if (snapshot?.manager.status !== "running") return;
@@ -163,7 +173,27 @@ async function refreshQuota(account: Account) {
     await host?.refresh();
     refreshing.delete(account.id);
     host?.draw();
-    toast(problem || `${account.name} 的额度已更新`, Boolean(problem));
+    // 没授权的 Claude 由桌面应用隔几分钟更新，点了只是重新看一遍
+    const at =
+        account.kind === "Claude" && account.email === null ? host?.snapshot()?.quotas[account.id]?.at : undefined;
+    const done =
+        at === undefined ? "的额度已更新" : at === null ? "还没有额度，稍等再看" : `的额度更新于 ${formatAgo(at)}`;
+    toast(problem || `${account.name} ${done}`, Boolean(problem));
+}
+
+/** 请用户在网页上授权 Claude Code，正在等的时候再点就是取消 */
+async function linkClaude(account: Account) {
+    let problem = "";
+    let linked = false;
+    try {
+        const asked = invoke<boolean>("link_claude", { id: account.id });
+        window.setTimeout(() => void host?.refresh(), 100);
+        linked = await asked;
+    } catch (error) {
+        problem = String(error);
+    }
+    await host?.refresh();
+    if (problem || linked) toast(problem || `${account.name} 已授权`, Boolean(problem));
 }
 
 const findAccount = (profile: Profile | undefined, id: string) => accountsOf(profile).find(item => item.id === id);
@@ -333,19 +363,24 @@ function card(
     const browser = browserName(account.browser);
     const busy = opening.has(id) || web?.open === false;
     const shown = web?.open === true && !busy;
+    // 长的用完了，短的还有也用不了
+    const spent = Math.max(0, ...account.windows.filter(item => (item.used ?? 0) >= 100).map(item => item.minutes));
     const meter = ({ minutes, used, reset }: Account["windows"][number]) => {
         const label = windowName(minutes);
-        const [level, hint] = usageLevel(used ?? 0);
-        const text = used === null ? "—" : `${used}%`;
+        // 显示还剩多少，条越短剩得越少。写已用的话，快用完时条是满的，会看成还有很多
+        const left = used === null ? null : Math.max(0, 100 - used);
+        const level = minutes < spent ? "idle" : usageLevel(used ?? 0);
+        const text = left === null ? "—" : left === 0 ? "已用完" : `剩 ${left}%`;
         const until = reset === null ? "" : (minutes < 1440 ? formatReset : formatDay)(reset);
-        return `<span class="muted">${label}</span><span class="meter ${level}" role="img" aria-label="${label} ${used === null ? "还不知道" : text}${hint}"><i style="width:${Math.min(used ?? 0, 100)}%"></i></span><span class="used ${level}">${text}</span><span class="muted">${until}</span>`;
+        return `<span class="muted">${label}</span><span class="meter ${level}" role="img" aria-label="${label} ${left === null ? "还不知道" : text}"><i style="width:${left ?? 0}%"></i></span><span class="left ${level}">${text}</span><span class="until muted" ${reset === null ? "" : `data-tip="${formatDay(reset)} 恢复"`}>${until ? `${icon("clock")}${until}` : ""}</span>`;
     };
     const note = quotaNote(account);
     const checking = refreshing.has(id) || account.quota?.checking === true;
     const expired = account.quota?.problem === SIGN_IN;
     const who = account.signedIn ? (account.email ?? "已登录") : "未登录";
     const email = masked && account.email !== null ? "****@****" : esc(who);
-    const refreshable = account.kind !== "Claude";
+    const link = account.quota?.linking === true ? "取消授权" : account.quota?.linkable === true ? "显示恢复时间" : "";
+    const online = host?.snapshot()?.manager.status === "running";
     const app = appName(account.kind);
     const act = running ? "停止" : "启动";
     const button = (action: string, label: string, tip: string, mark: string, busy: boolean, off = false, on = false) =>
@@ -353,19 +388,39 @@ function card(
     return `<article class="card account ${running && !offline ? "live" : ""}" data-key="${id}">
         <div class="logo">${LOGO[account.kind]}</div>
         <div class="who">
-            <div class="row"><h2 class="cut" data-tip="${esc(name)}" data-tip-cut>${esc(name)}</h2>${account.plan ? planBadge(account.kind, account.plan) : ""}${cli ? `<span class="tag" data-key="cli" data-tip="终端里的 ${COMMANDS[account.kind]} 用这个账号">CLI</span>` : ""}${account.ticket === undefined ? "" : `<span class="tag" data-key="ticket">${icon("ticket")}${account.ticket}</span>`}${running ? (offline ? '<span class="tag bad enter" data-key="lost">已断网</span>' : runningTag(id, name, app)) : ""}</div>
-            <div class="small muted cut">${expired ? `<span class="s-warn" data-key="expired">${SIGN_IN}</span>` : email}</div>
+            <div class="row"><h2 class="cut" data-tip="${esc(name)}" data-tip-cut>${esc(name)}</h2>${account.plan ? planBadge(account.kind, account.plan) : ""}${cli ? `<button class="tag cli" data-key="cli" data-action="pick-cli" data-id="${account.kind}" data-tip="${cliTip(account.kind)}" aria-label="终端用的是这个账号，点击更换" aria-haspopup="listbox"><i>&gt;_</i>${COMMANDS[account.kind]}</button>` : ""}${account.ticket === undefined ? "" : `<span class="tag" data-key="ticket">${icon("ticket")}${account.ticket}</span>`}${running ? (offline ? '<span class="tag bad enter" data-key="lost">已断网</span>' : runningTag(id, name, app)) : ""}</div>
+            <div class="small muted cut">${expired ? `<span class="s-warn" data-key="expired">${SIGN_IN}</span>` : email}${link ? ` · <button class="link" data-key="link" data-action="account-link-claude" data-id="${id}" data-tip="${link === "取消授权" ? "正在等你在网页上点同意" : "在网页上授权一次，还能看到邮箱和套餐"}" ${online ? "" : "disabled"}>${link}</button>` : ""}</div>
         </div>
-        <div class="quota">
+        ${
+            account.signedIn
+                ? `<div class="quota" data-key="quota">
             <div class="usage" ${note ? `data-tip="${esc(note)}"` : ""}>${account.windows.map(meter).join("")}</div>
-            ${refreshable ? `<button class="icon ${account.signedIn ? "" : "unused"}" data-key="refresh" data-action="account-quota" data-id="${id}" data-tip="${checking ? "正在刷新" : "刷新额度"}" aria-label="刷新 ${esc(name)} 的额度" ${checking ? 'aria-busy="true"' : ""} ${checking || host?.snapshot()?.manager.status !== "running" ? "disabled" : ""}>${icon("sync", checking ? "spin" : "")}</button>` : ""}
-        </div>
+            <div class="renew"><button class="icon" data-key="refresh" data-action="account-quota" data-id="${id}" data-tip="${checking ? "正在刷新" : "刷新额度"}" aria-label="刷新 ${esc(name)} 的额度" ${checking ? 'aria-busy="true"' : ""} ${checking || host?.snapshot()?.manager.status !== "running" ? "disabled" : ""}>${icon("sync", checking ? "spin" : "")}</button><span class="muted">${formatStale(account.quota?.at ?? null)}</span></div>
+        </div>`
+                : ""
+        }
         <div class="acts">
             ${button("account-run", `${act} ${name} 的 ${app}`, moving ? `正在${act}` : `${act} ${app}`, running ? "stop" : "play", moving, offline && !running)}
             ${button("account-web", `${shown ? "查看" : "打开"} ${name} 网页版`, busy ? "正在打开" : `${shown ? "查看" : "打开"}网页版 · ${browser}`, "globe", busy, offline && !shown, shown)}
             <button class="icon" data-action="pick-account" data-id="${id}" data-tip="更多" aria-label="${esc(name)} 更多操作" aria-haspopup="listbox" aria-expanded="${menuOpen}">${icon("more")}</button>
         </div>
     </article>`;
+}
+
+/** 换默认账号的列表 */
+export function cliMenu(profile: Profile, kind: string) {
+    const all = accountsOf(profile).filter(item => item.kind === kind);
+    return all.map(item => ({
+        value: item.id,
+        name: item.name,
+        note: item.email === null ? (item.signedIn ? "已登录" : "未登录") : masked ? "****@****" : item.email,
+        used: item.id === cliOf(profile, item.kind),
+    }));
+}
+
+export function pickCliMenu(profile: Profile | undefined, id: string) {
+    const account = findAccount(profile, id);
+    if (profile && account) void setCli(profile, account);
 }
 
 interface SectionState {
@@ -417,7 +472,7 @@ export function accountMenu(profile: Profile, id: string) {
             : []),
         { value: "browser", name: "浏览器设置", icon: "gear", note: browserName(account.browser), used: false },
         ...(id !== cliOf(profile, account.kind)
-            ? [{ value: "cli", name: "设为默认 CLI 账号", icon: "term", used: false }]
+            ? [{ value: "cli", name: "设为终端默认账号", icon: "term", used: false }]
             : []),
         { value: "remove", name: "删除", icon: "trash", used: false, divided: true },
     ];
@@ -449,7 +504,7 @@ function heirs(profile: Profile, account: Account): string {
     const row = (id: string, name: string) =>
         `<label class="choice" data-key="${id}"><input type="radio" name="heir" value="${id}" ${id ? "" : "checked"} /><span class="grow cut">${esc(name)}</span></label>`;
     const rows = [row("", "暂不设置"), ...others.map(item => row(item.id, item.name))];
-    return `<div class="heirs" role="radiogroup" aria-labelledby="heirs-title"><p id="heirs-title">默认 CLI 账号改成</p><div class="choices">${rows.join("")}</div></div>`;
+    return `<div class="heirs" role="radiogroup" aria-labelledby="heirs-title"><p id="heirs-title">终端默认账号改成</p><div class="choices">${rows.join("")}</div></div>`;
 }
 
 async function setCli(profile: Profile, account: Account) {
@@ -616,6 +671,7 @@ export function bindAccounts(next: Host) {
             openAdd();
         } else if (action === "account-link" && asking) void openLink(asking, id);
         else if (action === "account-quota" && account) void refreshQuota(account);
+        else if (action === "account-link-claude" && account) void linkClaude(account);
         else if (action === "account-web" && account) void openWeb(account);
         else if (action === "account-run" && account) void runDesktop(account, isRunning(id));
         else if (action === "account-show" && account) void runDesktop(account, false);

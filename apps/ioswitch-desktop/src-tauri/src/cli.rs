@@ -218,7 +218,7 @@ impl Core {
                 })?,
                 None => profile.cli_account(kind).cloned().ok_or_else(|| {
                     format!(
-                        "没有默认的 {} 账号，在 IOSwitch 里添加一个，或把已有的设为默认 CLI 账号",
+                        "没有默认的 {} 账号，在 IOSwitch 里添加一个，或把已有的设为终端默认账号",
                         kind.name()
                     )
                 })?,
@@ -285,7 +285,7 @@ impl Core {
     fn signed_in(&self, tool: Tool, id: &str) -> bool {
         let own = self.browsers_root(&lock(&self.inner).saved).join(id);
         match tool {
-            Tool::Claude => own.join(claude::FOLDER).join(".credentials.json").is_file(),
+            Tool::Claude => own.join(claude::FOLDER).join(claude::LOGIN).is_file(),
             Tool::Codex => own.join(codex::FOLDER).join("auth.json").is_file(),
             Tool::Agy => gemini::agy_signed_in(&own),
         }

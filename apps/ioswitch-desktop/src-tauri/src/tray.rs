@@ -29,14 +29,14 @@ fn object_name(name: &str) -> Vec<u16> {
 }
 
 pub fn setup(app: &App) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, "open", "打开", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, "open", "打开", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let mut tray = TrayIconBuilder::with_id("main")
         .tooltip("IOSwitch")
-        .menu(&Menu::with_items(app, &[&open, &quit])?)
+        .menu(&Menu::with_items(app, &[&show, &quit])?)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "open" => show(app),
+            "open" => open(app),
             "quit" => ask_quit(app),
             _ => {}
         })
@@ -47,7 +47,7 @@ pub fn setup(app: &App) -> tauri::Result<()> {
                 ..
             } = event
             {
-                show(tray.app_handle());
+                open(tray.app_handle());
             }
         });
     if let Some(icon) = app.default_window_icon() {
@@ -65,10 +65,16 @@ pub fn setup(app: &App) -> tauri::Result<()> {
         });
     }
     // 再次打开 IOSwitch 时，把隐藏的窗口显示出来
-    on_event(SHOW, app.handle().clone(), show);
+    on_event(SHOW, app.handle().clone(), open);
     // 更新或卸载时已经在安装程序里确认过，不再问
     on_event(QUIT_EVENT, app.handle().clone(), |app| app.exit(0));
     Ok(())
+}
+
+/// 用户自己打开的，不是有事要说才出来的
+fn open(app: &AppHandle) {
+    app.state::<Arc<Core>>().opened();
+    show(app);
 }
 
 pub fn show(app: &AppHandle) {

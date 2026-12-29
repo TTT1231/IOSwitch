@@ -10,11 +10,13 @@ use std::{
 
 use ioswitch_terminal::{
     account::Tool,
+    cowork,
     env::{CLAUDE_HOME, proxy_url},
     links,
     process::{self, Entry, Process, same_file},
     vscode,
 };
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -23,6 +25,109 @@ use crate::{
 };
 
 pub(crate) const FOLDER: &str = ".claude";
+/// 登录文件，只看在不在。里面也存着 MCP 的登录，退出以后可能还在
+pub(crate) const LOGIN: &str = ".credentials.json";
+
+/// Claude Code 登录的是谁
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Who {
+    #[serde(rename = "accountUuid")]
+    pub id: String,
+    #[serde(rename = "emailAddress")]
+    pub email: String,
+}
+
+/// 终端里的 `claude` 登录的是谁。`account` 是账号自己的目录
+pub(crate) fn cli_login(account: &Path) -> Option<Who> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct State {
+        oauth_account: Option<Who>,
+    }
+    let home = account.join(FOLDER);
+    if !home.join(LOGIN).is_file() {
+        return None;
+    }
+    let text = fs::read(home.join(".claude.json")).ok()?;
+    serde_json::from_slice::<State>(&text).ok()?.oauth_account
+}
+
+/// Claude 桌面应用的窗口数据。Claude 的后台服务全电脑只有一个，Cowork 的虚拟机按这个文件夹的名字分，
+/// 不看完整路径。名字一样，几个账号和从外面打开的会用同一个虚拟机，所以带上编号
+pub(crate) fn window(account: &Path) -> PathBuf {
+    let id = account.file_name().unwrap_or_default().to_string_lossy();
+    account.join(format!("{}{id}", cowork::NAME))
+}
+
+/// Claude 桌面应用登录的是谁。只有编号，它没有把邮箱明文写在本机
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct App {
+    pub id: String,
+    /// 正在用的组织，额度按组织分
+    org: Option<String>,
+}
+
+/// 和终端里的各登各的。退出登录后编号还留着，要连「上次是不是登录着」一起看。没记过时按编号在不在算，
+/// 它自己也是这样。都没写进官方文档，是从 19.39161.7 的程序里看出来的。
+/// 只取这几项，同一个文件里加密的登录不看
+pub(crate) fn app_login(account: &Path) -> Option<App> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Config {
+        last_known_account_uuid: Option<String>,
+        last_active_org_uuid: Option<String>,
+        window_size_was_signed_in: Option<bool>,
+    }
+    let text = fs::read(window(account).join("config.json")).ok()?;
+    let config: Config = serde_json::from_slice(&text).ok()?;
+    let id = config.last_known_account_uuid.filter(|id| !id.is_empty())?;
+    (config.window_size_was_signed_in != Some(false)).then_some(App {
+        id,
+        org: config.last_active_org_uuid,
+    })
+}
+
+/// Claude 桌面应用开着时，每隔几分钟查一次额度，把百分比记在这里。没有恢复时间
+pub(crate) fn usage_file(account: &Path) -> PathBuf {
+    window(account).join("plan-usage-history.json")
+}
+
+/// 最近一次记下的额度
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Usage {
+    /// 什么时候的，毫秒
+    pub at: u64,
+    pub five_hour: Option<f64>,
+    pub week: Option<f64>,
+}
+
+pub(crate) fn app_usage(account: &Path, app: &App) -> Option<Usage> {
+    #[derive(Deserialize)]
+    struct Book {
+        samples: Vec<Sample>,
+    }
+    #[derive(Deserialize)]
+    struct Sample {
+        t: f64,
+        org: Option<String>,
+        u: Used,
+    }
+    #[derive(Deserialize)]
+    struct Used {
+        fh: Option<f64>,
+        sd: Option<f64>,
+    }
+    let text = fs::read(usage_file(account)).ok()?;
+    let book: Book = serde_json::from_slice(&text).ok()?;
+    let own = |sample: &Sample| app.org.is_none() || sample.org == app.org;
+    let last = book.samples.into_iter().rfind(own)?;
+    Some(Usage {
+        at: last.t as u64,
+        five_hour: last.u.fh,
+        week: last.u.sd,
+    })
+}
 
 pub(crate) fn home(root: &Path, id: &str) -> PathBuf {
     root.join(id).join(FOLDER)
@@ -208,6 +313,72 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_login_and_the_usage_are_read() {
+        let name = format!("ioswitch-who-{}", std::process::id());
+        let account = std::env::temp_dir().join(name);
+        fs::create_dir_all(account.join(FOLDER)).unwrap();
+        fs::create_dir_all(window(&account)).unwrap();
+        let config = window(&account).join("config.json");
+        for (text, expected) in [
+            (
+                r#"{"lastKnownAccountUuid":"a","windowSizeWasSignedIn":true}"#,
+                Some("a"),
+            ),
+            (r#"{"lastKnownAccountUuid":"a"}"#, Some("a")),
+            (
+                r#"{"lastKnownAccountUuid":"a","windowSizeWasSignedIn":false}"#,
+                None,
+            ),
+            (
+                r#"{"lastKnownAccountUuid":"","windowSizeWasSignedIn":true}"#,
+                None,
+            ),
+            (r#"{"lastKnownAccountUuid":null}"#, None),
+            (r#"{"windowSizeWasSignedIn":true}"#, None),
+            ("{", None),
+        ] {
+            fs::write(&config, text).unwrap();
+            let found = app_login(&account).map(|app| app.id);
+            assert_eq!(found.as_deref(), expected, "{text}");
+        }
+        assert_eq!(cli_login(&account), None);
+        let state =
+            r#"{"oauthAccount":{"accountUuid":"b","emailAddress":"b@b.test","x":1},"projects":{}}"#;
+        fs::write(account.join(r".claude\.claude.json"), state).unwrap();
+        assert_eq!(cli_login(&account), None, "登录文件没了还算");
+        fs::write(account.join(FOLDER).join(LOGIN), "不是 JSON").unwrap();
+        let (id, email) = ("b".into(), "b@b.test".into());
+        assert_eq!(cli_login(&account), Some(Who { id, email }));
+        fs::write(account.join(r".claude\.claude.json"), "{}").unwrap();
+        assert_eq!(cli_login(&account), None);
+        // 额度只看正在用的组织的
+        let app = |org: Option<&str>| App {
+            id: "a".into(),
+            org: org.map(Into::into),
+        };
+        assert_eq!(app_usage(&account, &app(None)), None);
+        let book = r#"{"version":2,"samples":[
+            {"t":1000,"org":"x","u":{"fh":12.5,"sd":3,"xu":1}},
+            {"t":2000,"org":"y","u":{"sd":80}}]}"#;
+        fs::write(usage_file(&account), book).unwrap();
+        let found = |at, five_hour, week| {
+            Some(Usage {
+                at,
+                five_hour,
+                week,
+            })
+        };
+        let x = found(1000, Some(12.5), Some(3.0));
+        assert_eq!(app_usage(&account, &app(Some("x"))), x);
+        assert_eq!(
+            app_usage(&account, &app(None)),
+            found(2000, None, Some(80.0))
+        );
+        assert_eq!(app_usage(&account, &app(Some("z"))), None);
+        fs::remove_dir_all(account).unwrap();
+    }
 
     #[test]
     fn the_app_is_pinned_to_the_profile() {
