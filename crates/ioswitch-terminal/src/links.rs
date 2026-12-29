@@ -18,11 +18,11 @@ use std::{
     ptr,
     sync::Arc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use windows_sys::Win32::{
-    Foundation::{HANDLE, INVALID_HANDLE_VALUE, LocalFree},
+    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree},
     System::{
         Diagnostics::Debug::ReadProcessMemory,
         IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, PostQueuedCompletionStatus},
@@ -31,7 +31,10 @@ use windows_sys::Win32::{
             SetInformationJobObject,
         },
         SystemServices::JOB_OBJECT_MSG_NEW_PROCESS,
-        Threading::{INFINITE, PROCESS_QUERY_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_VM_READ},
+        Threading::{
+            INFINITE, PROCESS_QUERY_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_VM_READ,
+            THREAD_QUERY_LIMITED_INFORMATION,
+        },
     },
     UI::Shell::{ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE, AssocQueryStringW, CommandLineToArgvW},
 };
@@ -64,6 +67,14 @@ pub(crate) const PAUSES: u32 = 3;
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtSuspendProcess(process: HANDLE) -> i32;
+    fn NtGetNextThread(
+        process: HANDLE,
+        thread: HANDLE,
+        access: u32,
+        attributes: u32,
+        flags: u32,
+        next: *mut HANDLE,
+    ) -> i32;
     fn NtQueryInformationProcess(
         process: HANDLE,
         class: i32,
@@ -275,20 +286,56 @@ pub fn folder(pid: u32) -> Option<PathBuf> {
     (!text.is_empty()).then(|| String::from_utf16_lossy(&text).into())
 }
 
-/// 进程的一个环境变量，不分大小写
-pub fn variable(pid: u32, name: &str) -> Option<String> {
+/// 进程的几个环境变量，不分大小写，一次读完环境块
+pub fn variables<const N: usize>(pid: u32, names: [&str; N]) -> Option<[Option<String>; N]> {
     let block = Block::open(pid)?;
     // Environment 和 EnvironmentSize
     let (from, size) = (
         block.pointer(block.at + 0x80)?,
         block.pointer(block.at + 0x3f0)?,
     );
+    if from == 0 || size == 0 {
+        return None;
+    }
     let text = block.text(from, size.min(1 << 20))?;
-    text.split(|unit| *unit == 0).find_map(|item| {
+    let mut found = std::array::from_fn(|_| None);
+    for item in text.split(|unit| *unit == 0) {
+        if item.is_empty() {
+            continue;
+        }
         let item = String::from_utf16_lossy(item);
-        let (key, value) = item.split_once('=')?;
-        key.eq_ignore_ascii_case(name).then(|| value.to_owned())
-    })
+        let Some((key, value)) = item.split_once('=') else {
+            continue;
+        };
+        for (slot, name) in found.iter_mut().zip(names) {
+            if slot.is_none() && key.eq_ignore_ascii_case(name) {
+                *slot = Some(value.to_owned());
+            }
+        }
+    }
+    Some(found)
+}
+
+/// 进程的一个环境变量，不分大小写
+pub fn variable(pid: u32, name: &str) -> Option<String> {
+    variables(pid, [name])?.into_iter().next().flatten()
+}
+
+/// 刚创建的进程的几个环境变量，环境块还没准备好时等一会儿
+pub fn first_variables<const N: usize>(
+    process: &Process,
+    names: [&str; N],
+) -> Option<[Option<String>; N]> {
+    let end = Instant::now() + Duration::from_millis(500);
+    loop {
+        if let Some(found) = variables(process.id(), names) {
+            return Some(found);
+        }
+        if Instant::now() >= end || !process.alive() {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// 新进程是日常浏览器时，结束它并返回要打开的网址或文件，没有时是空的文字
@@ -318,28 +365,79 @@ pub fn intercept_app(pid: u32, program: impl Fn(&Path) -> bool, prefix: &str) ->
     Some(link)
 }
 
+/// 进程的父进程号。直接查内核信息，比全系统进程快照快且不易漏掉刚创建的进程
+pub(crate) fn parent_id(process: &Process) -> Option<u32> {
+    const BASIC: i32 = 0;
+    let mut basic = [0usize; 6];
+    // SAFETY: 缓冲区和 PROCESS_BASIC_INFORMATION 一样大
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process.raw(),
+            BASIC,
+            basic.as_mut_ptr().cast(),
+            size_of_val(&basic) as u32,
+            &mut 0,
+        )
+    };
+    (status >= 0).then_some(basic[5] as u32)
+}
+
 /// 刚创建的进程的启动参数，可能还没写好，等一会儿
 pub fn first_arguments(process: &Process) -> Option<Vec<String>> {
-    (0..20).find_map(|_| {
-        arguments(process).or_else(|| {
-            thread::sleep(Duration::from_millis(1));
-            None
-        })
-    })
+    let end = Instant::now() + Duration::from_millis(500);
+    loop {
+        if let Some(args) = arguments(process) {
+            return Some(args);
+        }
+        if Instant::now() >= end || !process.alive() {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// 打开刚启动的程序，之后交给 [`stop_new`]
 pub fn open_new(pid: u32) -> io::Result<Process> {
-    Process::open_with(pid, Process::CONTROL | PROCESS_SUSPEND_RESUME)
+    Process::open_with(
+        pid,
+        Process::CONTROL | PROCESS_QUERY_INFORMATION | PROCESS_SUSPEND_RESUME,
+    )
 }
 
-/// 停住 [`open_new`] 打开的程序
+/// 等主线程建好再停住 [`open_new`] 打开的程序。
+/// `JOB_OBJECT_MSG_NEW_PROCESS` 发出时主线程可能还没建好，早于主线程调用 `NtSuspendProcess`
+/// 什么也停不住，机器忙时隔几毫秒也未必赶得上
 pub(crate) fn pause(process: &Process) {
-    // 第一次可能早于主线程创建，隔一会儿再停一次
+    const STATUS_NO_MORE_ENTRIES: i32 = 0x8000_001A_u32 as i32;
+    let end = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < end && process.alive() {
+        let mut thread = ptr::null_mut();
+        // SAFETY: 句柄具有 PROCESS_QUERY_INFORMATION；取到的线程句柄只用来确认已创建，用完关闭
+        let status = unsafe {
+            NtGetNextThread(
+                process.raw(),
+                ptr::null_mut(),
+                THREAD_QUERY_LIMITED_INFORMATION,
+                0,
+                0,
+                &mut thread,
+            )
+        };
+        if status == 0 {
+            // SAFETY: 上面成功时返回的新句柄
+            unsafe { CloseHandle(thread) };
+            break;
+        }
+        if status != STATUS_NO_MORE_ENTRIES {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    // 建好主线程后仍多停几次，避开 `CreateProcess` 刚恢复主线程的间隙
     for _ in 0..PAUSES {
         // SAFETY: 句柄具有挂起权限
         unsafe { NtSuspendProcess(process.raw()) };
-        thread::sleep(Duration::from_millis(2));
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
