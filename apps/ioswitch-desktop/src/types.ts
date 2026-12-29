@@ -291,7 +291,7 @@ export interface Snapshot {
     /** 自动打开时没能打开的：网页版、桌面应用，和桌面应用里点开的网页。`seq` 递增 */
     web_failures: {
         seq: number;
-        what: "web" | "desktop" | "link" | "home" | "unguarded";
+        what: "web" | "desktop" | "link" | "home" | "unguarded" | "same";
         account: string;
         message: string;
     }[];

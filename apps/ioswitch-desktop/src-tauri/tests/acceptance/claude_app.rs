@@ -18,7 +18,7 @@ use super::{
 };
 
 /// 第一次启动后一直开着；再启动只记下链接就退出，和真的一样。放了 `home` 就像 Code 页那样，
-/// 在用户目录里启动 Claude Code，放了 `project` 就在别的文件夹里
+/// 在用户目录里启动 Claude Code，放了 `project` 就在别的文件夹里。放了 `astray` 就不认指定的数据目录
 fn stand_in(world: &World) -> DesktopOptions {
     let app = world.dir.join("app.cmd");
     let code = world.dir.join(r"code\claude.exe");
@@ -30,7 +30,9 @@ fn stand_in(world: &World) -> DesktopOptions {
          @if exist \"%own%\\running\" exit\r\n\
          @type nul > \"%own%\\running\"\r\n\
          @echo [%CLAUDE_CONFIG_DIR%][%HTTPS_PROXY%][%ANTHROPIC_API_KEY%]> \"%own%\\env.txt\"\r\n\
-         @start \"\" \"{edge}\" \"--user-data-dir=%own%\\window\" --no-first-run \
+         @for %%i in (\"%own%\") do @set data=%own%\\Claude-%%~nxi\r\n\
+         @if exist \"%own%\\astray\" set data=%own%\\window\r\n\
+         @start \"\" \"{edge}\" \"--user-data-dir=%data%\" --no-first-run \
          --proxy-server=http://127.0.0.1:9 --window-position=-32000,-32000 about:blank\r\n\
          :next\r\n\
          @for %%f in (home project) do @if exist \"%own%\\%%f\" call :code %%f\r\n\
@@ -324,6 +326,27 @@ fn claude_app_needs_the_direct_guard() {
     };
     assert!(wait(told), "没有说一声");
     assert!(core.open_desktop(&id).is_err());
+}
+
+/// 更新后不认指定的数据目录了：马上关掉，不当成打开成功
+#[test]
+fn claude_app_must_use_the_account_data() {
+    let apps = Apps::with(|world| world.settings.claude = stand_in(world));
+    let core = &apps.core;
+    let id = apps.add(Platform::Claude, "一号");
+    let astray = apps.dir(&id).join("astray");
+    fs::create_dir_all(apps.dir(&id)).unwrap();
+    fs::write(&astray, "").unwrap();
+    let error = core.open_desktop(&id).unwrap_err();
+    assert!(error.contains("没有用这个账号的数据"), "{error}");
+    assert!(core.snapshot().manager.desktop.is_empty());
+    assert!(
+        wait(|| apps.using(&window(&apps, &id)).is_empty()),
+        "没有关"
+    );
+    fs::remove_file(astray).unwrap();
+    fs::remove_file(apps.dir(&id).join("running")).unwrap();
+    core.open_desktop(&id).unwrap();
 }
 
 /// 窗口的数据。最后一段的名字每个账号不同，Cowork 的虚拟机靠它分开

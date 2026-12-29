@@ -16,6 +16,7 @@ mod outside;
 mod private;
 pub mod proxies;
 pub mod quota;
+mod same;
 mod sqlite;
 pub mod terminals;
 mod tray;
@@ -68,6 +69,7 @@ pub fn run() {
             core.watch_commands();
             core.watch_outside();
             core.watch_quotas();
+            core.watch_same();
             core.watch_usage();
             // 启动内核和核对出口要几秒，不能挡住窗口
             let scheduler = core.clone();

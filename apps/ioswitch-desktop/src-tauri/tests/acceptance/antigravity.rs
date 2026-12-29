@@ -117,7 +117,7 @@ pub(super) fn stand_in(world: &World) -> DesktopOptions {
          @if exist \"%USERPROFILE%\\running\" exit\r\n\
          @type nul > \"%USERPROFILE%\\running\"\r\n\
          @echo [%AGY_CLI_FORCE_FILE_TOKEN_STORAGE%][%HTTPS_PROXY%]> \"%USERPROFILE%\\env.txt\"\r\n\
-         @start \"\" \"{}\" \"--user-data-dir=%USERPROFILE%\\window\" --no-first-run \
+         @start \"\" \"{}\" \"--user-data-dir=%USERPROFILE%\\.\\Antigravity\" --no-first-run \
          --proxy-server=http://127.0.0.1:9 --window-position=-32000,-32000 about:blank\r\n\
          :next\r\n\
          @if exist \"%USERPROFILE%\\update\" (start \"\" /b \"{}\" -n 5 127.0.0.1 & exit)\r\n\

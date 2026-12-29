@@ -1,6 +1,14 @@
 //! 账号的额度和用量。`codex`、`agy` 和 Antigravity 的后台程序用一段脚本代替，回的格式和真的一样。
 
-use ioswitch_desktop_lib::{accounts::Platform, app::Core, browser::Browser, quota::Window};
+use std::ffi::OsString;
+
+use ioswitch_desktop_lib::{
+    accounts::{Failed, Platform},
+    app::Core,
+    browser::Browser,
+    network::DesktopOptions,
+    quota::Window,
+};
 use ioswitch_terminal::{fence, process::Process};
 
 use super::*;
@@ -8,6 +16,7 @@ use super::*;
 /// 记下自己的环境，稍等一会儿再回答，让测试来得及看它
 const CODEX: &str = r#"
 const { appendFileSync, readFileSync } = require("node:fs");
+const { existsSync } = require("node:fs"), own = process.env.CODEX_HOME + "/email.txt";
 const dir = __dirname, lines = require("node:readline").createInterface({ input: process.stdin });
 const { CODEX_HOME, HTTPS_PROXY } = process.env;
 appendFileSync(dir + "/runs.txt", JSON.stringify({ pid: process.pid, CODEX_HOME, HTTPS_PROXY, args: process.argv.slice(2) }) + "\n");
@@ -19,7 +28,7 @@ lines.on("line", line => {
     if (method === "initialize") setTimeout(() => say({ id, result: {} }), 1500);
     say({ method: "remoteControl/status/changed", params: {} });
     if (method === "account/read" && ready)
-        say({ id, result: { account: mode === "out" ? null : { type: "chatgpt", email: "a@b.test", planType: "pro" } } });
+        say({ id, result: { account: mode === "out" ? null : { type: "chatgpt", email: existsSync(own) ? readFileSync(own, "utf8") : "a@b.test", planType: "pro" } } });
     if (method === "account/rateLimits/read")
         say(mode === "error" ? { id, error: { code: 1, message: "x" } } : { id, result: { rateLimits: {
             planType: "pro", primary: { usedPercent: 30, windowDurationMins: 300, resetsAt: 1900000000 }, secondary: null } } });
@@ -338,6 +347,104 @@ fn quota_comes_from_local_records_then_codex() {
     fs::remove_file(home.join("auth.json")).unwrap();
     core.look_quotas();
     assert_eq!(core.snapshot().quotas.remove(&id), Some(Default::default()));
+}
+
+/// 两个账号登录了同一个真实账号：后面的不打开；开着的时候才登录成同一个的，关掉后登录的
+#[test]
+fn desktop_apps_open_once_per_real_account() {
+    let mut world = World::new();
+    let dir = world.dir.clone();
+    fs::write(dir.join("codex.js"), CODEX).unwrap();
+    fs::write(dir.join("service.js"), SERVICE).unwrap();
+    fs::write(dir.join("mode.txt"), "ok").unwrap();
+    world.settings.codex = Some((node_exe(), vec![dir.join("codex.js").into()]));
+    world.settings.antigravity_service = Some((node_exe(), vec![dir.join("service.js").into()]));
+    world.settings.cli = Some(super::terminal_cli::cli(&world));
+    world.settings.antigravity = super::antigravity::stand_in(&world);
+    world.settings.desktop = DesktopOptions {
+        program: Some(Browser::Edge.find().unwrap()),
+        args: ["--no-first-run", "--window-position=-32000,-32000"]
+            .map(OsString::from)
+            .into(),
+        ..DesktopOptions::default()
+    };
+    let core = world.open();
+    let file = dir.join("airport.yaml");
+    let nodes = [node("出口", "socks5", world.port("socks"))];
+    fs::write(&file, proxies(&nodes)).unwrap();
+    let proxy = import_file(&core, &file);
+    let profile = core.create_profile("工作", &proxy, "出口").unwrap();
+    let add = |kind, name| {
+        core.add_account(&profile, kind, name, Browser::Edge)
+            .unwrap()
+    };
+    let own = |id: &str| dir.join("browsers").join(id);
+    let open = || -> Vec<String> {
+        let desktop = core.snapshot().manager.desktop;
+        let open = desktop.into_iter().filter(|item| item.open);
+        open.map(|item| item.account).collect()
+    };
+    let refused = |id: &str| {
+        let error = core.open_desktop(id).unwrap_err();
+        assert_eq!(error, "和「一号」登录的是同一个账号，先停止它再打开");
+    };
+    core.activate(&profile).unwrap();
+    core.watch_same();
+
+    let gemini = ["一号", "二号"].map(|name| {
+        let id = add(Platform::Gemini, name);
+        let home = own(&id).join(".gemini");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("jetski-standalone-oauth-token-unified"), "").unwrap();
+        id
+    });
+    // 开着时不查，要先知道第一个是谁
+    core.look_quotas();
+    core.check_quotas();
+    core.open_desktop(&gemini[0]).unwrap();
+    refused(&gemini[1]);
+    core.close_desktop(&gemini[0]);
+    core.open_desktop(&gemini[1]).unwrap();
+    core.close_desktop(&gemini[1]);
+
+    let sign_in = |id: &str, email: &str| {
+        let home = own(id).join(".codex");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("email.txt"), email).unwrap();
+        fs::write(home.join("auth.json"), "").unwrap();
+        core.look_quotas();
+    };
+    let [a, b] = ["一号", "二号"].map(|name| add(Platform::Gpt, name));
+    sign_in(&a, "a@b.test");
+    sign_in(&b, "A@b.test");
+    core.open_desktop(&a).unwrap();
+    refused(&b);
+    // 已经开着的照样能回到窗口
+    core.open_desktop(&a).unwrap();
+    assert_eq!(open(), std::slice::from_ref(&a));
+
+    // 退出登录，换成别人
+    let sign_out = |id: &str| {
+        fs::remove_file(own(id).join(r".codex\auth.json")).unwrap();
+        core.look_quotas();
+    };
+    sign_out(&b);
+    sign_in(&b, "c@b.test");
+    core.open_desktop(&b).unwrap();
+    thread::sleep(Duration::from_secs(5));
+    assert_eq!(open().len(), 2, "关了不是同一个的");
+    assert!(core.snapshot().web_failures.is_empty());
+    // 先开的那个后来换了登录，关的是它，不是一直在用的
+    sign_out(&a);
+    sign_in(&a, "c@b.test");
+    assert!(wait_long(|| open() == [b.clone()]), "没有关");
+    let told = || {
+        let failures = core.snapshot().web_failures;
+        let mut mine = failures.iter().filter(|item| item.account == a);
+        mine.any(|item| item.what == Failed::Same && item.message.contains("二号"))
+    };
+    assert!(wait(told), "没有说一声");
+    core.stop().unwrap();
 }
 
 /// 每个账号各算各的，今天的显示在卡片上。删了对话、换了数据的位置、重新打开软件，数字都还在；

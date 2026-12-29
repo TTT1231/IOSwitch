@@ -314,7 +314,7 @@ fn links_in_chatgpt_open_in_its_own_account() {
         let edge = Browser::Edge.find().unwrap();
         let (dir, edge) = (world.dir.display(), edge.display());
         let text = format!(
-            "@start \"\" \"{edge}\" \"--user-data-dir={dir}\\window\" --no-first-run \
+            "@start \"\" \"{edge}\" \"--user-data-dir=%CODEX_ELECTRON_USER_DATA_PATH%\" --no-first-run \
              --proxy-server=http://127.0.0.1:9 --window-position=-32000,-32000 about:blank\r\n\
              :next\r\n\
              @ping -n 2 127.0.0.1 > nul\r\n\
