@@ -25,7 +25,7 @@ use serde::Serialize;
 
 use super::{
     Endpoint, Error, Kind, Linker, RunningApp, Shared, Stage, Status, browser, instance::Ticket,
-    lock, next_instance, process::Job, profile_env,
+    lock, next_instance, policy, process::Job, profile_env,
 };
 use crate::{accounts::Platform, browser::window};
 
@@ -299,6 +299,10 @@ impl Shared {
             }
         })
         .map_err(|_| launch.broken())?;
+        // 它只在启动时读一次，所以到最后才看
+        if launch.platform == Platform::Claude {
+            policy::check((self.settings.claude_policy)()).map_err(problem)?;
+        }
         let command = self.desktop_command(launch, at);
         // 在锁里启动：停档已经结束作业时，不会再往里放进程
         let child = ticket
