@@ -42,6 +42,7 @@ import {
     windowChanged,
     windowChoices,
 } from "./settings";
+import { addTraffic, resetSpeed, SPEED_EVERY, speedMeter, type Traffic } from "./speed";
 import type { CheckHost, CheckItem, IpCheck, Profile, Snapshot, Subscription } from "./types";
 import {
     checkMark,
@@ -193,6 +194,10 @@ function offlineCard(snapshot: Snapshot): string {
     </section></div></div>`;
 }
 
+/** 线路断了时下面的卡片已经在说，不再显示一排 0 */
+const hasSpeed = (snapshot: Snapshot) =>
+    snapshot.manager.status === "running" && !isMoving(snapshot) && !isLaunching(snapshot) && !lineProblem(snapshot);
+
 /** 正在关闭或启动运行环境。改名、新建等操作不影响当前页面 */
 function isMoving(snapshot: Snapshot): boolean {
     return snapshot.resuming || snapshot.manager.status === "starting" || ["activate", "node"].includes(S.action ?? "");
@@ -254,7 +259,7 @@ function profilesPage(snapshot: Snapshot): string {
         ${iconButton("plus", "新建档案", "new-profile", "", busy)}
         ${iconButton("sliders", "管理档案", "manage", "", busy)}`;
     const head = `<div class="row title">
-        <div class="row grow"><h1>档案</h1>${profile && !isLaunching(snapshot) ? miniShield(snapshot, isMoving(snapshot)) : ""}</div>
+        <div class="row grow"><h1>档案</h1>${profile && !isLaunching(snapshot) ? miniShield(snapshot, isMoving(snapshot)) : ""}${profile && hasSpeed(snapshot) ? speedMeter() : ""}</div>
         ${snapshot.profiles.length && !(profile && isLaunching(snapshot)) ? tools : ""}
     </div>`;
     const problems = snapshot.core_available
@@ -1269,6 +1274,24 @@ async function poll(first = false) {
     window.setTimeout(() => void poll(), lively ? 250 : 800);
 }
 void poll(true);
+
+let measuring = false;
+/** 看别的页面时也接着读，回来就有得看。缩到托盘后不读 */
+async function measureSpeed() {
+    if (document.hidden || measuring) return;
+    if (!S.snapshot || !hasSpeed(S.snapshot)) return resetSpeed();
+    measuring = true;
+    try {
+        addTraffic(await invoke<Traffic>("traffic"), performance.now());
+    } catch {
+        // 内核刚停，下一次快照就会收起来
+        resetSpeed();
+    } finally {
+        measuring = false;
+    }
+    if (S.page === "profiles") draw();
+}
+window.setInterval(() => void measureSpeed(), SPEED_EVERY);
 // “几分钟前”随时间变化
 window.setInterval(() => draw(), 60_000);
 // 看着账号时额度才联网查，缩到托盘后不查

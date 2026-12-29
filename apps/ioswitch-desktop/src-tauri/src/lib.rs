@@ -84,6 +84,7 @@ pub fn run() {
             app::set_line,
             app::refresh_subscription,
             app::recheck,
+            app::traffic,
             app::recheck_security,
             app::launch_app,
             app::find_windows,

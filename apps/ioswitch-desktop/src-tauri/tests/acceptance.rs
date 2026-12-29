@@ -1091,6 +1091,23 @@ fn long_stream(at: Endpoint) -> (Child, ChildStdout) {
     (stream, body)
 }
 
+/// 界面按前后两次的差算网速，要跟着正在传的长连接涨
+#[test]
+fn traffic_grows_while_a_stream_is_running() {
+    let world = World::new();
+    let manager = Manager::new(world.settings.clone());
+    assert!(manager.traffic().is_err(), "没有档案时应拒绝");
+    let at = activate(&manager, &world.profile("socks"), &[]);
+    let (mut stream, _body) = long_stream(at);
+    let before = manager.traffic().unwrap();
+    assert!(
+        wait(|| manager.traffic().unwrap().down > before.down),
+        "长连接在传数据，下载量没有涨"
+    );
+    stream.kill().unwrap();
+    stream.wait().unwrap();
+}
+
 /// 比 `wait` 久，等后台连续几轮查出口
 fn wait_long(mut done: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + Duration::from_secs(40);
