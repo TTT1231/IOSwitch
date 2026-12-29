@@ -13,6 +13,7 @@ mod instance;
 pub mod ipcheck;
 pub mod latency;
 pub mod observe;
+mod policy;
 mod process;
 pub mod rules;
 pub(crate) mod store;
@@ -164,6 +165,8 @@ pub struct Settings {
     pub fence: Option<Fence>,
     /// 「直连Claude防护」开着没有。用户关掉的是假，没有了是空
     pub claude_guard: Arc<dyn Fn() -> Option<bool> + Send + Sync>,
+    /// 别的软件给 Claude 桌面应用设的策略里有哪些项
+    pub claude_policy: Arc<dyn Fn() -> std::io::Result<Vec<String>> + Send + Sync>,
     /// 账号网页版的浏览器
     pub browser: crate::browser::Options,
     /// ChatGPT 桌面应用
@@ -219,6 +222,7 @@ impl Settings {
             later: None,
             fence: None,
             claude_guard: Arc::new(claude_blocked),
+            claude_policy: Arc::new(policy::claude),
             browser: crate::browser::Options::default(),
             desktop: DesktopOptions::default(),
             antigravity: DesktopOptions::default(),
