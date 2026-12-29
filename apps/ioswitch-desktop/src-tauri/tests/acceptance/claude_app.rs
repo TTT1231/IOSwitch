@@ -21,8 +21,8 @@ use super::{
 
 /// 第一次启动后一直开着；再启动只记下链接就退出，和真的一样。放了 `home` 就像 Code 页那样，
 /// 在用户目录里启动 Claude Code，放了 `project` 就在别的文件夹里。放了 `astray` 就不认指定的数据目录
-fn stand_in(world: &World) -> DesktopOptions {
-    let app = world.dir.join("app.cmd");
+pub(super) fn stand_in(world: &World) -> DesktopOptions {
+    let app = world.dir.join("claude-app.cmd");
     let code = world.dir.join(r"code\claude.exe");
     fs::create_dir_all(code.parent().unwrap()).unwrap();
     fs::copy(cmd(), &code).unwrap();
@@ -625,6 +625,66 @@ fn claude_real_code_ignores_the_users_own_settings() {
     assert!(wait_long(|| !services().is_empty()), "没有开后台会话");
     core.stop().unwrap();
     assert!(wait(|| services().is_empty()), "停了档案还在");
+}
+
+/// 真的 Claude Code 还认查额度的那套问答和参数。登录是假的，查不到额度，只看它答不答、走不走档案
+#[test]
+#[ignore = "要装 Claude Code"]
+fn claude_real_code_answers_about_usage() {
+    let mut world = World::new();
+    let home = move_home(&world);
+    fs::write(home.join(r".claude\settings.json"), own_settings(&world)).unwrap();
+    let (desktop, profile, _) = super::terminal_cli::desktop(&mut world);
+    let core = &desktop.core;
+    let id = core
+        .add_account(&profile, Platform::Claude, "一号", Browser::Edge)
+        .unwrap();
+    let account = world.dir.join("browsers").join(&id).join(".claude");
+    sign_in(&account, &[]);
+    // 账号自己的设置里写的别的代理也不算
+    fs::write(account.join("settings.json"), own_settings(&world)).unwrap();
+    let file = account.join(".claude.json");
+    let mut state: Json = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    state["oauthAccount"] = serde_json::json!({
+        "accountUuid": "00000000-0000-4000-8000-000000000001", "emailAddress": "a@b.test",
+    });
+    fs::write(&file, state.to_string()).unwrap();
+    core.look_quotas();
+    let error = core.check_quota(&id, true).unwrap_err();
+    // 假的登录查不到额度，但套餐是它答的
+    assert!(error.contains("没有查到额度"), "{error}");
+    let quota = core.snapshot().quotas.remove(&id).unwrap();
+    assert_eq!(quota.plan.as_deref(), Some("pro"));
+    assert!(world.saw("socks", "api.anthropic.com"), "没有经档案联网");
+    assert!(!world.saw("http", "anthropic"), "用了设置里的代理");
+}
+
+/// 真的 Claude Code 登录时打开的网页交给账号自己的浏览器，取消后不留下
+#[test]
+#[ignore = "要装 Claude Code"]
+fn claude_real_code_signs_in_through_the_account_browser() {
+    let apps = Apps::with(|world| {
+        move_home(world);
+        world.settings.cli = Some(super::terminal_cli::cli(world));
+    });
+    let core = &apps.core;
+    let id = apps.add(Platform::Claude, "一号");
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| core.link_claude(&id));
+        // 只有它打开网页时，才会打开账号的浏览器
+        let shown = || {
+            let web = core.snapshot().manager.web;
+            web.iter().any(|web| web.account == id && web.open)
+        };
+        wait_long(|| shown() || waiting.is_finished());
+        if waiting.is_finished() {
+            panic!("没有等用户点同意：{:?}", waiting.join().unwrap());
+        }
+        let opened = shown();
+        assert!(!core.link_claude(&id).unwrap());
+        assert!(!waiting.join().unwrap().unwrap());
+        assert!(opened, "没有打开登录页");
+    });
 }
 
 /// 只在测试里用的插件：打开 Claude 的面板

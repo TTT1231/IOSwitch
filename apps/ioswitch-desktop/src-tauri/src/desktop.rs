@@ -25,9 +25,6 @@ use crate::{
 /// 窗口自己的数据，和这个账号的浏览器数据并排。名字和它们平时用的一样
 const CHATGPT: &str = "Codex";
 const ANTIGRAVITY: &str = "Antigravity";
-/// Claude 的后台服务全电脑只有一个，Cowork 的虚拟机按这个文件夹的名字分，不看完整路径。
-/// 名字一样，几个账号和从外面打开的会用同一个虚拟机，所以带上编号
-const CLAUDE: &str = cowork::NAME;
 
 /// 在它里面敲同一个平台的命令，用的也是这个账号，不看默认的是谁
 fn pinned(tool: Tool, id: &str, dir: &Path) -> Vec<(String, String)> {
@@ -86,7 +83,7 @@ impl Core {
                     let home = claude::home(&root, &account.id);
                     let mut vars = pinned(Tool::Claude, &account.id, &home);
                     vars.push(("LOCALAPPDATA".into(), text(&claude::local(&own))));
-                    let data = own.join(format!("{CLAUDE}{}", account.id));
+                    let data = claude::window(&own);
                     if let Some(place) = options.cowork(&program) {
                         // 放不了时只是 Cowork 的虚拟机启动不了，别的照常用
                         let _ = cowork::prepare(&place, &data);

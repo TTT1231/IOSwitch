@@ -306,6 +306,35 @@ h3 {
     background: var(--ok);
     color: #fff;
 }
+/* 终端默认账号。做成终端的样子，写着要敲的命令 */
+.tag.cli {
+    position: relative;
+    height: 21px;
+    padding: 0 6px;
+    gap: 3px;
+    border: 0;
+    border-radius: 6px;
+    background: #1b1b1f;
+    color: #fff;
+    font:
+        600 12px/1 Consolas,
+        monospace;
+    letter-spacing: -0.2px;
+    cursor: pointer;
+}
+.tag.cli:hover {
+    background: #3a3a42;
+}
+.tag.cli i {
+    color: #5fe08a;
+    font-style: normal;
+}
+/* 标签矮，点的范围放大一圈 */
+.tag.cli::after {
+    content: "";
+    position: absolute;
+    inset: -6px -3px;
+}
 .tag.on .dot {
     width: 6px;
     height: 6px;
@@ -1890,7 +1919,7 @@ button.tag[aria-busy] {
 button.tag.on:hover:enabled {
     background: color-mix(in srgb, var(--ok), #000 15%);
 }
-.account button.tag svg {
+.account button.tag.on svg {
     width: 12px;
     height: 12px;
     margin: 0 -3px;
@@ -1899,21 +1928,51 @@ button.tag.on:hover:enabled {
     flex: 1;
     min-width: 0;
 }
+/* 放不下时标签换到下一行，名字不能被挤没 */
 .who .row {
-    gap: 6px;
+    flex-wrap: wrap;
+    gap: 4px 6px;
+}
+.who h2 {
+    max-width: 100%;
 }
 .quota {
     display: flex;
     align-items: center;
     gap: 4px;
 }
-/* 没登录的留着位置，几张卡片的额度对得齐 */
-.quota .icon.unused {
-    visibility: hidden;
+/* 按钮下面写多久没更新，宽度固定，几张卡片的额度对得齐 */
+.renew {
+    flex: none;
+    width: 58px;
+    display: grid;
+    justify-items: center;
+    font-size: 12px;
+    line-height: 14px;
+}
+.renew span {
+    height: 14px;
+    white-space: nowrap;
+}
+.renew span:empty {
+    display: none;
+}
+.renew .icon {
+    height: 30px;
+}
+.until {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+.until svg {
+    width: 12px;
+    height: 12px;
+    flex: none;
 }
 .usage {
     display: grid;
-    grid-template-columns: 38px 100px 36px 96px;
+    grid-template-columns: 38px 100px 52px 94px;
     gap: 4px 10px;
     align-items: center;
     font-size: 13px;
@@ -1939,16 +1998,23 @@ button.tag.on:hover:enabled {
 .meter.full i {
     background: #a51d1d;
 }
-.used:is(.high, .low, .full) {
+.meter.idle i {
+    background: var(--muted);
+    opacity: 0.45;
+}
+.left.idle {
+    color: var(--muted);
+}
+.left:is(.high, .low, .full) {
     font-weight: 600;
 }
-.used.high {
+.left.high {
     color: #7a5700;
 }
-.used.low {
+.left.low {
     color: #b54100;
 }
-.used.full {
+.left.full {
     color: #a51d1d;
 }
 .acts {
@@ -2621,7 +2687,7 @@ dialog.edit {
 #menu:is([data-kind="terminal"], [data-kind="account"]) {
     width: 190px;
 }
-#menu[data-kind="account"] {
+#menu:is([data-kind="account"], [data-kind="cli"]) {
     width: 260px;
 }
 #menu[data-kind="window"] {
@@ -2922,7 +2988,8 @@ dialog[open]::backdrop {
         width: 100%;
     }
 }
-@container (max-width: 780px) {
+/* 额度放到第二行，名字和标签才放得下 */
+@container (max-width: 879.98px) {
     .account {
         flex-wrap: wrap;
     }
@@ -2932,7 +2999,7 @@ dialog[open]::backdrop {
     }
     .account .usage {
         flex: 1;
-        grid-template-columns: 38px 1fr 36px 96px;
+        grid-template-columns: 38px 1fr 52px 94px;
     }
 }
 /* 够宽时一行两张卡片，用量放到第二行，不会拉成又长又空的一条 */
@@ -2955,7 +3022,7 @@ dialog[open]::backdrop {
     }
     .account .usage {
         flex: 1;
-        grid-template-columns: 38px 1fr 36px auto;
+        grid-template-columns: 38px 1fr 52px 94px;
     }
 }
 @media (max-width: 720px) {

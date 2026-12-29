@@ -36,6 +36,40 @@ lines.on("line", line => {
 lines.on("close", () => process.exit());
 "#;
 
+/// `claude` 查额度时的问答，和真的一样先打招呼。登录时打开网页等着，放了 `agree` 就算点了同意
+const CLAUDE: &str = r#"
+const { appendFileSync, existsSync, readFileSync, writeFileSync } = require("node:fs");
+const dir = __dirname, lines = require("node:readline").createInterface({ input: process.stdin });
+const { CLAUDE_CONFIG_DIR, HTTPS_PROXY, ANTHROPIC_API_KEY } = process.env;
+appendFileSync(dir + "/runs.txt", JSON.stringify({ pid: process.pid, CLAUDE_CONFIG_DIR, HTTPS_PROXY, ANTHROPIC_API_KEY, args: process.argv.slice(2) }) + "\n");
+if (process.argv[2] === "auth") {
+    require("node:child_process").spawn(readFileSync(dir + "/edge.txt", "utf8"), ["https://agree.test/oauth"]);
+    setInterval(() => {
+        if (!existsSync(dir + "/agree")) return;
+        const who = readFileSync(dir + "/agree", "utf8");
+        writeFileSync(CLAUDE_CONFIG_DIR + "/.claude.json", JSON.stringify({ oauthAccount: { accountUuid: who, emailAddress: who + "@b.test" } }));
+        writeFileSync(CLAUDE_CONFIG_DIR + "/.credentials.json", "x");
+        process.exit();
+    }, 100);
+    return;
+}
+const say = message => console.log(JSON.stringify(message));
+const email = JSON.parse(readFileSync(CLAUDE_CONFIG_DIR + "/.claude.json", "utf8")).oauthAccount.emailAddress;
+lines.on("line", line => {
+    const { request_id, request } = JSON.parse(line), mode = readFileSync(dir + "/mode.txt", "utf8");
+    say({ type: "system", subtype: "status" });
+    const reply = response => say({ type: "control_response", response: { subtype: "success", request_id, response } });
+    if (request.subtype === "initialize")
+        setTimeout(() => reply({ commands: [], account: mode === "out" ? {} : { email } }), 1500);
+    if (request.subtype !== "get_usage") return;
+    if (mode === "error") return say({ type: "control_response", response: { subtype: "error", request_id, error: "x" } });
+    if (mode === "out" || mode === "none") return reply({ subscription_type: null, rate_limits_available: false, rate_limits: null });
+    reply({ subscription_type: "max", rate_limits_available: true, rate_limits: {
+        five_hour: { utilization: 30, resets_at: "2027-01-01T00:00:00.000000+00:00" }, seven_day: null } });
+});
+lines.on("close", () => process.exit());
+"#;
+
 fn runs(dir: &Path) -> Vec<Json> {
     let text = fs::read_to_string(dir.join("runs.txt")).unwrap_or_default();
     let lines = text
@@ -225,7 +259,10 @@ fn gemini_quota_comes_from_where_it_signed_in() {
     core.close_desktop(&id);
     core.look_quotas();
     core.check_quotas();
-    assert_eq!(runs(&dir).len(), count + 1, "关了没有查");
+    assert_eq!(runs(&dir).len(), count, "没有重新打开也查了");
+    core.opened();
+    core.check_quotas();
+    assert_eq!(runs(&dir).len(), count + 1, "重新打开没有查");
     assert!(shown().problem.is_none());
     core.check_quotas();
     assert_eq!(runs(&dir).len(), count + 1);
@@ -349,6 +386,212 @@ fn quota_comes_from_local_records_then_codex() {
     assert_eq!(core.snapshot().quotas.remove(&id), Some(Default::default()));
 }
 
+/// 不用装 Claude Code，看桌面应用记在本机的百分比。换了账号、退出登录后不再显示原来的
+#[test]
+fn claude_quota_comes_from_what_the_app_wrote() {
+    let apps = claude_world(|_| {});
+    let core = &apps.core;
+    let id = apps.add(Platform::Claude, "主账号");
+    let shown = || core.snapshot().quotas.get(&id).cloned().unwrap_or_default();
+    let own = apps.dir(&id);
+    core.look_quotas();
+    assert!(!shown().signed_in);
+    let error = core.check_quota(&id, true).unwrap_err();
+    assert!(error.contains("没有登录"), "{error}");
+
+    app_signs_in(&own, "a");
+    core.look_quotas();
+    assert!(shown().signed_in && shown().windows.is_empty() && shown().at.is_none());
+    assert!(!shown().linkable, "没装也让授权");
+    app_records(&own, "a", 5000, 12.4);
+    core.look_quotas();
+    let first = shown();
+    assert_eq!(used(&first), [(300, 12), (10080, 80)]);
+    assert_eq!((first.at, &first.email), (Some(5000), &None));
+    // 应用没开时刷新不出新的，原来的数留着
+    let error = core.check_quota(&id, true).unwrap_err();
+    assert!(error.contains("打开 Claude 桌面应用"), "{error}");
+    assert_eq!(shown(), first);
+    core.open_desktop(&id).unwrap();
+    app_records(&own, "a", 6000, 35.0);
+    core.check_quota(&id, true).unwrap();
+    assert_eq!((used(&shown())[0], shown().at), ((300, 35), Some(6000)));
+    core.close_desktop(&id);
+
+    app_signs_in(&own, "b");
+    core.look_quotas();
+    assert!(
+        shown().signed_in && shown().windows.is_empty(),
+        "还是上一个账号的"
+    );
+    app_signs_out(&own, "b");
+    core.look_quotas();
+    assert_eq!(shown(), Default::default());
+    core.stop().unwrap();
+}
+
+/// 装了 Claude Code 的，在账号自己的浏览器里授权一次，补上邮箱、套餐和恢复时间。不带电脑上原来的登录。
+/// 之后只在打开 IOSwitch 或点刷新时查；登录失效了，桌面应用的百分比还是好的
+#[test]
+fn claude_code_fills_in_after_one_consent() {
+    // SAFETY: nextest 每个用例一个进程，设置时还没有别的线程读环境
+    unsafe { std::env::set_var("ANTHROPIC_API_KEY", "own-key") };
+    let apps = claude_world(|world| {
+        let script = world.dir.join("claude.js");
+        fs::write(&script, CLAUDE).unwrap();
+        fs::write(world.dir.join("mode.txt"), "ok").unwrap();
+        let edge = Browser::Edge.find().unwrap();
+        fs::write(world.dir.join("edge.txt"), edge.to_string_lossy().as_ref()).unwrap();
+        world.settings.claude_code = Some((node_exe(), vec![script.into()]));
+    });
+    let (core, dir) = (&apps.core, apps.world.dir.clone());
+    let id = apps.add(Platform::Claude, "主账号");
+    let shown = || core.snapshot().quotas.get(&id).cloned().unwrap_or_default();
+    let own = dir.join("browsers").join(&id);
+    let asked = || {
+        let all = runs(&dir);
+        let mut all = all.iter();
+        all.by_ref().filter(|run| run["args"][0] != "auth").count()
+    };
+    core.look_quotas();
+    assert!(!shown().linkable, "没登录桌面应用也让授权");
+    app_signs_in(&own, "a");
+    let now = || {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        since.unwrap().as_millis() as u64
+    };
+    app_records(&own, "a", now(), 12.4);
+    core.look_quotas();
+    core.check_quotas();
+    assert!(shown().linkable && asked() == 0, "没授权就查了");
+
+    // 再点一次就是取消
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| core.link_claude(&id));
+        assert!(wait(|| shown().linking && !runs(&dir).is_empty()));
+        assert!(!core.link_claude(&id).unwrap());
+        assert!(!waiting.join().unwrap().unwrap());
+    });
+    core.look_quotas();
+    let pid = runs(&dir)[0]["pid"].as_u64().unwrap() as u32;
+    assert!(!shown().linking && wait(|| !alive(pid)), "取消了还在");
+
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| core.link_claude(&id));
+        let visited = || apps.world.saw("socks", "agree.test");
+        assert!(wait_long(visited), "没有用账号的浏览器打开");
+        let web = &core.snapshot().manager.web;
+        assert!(web.iter().any(|web| web.account == id));
+        fs::write(dir.join("agree"), "a").unwrap();
+        assert!(waiting.join().unwrap().unwrap());
+    });
+    let run = runs(&dir).pop().unwrap();
+    let home = own.join(".claude");
+    assert_eq!(run["CLAUDE_CONFIG_DIR"], home.to_string_lossy().as_ref());
+    assert!(run["ANTHROPIC_API_KEY"].is_null(), "带了电脑上原来的登录");
+    let args = run["args"].as_array().unwrap();
+    assert!(args.contains(&"--setting-sources=".into()), "{args:?}");
+    let port = core.snapshot().manager.endpoint.unwrap().proxy_port;
+    assert_eq!(run["HTTPS_PROXY"], format!("http://127.0.0.1:{port}"));
+    let full = shown();
+    assert_eq!(full.email.as_deref(), Some("a@b.test"));
+    assert_eq!(full.plan.as_deref(), Some("max"));
+    assert!(!full.linkable && !full.linking && !full.checking);
+    let reset = Some(1_798_761_600_000);
+    assert_eq!((full.windows[0].used, full.windows[0].reset), (30, reset));
+    // 桌面应用又记了一次，恢复时间接着用
+    app_records(&own, "a", now(), 35.0);
+    core.look_quotas();
+    let newer = shown();
+    assert_eq!((newer.windows[0].used, newer.windows[0].reset), (35, reset));
+
+    // 打开着不再查，重新打开才查一次
+    let before = asked();
+    core.check_quotas();
+    core.check_quotas();
+    assert_eq!(asked(), before, "一直在查");
+    core.opened();
+    core.check_quotas();
+    core.check_quotas();
+    assert_eq!(asked(), before + 1, "重新打开没有查，或者查了两次");
+
+    let kept = shown();
+    for (mode, reason) in [
+        ("out", "需要重新登录"),
+        ("none", "没有额度可查"),
+        ("error", "没有查到额度"),
+    ] {
+        fs::write(dir.join("mode.txt"), mode).unwrap();
+        let error = core.check_quota(&id, true).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+        core.look_quotas();
+        assert_eq!(
+            (shown().windows, shown().at),
+            (kept.windows.clone(), kept.at)
+        );
+        assert!(shown().problem.is_none());
+    }
+    // 只剩终端里的登录
+    fs::write(dir.join("mode.txt"), "ok").unwrap();
+    app_signs_out(&own, "a");
+    core.look_quotas();
+    assert_eq!((shown().email, shown().windows), (kept.email, kept.windows));
+    // 桌面应用登录了别人，终端里的不是它的
+    app_signs_in(&own, "c");
+    core.look_quotas();
+    let other = shown();
+    assert!(other.signed_in && other.email.is_none() && other.plan.is_none());
+    assert!(!other.linkable, "会换掉终端里的登录");
+    core.stop().unwrap();
+}
+
+fn used(quota: &ioswitch_desktop_lib::quota::Quota) -> Vec<(u64, u32)> {
+    let windows = quota.windows.iter();
+    windows.map(|item| (item.minutes, item.used)).collect()
+}
+
+/// 激活好的档案，里面的 Claude 用假的
+fn claude_world(change: impl FnOnce(&mut World)) -> super::antigravity::Apps {
+    super::antigravity::Apps::with(|world| {
+        world.settings.claude = super::claude_app::stand_in(world);
+        world.settings.cli = Some(super::terminal_cli::cli(world));
+        // 不用这台电脑上装的
+        world.settings.claude_code = Some((world.dir.join("没装"), vec![]));
+        change(world);
+    })
+}
+
+/// Claude 桌面应用记下的额度
+fn app_records(own: &Path, org: &str, at: u64, used: f64) {
+    let id = own.file_name().unwrap().to_string_lossy();
+    let book = serde_json::json!({ "version": 2, "samples": [
+        { "t": at - 1, "org": org, "u": { "fh": 99, "sd": 99 } },
+        { "t": at, "org": org, "u": { "fh": used, "sd": 80, "sn": 1 } },
+    ] });
+    let file = own.join(format!("Claude-{id}/plan-usage-history.json"));
+    fs::write(file, book.to_string()).unwrap();
+}
+
+/// Claude 桌面应用记在窗口数据里的
+fn app_config(own: &Path, who: &str, signed_in: bool) {
+    let id = own.file_name().unwrap().to_string_lossy();
+    let data = own.join(format!("Claude-{id}"));
+    fs::create_dir_all(&data).unwrap();
+    let config = serde_json::json!({
+        "lastKnownAccountUuid": who, "lastActiveOrgUuid": who, "windowSizeWasSignedIn": signed_in, "scale": 0,
+    });
+    fs::write(data.join("config.json"), config.to_string()).unwrap();
+}
+
+fn app_signs_in(own: &Path, who: &str) {
+    app_config(own, who, true);
+}
+
+/// 退出登录后编号还留着
+fn app_signs_out(own: &Path, who: &str) {
+    app_config(own, who, false);
+}
+
 /// 两个账号登录了同一个真实账号：后面的不打开；开着的时候才登录成同一个的，关掉后登录的
 #[test]
 fn desktop_apps_open_once_per_real_account() {
@@ -361,6 +604,7 @@ fn desktop_apps_open_once_per_real_account() {
     world.settings.antigravity_service = Some((node_exe(), vec![dir.join("service.js").into()]));
     world.settings.cli = Some(super::terminal_cli::cli(&world));
     world.settings.antigravity = super::antigravity::stand_in(&world);
+    world.settings.claude = super::claude_app::stand_in(&world);
     world.settings.desktop = DesktopOptions {
         program: Some(Browser::Edge.find().unwrap()),
         args: ["--no-first-run", "--window-position=-32000,-32000"]
@@ -407,6 +651,35 @@ fn desktop_apps_open_once_per_real_account() {
     core.open_desktop(&gemini[1]).unwrap();
     core.close_desktop(&gemini[1]);
 
+    let told = |id: &str, by: &str| {
+        let failures = core.snapshot().web_failures;
+        let mut mine = failures.iter().filter(|item| item.account == id);
+        mine.any(|item| item.what == Failed::Same && item.message.contains(by))
+    };
+    // Claude 看桌面应用自己记的，终端里的 `claude` 登录的是谁不算
+    let [a, b] = ["一号", "二号"].map(|name| add(Platform::Claude, name));
+    let cli = own(&b).join(".claude");
+    fs::create_dir_all(&cli).unwrap();
+    fs::write(cli.join(".credentials.json"), "").unwrap();
+    let state = r#"{"oauthAccount":{"accountUuid":"x","emailAddress":"x@b.test"}}"#;
+    fs::write(cli.join(".claude.json"), state).unwrap();
+    app_signs_in(&own(&a), "x");
+    core.open_desktop(&a).unwrap();
+    app_signs_in(&own(&b), "x");
+    refused(&b);
+    // 退出登录的、登录成别人的不拦
+    app_signs_out(&own(&b), "x");
+    core.open_desktop(&b).unwrap();
+    app_signs_in(&own(&b), "y");
+    thread::sleep(Duration::from_secs(5));
+    assert_eq!(open().len(), 2, "关了不是同一个的");
+    assert!(core.snapshot().web_failures.is_empty());
+    // 开着的时候登录成同一个的
+    app_signs_in(&own(&b), "x");
+    assert!(wait_long(|| open() == [a.clone()]), "没有关后登录的");
+    assert!(wait(|| told(&b, "一号")), "没有说一声");
+    core.close_desktop(&a);
+
     let sign_in = |id: &str, email: &str| {
         let home = own(id).join(".codex");
         fs::create_dir_all(&home).unwrap();
@@ -433,17 +706,12 @@ fn desktop_apps_open_once_per_real_account() {
     core.open_desktop(&b).unwrap();
     thread::sleep(Duration::from_secs(5));
     assert_eq!(open().len(), 2, "关了不是同一个的");
-    assert!(core.snapshot().web_failures.is_empty());
+    assert!(!told(&a, "") && !told(&b, ""));
     // 先开的那个后来换了登录，关的是它，不是一直在用的
     sign_out(&a);
     sign_in(&a, "c@b.test");
     assert!(wait_long(|| open() == [b.clone()]), "没有关");
-    let told = || {
-        let failures = core.snapshot().web_failures;
-        let mut mine = failures.iter().filter(|item| item.account == a);
-        mine.any(|item| item.what == Failed::Same && item.message.contains("二号"))
-    };
-    assert!(wait(told), "没有说一声");
+    assert!(wait(|| told(&a, "二号")), "没有说一声");
     core.stop().unwrap();
 }
 

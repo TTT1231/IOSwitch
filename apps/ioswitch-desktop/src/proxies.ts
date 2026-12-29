@@ -91,7 +91,7 @@ function card(proxy: Proxy, used: boolean): string {
     const { usage } = proxy;
     const percent = usage ? Math.min(100, Math.round((usage.used / usage.total) * 100)) : 0;
     const traffic = usage
-        ? `<span class="pair" data-key="usage"><span>${gigabytes(usage.used)} / ${gigabytes(usage.total)} GB</span>${usage.expire ? `<span>${formatDate(usage.expire * 1000)} 到期</span>` : ""}</span><span class="meter ${usageLevel(percent)[0]}" data-key="meter"><i style="width:${percent}%"></i></span>`
+        ? `<span class="pair" data-key="usage"><span>${gigabytes(usage.used)} / ${gigabytes(usage.total)} GB</span>${usage.expire ? `<span>${formatDate(usage.expire * 1000)} 到期</span>` : ""}</span><span class="meter ${usageLevel(percent)}" data-key="meter"><i style="width:${percent}%"></i></span>`
         : "";
     const sync =
         proxy.kind === "url"

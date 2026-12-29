@@ -129,6 +129,7 @@ pub fn run() {
             outside::set_guard_app,
             quota::check_quotas,
             quota::refresh_quota,
+            quota::link_claude,
             usage::usage,
             links::choose_link,
             links::dismiss_link,

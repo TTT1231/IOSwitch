@@ -4,6 +4,7 @@ mod alert;
 mod antigravity;
 mod browser;
 pub mod clash;
+mod claude;
 mod codex;
 mod config;
 mod controller;
@@ -179,6 +180,8 @@ pub struct Settings {
     pub accounts_dir: Option<PathBuf>,
     /// 测试用：代替 `codex` 的程序和参数。为空时用电脑上装的
     pub codex: Option<(PathBuf, Vec<OsString>)>,
+    /// 测试用：登录、查额度时代替 Claude Code 的程序和参数。为空时用电脑上装的
+    pub claude_code: Option<(PathBuf, Vec<OsString>)>,
     /// 测试用：代替 Antigravity 后台程序的程序和参数。为空时用电脑上装的
     pub antigravity_service: Option<(PathBuf, Vec<OsString>)>,
     /// 测试用：代替 `agy` 的程序和参数。为空时用电脑上装的
@@ -229,6 +232,7 @@ impl Settings {
             claude: DesktopOptions::default(),
             accounts_dir: None,
             codex: None,
+            claude_code: None,
             antigravity_service: None,
             agy: None,
             zone: None,
@@ -330,6 +334,7 @@ pub type Linker = Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) enum Answers {
     Codex(codex::Answer),
     Gemini(antigravity::Answer),
+    Claude(claude::Answer),
 }
 
 /// 终端打开时给命令行工具设的数据目录
@@ -904,6 +909,25 @@ impl Manager {
     /// 让官方的 `codex` 查账号和额度，`home` 是账号的数据目录
     pub fn ask_codex(&self, home: &Path) -> Result<codex::Answer, Error> {
         self.0.ask_codex(home)
+    }
+
+    /// 让官方的 Claude Code 查账号和额度，`home` 是账号的数据目录
+    pub(crate) fn ask_claude(&self, home: &Path) -> Result<claude::Answer, Error> {
+        self.0.ask_claude(home)
+    }
+
+    pub(crate) fn has_claude_code(&self) -> bool {
+        self.0.has_claude_code()
+    }
+
+    /// 让账号自己的 Claude Code 登录，网页交给 `link`。`stop` 变成真时不等了
+    pub(crate) fn sign_in_claude(
+        &self,
+        home: &Path,
+        link: Arc<dyn Fn(&str) + Send + Sync>,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), Error> {
+        self.0.sign_in_claude(home, link, stop)
     }
 
     /// 在哪登录的就让谁查账号和额度，`account` 是账号自己的目录
