@@ -5818,11 +5818,74 @@ fn quitting_while_starting_does_not_wait() {
     assert!(task.join().unwrap().is_err());
 
     // 正常运行时退出，应用和内核都要停掉
+    let manager = Manager::new(world.settings.clone());
     activate(&manager, &world.profile("A"), &[world.app("app")]);
     let pids = world.app_dumps("app").map(|dump| pid(&dump));
     manager.shutdown();
     assert!(wait(|| !pids.iter().any(|pid| alive(*pid))));
     assert_eq!(cores(), NONE);
+}
+
+/// 退出时线路刚好连通，或者还排着一次激活：都不能再启动，不然应用会在退出途中又打开
+#[test]
+fn nothing_starts_while_quitting() {
+    let world = World::new();
+    let open = Arc::new(AtomicBool::new(false));
+    let opened = open.clone();
+    let mut profile = world.profile("A");
+    profile.chain[0].node["port"] = gate(world.port("socks"), move |_| {
+        while !opened.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        true
+    })
+    .into();
+    let manager = Arc::new(Manager::new(world.settings.clone()));
+    let starting = manager.clone();
+    let app = world.app("app");
+    let task = thread::spawn(move || starting.activate(&profile, &[app]));
+    assert!(wait(|| !cores().is_empty()), "内核没有启动");
+    manager.shutdown();
+    open.store(true, Ordering::SeqCst);
+    let refused = Error::Command("IOSwitch 正在退出".into());
+    assert_eq!(task.join().unwrap().unwrap_err(), refused);
+    assert_eq!(
+        manager
+            .activate(&world.profile("A"), &[world.app("app")])
+            .unwrap_err(),
+        refused
+    );
+    assert_eq!(cores(), NONE);
+    assert!(!world.dir.join("app.json").exists(), "退出途中打开了应用");
+}
+
+/// 内核最后停：停档案、退出和出问题全部关闭时，关后台服务那一刻应用都已经退出，内核还在
+#[test]
+fn core_stops_after_apps_and_services() {
+    for how in ["停档案", "退出", "出口变了"] {
+        let mut world = World::new();
+        world.settings.exit_interval = Duration::from_secs(1);
+        let manager = Manager::new(world.settings.clone());
+        let at = activate(&manager, &world.profile("A"), &[world.app("app")]);
+        let pids = world.app_dumps("app").map(|dump| pid(&dump));
+        assert!(alive(at.core_pid) && pids.iter().all(|pid| alive(*pid)));
+        let seen = Arc::new(Mutex::new(vec![]));
+        let record = seen.clone();
+        manager.set_after(move || {
+            let apps = pids.iter().any(|pid| alive(*pid));
+            record.lock().unwrap().push((apps, alive(at.core_pid)));
+        });
+        match how {
+            "停档案" => manager.stop().unwrap(),
+            "退出" => manager.shutdown(),
+            _ => {
+                world.control("exit=198.51.100.7");
+                assert!(wait(|| manager.state().status == Status::Failed));
+            }
+        }
+        assert_eq!(*seen.lock().unwrap(), [(false, true)], "{how}");
+        assert_eq!(cores(), NONE, "{how}");
+    }
 }
 
 /// 激活前、运行中和停止后各取一次本机网络设置，三次必须一致。应用自己不采集，也不写 host.json。

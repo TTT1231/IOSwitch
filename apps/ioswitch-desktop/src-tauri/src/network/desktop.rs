@@ -423,12 +423,11 @@ impl Shared {
     /// 已经开着的，再启动一次就会回到原来的窗口，收在托盘里的也会出来。
     /// 原来的恰好退出时，新启动的会变成主进程，放在单独的作业里结束掉
     fn show_desktop(&self, launch: &Launch, job: &Job, at: Endpoint) -> Result<(), Error> {
-        let again = Job::new().map_err(|_| launch.broken())?;
-        let child = again
-            .start(self.desktop_command(launch, at))
+        let again = self
+            .run_aside(at, self.desktop_command(launch, at))?
             .map_err(|_| launch.broken())?;
-        let done = child.wait(Some(SHOW));
-        again.stop();
+        let done = again.process.wait(Some(SHOW));
+        drop(again);
         window::focus(&job.pids());
         match done {
             Ok(Some(_)) => Ok(()),
