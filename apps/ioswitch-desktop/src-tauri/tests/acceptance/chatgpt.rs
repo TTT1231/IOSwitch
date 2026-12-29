@@ -232,7 +232,6 @@ fn chatgpt_opened_outside_is_stopped() {
             .args(["-n", "60", "127.0.0.1"])
             .stdout(Stdio::null())
             .spawn()
-            .unwrap()
     };
     let told = || core.snapshot().outside;
     let file = world.dir.join("airport.yaml");
@@ -245,7 +244,7 @@ fn chatgpt_opened_outside_is_stopped() {
     let profile = core.create_profile("工作", &proxy, "出口").unwrap();
     core.add_account(&profile, Platform::Claude, "别家", Browser::Edge)
         .unwrap();
-    let mut first = start();
+    let mut first = start().unwrap();
     thread::sleep(Duration::from_millis(600));
     assert!(
         told().is_none() && first.try_wait().unwrap().is_none(),
@@ -256,7 +255,7 @@ fn chatgpt_opened_outside_is_stopped() {
     core.add_account(&profile, Platform::Gpt, "主账号", Browser::Edge)
         .unwrap();
     thread::sleep(Duration::from_millis(600));
-    let mut second = start();
+    let mut second = start().unwrap();
     thread::sleep(Duration::from_millis(600));
     assert!(told().is_none() && first.try_wait().unwrap().is_none());
     assert!(second.try_wait().unwrap().is_none(), "先开的还在时也拦了");
@@ -266,14 +265,13 @@ fn chatgpt_opened_outside_is_stopped() {
     }
 
     for time in 1..=2 {
-        let mut again = start();
-        assert!(wait(|| again.try_wait().unwrap().is_some()), "没有拦下");
+        assert!(blocked(start()), "没有拦下");
         assert!(wait(|| shown.load(Ordering::Relaxed) == time), "没有说一声");
     }
     assert!(told().is_some());
 
     core.set_guard_app(Platform::Gpt, false).unwrap();
-    let mut free = start();
+    let mut free = start().unwrap();
     thread::sleep(Duration::from_millis(600));
     assert!(free.try_wait().unwrap().is_none(), "关掉开关还在拦");
     core.set_guard_app(Platform::Gpt, true).unwrap();

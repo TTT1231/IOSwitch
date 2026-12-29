@@ -721,6 +721,14 @@ fn subscription_preserves_schedule_and_only_the_selected_chain() {
     );
 }
 
+/// 从外面打开的有没有被拦下。机器忙时进程还没创建完就被结束，启动的一方收到的是拒绝访问，也算拦下
+fn blocked(started: std::io::Result<std::process::Child>) -> bool {
+    match started {
+        Ok(mut child) => wait(|| child.try_wait().unwrap().is_some()),
+        Err(error) => error.raw_os_error() == Some(5),
+    }
+}
+
 fn wait_for_subscription(world: &World, state: &str) {
     let before = world.control(&format!("subscription={state}"));
     let count = before["subscription"].as_array().unwrap().len();
