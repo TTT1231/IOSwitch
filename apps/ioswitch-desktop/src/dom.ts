@@ -100,6 +100,41 @@ export function bindTips(tip: HTMLElement) {
     document.documentElement.addEventListener("pointerleave", hide);
 }
 
+/** 英文、数字和半角符号算 1，中文和别的都算 2，和显示的宽度差不多。后端 app.rs 里的算法要一样 */
+const widthOf = (text: string) => [...text].reduce((sum, char) => sum + (char <= "\x7f" ? 1 : 2), 0);
+
+/** 带 data-limit 的输入框最多多宽，超出的打不进去。maxlength 把中文也算 1 个，不能用 */
+export function bindLimits() {
+    const clip = (input: HTMLInputElement) => {
+        const limit = Number(input.dataset.limit);
+        if (widthOf(input.value) <= limit) return false;
+        const caret = input.selectionStart ?? input.value.length;
+        // 去掉光标前面刚输入的，后面原有的不动
+        const before = [...input.value.slice(0, caret)];
+        const after = input.value.slice(caret);
+        while (before.length && widthOf(before.join("") + after) > limit) before.pop();
+        const kept = before.join("");
+        input.value = kept + after;
+        input.setSelectionRange(kept.length, kept.length);
+        return true;
+    };
+    const limited = (event: Event) =>
+        event.target instanceof HTMLInputElement && event.target.dataset.limit ? event.target : null;
+    // 要赶在别处读取输入内容之前。拼音还没选好字时不算
+    document.addEventListener(
+        "input",
+        event => {
+            const input = limited(event);
+            if (input && !(event as InputEvent).isComposing) clip(input);
+        },
+        true,
+    );
+    document.addEventListener("compositionend", event => {
+        const input = limited(event);
+        if (input && clip(input)) input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+}
+
 /** 大窗口里弹出层放大了多少，见 styles.css 的 --zoom */
 export const zoomOf = (element: HTMLElement) => Number(getComputedStyle(element).zoom) || 1;
 

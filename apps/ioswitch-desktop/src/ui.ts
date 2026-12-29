@@ -3,7 +3,6 @@ import { plainError } from "./errors";
 
 const ICONS: Record<string, string> = {
     layers: '<path d="m12 3 9 5-9 5-9-5zM3 12.5l9 5 9-5M3 17l9 5 9-5"/>',
-    search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>',
     plane: '<path d="M21 3 10.5 13.5M21 3l-6.5 18-4-7.5L3 9.5z"/>',
     // 检查结果：实心圆，形状和颜色都不同，不用看字也分得清
     good: '<circle cx="12" cy="12" r="10" fill="currentColor" stroke="none"/><path d="m7.5 12.5 3 3 6-6.5" stroke="#fff" stroke-width="2.2"/>',
@@ -32,8 +31,6 @@ const ICONS: Record<string, string> = {
     globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18"/>',
     down: '<path d="m7 10 5 5 5-5"/>',
     plus: '<path d="M12 5v14M5 12h14"/>',
-    sliders:
-        '<path d="M3 7h10M19 7h2M3 17h2M11 17h10"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/>',
     back: '<path d="m14.5 6-6 6 6 6"/>',
     offline:
         '<path d="M4 4l16 16M8.5 16.4a5 5 0 0 1 7 0M5 12.9a10 10 0 0 1 4.2-2.5M14.6 10.3A10 10 0 0 1 19 12.9M2 9.2a15 15 0 0 1 4.6-3M10.5 5.1A15 15 0 0 1 22 9.2M12 20h.01"/>',
@@ -116,13 +113,28 @@ export function toast(text: string, bad = false) {
 export function openDialog(title: string, body: string, footer = "", cls = "", heading = esc(title)) {
     // 同一个弹窗只更新内容，换成另一个时整体替换，让默认焦点重新生效
     const same = dialog.open && dialog.getAttribute("aria-label") === title;
-    const html = `<div class="dhead"><h2>${heading}</h2>${iconButton("x", "关闭", "close-dialog")}</div>${body}${footer ? `<div class="dfoot">${footer}</div>` : ""}`;
+    // 确认弹窗的标题只占一行，放不下时停上去看全部
+    const tip = cls === "confirm" ? `class="cut" data-tip="${esc(title)}" data-tip-cut` : "";
+    const html = `<div class="dhead"><h2 ${tip}>${heading}</h2>${iconButton("x", "关闭", "close-dialog")}</div>${body}${footer ? `<div class="dfoot">${footer}</div>` : ""}`;
     if (same) return morph(dialog, html);
     dialog.className = cls;
     dialog.setAttribute("aria-label", title);
     dialog.innerHTML = html;
     if (!dialog.open) dialog.showModal();
     dialog.querySelector<HTMLElement>("[autofocus]")?.focus();
+}
+
+/** 删除前的确认。`picture` 是要删的那个的图标，不用读字就知道删的是什么。
+ *  标题只占一行，放不下时省略名字，前后的字都留着 */
+export function openDelete(
+    [before, name, after = ""]: [before: string, name: string, after?: string],
+    picture: string,
+    body: string,
+    footer: string,
+) {
+    const title = [before, name, after].filter(Boolean).join(" ");
+    const heading = `<span class="logo" aria-hidden="true">${picture}</span><span class="naming"><span>${before}</span><span class="cut" data-tip="${esc(name)}" data-tip-cut>${esc(name)}</span>${after ? `<span>${after}</span>` : ""}</span>`;
+    openDialog(title, `<div class="dbody">${body}</div>`, footer, "confirm delete", heading);
 }
 
 export function closeDialog() {

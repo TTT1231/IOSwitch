@@ -111,7 +111,7 @@ fn claude_keeps_accounts_apart() {
 }
 
 /// 网页版里点了「打开 Claude」：商店应用由 Windows 启动，不在浏览器的作业里。是 Claude 账号就把链接
-/// 交给它自己的窗口，没开着就先打开，关了「拦下外面打开的」也一样；别的账号没有，拦下并说一声
+/// 交给它自己的窗口，没开着就先打开，关了「外部拦截」也一样；别的账号没有，拦下并说一声
 #[test]
 fn claude_links_in_the_web_go_to_the_account() {
     let apps = Apps::with(|world| {

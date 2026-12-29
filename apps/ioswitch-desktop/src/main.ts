@@ -16,7 +16,7 @@ import {
     reportOutside,
 } from "./accounts";
 import { bindEnvironment, environmentSection } from "./browsers";
-import { bindTips, morph, placeMenu } from "./dom";
+import { bindLimits, bindTips, morph, placeMenu } from "./dom";
 import { needsNode, plainError } from "./errors";
 import { offerAtStart, offerFence } from "./fence";
 import { googleChip, googleDownChip, googleSection } from "./google";
@@ -55,7 +55,9 @@ import {
     flag,
     icon,
     iconButton,
+    liveTag,
     missing,
+    openDelete,
     openDialog,
     PASSED,
     regionName,
@@ -66,6 +68,9 @@ import { bindUsage, refreshUsage, usagePage } from "./usage";
 const PAGES = ["profiles", "proxies", "usage", "protection", "settings"] as const;
 
 type Page = (typeof PAGES)[number];
+
+/** 档案名最多 20 个英文或 10 个中文，和后端的一样 */
+const NAME_LIMIT = 20;
 
 /** 就地展开的列表：档案、代理、某个代理的节点、新建档案时选代理、终端、账号的更多操作，以及设置里终端的窗口 */
 type MenuKind = "profile" | "proxy" | "node" | "setup-proxy" | "terminal" | "account" | "cli" | "window" | "program";
@@ -167,9 +172,6 @@ function chipsRow(snapshot: Snapshot, profile: Profile): string {
                 googleDownChip(down),
             );
         else chips.push(checkChip(snapshot.manager.ip_check), googleChip(snapshot.manager.ip_check));
-        chips.push(
-            `<button class="chip enter" data-key="terminal" data-action="pick-terminal" aria-haspopup="listbox" aria-expanded="${open("terminal")}" ${off || (S.opening ? "disabled" : "")}>${S.opening ? icon("run", "spin") : icon("term")}终端${icon("down")}</button>`,
-        );
     }
     return `<div class="row chips">${chips.join("")}</div>`;
 }
@@ -257,9 +259,11 @@ function profilesPage(snapshot: Snapshot): string {
     const busy = isBusy(snapshot);
     const profile = findProfile(snapshot, snapshot.current);
     const label = profile?.name ?? "选择档案";
-    const tools = `<button class="btn picker" data-key="picker" data-action="pick-profile" aria-haspopup="listbox" aria-expanded="${S.menu?.kind === "profile"}" ${busy || !snapshot.profiles.length ? "disabled" : ""}>${icon("layers")}<span class="name grow cut">${esc(label)}</span>${icon("down")}</button>
-        ${iconButton("plus", "新建档案", "new-profile", "", busy)}
-        ${iconButton("sliders", "管理档案", "manage", "", busy)}`;
+    const terminal =
+        profile && staysListed(snapshot)
+            ? `<button class="btn terminal enter" data-key="terminal" data-action="pick-terminal" aria-haspopup="listbox" aria-expanded="${S.menu?.kind === "terminal"}" ${busy || S.opening ? "disabled" : ""}>${S.opening ? icon("run", "spin") : icon("term")}终端${icon("down")}</button>`
+            : "";
+    const tools = `<button class="btn picker" data-key="picker" data-action="pick-profile" aria-haspopup="listbox" aria-expanded="${S.menu?.kind === "profile"}" ${busy || !snapshot.profiles.length ? "disabled" : ""}>${icon("layers")}<span class="name grow cut">${esc(label)}</span>${icon("down")}</button>${terminal}`;
     const head = `<div class="row title">
         <div class="row grow"><h1>档案</h1>${profile && !isLaunching(snapshot) ? miniShield(snapshot, isMoving(snapshot)) : ""}${profile && hasSpeed(snapshot) ? speedMeter() : ""}</div>
         ${snapshot.profiles.length && !(profile && isLaunching(snapshot)) ? tools : ""}
@@ -300,7 +304,7 @@ function setupPage(snapshot: Snapshot, setup: NonNullable<UiState["setup"]>): st
         : "";
     return `<form class="wrap enter" id="setup">
         <div class="row title">${iconButton("back", "返回", "close-setup")}<h1>新建档案</h1></div>
-        <div class="entry" data-key="name"><label for="setup-name">名称</label><input class="field" id="setup-name" maxlength="30" autocomplete="off" value="${esc(setup.name)}" /></div>
+        <div class="entry" data-key="name"><label for="setup-name">名称</label><input class="field" id="setup-name" data-limit="${NAME_LIMIT}" autocomplete="off" value="${esc(setup.name)}" /></div>
         <div class="entry" data-key="proxy"><span id="setup-proxy-label">代理配置</span><button type="button" class="field" id="setup-proxy" data-action="pick-setup-proxy" aria-haspopup="listbox" aria-expanded="${S.menu?.kind === "setup-proxy"}" aria-labelledby="setup-proxy-label setup-proxy-name">${icon("plane")}<span class="grow cut" id="setup-proxy-name">${esc(proxy?.name ?? "选择代理")}</span>${icon("down")}</button></div>
         ${list}
         <div class="row setup-foot"><button class="btn primary" ${busy || !setup.node || !setup.name.trim() ? "disabled" : ""}>创建</button></div>
@@ -339,8 +343,9 @@ interface MenuItem {
     divided?: boolean;
 }
 
-/** 选代理列表里的“导入代理”，不会和编号重复 */
+/** 选代理列表里的“导入代理”，和档案列表最下面的“管理档案”，不会和编号重复 */
 const IMPORT = "import";
+const MANAGE = "manage";
 
 const TERMINALS = [
     { value: "powershell", name: "PowerShell" },
@@ -354,12 +359,15 @@ const lineLabel = (snapshot: Snapshot, profile: Profile) =>
 function menuItems(snapshot: Snapshot, menu: NonNullable<UiState["menu"]>): MenuItem[] {
     const current = findProfile(snapshot, snapshot.current);
     if (menu.kind === "profile") {
-        return snapshot.profiles.map(item => ({
-            value: item.id,
-            name: item.name,
-            note: lineLabel(snapshot, item),
-            used: item.id === snapshot.current,
-        }));
+        return [
+            ...snapshot.profiles.map(item => ({
+                value: item.id,
+                name: item.name,
+                note: lineLabel(snapshot, item),
+                used: item.id === snapshot.current,
+            })),
+            { value: MANAGE, name: "管理档案", used: false, divided: true },
+        ];
     }
     if (menu.kind === "node") {
         const proxy = findProxy(snapshot, menu.owner);
@@ -458,6 +466,7 @@ function pick(snapshot: Snapshot, value: string) {
     const used = menuItems(snapshot, menu).some(item => item.used && item.value === value);
     closeMenu();
     if (kind === "setup-proxy") return value === IMPORT ? openImport(chooseSetupProxy) : chooseSetupProxy(value);
+    if (kind === "profile" && value === MANAGE) return openManage(snapshot);
     if (kind === "terminal") return void openTerminal(value);
     if (kind === "window") return chooseWindow(owner, value);
     if (kind === "program") return chooseProgram(owner, value);
@@ -476,8 +485,8 @@ function pick(snapshot: Snapshot, value: string) {
 function openManage(snapshot: Snapshot) {
     const rows = snapshot.profiles.map(item =>
         item.id === S.renaming
-            ? `<form class="choice" id="rename">${icon("layers")}<input class="field" name="value" maxlength="30" value="${esc(item.name)}" aria-label="档案名" autocomplete="off" /></form>`
-            : `<div class="choice" data-key="${esc(item.id)}">${icon("layers")}<span class="grow"><span class="name cut">${esc(item.name)}</span><small class="cut">${esc(lineLabel(snapshot, item))}</small></span>${iconButton("edit", "重命名", "rename", item.id)}${iconButton("trash", "删除", "delete", item.id)}</div>`,
+            ? `<form class="choice" id="rename">${icon("layers")}<input class="field" name="value" data-limit="${NAME_LIMIT}" value="${esc(item.name)}" aria-label="档案名" autocomplete="off" /></form>`
+            : `<div class="choice" data-key="${esc(item.id)}">${icon("layers")}<span class="grow"><span class="name cut">${esc(item.name)}</span><small class="cut">${esc(lineLabel(snapshot, item))}</small></span>${item.id === snapshot.current ? liveTag("使用中") : ""}${iconButton("edit", "重命名", "rename", item.id)}${iconButton("trash", "删除", "delete", item.id)}</div>`,
     );
     openDialog(
         "管理档案",
@@ -972,6 +981,7 @@ function confirmPick(snapshot: Snapshot, kind: "profile" | "node", value: string
         `${kind === "profile" ? "切换到档案" : "换到节点"} ${name}`,
         notes ? `<div class="dbody">${notes}</div>` : "",
         `${cancelButton}<button class="btn primary" autofocus data-action="apply-pick" data-kind="${kind}" data-proxy="${esc(proxy)}" data-id="${esc(value)}">${kind === "profile" ? "切换" : "换节点"}</button>`,
+        "confirm",
     );
 }
 
@@ -981,6 +991,7 @@ function askQuit(apps: string[]) {
         "退出 IOSwitch",
         `<div class="dbody">${apps.length ? closingNote(apps) : ""}<label class="check"><input type="checkbox" id="quit-quiet" />不再提醒</label></div>`,
         `<button type="button" class="btn" autofocus data-action="close-dialog">取消</button><button type="button" class="btn primary" data-action="quit">退出</button>`,
+        "confirm",
     );
 }
 
@@ -1002,9 +1013,10 @@ function requestDelete(snapshot: Snapshot, id: string) {
     const { status, apps } = snapshot.manager;
     const used = id === snapshot.current && status === "running";
     const count = profile.accounts.length;
-    openDialog(
-        `删除档案 ${profile.name}`,
-        `<div class="dbody"><p>${count ? `里面的 ${count} 个账号也会删除，` : "删除后"}<strong>无法恢复</strong></p>${used && apps.length ? closingNote(apps) : ""}</div>`,
+    openDelete(
+        ["删除档案", profile.name],
+        icon("layers"),
+        `<p>${count ? `里面的 ${count} 个账号也会删除，` : "删除后"}无法恢复</p>${used && apps.length ? closingNote(apps) : ""}`,
         `<button type="button" class="btn" autofocus data-action="manage">取消</button><button class="btn danger" data-action="confirm-delete" data-id="${esc(id)}">删除</button>`,
     );
 }
@@ -1017,6 +1029,7 @@ function askCreate() {
         `创建档案 ${setup.name.trim()}`,
         "",
         `${cancelButton}<button type="button" class="btn primary" autofocus data-action="confirm-create">确认创建</button>`,
+        "confirm",
     );
 }
 
@@ -1102,6 +1115,7 @@ function bindEvents() {
         true,
     );
     bindTips(tipEl);
+    bindLimits();
     const icons: Record<Page, string> = {
         profiles: "layers",
         proxies: "plane",

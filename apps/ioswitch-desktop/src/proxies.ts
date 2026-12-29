@@ -13,6 +13,7 @@ import {
     formatDate,
     icon,
     liveTag,
+    openDelete,
     openDialog,
     toast,
     usageLevel,
@@ -83,7 +84,8 @@ export function testNode(proxy: Proxy, node: string) {
 
 const gigabytes = (bytes: number) => String(Number((bytes / 1024 ** 3).toFixed(1)));
 
-function card(proxy: Proxy, used: boolean): string {
+/** `users` 是用它的档案名，正在运行的排第一 */
+function card(proxy: Proxy, used: boolean, users: string[]): string {
     const problem = proxy.failure ? ["更新失败", proxy.failure.reason] : proxy.error ? ["读取失败", proxy.error] : null;
     const time = problem
         ? `<span class="s-warn" data-tip="${esc(plainError(problem[1]!))}">${problem[0]}</span>`
@@ -93,6 +95,10 @@ function card(proxy: Proxy, used: boolean): string {
     const traffic = usage
         ? `<span class="pair" data-key="usage"><span>${gigabytes(usage.used)} / ${gigabytes(usage.total)} GB</span>${usage.expire ? `<span>${formatDate(usage.expire * 1000)} 到期</span>` : ""}</span><span class="meter ${usageLevel(percent)}" data-key="meter"><i style="width:${percent}%"></i></span>`
         : "";
+    const names = esc(users.join("、"));
+    const people = users.length
+        ? `<span class="used-by" data-key="used-by">${icon("layers")}<span class="cut" data-tip="${names}" data-tip-cut>${names}</span></span>`
+        : "";
     const sync =
         proxy.kind === "url"
             ? `<button type="button" class="icon sync" data-action="update-proxy" data-id="${esc(proxy.id)}" data-tip="更新" aria-label="更新 ${esc(proxy.name)}" ${proxy.updating ? "disabled" : ""}>${icon("sync", proxy.updating ? "spin" : "")}</button>`
@@ -100,7 +106,7 @@ function card(proxy: Proxy, used: boolean): string {
     return `<article class="proxy ${proxy.kind} ${used ? "live" : ""}" data-key="${esc(proxy.id)}">
         <button type="button" class="face" data-action="edit-proxy" data-id="${esc(proxy.id)}">
             <span class="face-top">${icon("plane")}<span class="cut" data-tip="${esc(proxy.name)}" data-tip-cut>${esc(proxy.name)}</span>${used ? liveTag("使用中") : ""}</span>
-            <span class="pair" data-key="from">${proxy.host ? `<span class="cut" data-key="host">${esc(proxy.host)}</span>` : ""}${time}</span>${traffic}
+            <span class="pair" data-key="from">${proxy.host ? `<span class="cut" data-key="host">${esc(proxy.host)}</span>` : ""}${time}</span>${traffic}${people}
         </button>${sync}
     </article>`;
 }
@@ -111,7 +117,14 @@ export function proxiesPage(snapshot: Snapshot): string {
     if (!snapshot.proxies.length) {
         return `<div class="wrap enter" data-key="proxies"><div class="row title"><h1 class="grow">代理</h1></div><div class="empty blank" data-key="blank"><div class="logo">${icon("plane")}</div><h2>还没有代理</h2><button class="btn primary" data-action="import">${icon("plus")}导入</button></div></div>`;
     }
-    const cards = snapshot.proxies.map(proxy => card(proxy, proxy.id === current?.proxy));
+    const profiles = [...snapshot.profiles].sort((a, b) => Number(b === current) - Number(a === current));
+    const cards = snapshot.proxies.map(proxy =>
+        card(
+            proxy,
+            proxy.id === current?.proxy,
+            profiles.filter(profile => profile.proxy === proxy.id).map(profile => profile.name),
+        ),
+    );
     return `<div class="wrap enter" data-key="proxies"><div class="row title"><h1 class="grow">代理</h1>${add}</div><div class="proxies" data-key="list">${cards.join("")}</div></div>`;
 }
 
@@ -216,9 +229,10 @@ function drawEdit() {
     if (editing.confirming) {
         const { busy } = editing;
         const off = busy ? "disabled" : "";
-        return openDialog(
-            `删除代理 ${proxy.name}`,
-            '<div class="dbody"><p>删除后<strong>无法恢复</strong></p></div>',
+        return openDelete(
+            ["删除代理", proxy.name],
+            icon("plane"),
+            "<p>删除后无法恢复</p>",
             `<button type="button" class="btn" autofocus data-action="cancel-delete-proxy" ${off}>取消</button><button type="button" class="btn danger" data-action="confirm-delete-proxy" ${off}>${busy ? icon("run", "spin") : ""}删除</button>`,
         );
     }

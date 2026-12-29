@@ -16,6 +16,7 @@ import {
     formatStale,
     icon,
     iconButton,
+    openDelete,
     openDialog,
     toast,
     usageLevel,
@@ -103,7 +104,10 @@ const windowName = (minutes: number) =>
 const SIGN_IN = "需要重新登录";
 
 /** 刚点了启动或停止桌面应用，还没做完 */
-const switching = new Set<string>();
+const switching = new Map<string, "start" | "stop">();
+/** 刚停好。停止按钮原地变回启动，连点停止的最后几下会把它又打开，先等一会儿才能点 */
+const resting = new Set<string>();
+const REST = 800;
 /** 刚点了回到桌面应用的窗口，还没出来 */
 const returning = new Set<string>();
 /** 刚点了打开网页版，快照里还没有 */
@@ -204,8 +208,9 @@ const sameKind = (profile: Profile, account: Account) =>
 /** 启动桌面应用，已经打开时回到原来的窗口。停止时等它自己退出 */
 async function runDesktop(account: Account, stop: boolean) {
     if (switching.has(account.id) || (!stop && returning.has(account.id))) return;
-    const pending = !stop && isRunning(account.id) ? returning : switching;
-    pending.add(account.id);
+    const back = !stop && isRunning(account.id);
+    if (back) returning.add(account.id);
+    else switching.set(account.id, stop ? "stop" : "start");
     host?.draw();
     let problem = "";
     try {
@@ -214,7 +219,16 @@ async function runDesktop(account: Account, stop: boolean) {
         problem = String(error);
     }
     await host?.refresh();
-    pending.delete(account.id);
+    if (back) returning.delete(account.id);
+    else switching.delete(account.id);
+    if (stop && !problem) {
+        resting.add(account.id);
+        window.setTimeout(() => {
+            resting.delete(account.id);
+            host?.draw();
+        }, REST);
+        toast(`已停止 ${masked ? "****" : account.name} 的 ${appName(account.kind)}`);
+    }
     host?.draw();
     if (problem && !offerFence(problem, () => void runDesktop(account, stop))) toast(hideName(problem), true);
 }
@@ -357,7 +371,9 @@ function card(
     offline: boolean,
 ): string {
     const { id, name } = account;
-    const running = desktop?.open === true;
+    // 停止要等几秒，主程序先退出时快照里已经没有它了，仍然算正在停止
+    const stopping = switching.get(id) === "stop";
+    const running = desktop?.open === true && !stopping;
     // 换线路后自动重新打开时，没有点按钮也在转
     const moving = switching.has(id) || desktop?.open === false;
     const browser = browserName(account.browser);
@@ -382,7 +398,7 @@ function card(
     const link = account.quota?.linking === true ? "取消授权" : account.quota?.linkable === true ? "显示恢复时间" : "";
     const online = host?.snapshot()?.manager.status === "running";
     const app = appName(account.kind);
-    const act = running ? "停止" : "启动";
+    const act = running || stopping ? "停止" : "启动";
     const button = (action: string, label: string, tip: string, mark: string, busy: boolean, off = false, on = false) =>
         `<button class="btn open ${on ? "on" : ""}" data-key="${action}" data-action="${action}" data-id="${id}" data-tip="${tip}" aria-label="${esc(label)}" ${busy ? 'aria-busy="true"' : ""} ${busy || off ? "disabled" : ""}>${busy ? icon("run", "spin") : icon(mark)}</button>`;
     return `<article class="card account ${running && !offline ? "live" : ""}" data-key="${id}">
@@ -400,7 +416,7 @@ function card(
                 : ""
         }
         <div class="acts">
-            ${button("account-run", `${act} ${name} 的 ${app}`, moving ? `正在${act}` : `${act} ${app}`, running ? "stop" : "play", moving, offline && !running)}
+            ${button("account-run", `${act} ${name} 的 ${app}`, moving ? `正在${act}` : `${act} ${app}`, running ? "stop" : "play", moving, (offline && !running) || resting.has(id))}
             ${button("account-web", `${shown ? "查看" : "打开"} ${name} 网页版`, busy ? "正在打开" : `${shown ? "查看" : "打开"}网页版 · ${browser}`, "globe", busy, offline && !shown, shown)}
             <button class="icon" data-action="pick-account" data-id="${id}" data-tip="更多" aria-label="${esc(name)} 更多操作" aria-haspopup="listbox" aria-expanded="${menuOpen}">${icon("more")}</button>
         </div>
@@ -467,7 +483,7 @@ export function accountMenu(profile: Profile, id: string) {
     const account = findAccount(profile, id);
     if (!account) return [];
     return [
-        ...(isRunning(id)
+        ...(isRunning(id) && !switching.has(id)
             ? [{ value: "show", name: `查看 ${appName(account.kind)}`, icon: "window", used: false }]
             : []),
         { value: "browser", name: "浏览器设置", icon: "gear", note: browserName(account.browser), used: false },
@@ -485,26 +501,19 @@ export function pickAccountMenu(profile: Profile | undefined, id: string, value:
     if (value === "browser") return void openBrowser(account);
     if (value === "cli") return void setCli(profile, account);
     if (value !== "remove") return;
-    const what = {
-        GPT: "登录、对话、网页版的数据和在 ChatGPT 里新建的项目都会删除",
-        Claude: "登录、对话和网页版的数据都会删除",
-        Gemini: "登录、对话和网页版的数据都会删除",
-    }[account.kind];
-    openDialog(
-        `删除账号 ${account.name}`,
-        `<div class="dbody"><p>${what}，<strong>无法恢复</strong></p></div>${heirs(profile, account)}`,
+    openDelete(
+        ["删除", account.name, "账号"],
+        LOGO[account.kind],
+        `<p>${account.kind === "GPT" ? "对话和新建的项目" : "对话"}将无法恢复</p>`,
         `<button type="button" class="btn" autofocus data-action="close-dialog">取消</button><button class="btn danger" data-action="account-remove" data-id="${id}">删除</button>`,
     );
 }
 
-/** 删的是默认 CLI 账号，又有别的同类账号时，问由谁接替 */
-function heirs(profile: Profile, account: Account): string {
+/** 删的是默认 CLI 账号时由谁接替，不然终端里的命令就用不了。登录过的优先 */
+function heirOf(profile: Profile, account: Account): Account | undefined {
+    if (account.id !== cliOf(profile, account.kind)) return undefined;
     const others = sameKind(profile, account);
-    if (account.id !== cliOf(profile, account.kind) || !others.length) return "";
-    const row = (id: string, name: string) =>
-        `<label class="choice" data-key="${id}"><input type="radio" name="heir" value="${id}" ${id ? "" : "checked"} /><span class="grow cut">${esc(name)}</span></label>`;
-    const rows = [row("", "暂不设置"), ...others.map(item => row(item.id, item.name))];
-    return `<div class="heirs" role="radiogroup" aria-labelledby="heirs-title"><p id="heirs-title">终端默认账号改成</p><div class="choices">${rows.join("")}</div></div>`;
+    return others.find(item => item.signedIn) ?? others[0];
 }
 
 async function setCli(profile: Profile, account: Account) {
@@ -635,12 +644,12 @@ async function saveBrowser(profile: Profile) {
 
 async function remove(profile: Profile, account: Account, button: HTMLElement) {
     if (saving) return;
-    const heir = document.querySelector<HTMLInputElement>('#dialog input[name="heir"]:checked')?.value || null;
+    const heir = heirOf(profile, account);
     button.innerHTML = `${icon("run", "spin")}正在删除`;
     document.querySelectorAll<HTMLButtonElement>("#dialog button").forEach(item => (item.disabled = true));
-    const problem = await call("remove_account", { profile: profile.id, id: account.id, heir });
+    const problem = await call("remove_account", { profile: profile.id, id: account.id, heir: heir?.id ?? null });
     closeDialog();
-    toast(problem || `已删除 ${account.name}`, Boolean(problem));
+    toast(problem || `已删除 ${account.name}${heir ? `，终端默认账号换成 ${heir.name}` : ""}`, Boolean(problem));
 }
 
 export const isMasked = () => masked;

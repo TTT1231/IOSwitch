@@ -11,6 +11,7 @@ function draw(waiting: boolean) {
         "安装断网保护",
         '<div class="dbody"><p>装好后才能打开终端和网页版，还会拦下直连 Claude 的程序</p></div>',
         `<button type="button" class="btn" data-action="close-dialog">取消</button><button type="button" class="btn primary" autofocus data-action="fence-install" ${waiting ? "disabled" : ""}>${waiting ? "等待管理员确认" : "授权安装"}</button>`,
+        "confirm",
     );
 }
 

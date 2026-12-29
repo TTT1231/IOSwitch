@@ -44,6 +44,13 @@ use crate::{
 
 /// 档案文件被别的程序占着时最多等多久
 const READABLE: Duration = Duration::from_secs(3);
+/// 档案名最多 20 个英文或 10 个中文
+const PROFILE_NAME_LIMIT: usize = 20;
+
+/// 英文、数字和半角符号算 1，中文和别的都算 2。界面 dom.ts 里的算法要一样
+fn name_width(name: &str) -> usize {
+    name.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+}
 
 #[derive(Clone, Serialize)]
 pub struct AppEntry {
@@ -540,8 +547,11 @@ impl Saved {
     /// 去掉首尾空白，核对长度和重名。`id` 是正在改名的档案
     fn check_name(&self, name: &str, id: Option<&str>) -> Result<String, String> {
         let name = name.trim();
-        if name.is_empty() || name.chars().count() > 30 || name.chars().any(char::is_control) {
-            return Err("档案名需要 1 到 30 个字符".into());
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Err("请输入档案名".into());
+        }
+        if name_width(name) > PROFILE_NAME_LIMIT {
+            return Err("档案名最多 20 个英文或 10 个中文".into());
         }
         if self
             .profiles
@@ -1890,6 +1900,20 @@ pub async fn pick_program(window: WebviewWindow) -> Result<Option<String>, Strin
 mod tests {
     use super::{Saved, app_targets, powershells};
     use std::{fs, os::windows::fs::OpenOptionsExt, thread, time::Duration};
+
+    #[test]
+    fn profile_names_fit_twenty_letters_or_ten_chinese_characters() {
+        let saved = Saved::default();
+        let allowed = |name: &str| saved.check_name(name, None).is_ok();
+        for name in ["a", &"a".repeat(20), &"档".repeat(10), "  工作 work  "] {
+            assert!(allowed(name), "{name:?}");
+        }
+        assert!(allowed(&format!("{}{}", "档".repeat(5), "a".repeat(10))));
+        for name in ["", "  ", &"a".repeat(21), &"档".repeat(11)] {
+            assert!(!allowed(name), "{name:?}");
+        }
+        assert!(!allowed(&format!("{}a", "档".repeat(10))));
+    }
 
     /// 断电、写坏了或被别的程序占着，都不能变成空白的再把原来的盖掉
     #[test]
