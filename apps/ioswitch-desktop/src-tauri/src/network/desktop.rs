@@ -34,6 +34,10 @@ const WINDOW: Duration = Duration::from_secs(60);
 /// 再启动一次，原来的窗口出来后它自己马上退出
 const SHOW: Duration = Duration::from_secs(10);
 const WATCH: Duration = Duration::from_millis(250);
+/// 应用运行时一直占着数据目录里的这个文件，退出就没了
+const HELD: &str = "lockfile";
+/// 窗口出来以后，最多等多久看到它占着
+const HOLD: Duration = Duration::from_secs(5);
 /// 隔多久看一次「直连Claude防护」还在不在
 const LOOK: Duration = Duration::from_secs(1);
 /// Antigravity 的安装程序最多等多久
@@ -315,6 +319,20 @@ impl Shared {
             }
             thread::sleep(Duration::from_millis(50));
         }
+        // 更新后可能不认指定的数据目录了，不报错，直接用默认的，登录就会混在一起
+        let end = Instant::now() + HOLD;
+        while !in_use(&launch.data) {
+            if !ticket.current() {
+                return Err(launch.changed());
+            }
+            if Instant::now() >= end {
+                return Err(problem(&format!(
+                    "{} 没有用这个账号的数据，已关闭。请更新 IOSwitch 后再试",
+                    launch.app
+                )));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
         ticket.set_root(child);
         if !ticket.commit() {
             return Err(launch.changed());
@@ -489,6 +507,14 @@ impl Shared {
         }
         self.forget_app(&run, id);
     }
+}
+
+/// 有程序正在用这个数据目录
+fn in_use(data: &Path) -> bool {
+    const SHARING_VIOLATION: i32 = 32;
+    // 它允许别人读，要按写来打开才看得出占着。不会改动内容
+    let opened = std::fs::File::options().write(true).open(data.join(HELD));
+    opened.is_err_and(|error| error.raw_os_error() == Some(SHARING_VIOLATION))
 }
 
 /// Claude 的 Code 页打开了用户目录，它启动的 Claude Code 会把用户原来的 `.claude` 当成项目的配置

@@ -67,6 +67,7 @@ impl Core {
         if !files::valid_id(&account.id) {
             return Err("账号记录不对，请删除后重新添加".into());
         }
+        self.check_same(&account)?;
         // 打开过程中不能换存放位置
         let _data = self.use_web_data();
         let root = self.ready_browsers_dir()?;

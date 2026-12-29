@@ -108,6 +108,9 @@ let tab: Kind = "GPT";
 let forward = false;
 let masked = false;
 
+/** 报错里提到的另一个账号 */
+const hideName = (text: string) => (masked ? text.replace(/和「.+?」登录/, "和「****」登录") : text);
+
 /** Claude 的邮箱和额度还没接上，按没登录显示 */
 const accountsOf = (profile: Profile | undefined): Account[] =>
     (profile?.accounts ?? []).map(saved => {
@@ -183,7 +186,7 @@ async function runDesktop(account: Account, stop: boolean) {
     await host?.refresh();
     pending.delete(account.id);
     host?.draw();
-    if (problem && !offerFence(problem, () => void runDesktop(account, stop))) toast(problem, true);
+    if (problem && !offerFence(problem, () => void runDesktop(account, stop))) toast(hideName(problem), true);
 }
 
 /** 后台核对通过才会出现窗口。已经打开时只唤起原来的窗口 */
@@ -227,8 +230,9 @@ export function reportFailures(snapshot: Snapshot) {
             link: "的网页没有打开",
             home: "不能直接打开用户目录",
             unguarded: `的${app}已关闭`,
+            same: `的${app}已关闭`,
         }[item.what];
-        return `${account ? `${account.kind} · ${masked ? "****" : account.name}` : "账号"} ${what}，${item.message}`;
+        return `${account ? `${account.kind} · ${masked ? "****" : account.name}` : "账号"} ${what}，${hideName(item.message)}`;
     });
     toast(lines.join("；"), true);
 }
