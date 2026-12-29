@@ -12,7 +12,9 @@ pub mod ipc;
 pub mod links;
 mod map;
 pub mod network;
+pub mod notice;
 mod outside;
+mod popup;
 mod private;
 pub mod proxies;
 pub mod quota;
@@ -58,7 +60,7 @@ pub fn run() {
             let core = app::Core::new(app.handle()).map_err(Box::<dyn std::error::Error>::from)?;
             app.manage(core.clone());
             app.manage(Pipe(Mutex::new(serve(&core))));
-            map::open_window(app, &core)?;
+            let args = map::open_window(app, &core)?;
             tray::setup(app)?;
             let handle = app.handle().clone();
             core.set_show(move || {
@@ -66,6 +68,9 @@ pub fn run() {
                 let _ = handle.emit_to("main", "refresh", ());
                 tray::show(&handle);
             });
+            let popup = popup::Popup::new(app.handle(), args)?;
+            app.manage(popup.clone());
+            core.watch_notices(Box::new(popup));
             core.watch_commands();
             core.watch_outside();
             core.watch_quotas();
@@ -128,6 +133,9 @@ pub fn run() {
             usage::usage,
             links::choose_link,
             links::dismiss_link,
+            popup::notice_ready,
+            popup::open_notice,
+            popup::close_notice,
         ])
         .build(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");

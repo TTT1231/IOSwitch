@@ -18,7 +18,7 @@
     "explorer.fileNesting.enabled": true, // 启用文件嵌套功能
     "explorer.fileNesting.expand": false, // 默认折叠嵌套文件（不展开）
     "explorer.fileNesting.patterns": {
-        "package.json": "pnpm-lock.yaml,.gitignore,.gitattributes,pnpm-workspace.yaml,README.md",
+        "package.json": "pnpm-lock.yaml,.gitignore,.gitattributes,pnpm-workspace.yaml",
         ".oxlintrc.json": ".oxfmtrc.json,lefthook.yml"
     }
 }

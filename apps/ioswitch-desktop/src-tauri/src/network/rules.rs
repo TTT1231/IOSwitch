@@ -174,6 +174,8 @@ fn supported(platform: Platform, code: &str) -> Option<bool> {
 /// 逐项看的结果。具体是哪一项在检查结果里都有，提示里不写
 #[derive(Default)]
 struct Findings {
+    /// ipapi.is 的密钥没填或无效
+    key: Option<&'static str>,
     /// 出口所在的地区用不了
     outside: bool,
     /// 别的条件不符合
@@ -182,8 +184,13 @@ struct Findings {
     missing: bool,
 }
 
-/// 按平台的条件看这次检查。已经有一项不符合时不等其余的
-pub fn judge(platform: Platform, check: &IpCheck) -> Verdict {
+/// 查到了不符合的。没查到的和密钥的问题不算，那不是节点的错
+pub fn unfit(platform: Platform, check: &IpCheck) -> bool {
+    let found = look(platform, check);
+    found.outside || found.risky
+}
+
+fn look(platform: Platform, check: &IpCheck) -> Findings {
     let mut found = Findings::default();
     match check.items.first() {
         Some(exit) if !exit.regions.is_empty() => {
@@ -216,7 +223,6 @@ pub fn judge(platform: Platform, check: &IpCheck) -> Verdict {
             (None, None) => found.pending = true,
         }
     }
-    let mut key = None;
     if platform != Platform::Gpt {
         let asn = &check.registration.asn_country;
         match (&asn.value, &asn.problem) {
@@ -234,7 +240,7 @@ pub fn judge(platform: Platform, check: &IpCheck) -> Verdict {
             found.risky |= marks.tor || marks.crawler || marks.abuser;
             found.risky |= strict && (marks.vpn || marks.proxy);
         } else if check.security_key.is_some() {
-            key = check.security_key;
+            found.key = check.security_key;
         } else if check.security_problem.is_some() {
             found.missing = true;
         } else {
@@ -242,13 +248,19 @@ pub fn judge(platform: Platform, check: &IpCheck) -> Verdict {
         }
     }
 
+    found
+}
+
+/// 按平台的条件看这次检查。已经有一项不符合时不等其余的
+pub fn judge(platform: Platform, check: &IpCheck) -> Verdict {
+    let found = look(platform, check);
     let message = if found.outside {
         format!("{} 地区不支持，请更换节点", platform.name())
     } else if found.risky {
         "节点有很大风险，请换一个".into()
-    } else if key == Some("invalid") {
+    } else if found.key == Some("invalid") {
         "ipapi 密钥无效".into()
-    } else if key.is_some() {
+    } else if found.key.is_some() {
         "请先在设置里填 ipapi 密钥".into()
     } else if found.pending {
         return Verdict::Checking;
@@ -305,7 +317,14 @@ mod tests {
     fn after(change: impl FnOnce(&mut IpCheck)) -> [Verdict; 3] {
         let mut check = good();
         change(&mut check);
-        [Gpt, Claude, Gemini].map(|platform| judge(platform, &check))
+        [Gpt, Claude, Gemini].map(|platform| {
+            let verdict = judge(platform, &check);
+            // 没查到、密钥没填，不能说节点不适合
+            let node = matches!(&verdict, Verdict::Refused(why)
+                if why.contains("地区不支持") || why.contains(RISKY));
+            assert_eq!(unfit(platform, &check), node, "{verdict:?}");
+            verdict
+        })
     }
 
     /// GPT、Claude、Gemini 依次有没有被拒绝，提示要是这一句

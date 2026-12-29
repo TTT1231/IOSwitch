@@ -8,11 +8,13 @@ use ioswitch_desktop_lib::{
     accounts::{Failed, Platform},
     browser::Browser,
     network::{DesktopOptions, Guard},
+    notice::Notice,
 };
 use ioswitch_terminal::{fence, process::Process};
 
 use super::{
     antigravity::{Apps, ping, spawn_under},
+    notices::Notices,
     terminal_cli::cmd,
     *,
 };
@@ -296,9 +298,11 @@ fn claude_app_needs_the_direct_guard() {
     let apps = Apps::with(|world| {
         world.settings.claude = stand_in(world);
         let on = on.clone();
-        world.settings.claude_guard = std::sync::Arc::new(move || on.load(Ordering::SeqCst));
+        world.settings.claude_guard =
+            std::sync::Arc::new(move || on.load(Ordering::SeqCst).then_some(true));
     });
     let core = &apps.core;
+    let notices = Notices::watch(core);
     let id = apps.add(Platform::Claude, "一号");
     let error = core.open_desktop(&id).unwrap_err();
     assert!(
@@ -326,6 +330,32 @@ fn claude_app_needs_the_direct_guard() {
     };
     assert!(wait(told), "没有说一声");
     assert!(core.open_desktop(&id).is_err());
+    // 防护没了和应用关了是同一件事，只弹一次
+    notices.expect(&[Notice::App]);
+}
+
+/// 别的软件把它的代理改到了别处：不打开，说清楚。那个软件退出后就能打开
+#[test]
+fn claude_app_stays_closed_while_others_set_its_proxy() {
+    let set = std::sync::Arc::new(Mutex::new(vec!["egressProxyUrl".to_string()]));
+    let apps = Apps::with(|world| {
+        world.settings.claude = stand_in(world);
+        let set = set.clone();
+        world.settings.claude_policy = std::sync::Arc::new(move || Ok(set.lock().unwrap().clone()));
+    });
+    let core = &apps.core;
+    let id = apps.add(Platform::Claude, "一号");
+    let error = core.open_desktop(&id).unwrap_err();
+    assert!(
+        error.contains("别的软件改了 Claude 桌面应用的代理"),
+        "{error}"
+    );
+    assert!(core.snapshot().manager.desktop.is_empty());
+    assert!(!apps.dir(&id).join("env.txt").exists(), "启动过了");
+
+    set.lock().unwrap().clear();
+    core.open_desktop(&id).unwrap();
+    assert_eq!(apps.open_ones(), [id]);
 }
 
 /// 更新后不认指定的数据目录了：马上关掉，不当成打开成功
@@ -394,7 +424,11 @@ fn windows_of_claude() -> Vec<(u32, String)> {
 #[test]
 #[ignore = "要装 Claude，会弹出两个窗口"]
 fn claude_real_app_runs_side_by_side() {
-    let apps = Apps::with(|world| world.settings.claude.guard = Guard::Claude);
+    let apps = Apps::with(|world| {
+        world.settings.claude.guard = Guard::Claude;
+        let real = Settings::new(PathBuf::new(), PathBuf::new(), PathBuf::new());
+        world.settings.claude_policy = real.claude_policy;
+    });
     let core = &apps.core;
     let ids = ["一号", "二号"].map(|name| apps.add(Platform::Claude, name));
     let roots = ids.each_ref().map(|id| {

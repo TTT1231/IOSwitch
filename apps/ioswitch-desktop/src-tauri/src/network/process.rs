@@ -597,6 +597,16 @@ impl Apps {
         self.0.iter().any(|job| !job.is_empty())
     }
 
+    /// 不在 `used` 里的作业还留着的进程
+    pub fn stray(&self, used: &[&Arc<Job>]) -> Vec<u32> {
+        let own = |job: &&Arc<Job>| !used.iter().any(|kept| Arc::ptr_eq(kept, job));
+        self.0
+            .iter()
+            .filter(own)
+            .flat_map(|job| job.pids())
+            .collect()
+    }
+
     pub fn track_children(&self) -> io::Result<Vec<u32>> {
         let mut missing = vec![];
         for job in &self.0 {

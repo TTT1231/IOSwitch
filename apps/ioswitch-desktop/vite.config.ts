@@ -14,5 +14,7 @@ export default defineConfig({
     build: {
         // Windows 上由 WebView2（Chromium）渲染
         target: "chrome120",
+        // 主窗口，和右下角的弹窗
+        rolldownOptions: { input: ["index.html", "notice.html"] },
     },
 });

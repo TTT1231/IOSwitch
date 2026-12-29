@@ -25,7 +25,7 @@ use serde::Serialize;
 
 use super::{
     Endpoint, Error, Kind, Linker, RunningApp, Shared, Stage, Status, browser, instance::Ticket,
-    lock, next_instance, process::Job, profile_env,
+    lock, next_instance, policy, process::Job, profile_env,
 };
 use crate::{accounts::Platform, browser::window};
 
@@ -225,6 +225,7 @@ pub struct Launch {
 /// 登记的实例多出来的内容
 pub(super) struct Desktop {
     pub account: String,
+    pub platform: Platform,
     /// 丢弃后就不再拦浏览器
     links: Option<links::Watch>,
 }
@@ -276,7 +277,7 @@ impl Shared {
             Reserved::Open(job, at) => return self.show_desktop(launch, &job, at),
             Reserved::Busy => return Ok(()),
         };
-        if launch.unguarded.is_some() && !(self.settings.claude_guard)() {
+        if launch.unguarded.is_some() && !self.settings.claude_guarded() {
             return Err(problem("请先在设置里打开「直连Claude防护」"));
         }
         self.check_fence()?;
@@ -298,6 +299,10 @@ impl Shared {
             }
         })
         .map_err(|_| launch.broken())?;
+        // 它只在启动时读一次，所以到最后才看
+        if launch.platform == Platform::Claude {
+            policy::check((self.settings.claude_policy)()).map_err(problem)?;
+        }
         let command = self.desktop_command(launch, at);
         // 在锁里启动：停档已经结束作业时，不会再往里放进程
         let child = ticket
@@ -379,6 +384,7 @@ impl Shared {
             web: None,
             desktop: Some(Desktop {
                 account: launch.account.clone(),
+                platform: launch.platform,
                 links: None,
             }),
         });
@@ -466,7 +472,7 @@ impl Shared {
                         && Instant::now() >= look
                     {
                         look = Instant::now() + LOOK;
-                        let gone = !(shared.settings.claude_guard)();
+                        let gone = !shared.settings.claude_guarded();
                         // 关掉会丢没保存的内容，连续两次都没有才算数
                         if gone && bare {
                             job.stop();

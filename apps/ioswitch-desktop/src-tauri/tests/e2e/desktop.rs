@@ -341,10 +341,23 @@ fn set_up(ui: &Ui, name: &str, input: &Input, report: &mut Report) -> Check {
     Ok(())
 }
 
+/// 结束本轮桌面启动的内核，模拟它意外停止
+fn end_core(pid: u32) -> Check {
+    let done = Command::new("taskkill")
+        .args(["/f", "/pid", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| (Failed, "无法结束内核"))?;
+    done.success().then_some(()).ok_or((Failed, "无法结束内核"))
+}
+
 /// 按用户的顺序走一遍：导入文件和订阅、新建档案、激活、从「终端」菜单打开 PowerShell、关闭窗口、
 /// 托盘左键和菜单、重复启动、退出、重新启动。
 /// 关闭窗口后，内核、端口和终端都不能变，请求仍走档案线路；退出后全部清理干净。
-/// 重新启动时不点激活，要自动恢复原来的档案、出口、端口和密钥。最后按更新前的方式关掉。
+/// 重新启动时不点激活，要自动恢复原来的档案、出口、端口和密钥。再收到托盘、停掉内核，点弹窗回来重试。
+/// 最后按更新前的方式关掉。
 /// 托盘的「退出」和确认框不在这里点。
 pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
     let name = "工作";
@@ -411,6 +424,21 @@ pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
         "真实桌面重启",
         Passed,
         "新进程自动恢复原档案、出口、端口和密钥",
+    );
+
+    next.press("设置")?;
+    next.hide()?;
+    end_core(restarted.at.core_pid)?;
+    next.open_notice("应用已全部关闭")?;
+    next.visible(true)?;
+    // 只有档案页有这个按钮
+    next.press("重试")?;
+    next.launch(name, profile.exit)?;
+    let restarted = second.probe(&next, report, "点弹窗恢复后/终端")?;
+    report.step(
+        "收在托盘时的弹窗",
+        Passed,
+        "内核停掉后右下角弹窗，点它打开档案页，重试后恢复",
     );
 
     // 只调用安装程序用的命令，不真的更新
