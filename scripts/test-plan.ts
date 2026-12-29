@@ -110,10 +110,10 @@ const rules: [RegExp, Step[]][] = [
     // 网页版和节点条件的代码由 CI 测，改了验收自己才跑
     [new RegExp(`^${e2e}web\\.rs$`), ["pnpm test:e2e:web"]],
     [new RegExp(`^${e2e}rules\\.rs$`), ["pnpm test:e2e:rules"]],
-    // 窗口、托盘、退出、单实例，界面验收代替的任务栏。只同步界面验收里的按钮文字不跑
+    // 窗口、托盘、弹窗、退出、单实例，界面验收代替的任务栏。只同步界面验收里的按钮文字不跑
     [
         new RegExp(
-            `^${e2e}(?:fixture|taskbar)\\.rs$|^${tauri}src/(?:tray|lib|main|badge)\\.rs$|^${tauri}(?:tauri\\.conf\\.json|capabilities/)`,
+            `^${e2e}(?:fixture|taskbar)\\.rs$|^${tauri}src/(?:tray|lib|main|badge|popup)\\.rs$|^${tauri}(?:tauri\\.conf\\.json|capabilities/)`,
         ),
         ["pnpm test:e2e:desktop"],
     ],

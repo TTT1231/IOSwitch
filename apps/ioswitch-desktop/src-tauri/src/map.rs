@@ -40,8 +40,8 @@ const OFF: [&str; 8] = [
 const HEAD_LIMIT: usize = 8 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 建立主窗口。配置里写了 `create: false`，因为转发口和打开新窗口的处理只能在建立时给
-pub fn open_window(app: &tauri::App, core: &Arc<Core>) -> tauri::Result<()> {
+/// 建立主窗口，返回它的浏览器参数。配置里写了 `create: false`，因为转发口和打开新窗口的处理只能在建立时给
+pub fn open_window(app: &tauri::App, core: &Arc<Core>) -> tauri::Result<String> {
     let core = core.clone();
     let port = serve(move || Some(core.network().state().endpoint?.proxy_port))?;
     let args = browser_args(port);
@@ -59,7 +59,7 @@ pub fn open_window(app: &tauri::App, core: &Arc<Core>) -> tauri::Result<()> {
             })
             .build()?;
     }
-    Ok(())
+    Ok(args)
 }
 
 fn browser_args(port: u16) -> String {

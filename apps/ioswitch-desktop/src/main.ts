@@ -1067,6 +1067,23 @@ async function openTerminal(id: string) {
     toast(problem || changed || "已打开终端", Boolean(problem));
 }
 
+function goTo(page: Page) {
+    if (S.page === page) return;
+    S.page = page;
+    draw(true);
+    if (page === "settings") void findWindows();
+    if (page === "usage") void refreshUsage();
+}
+
+/** 点了右下角的弹窗。开着的对话框和新建档案会挡住要看的内容，先收起来 */
+function arrive(page: Page) {
+    closeMenu();
+    closeDialog();
+    S.setup = null;
+    if (S.page === page) draw(true);
+    else goTo(page);
+}
+
 let menuClosedAt = -Infinity;
 
 function bindEvents() {
@@ -1103,12 +1120,7 @@ function bindEvents() {
         const action = target.dataset.action;
         if (action === "nav") {
             const page = PAGES.find(name => name === target.dataset.page);
-            if (page && S.page !== page) {
-                S.page = page;
-                draw(true);
-                if (page === "settings") void findWindows();
-                if (page === "usage") void refreshUsage();
-            }
+            if (page) goTo(page);
             return;
         }
         // 退出不需要快照，刚打开还没读到时也能退
@@ -1261,6 +1273,7 @@ bindEvents();
 draw();
 void listen<string[]>("ask-quit", event => askQuit(event.payload));
 void listen("refresh", () => void refresh(true));
+void listen<Page>("go", event => arrive(event.payload));
 
 /** 操作进行中读得更勤，状态变化能及时显示 */
 async function poll(first = false) {

@@ -11,7 +11,6 @@ name = "ioswitch_desktop_lib"
 desktop-e2e = [
     "tauri/custom-protocol",
     "dep:windows",
-    "windows-sys/Win32_Graphics_Gdi",
     "windows-sys/Win32_System_DataExchange",
     "windows-sys/Win32_System_Memory",
     "windows-sys/Win32_System_StationsAndDesktops",
@@ -43,6 +42,7 @@ windows = { version = "0.62", optional = true, features = [
 windows-sys = { version = "0.61", features = [
     "Wdk_System_SystemInformation",
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
     "Win32_Security",
@@ -53,7 +53,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

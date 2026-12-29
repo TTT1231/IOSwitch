@@ -82,6 +82,7 @@ pub struct Launch {
 /// 登记的浏览器实例多出来的内容
 pub(super) struct Web {
     pub account: String,
+    pub platform: Platform,
     pub browser: Browser,
     pub check: Option<Checked>,
     /// 看着它里面点开的 Antigravity，丢弃后就不看了
@@ -386,6 +387,7 @@ impl Shared {
             window: None,
             web: Some(Web {
                 account: launch.account.clone(),
+                platform: launch.platform,
                 browser: launch.browser,
                 check: None,
                 apps: None,

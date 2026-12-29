@@ -65,6 +65,11 @@ fn is_browser(hwnd: HWND) -> bool {
     String::from_utf16_lossy(&buffer[..len.max(0) as usize]) == BROWSER_CLASS
 }
 
+/// 这些进程有没有看得见的窗口
+pub fn shown(pids: &[u32]) -> bool {
+    !pids.is_empty() && !visible(pids).is_empty()
+}
+
 /// 有没有开着的浏览器窗口
 pub fn open(pids: &[u32]) -> bool {
     windows(pids).into_iter().any(is_browser)

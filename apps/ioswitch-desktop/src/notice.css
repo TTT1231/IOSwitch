@@ -1,0 +1,143 @@
+/* 尺寸都是 4 的倍数：Windows 缩放 125%、150%、175% 时才正好落在整像素上，不发毛。
+   边缘只用柔和的阴影，不画 1 像素的线，那条线缩放后粗细不匀。
+   卡片大小、离屏幕边的距离和收起的时间，和 popup.rs 一致 */
+* {
+    box-sizing: border-box;
+}
+html,
+body {
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+    background: transparent;
+}
+body {
+    font:
+        14px/1.5 "Segoe UI Variable Text",
+        "Segoe UI",
+        "Microsoft YaHei UI",
+        sans-serif;
+    user-select: none;
+}
+button {
+    font: inherit;
+    color: inherit;
+    border: 0;
+    background: none;
+    cursor: pointer;
+    text-align: left;
+}
+button:focus-visible {
+    outline: 2px solid #0067c0;
+    outline-offset: 2px;
+}
+svg {
+    display: block;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+#corner {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    width: 320px;
+}
+.notice {
+    --c: #f0441f;
+    position: relative;
+    height: 76px;
+    border-radius: 16px;
+    background: #fff;
+    box-shadow:
+        0 0 2px #00000033,
+        0 12px 40px #00000033;
+    animation: come 0.5s cubic-bezier(0.16, 1, 0.3, 1);
+    transition:
+        transform 0.2s,
+        opacity 0.2s;
+}
+.good {
+    --c: #22a45d;
+}
+.open {
+    width: 100%;
+    height: 76px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 16px 40px 16px 16px;
+    border-radius: 16px;
+}
+.sign {
+    width: 36px;
+    height: 36px;
+    flex: none;
+    fill: var(--c);
+    stroke: none;
+    shape-rendering: geometricPrecision;
+    animation: pop 0.45s 0.15s cubic-bezier(0.3, 1.6, 0.5, 1) backwards;
+}
+b {
+    display: block;
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 24px;
+    color: #1a1a1a;
+}
+small {
+    display: block;
+    font-size: 13px;
+    line-height: 20px;
+    color: #6b6b6b;
+}
+.x {
+    position: absolute;
+    top: 9px;
+    right: 9px;
+    width: 26px;
+    height: 26px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border-radius: 50%;
+    color: #6e6e6e;
+    opacity: 0;
+    transition:
+        opacity 0.15s,
+        background 0.15s;
+}
+.x svg {
+    width: 10px;
+    height: 10px;
+}
+.x:hover {
+    background: color-mix(in srgb, currentColor 16%, transparent);
+}
+.notice:hover .x,
+.x:focus-visible {
+    opacity: 1;
+}
+.bye {
+    opacity: 0;
+    transform: translateX(40px);
+}
+@keyframes come {
+    from {
+        opacity: 0;
+        transform: translateX(90px);
+    }
+}
+@keyframes pop {
+    from {
+        transform: scale(0.5);
+    }
+}
+@media (prefers-reduced-motion: reduce) {
+    * {
+        animation: none !important;
+        transition: none !important;
+    }
+}
