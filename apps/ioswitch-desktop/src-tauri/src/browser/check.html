@@ -6,6 +6,13 @@
     // 核对页：查出口、网页语言、时区和 WebRTC，结果交回 IOSwitch 后自己关闭
     const C = __CONFIG__;
     const sleep = ms => new Promise(ok => setTimeout(ok, ms));
+    const local = (path, init = {}, ms = 3000) =>
+        fetch(path, { cache: "no-store", signal: AbortSignal.timeout(ms), ...init });
+    // 只记阶段名，不等结果也不抛错，供超时日志排查
+    const mark = name => {
+        fetch(`step/${name}`, { method: "POST", cache: "no-store" }).catch(() => {});
+    };
+    mark("script");
 
     let sequence = 0;
     /** 用 JSONP 问出口检测服务。超时作废后，迟到的回答不再理会 */
@@ -28,21 +35,30 @@
         });
 
     async function exit() {
-        const first = await ask();
-        if (!first.problem) return first;
-        // 连接刚断开时马上再连，多半还是断的
-        if (first.problem !== "timeout") await sleep(500);
-        return ask();
+        try {
+            const first = await ask();
+            if (!first.problem) return first;
+            mark("exit_retry");
+            // 连接刚断开时马上再连，多半还是断的
+            if (first.problem !== "timeout") await sleep(500);
+            return await ask();
+        } finally {
+            mark("exit");
+        }
     }
 
     /** Edge 刚打开时先读到旧的语言，几秒内才更新 */
     async function language() {
-        const end = performance.now() + 3000;
-        while (C.language && navigator.languages[0] !== C.language && performance.now() < end) await sleep(100);
-        const request = await (await fetch("language", { cache: "no-store" })).text();
-        // 这里读到的是浏览器菜单的语言
-        const menu = Intl.DateTimeFormat().resolvedOptions().locale;
-        return { languages: [...navigator.languages], request, menu };
+        try {
+            const end = performance.now() + 3000;
+            while (C.language && navigator.languages[0] !== C.language && performance.now() < end) await sleep(100);
+            const request = await (await local("language")).text();
+            // 这里读到的是浏览器菜单的语言
+            const menu = Intl.DateTimeFormat().resolvedOptions().locale;
+            return { languages: [...navigator.languages], request, menu };
+        } finally {
+            mark("language");
+        }
     }
 
     const zoneName = zone => new Intl.DateTimeFormat("en", { timeZone: zone }).resolvedOptions().timeZone;
@@ -57,40 +73,66 @@
         }
     }
 
-    const packets = async () => Number(await (await fetch("packets", { cache: "no-store" })).text());
+    const packets = async () => Number(await (await local("packets", {}, 2000)).text());
+    const within = (promise, ms) => Promise.race([promise, sleep(ms).then(() => null)]);
 
     /** 收集完还没有 UDP 候选、本机端口也没收到包，才算没有直连 */
     async function quiet() {
         if (!window.RTCPeerConnection) return true;
         const before = await packets();
         const peer = new RTCPeerConnection({ iceServers: [{ urls: `stun:127.0.0.1:${C.stun}` }] });
-        let udp = false;
-        peer.onicecandidate = event => (udp ||= event.candidate?.protocol === "udp");
-        peer.createDataChannel("check");
-        await peer.setLocalDescription(await peer.createOffer());
-        const end = performance.now() + 2000;
-        while (peer.iceGatheringState !== "complete" && !udp && performance.now() < end) await sleep(20);
-        const complete = peer.iceGatheringState === "complete";
-        peer.close();
-        return complete && !udp && (await packets()) === before;
+        try {
+            let udp = false;
+            peer.onicecandidate = event => (udp ||= event.candidate?.protocol === "udp");
+            peer.createDataChannel("check");
+            const offer = await within(peer.createOffer(), 2000);
+            if (!offer) return false;
+            const ready = await within(
+                peer.setLocalDescription(offer).then(() => true),
+                2000,
+            );
+            if (!ready) return false;
+            const end = performance.now() + 2000;
+            while (peer.iceGatheringState !== "complete" && !udp && performance.now() < end) await sleep(20);
+            const complete = peer.iceGatheringState === "complete";
+            return complete && !udp && (await packets()) === before;
+        } finally {
+            peer.close();
+        }
     }
 
     /** 自带的扩展有时比核对页晚生效，隔一会儿再测 */
     async function webrtc() {
         if (!C.stun) return null;
-        for (;;) {
-            if (await quiet()) return true;
-            if (Date.now() >= C.webrtc) return false;
-            await sleep(150);
+        try {
+            for (;;) {
+                if (await quiet()) return true;
+                if (Date.now() >= C.webrtc) return false;
+                await sleep(150);
+            }
+        } finally {
+            mark("webrtc");
         }
     }
 
     const quietly = promise => promise.catch(() => null);
 
+    async function submit(body) {
+        mark("report");
+        for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+                const reply = await local("report", { method: "POST", body }, 5000);
+                if (reply.ok) return;
+            } catch {}
+            if (attempt === 0) await sleep(200);
+        }
+        mark("report_error");
+    }
+
     (async () => {
         const [found, words, guarded] = await Promise.all([exit(), quietly(language()), quietly(webrtc())]);
         const body = JSON.stringify({ exit: found, language: words, timezone: timezone(), guarded });
-        await fetch("report", { method: "POST", body });
+        await submit(body);
         window.close();
     })();
 </script>

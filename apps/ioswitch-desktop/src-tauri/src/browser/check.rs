@@ -7,7 +7,7 @@ use std::{
     net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread,
@@ -185,11 +185,33 @@ pub struct Page {
     url: String,
     reports: Receiver<Report>,
     stop: Arc<AtomicBool>,
+    site: Arc<Site>,
 }
 
 impl Drop for Page {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+const STEP_SCRIPT: u32 = 1 << 0;
+const STEP_EXIT_RETRY: u32 = 1 << 1;
+const STEP_EXIT: u32 = 1 << 2;
+const STEP_LANGUAGE: u32 = 1 << 3;
+const STEP_WEBRTC: u32 = 1 << 4;
+const STEP_REPORT: u32 = 1 << 5;
+const STEP_REPORT_ERROR: u32 = 1 << 6;
+
+fn step_bit(name: &str) -> Option<u32> {
+    match name {
+        "script" => Some(STEP_SCRIPT),
+        "exit_retry" => Some(STEP_EXIT_RETRY),
+        "exit" => Some(STEP_EXIT),
+        "language" => Some(STEP_LANGUAGE),
+        "webrtc" => Some(STEP_WEBRTC),
+        "report" => Some(STEP_REPORT),
+        "report_error" => Some(STEP_REPORT_ERROR),
+        _ => None,
     }
 }
 
@@ -200,7 +222,17 @@ struct Site {
     /// 只认这个来源，防止别的网页借用户的浏览器访问
     host: String,
     page: String,
+    webrtc_enabled: bool,
     packets: AtomicU64,
+    accepted: AtomicU64,
+    empty_conns: AtomicU64,
+    page_gets: AtomicU64,
+    language_gets: AtomicU64,
+    packets_gets: AtomicU64,
+    report_bad: AtomicU64,
+    not_found: AtomicU64,
+    io_errors: AtomicU64,
+    steps: AtomicU32,
 }
 
 fn token() -> std::io::Result<String> {
@@ -245,7 +277,17 @@ impl Page {
             base,
             host,
             page: PAGE.replace("__CONFIG__", &config),
+            webrtc_enabled: plan.webrtc.is_some(),
             packets: AtomicU64::new(0),
+            accepted: AtomicU64::new(0),
+            empty_conns: AtomicU64::new(0),
+            page_gets: AtomicU64::new(0),
+            language_gets: AtomicU64::new(0),
+            packets_gets: AtomicU64::new(0),
+            report_bad: AtomicU64::new(0),
+            not_found: AtomicU64::new(0),
+            io_errors: AtomicU64::new(0),
+            steps: AtomicU32::new(0),
         });
         let stop = Arc::new(AtomicBool::new(false));
         if let Some(socket) = stun {
@@ -261,15 +303,18 @@ impl Page {
         }
         let (send, reports) = mpsc::channel();
         {
-            let stop = stop.clone();
+            let (site, stop) = (site.clone(), stop.clone());
             thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         // 浏览器会先开几条空连接，各用一个线程才不会堵住
                         Ok((stream, _)) => {
+                            site.accepted.fetch_add(1, Ordering::SeqCst);
                             let (site, send) = (site.clone(), send.clone());
                             thread::spawn(move || {
-                                let _ = answer(&site, stream, &send);
+                                if answer(&site, stream, &send).is_err() {
+                                    site.io_errors.fetch_add(1, Ordering::SeqCst);
+                                }
                             });
                         }
                         Err(_) => thread::sleep(POLL),
@@ -277,11 +322,87 @@ impl Page {
                 }
             });
         }
-        Ok(Self { url, reports, stop })
+        Ok(Self {
+            url,
+            reports,
+            stop,
+            site,
+        })
     }
 
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// 核对进行到哪一步，不含账号信息和一次性编号，写进诊断日志
+    pub fn progress(&self) -> String {
+        let accepted = self.site.accepted.load(Ordering::SeqCst);
+        let empty = self.site.empty_conns.load(Ordering::SeqCst);
+        let page = self.site.page_gets.load(Ordering::SeqCst);
+        let lang_reqs = self.site.language_gets.load(Ordering::SeqCst);
+        let packet_reqs = self.site.packets_gets.load(Ordering::SeqCst);
+        let report_bad = self.site.report_bad.load(Ordering::SeqCst);
+        let rejected = self.site.not_found.load(Ordering::SeqCst);
+        let io_errors = self.site.io_errors.load(Ordering::SeqCst);
+        let steps = self.site.steps.load(Ordering::SeqCst);
+        let has = |bit| steps & bit != 0;
+
+        let mut parts = vec![];
+        if page == 0 {
+            parts.push(format!("未连上核对页，连接={accepted}"));
+            if empty > 0 {
+                parts.push(format!("空连接={empty}"));
+            }
+        } else if !has(STEP_SCRIPT) {
+            parts.push("已打开核对页，脚本未运行".into());
+        } else {
+            let mut done = vec![];
+            let mut pending = vec![];
+            if has(STEP_EXIT) {
+                done.push("出口".to_string());
+            } else if has(STEP_EXIT_RETRY) {
+                pending.push("出口（重试中）".to_string());
+            } else {
+                pending.push("出口".to_string());
+            }
+            if has(STEP_LANGUAGE) {
+                done.push("语言".to_string());
+            } else if lang_reqs > 0 {
+                pending.push("语言（已请求）".to_string());
+            } else {
+                pending.push("语言".to_string());
+            }
+            if self.site.webrtc_enabled {
+                if has(STEP_WEBRTC) {
+                    done.push("WebRTC".to_string());
+                } else if packet_reqs > 0 {
+                    pending.push(format!("WebRTC（查包={packet_reqs}）"));
+                } else {
+                    pending.push("WebRTC".to_string());
+                }
+            }
+            parts.push("已打开核对页".into());
+            if !done.is_empty() {
+                parts.push(format!("已完成：{}", done.join("、")));
+            }
+            if !pending.is_empty() {
+                parts.push(format!("未完成：{}", pending.join("、")));
+            }
+            if report_bad > 0 {
+                parts.push("交回结果格式不对".into());
+            } else if has(STEP_REPORT_ERROR) {
+                parts.push("交回结果失败".into());
+            } else if has(STEP_REPORT) {
+                parts.push("正在交回结果".into());
+            }
+        }
+        if rejected > 0 {
+            parts.push(format!("拒绝={rejected}"));
+        }
+        if io_errors > 0 {
+            parts.push(format!("读写出错={io_errors}"));
+        }
+        parts.join("，")
     }
 
     /// 等到结果返回 `Some`。没等到时返回空，可以接着等
@@ -293,9 +414,13 @@ impl Page {
 fn answer(site: &Site, stream: TcpStream, send: &Sender<Report>) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut reader = BufReader::new(stream.try_clone()?.take(64 * 1024));
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    if reader.read_line(&mut line)? == 0 {
+        site.empty_conns.fetch_add(1, Ordering::SeqCst);
+        return Ok(());
+    }
     let mut parts = line.split_whitespace();
     let (method, path) = (
         parts.next().unwrap_or_default().to_owned(),
@@ -319,13 +444,34 @@ fn answer(site: &Site, stream: TcpStream, send: &Sender<Report>) -> std::io::Res
     }
     let rest = path.strip_prefix(&site.base).filter(|_| host == site.host);
     let (code, kind, body) = match (method.as_str(), rest) {
-        ("GET", Some("")) => (200, "text/html; charset=utf-8", site.page.clone()),
-        ("GET", Some("language")) => (200, "text/plain", language),
-        ("GET", Some("packets")) => (
-            200,
-            "text/plain",
-            site.packets.load(Ordering::SeqCst).to_string(),
-        ),
+        ("GET", Some("")) => {
+            site.page_gets.fetch_add(1, Ordering::SeqCst);
+            (200, "text/html; charset=utf-8", site.page.clone())
+        }
+        ("GET", Some("language")) => {
+            site.language_gets.fetch_add(1, Ordering::SeqCst);
+            (200, "text/plain", language)
+        }
+        ("GET", Some("packets")) => {
+            site.packets_gets.fetch_add(1, Ordering::SeqCst);
+            (
+                200,
+                "text/plain",
+                site.packets.load(Ordering::SeqCst).to_string(),
+            )
+        }
+        ("POST", Some(step)) if step.starts_with("step/") => {
+            match step.strip_prefix("step/").and_then(step_bit) {
+                Some(bit) => {
+                    site.steps.fetch_or(bit, Ordering::SeqCst);
+                    (204, "text/plain", String::new())
+                }
+                None => {
+                    site.not_found.fetch_add(1, Ordering::SeqCst);
+                    (404, "text/plain", String::new())
+                }
+            }
+        }
         ("POST", Some("report")) if length <= REPORT_LIMIT => {
             let mut body = vec![0; length];
             reader.read_exact(&mut body)?;
@@ -334,10 +480,20 @@ fn answer(site: &Site, stream: TcpStream, send: &Sender<Report>) -> std::io::Res
                     let _ = send.send(report);
                     (200, "text/plain", String::new())
                 }
-                Err(_) => (400, "text/plain", String::new()),
+                Err(_) => {
+                    site.report_bad.fetch_add(1, Ordering::SeqCst);
+                    (400, "text/plain", String::new())
+                }
             }
         }
-        _ => (404, "text/plain", String::new()),
+        ("POST", Some("report")) => {
+            site.report_bad.fetch_add(1, Ordering::SeqCst);
+            (400, "text/plain", String::new())
+        }
+        _ => {
+            site.not_found.fetch_add(1, Ordering::SeqCst);
+            (404, "text/plain", String::new())
+        }
     };
     let mut stream = stream;
     write!(
@@ -458,5 +614,78 @@ mod tests {
         // 别的网站把域名解析到本机时，来源对不上
         assert!(get("evil.test", &path).starts_with("HTTP/1.1 404"));
         assert!(page.wait(Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn progress_tracks_steps_without_leaking_token() {
+        let page = Page::open(&Plan {
+            exit_url: "https://exit.test/ip",
+            request: Duration::from_secs(1),
+            language: None,
+            timezone: None,
+            webrtc: Some(Duration::from_secs(5)),
+        })
+        .unwrap();
+        let host = page.url().split('/').nth(2).unwrap().to_owned();
+        let base = page.url().split_once(&host).unwrap().1.to_owned();
+        let token = base.trim_matches('/');
+        let send = |req_host: &str, method: &str, path: &str| {
+            let mut stream = TcpStream::connect(&host).unwrap();
+            write!(
+                stream,
+                "{method} {path} HTTP/1.1\r\nHost: {req_host}\r\n\r\n"
+            )
+            .unwrap();
+            let mut text = String::new();
+            stream.read_to_string(&mut text).unwrap();
+            text
+        };
+
+        assert_eq!(page.progress(), "未连上核对页，连接=0");
+        // 空连接不算打开了核对页
+        drop(TcpStream::connect(&host).unwrap());
+        thread::sleep(Duration::from_millis(30));
+        assert!(
+            page.progress().contains("未连上核对页"),
+            "{}",
+            page.progress()
+        );
+
+        assert!(send(&host, "GET", &base).starts_with("HTTP/1.1 200"));
+        assert_eq!(page.progress(), "已打开核对页，脚本未运行");
+
+        // 非法阶段名和错误来源都被拒绝
+        assert!(send(&host, "POST", &format!("{base}step/unknown")).starts_with("HTTP/1.1 404"));
+        assert!(
+            send("evil.test", "POST", &format!("{base}step/script")).starts_with("HTTP/1.1 404")
+        );
+
+        assert!(send(&host, "POST", &format!("{base}step/script")).starts_with("HTTP/1.1 204"));
+        assert!(send(&host, "POST", &format!("{base}step/exit_retry")).starts_with("HTTP/1.1 204"));
+        assert!(send(&host, "POST", &format!("{base}step/language")).starts_with("HTTP/1.1 204"));
+        assert!(send(&host, "GET", &format!("{base}packets")).starts_with("HTTP/1.1 200"));
+        let mid = page.progress();
+        assert!(mid.contains("已完成：语言"), "{mid}");
+        assert!(
+            mid.contains("未完成：出口（重试中）、WebRTC（查包=1）"),
+            "{mid}"
+        );
+        assert!(mid.contains("拒绝=2"), "{mid}");
+        assert!(!mid.contains(token), "泄露了一次性编号：{mid}");
+
+        assert!(send(&host, "POST", &format!("{base}step/exit")).starts_with("HTTP/1.1 204"));
+        assert!(send(&host, "POST", &format!("{base}step/webrtc")).starts_with("HTTP/1.1 204"));
+        assert!(send(&host, "POST", &format!("{base}step/report")).starts_with("HTTP/1.1 204"));
+        assert!(
+            page.progress().contains("正在交回结果"),
+            "{}",
+            page.progress()
+        );
+        assert!(
+            send(&host, "POST", &format!("{base}step/report_error")).starts_with("HTTP/1.1 204")
+        );
+        let end = page.progress();
+        assert!(end.contains("交回结果失败"), "{end}");
+        assert!(!end.contains(token), "泄露了一次性编号：{end}");
     }
 }
