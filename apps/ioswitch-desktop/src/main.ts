@@ -20,6 +20,7 @@ import { bindLimits, bindTips, morph, placeMenu } from "./dom";
 import { needsNode, plainError } from "./errors";
 import { offerAtStart, offerFence } from "./fence";
 import { googleChip, googleDownChip, googleSection } from "./google";
+import { askLan, bindLan } from "./lan";
 import {
     bindProxies,
     delayTag,
@@ -905,6 +906,7 @@ function applySnapshot(next: Snapshot, force: boolean) {
     drawChecks(next);
     reportFailures(next);
     askLink(next);
+    askLan(next);
     reportOutside(next);
     offerAtStart(next.block_claude === null, () => void refresh(true).then(() => toast("已安装断网保护")));
 }
@@ -1130,6 +1132,7 @@ function bindEvents() {
     bindProxies({ snapshot: () => S.snapshot, refresh: () => refresh(true) });
     bindProtection({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
     bindSettings({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
+    bindLan({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
 
     document.addEventListener("click", event => {
         const target = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-action]");

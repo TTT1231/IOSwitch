@@ -60,6 +60,18 @@ use windows_sys::Win32::{
 
 use crate::fence;
 
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtResumeProcess(process: HANDLE) -> i32;
+    fn NtQueryInformationProcess(
+        process: HANDLE,
+        class: i32,
+        buffer: *mut core::ffi::c_void,
+        length: u32,
+        needed: *mut u32,
+    ) -> i32;
+}
+
 /// 提权运行的程序都是几下就做完的
 const ELEVATED_LIMIT_MS: u32 = 15_000;
 
@@ -166,6 +178,25 @@ impl Process {
         Ok((u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime))
     }
 
+    /// 启动它的进程，已经退出的没有。比 [`parent_of`] 快得多
+    pub fn parent(&self) -> Option<Self> {
+        const BASIC: i32 = 0;
+        let mut basic = [0usize; 6];
+        // SAFETY: 缓冲区和 PROCESS_BASIC_INFORMATION 一样大
+        let status = unsafe {
+            NtQueryInformationProcess(
+                self.raw(),
+                BASIC,
+                basic.as_mut_ptr().cast(),
+                size_of_val(&basic) as u32,
+                &mut 0,
+            )
+        };
+        let parent = Self::open_query((status >= 0).then_some(basic[5] as u32)?).ok()?;
+        // 进程号会重复用，比它晚的不是启动它的
+        (parent.created().ok()? <= self.created().ok()?).then_some(parent)
+    }
+
     pub fn session(&self) -> io::Result<u32> {
         session_of(self.pid)
     }
@@ -214,6 +245,12 @@ impl Process {
         // SAFETY: 句柄具有结束权限；失败时进程多半已经退出
         unsafe { TerminateProcess(self.raw(), code) };
     }
+}
+
+/// 让停住的进程接着运行，停过几次就要调用几次
+pub(crate) fn resume(process: &Process) {
+    // SAFETY: 句柄具有挂起和恢复的权限
+    unsafe { NtResumeProcess(process.raw()) };
 }
 
 pub fn session_of(pid: u32) -> io::Result<u32> {

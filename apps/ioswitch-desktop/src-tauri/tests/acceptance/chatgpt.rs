@@ -79,6 +79,9 @@ impl Apps {
         let profile = core.create_profile("工作", &proxy, "出口").unwrap();
         core.activate(&profile).unwrap();
         core.watch_outside();
+        if !real {
+            core.trust_device(&lan_ip().to_string()).unwrap();
+        }
         Self {
             core,
             profile,
@@ -122,7 +125,7 @@ impl Apps {
     }
 }
 
-/// 几个账号同时开，各用各的数据，都带断网标记，窗口里的网页经档案打开，局域网的直接连；再点回到原来的；停一个不影响另一个
+/// 几个账号同时开，各用各的数据，都带断网标记，窗口里的网页经档案打开，信任的局域网设备直接连；再点回到原来的；停一个不影响另一个
 #[test]
 fn chatgpt_runs_once_per_account_side_by_side() {
     let apps = Apps::new(false);

@@ -1,5 +1,6 @@
 //! 单档案网络：生成 Mihomo 配置、管理内核和受管应用。
 
+pub(crate) mod adapters;
 mod alert;
 mod antigravity;
 mod browser;
@@ -48,7 +49,9 @@ pub(crate) use config::WEB_HOST;
 pub use config::render;
 pub(crate) use desktop::scheme;
 pub use desktop::{DesktopState, Guard, Launch as DesktopLaunch, Options as DesktopOptions};
-use ioswitch_terminal::fence::{Fence, Problem, Watch, claude_blocked};
+use ioswitch_terminal::fence::{Fence, Problem, Watch, claude_blocked, request_trust};
+use ioswitch_terminal::lan::{Net, is_lan};
+use ioswitch_terminal::process::Refused;
 pub use ioswitch_terminal::protocol::Shell;
 use ioswitch_terminal::zone::Keeper;
 use process::{Apps, Job};
@@ -188,7 +191,15 @@ pub struct Settings {
     pub agy: Option<(PathBuf, Vec<OsString>)>,
     /// 改 Windows 的时区。为空时不改，测试不能动电脑的时区
     pub zone: Option<Arc<Keeper>>,
+    /// 改断网保护里信任的设备，会请管理员确认
+    pub lan_rule: LanRule,
+    /// 这台电脑自己的地址，用它连自己不算局域网
+    pub own_ips: Arc<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>,
 }
+
+pub type LanRule = Arc<dyn Fn(&Path, Net, bool) -> Result<(), Refused> + Send + Sync>;
+/// 要连的设备还没信任
+pub type LanAsker = Arc<dyn Fn(Ipv4Addr) + Send + Sync>;
 
 impl Settings {
     pub fn new(core: PathBuf, runtime_dir: PathBuf, log_file: PathBuf) -> Self {
@@ -236,6 +247,8 @@ impl Settings {
             antigravity_service: None,
             agy: None,
             zone: None,
+            lan_rule: Arc::new(request_trust),
+            own_ips: Arc::new(|| adapters::all().iter().map(|own| own.ip).collect()),
         }
     }
 }
@@ -429,6 +442,9 @@ struct Shared {
     ipapi_key: Mutex<Option<String>>,
     /// 网页版拒绝跟踪域名。切换和启动时写规则都先锁它再锁 `inner`
     block_trackers: Mutex<bool>,
+    /// 局域网里信任的设备。加锁的顺序同上
+    trusted: Mutex<Vec<Net>>,
+    lan_asker: Arc<Mutex<Option<LanAsker>>>,
     /// 激活、停止和故障清理互斥，同一时间只运行一个流程
     flow: Mutex<()>,
     inner: Mutex<Inner>,
@@ -663,6 +679,8 @@ impl Manager {
             known_proxies: Mutex::new(known),
             ipapi_key: Mutex::new(None),
             block_trackers: Mutex::new(true),
+            trusted: Mutex::default(),
+            lan_asker: Arc::default(),
             flow: Mutex::new(()),
             inner: Mutex::new(inner),
             quitting: AtomicBool::new(false),
@@ -728,6 +746,38 @@ impl Manager {
             }
         }
         *block = on;
+        Ok(())
+    }
+
+    pub fn set_lan_asker(&self, asker: LanAsker) {
+        *lock(&self.0.lan_asker) = Some(asker);
+    }
+
+    pub fn own_ips(&self) -> Vec<Ipv4Addr> {
+        (self.0.settings.own_ips)()
+    }
+
+    /// 换局域网里信任的设备。运行中的内核马上换上，不重启；没换成就保持原样
+    pub fn set_trusted(&self, nets: Vec<Net>) -> Result<(), Error> {
+        let shared = &self.0;
+        let mut trusted = lock(&shared.trusted);
+        let running = lock(&shared.inner).session.as_ref().map(|session| {
+            (
+                session.endpoint,
+                session.secret.clone(),
+                session.dir.clone(),
+            )
+        });
+        if let Some((at, secret, dir)) = running
+            && let Err(error) = switch_trusted(at, &secret, &dir, &shared.reachable(&nets))
+        {
+            let same = |session: &Session| session.endpoint == at;
+            if lock(&shared.inner).session.as_ref().is_some_and(same) {
+                let _ = switch_trusted(at, &secret, &dir, &shared.reachable(&trusted));
+                return Err(error);
+            }
+        }
+        *trusted = nets;
         Ok(())
     }
 
@@ -2033,6 +2083,9 @@ impl Shared {
         // 启动途中可能切换过，锁到会话登记好，之后的切换才找得到它
         let block = lock(&self.block_trackers);
         switch_trackers(endpoint, &session.secret, &session.dir, *block)?;
+        let trusted = lock(&self.trusted);
+        let nets = self.reachable(&trusted);
+        switch_trusted(endpoint, &session.secret, &session.dir, &nets)?;
         open_gate(&session)?;
         let mut inner = lock(&self.inner);
         self.not_quitting()?;
@@ -2072,6 +2125,13 @@ impl Shared {
             }
         }
         Err(Error::Core(last))
+    }
+
+    /// 内核放行的局域网地址：信任的，和这台电脑自己的
+    fn reachable(&self, trusted: &[Net]) -> Vec<Net> {
+        let own = (self.settings.own_ips)();
+        let own = own.into_iter().filter_map(Net::one);
+        trusted.iter().copied().chain(own).collect()
     }
 
     /// 取两个空闲端口，避开已知代理和上一轮用过的端口
@@ -2139,6 +2199,7 @@ impl Shared {
         let _ = fs::remove_file(dir.join("cache.db"));
         config::write_gate(dir, false)?;
         config::write_trackers(dir, *lock(&self.block_trackers))?;
+        config::write_trusted(dir, &self.reachable(&lock(&self.trusted)))?;
         let file = dir.join(store::ACTIVE);
         store::replace(&file, text)?;
 
@@ -2171,12 +2232,22 @@ impl Shared {
             .iter()
             .any(|hop| hop.subscription.is_some())
             .then(|| recorder.clone());
+        let asker = self.lan_asker.clone();
         let log_thread = Some(
             thread::Builder::new()
-                .spawn(move || match filtered {
-                    // 网络错误可能带完整的订阅 URL，先脱敏再落盘
-                    Some(recorder) => write_provider_log(reader, log, Some(&recorder)),
-                    None => write_log(reader, log),
+                .spawn(move || {
+                    let see = |line: &str| {
+                        if let Some(ip) = config::refused_lan(line)
+                            && let Some(ask) = &*lock(&asker)
+                        {
+                            ask(ip);
+                        }
+                    };
+                    match filtered {
+                        // 网络错误可能带完整的订阅 URL，先脱敏再落盘
+                        Some(recorder) => write_provider_log(reader, log, Some(&recorder), see),
+                        None => write_log(reader, log, see),
+                    }
                 })
                 .map_err(core_error)?,
         );
@@ -2330,8 +2401,9 @@ fn exit_name(profile: &Profile) -> String {
         .into()
 }
 
-fn write_log(reader: impl Read, mut log: impl Write) {
+fn write_log(reader: impl Read, mut log: impl Write, see: impl Fn(&str)) {
     for mut line in BufReader::new(reader).split(b'\n').map_while(Result::ok) {
+        see(&String::from_utf8_lossy(&line));
         line.push(b'\n');
         let _ = log.write_all(&line);
     }
@@ -2341,9 +2413,11 @@ fn write_provider_log(
     reader: impl Read,
     mut log: impl Write,
     recorder: Option<&subscription::Recorder>,
+    see: impl Fn(&str),
 ) {
     for bytes in BufReader::new(reader).split(b'\n').map_while(Result::ok) {
         let line = String::from_utf8_lossy(&bytes);
+        see(&line);
         // 订阅解析失败还可能回显原文。保留转发和 DoH 诊断，不保存下载器的详细报错。
         let safe = if line.contains("[Provider]")
             || line.contains("profile-provider-")
@@ -3048,6 +3122,19 @@ fn switch_trackers(at: Endpoint, secret: &str, dir: &Path, block: bool) -> Resul
     Ok(())
 }
 
+/// 换上局域网里信任的设备。规则只管新连接，不再信任的要断开
+fn switch_trusted(at: Endpoint, secret: &str, dir: &Path, nets: &[Net]) -> Result<(), Error> {
+    let count = config::write_trusted(dir, nets)?;
+    if !reload_rules(at, secret, config::TRUSTED, count)? {
+        return Err(Error::Core("内核没有换上信任的设备".into()));
+    }
+    close_connections(at, secret, |item| {
+        let ip = item["metadata"]["destinationIP"].as_str();
+        ip.and_then(|ip| ip.parse().ok())
+            .is_some_and(|ip| is_lan(ip) && !nets.iter().any(|net| net.contains(ip)))
+    })
+}
+
 fn forwards(proxy_port: u16) -> std::io::Result<bool> {
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     target.set_nonblocking(true)?;
@@ -3301,7 +3388,7 @@ mod tests {
                 "level=error msg=\"[Provider] profile-provider-1 pull error: {message}\"\n"
             );
             let mut out = vec![];
-            write_provider_log(line.as_bytes(), &mut out, None);
+            write_provider_log(line.as_bytes(), &mut out, None, |_| {});
             let safe = String::from_utf8(out).unwrap();
             assert!(safe.contains(&format!("class={class}")));
             assert!(
@@ -3321,7 +3408,7 @@ mod tests {
             "[DNS] resolve example.test A from https://1.1.1.1/dns-query\n"
         );
         let mut log = vec![];
-        write_provider_log(lines.as_bytes(), &mut log, None);
+        write_provider_log(lines.as_bytes(), &mut log, None, |_| {});
         let log = String::from_utf8(log).unwrap();
         assert!(!log.contains("private") && !log.contains("secret"));
         assert!(log.contains("订阅更新异常"));

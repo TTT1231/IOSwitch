@@ -20,7 +20,7 @@ use super::{
 };
 
 /// 第一次启动后一直开着；再启动只记下链接就退出，和真的一样。放了 `home` 就像 Code 页那样，
-/// 在用户目录里启动 Claude Code，放了 `project` 就在别的文件夹里。放了 `astray` 就不认指定的数据目录
+/// 在用户目录里启动 Claude Code，放了 `project` 就在别的文件夹里。放了 `run.cmd` 就由它自己执行。放了 `astray` 就不认指定的数据目录
 pub(super) fn stand_in(world: &World) -> DesktopOptions {
     let app = world.dir.join("claude-app.cmd");
     let code = world.dir.join(r"code\claude.exe");
@@ -37,6 +37,7 @@ pub(super) fn stand_in(world: &World) -> DesktopOptions {
          @start \"\" \"{edge}\" \"--user-data-dir=%data%\" --no-first-run \
          --proxy-server=http://127.0.0.1:9 --window-position=-32000,-32000 about:blank\r\n\
          :next\r\n\
+         @if exist \"%own%\\run.cmd\" (ren \"%own%\\run.cmd\" ran.cmd & call \"%own%\\ran.cmd\")\r\n\
          @for %%f in (home project) do @if exist \"%own%\\%%f\" call :code %%f\r\n\
          @ping -n 2 127.0.0.1 > nul\r\n\
          @goto next\r\n\
@@ -108,6 +109,41 @@ fn claude_keeps_accounts_apart() {
     assert!(!cowork(&apps, &ids[0]).exists() && cowork(&apps, &ids[1]).exists());
     core.delete_profile(&apps.profile).unwrap();
     assert!(!cowork(&apps, &ids[1]).exists());
+}
+
+/// 它自带的 SSH 和 WSL 会把 Claude Code 放到别处跑：一启动就拦下，来不及连上，弹窗说一声
+#[test]
+fn claude_does_not_work_on_other_machines() {
+    let apps = Apps::with(|world| world.settings.claude = stand_in(world));
+    let notices = Notices::watch(&apps.core);
+    let id = apps.add(Platform::Claude, "一号");
+    apps.core.open_desktop(&id).unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let port = server.local_addr().unwrap().port();
+    // 换个名字的 Cmd，真的运行起来会留下文件
+    let wsl = apps.world.dir.join("wsl.exe");
+    fs::copy(cmd(), &wsl).unwrap();
+    let ran = apps.world.dir.join("wsl-ran.txt");
+    let done = apps.world.dir.join("done.txt");
+    let run = format!(
+        "@%SystemRoot%\\System32\\OpenSSH\\ssh.exe -F NUL -o BatchMode=yes -p {port} x@127.0.0.1\r\n\
+         @\"{}\" /d /c \"ping -n 2 127.0.0.1 >nul & echo x> {}\"\r\n\
+         @echo x> \"{}\"\r\n",
+        wsl.display(),
+        ran.display(),
+        done.display()
+    );
+    fs::write(apps.dir(&id).join("run.cmd"), run).unwrap();
+    assert!(wait_long(|| done.exists()), "应用卡住了");
+    let told = |wsl| Notice::Remote {
+        platform: Platform::Claude,
+        wsl,
+    };
+    notices.expect(&[told(false), told(true)]);
+    assert!(server.accept().is_err(), "已经连上了");
+    assert!(!ran.exists(), "真的运行起来了");
+    assert_eq!(apps.open_ones(), [id], "应用也被关了");
 }
 
 /// 网页版里点了「打开 Claude」：商店应用由 Windows 启动，不在浏览器的作业里。是 Claude 账号就把链接

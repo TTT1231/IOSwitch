@@ -6,9 +6,11 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
 };
+
+use crate::lan::is_lan;
 
 /// `cli/ssh` 里替换的程序
 pub const NAMES: [&str; 3] = ["ssh", "scp", "sftp"];
@@ -38,6 +40,12 @@ const RELAYS: [&str; 6] = [
 /// `cli/ssh`，和 ioswitch.exe 放在一起
 pub fn dir(cli: &Path) -> PathBuf {
     cli.with_file_name("ssh")
+}
+
+/// 是 `cli/ssh`
+pub(crate) fn is_dir(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|name| name == "ssh")
+        && dir.with_file_name("ioswitch.exe").is_file()
 }
 
 /// Git Bash 的 PATH 里用的写法：`C:\a` 写成 `/c/a`
@@ -232,6 +240,11 @@ struct Parsed {
     offline: bool,
 }
 
+/// 只看版本和配置，不联网
+pub fn offline(args: &[OsString]) -> bool {
+    parse(args).offline
+}
+
 fn parse(args: &[OsString]) -> Parsed {
     let mut parsed = Parsed::default();
     let mut host = false;
@@ -254,7 +267,7 @@ fn parse(args: &[OsString]) -> Parsed {
         let mut value = None;
         for (at, flag) in text[1..].char_indices() {
             if !WITH_VALUE.contains(flag) {
-                parsed.offline |= flag == 'V';
+                parsed.offline |= "GV".contains(flag);
                 flags.push(flag);
                 continue;
             }
@@ -309,17 +322,24 @@ fn setting<'a>(shown: &'a str, name: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty() && *value != "none")
 }
 
-/// 本机和局域网地址。档案会拒绝它们，SSH 不走档案
-fn is_local(ip: IpAddr) -> bool {
+enum Place {
+    /// 不经过档案，直接连
+    Here,
+    /// 局域网，要先信任。IPv6 的档案不支持，没有地址
+    Lan(Option<Ipv4Addr>),
+    Outside,
+}
+
+fn place(ip: IpAddr) -> Place {
+    let ip = match ip {
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), Into::into),
+        ip => ip,
+    };
     match ip {
-        IpAddr::V4(ip) => {
-            let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
-            ip.is_loopback() || ip.is_private() || ip.is_link_local() || shared
-        }
-        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
-            Some(ip) => is_local(ip.into()),
-            None => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
-        },
+        ip if ip.is_loopback() => Place::Here,
+        IpAddr::V4(ip) if is_lan(ip) => Place::Lan(Some(ip)),
+        IpAddr::V6(ip) if ip.is_unique_local() || ip.is_unicast_link_local() => Place::Lan(None),
+        _ => Place::Outside,
     }
 }
 
@@ -381,13 +401,15 @@ pub struct Tools<'a> {
     pub proxy: &'a str,
 }
 
-/// 给 ssh 的参数加上档案代理。`query` 用 `ssh -G` 查用户的配置，`lookup` 在本机解析名字。
-/// 加在最前面的 ProxyCommand 优先于配置文件里的 ProxyCommand 和 ProxyJump
+/// 给 ssh 的参数加上档案代理。`query` 用 `ssh -G` 查用户的配置，`lookup` 在本机解析名字，
+/// `permit` 问用户信不信任局域网里的这台设备。局域网也经过档案的入口，由内核直接连：断网保护不让
+/// ssh 自己连出去。加在最前面的 ProxyCommand 优先于配置文件里的 ProxyCommand 和 ProxyJump
 pub fn plan(
     args: &[OsString],
     tools: &Tools,
     query: impl FnOnce() -> Option<String>,
     lookup: impl FnOnce(&str) -> Option<IpAddr>,
+    permit: impl FnOnce(Ipv4Addr) -> Result<(), String>,
 ) -> Result<Vec<OsString>, String> {
     let parsed = parse(args);
     if parsed.offline || parsed.explicit {
@@ -420,14 +442,26 @@ pub fn plan(
     }
     let host = setting(&shown, "hostname").unwrap_or_default();
     let literal = host.trim_matches(['[', ']']).parse::<IpAddr>().ok();
-    match literal {
-        Some(ip) if is_local(ip) => Ok(args.to_vec()),
-        // hosts 文件里的短名可能指向外网，按解析出的地址决定；解析不了让 ssh 自己报错
-        None if is_local_name(host) => match lookup(host) {
-            Some(ip) if !is_local(ip) => with(tunnel(&ip.to_string())?),
-            _ => Ok(args.to_vec()),
+    let named = literal.is_none() && is_local_name(host);
+    // hosts 文件里的短名可能指向外网，按解析出的地址决定；解析不了让 ssh 自己报错
+    let ip = match literal {
+        None if named => match lookup(host) {
+            Some(ip) => Some(ip),
+            None => return Ok(args.to_vec()),
         },
-        _ => with(tunnel("%h")?),
+        literal => literal,
+    };
+    match ip.map_or(Place::Outside, place) {
+        Place::Here => Ok(args.to_vec()),
+        Place::Lan(Some(ip)) => {
+            permit(ip)?;
+            with(tunnel(&ip.to_string())?)
+        }
+        Place::Lan(None) => Err("局域网里的设备只能用 IPv4 地址连".into()),
+        Place::Outside => match ip.filter(|_| named) {
+            Some(ip) => with(tunnel(&ip.to_string())?),
+            None => with(tunnel("%h")?),
+        },
     }
 }
 
@@ -447,11 +481,17 @@ mod tests {
     }
 
     fn planned(args: &[&str], shown: &str) -> Vec<String> {
-        plan(&os(args), &TOOLS, || Some(shown.into()), |_| None)
-            .unwrap()
-            .into_iter()
-            .map(|arg| arg.into_string().unwrap())
-            .collect()
+        plan(
+            &os(args),
+            &TOOLS,
+            || Some(shown.into()),
+            |_| None,
+            |ip| panic!("不该问 {ip}"),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|arg| arg.into_string().unwrap())
+        .collect()
     }
 
     #[test]
@@ -467,18 +507,39 @@ mod tests {
 
     #[test]
     fn local_hosts_stay_direct() {
-        for host in [
-            "127.0.0.1",
-            "192.168.1.9",
-            "10.0.0.1",
-            "100.64.0.1",
-            "::1",
-            "fd00::1",
-            "nas.local",
-        ] {
+        // 最后一个解析不了，让 ssh 自己报错
+        for host in ["127.0.0.1", "::1", "nas.local"] {
             let shown = format!("hostname {host}\nproxycommand connect -S 127.0.0.1:1 %h %p\n");
             assert_eq!(planned(&["x"], &shown), ["x"], "{host}");
         }
+    }
+
+    /// 局域网的先问信不信任，不信任就不连
+    #[test]
+    fn lan_hosts_need_the_users_word() {
+        let run = |host: &str, answer: Result<(), String>| {
+            let mut asked = None;
+            let shown = format!("hostname {host}\nproxycommand connect -S 127.0.0.1:1 %h %p\n");
+            let done = plan(
+                &os(&["x"]),
+                &TOOLS,
+                || Some(shown),
+                |_| None,
+                |ip| {
+                    asked = Some(ip.to_string());
+                    answer
+                },
+            );
+            (asked, done)
+        };
+        for host in ["192.168.1.9", "10.0.0.1", "100.64.0.1", "169.254.1.1"] {
+            let (asked, done) = run(host, Ok(()));
+            assert_eq!(asked.as_deref(), Some(host));
+            assert_eq!(done.unwrap()[1], *TUNNELED.replace("%h", host));
+        }
+        assert_eq!(run("192.168.1.9", Err("不行".into())).1, Err("不行".into()));
+        let (asked, done) = run("fd00::1", Ok(()));
+        assert!(asked.is_none() && done.unwrap_err().contains("IPv4"));
     }
 
     /// 短名在本机解析：指向外网的照样走档案，直接用解析出的地址
@@ -491,10 +552,15 @@ mod tests {
                 &TOOLS,
                 || Some("hostname vps\n".into()),
                 |host| (host == "vps").then_some(ip),
+                |_| Ok(()),
             )
             .unwrap()
         };
-        assert_eq!(run("192.168.1.9"), os(&["vps"]));
+        assert_eq!(run("127.0.0.1"), os(&["vps"]));
+        assert_eq!(
+            run("192.168.1.9")[1],
+            *TUNNELED.replace("%h", "192.168.1.9")
+        );
         assert_eq!(
             run("203.0.113.7")[1],
             *TUNNELED.replace("%h", "203.0.113.7")
@@ -554,6 +620,7 @@ mod tests {
             &TOOLS,
             || Some("proxyjump $(calc)@b\n".into()),
             |_| None,
+            |_| Ok(()),
         );
         assert!(bad.is_err());
     }
@@ -561,7 +628,7 @@ mod tests {
     /// 查不到配置也不能直连；只查信息的命令原样执行
     #[test]
     fn unknown_config_still_uses_the_profile() {
-        let run = |args: &[&str]| plan(&os(args), &TOOLS, || None, |_| None).unwrap();
+        let run = |args: &[&str]| plan(&os(args), &TOOLS, || None, |_| None, |_| Ok(())).unwrap();
         assert_eq!(run(&["x"]), os(&["-o", TUNNELED, "x"]));
         assert_eq!(run(&["-V"]), os(&["-V"]));
         assert_eq!(run(&["-Q", "key"]), os(&["-Q", "key"]));

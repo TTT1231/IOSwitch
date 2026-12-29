@@ -297,6 +297,10 @@ export interface Snapshot {
     }[];
     /** 终端里打开的网页，等用户选账号。认不出平台时 `kind` 为空，只是打开浏览器时 `host` 是空的 */
     link: { seq: number; host: string; path: string; kind: Platform | null } | null;
+    /** 局域网里信任的设备 */
+    trusted: Device[];
+    /** 终端或桌面应用要连局域网里的一台设备，等用户决定 */
+    lan: ({ seq: number } & Device) | null;
     /** 最近一次拦下从外面打开的桌面应用，`seq` 递增 */
     outside: { seq: number; kind: Platform } | null;
     /** 拦不拦从外面打开的 */
@@ -305,6 +309,13 @@ export interface Snapshot {
     guard_claude: boolean;
     /** 账号的登录和额度，按账号编号 */
     quotas: Record<string, Quota>;
+}
+
+export interface Device {
+    /** IP，本机虚拟机是整个网段 */
+    net: string;
+    /** 本机虚拟机的名字 */
+    name?: string;
 }
 
 export interface Quota {

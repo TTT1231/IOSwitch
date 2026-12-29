@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ioswitch_terminal::remote::Way;
 use serde::Serialize;
 
 use crate::{
@@ -43,6 +44,8 @@ pub enum Notice {
     Unfit { platforms: Vec<Platform> },
     /// 节点恢复了
     Back,
+    /// 拦下了桌面应用自带的 SSH 或 WSL 功能
+    Remote { platform: Platform, wsl: bool },
 }
 
 /// 点了弹窗打开哪一页，和界面的 `Page` 一致
@@ -58,13 +61,18 @@ impl Notice {
     fn stay(&self) -> Option<Duration> {
         match self {
             Self::Closed { .. } | Self::Left | Self::App | Self::Bare => None,
-            Self::Cut | Self::Unfit { .. } => Some(Duration::from_secs(8)),
+            Self::Cut | Self::Unfit { .. } | Self::Remote { .. } => Some(Duration::from_secs(8)),
             Self::Back => Some(Duration::from_secs(5)),
         }
     }
 
     fn severe(&self) -> bool {
         self.stay().is_none()
+    }
+
+    /// IOSwitch 窗口开着时也弹：用户正看着那个应用
+    fn elsewhere(&self) -> bool {
+        matches!(self, Self::Remote { .. })
     }
 
     /// 全屏时也马上弹：要用户现在就动手
@@ -190,7 +198,7 @@ impl Desk {
             _ => {}
         }
         // 窗口里都看得到
-        if screen.watching() {
+        if screen.watching() && !notice.elsewhere() {
             return None;
         }
         let mut current = self.shown.iter().map(|shown| &shown.card.notice);
@@ -215,7 +223,7 @@ impl Desk {
 
     fn tick(&mut self, screen: &dyn Screen, now: Instant) -> Option<Act> {
         if let Some(notice) = self.held.take()
-            && !screen.watching()
+            && (notice.elsewhere() || !screen.watching())
         {
             if !screen.busy() {
                 return Some(self.put(notice, now));
@@ -348,6 +356,11 @@ impl Core {
     pub(crate) fn raise_app_closed(&self) {
         self.notices.guard_told.store(true, Ordering::SeqCst);
         self.notices.raise(Notice::App);
+    }
+
+    pub(crate) fn raise_remote(&self, platform: Platform, way: Way) {
+        let wsl = way == Way::Wsl;
+        self.notices.raise(Notice::Remote { platform, wsl });
     }
 
     /// 没开 Claude 桌面应用时，只有这里看着「直连Claude防护」。用户自己关掉的不说
@@ -504,6 +517,19 @@ mod tests {
         let close = Message::Close(test.id());
         assert_eq!(test.desk.on(close, &test.screen, test.now), [Act::Hide]);
         assert!(test.raise(Notice::Cut));
+    }
+
+    /// 用户正看着那个应用，IOSwitch 的窗口开着也要弹
+    #[test]
+    fn a_stopped_ssh_is_told_over_the_open_window() {
+        let mut test = Test::new();
+        test.screen.watching.set(true);
+        let stopped = Notice::Remote {
+            platform: Platform::Gpt,
+            wsl: false,
+        };
+        assert!(!test.raise(Notice::Cut) && test.raise(stopped));
+        assert_eq!(test.after(8000), Some(Act::Hide));
     }
 
     #[test]

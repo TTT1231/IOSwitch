@@ -29,6 +29,7 @@ use ioswitch_desktop_lib::{
     proxies::ProxyInfo,
     terminals::{self, Finder, Window},
 };
+use ioswitch_terminal::{lan::Net, process::Refused};
 use serde_json::{Value as Json, json};
 use serde_yaml_ng::Value as Yaml;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -101,6 +102,13 @@ fn lan_ip() -> Ipv4Addr {
     }
 }
 
+/// 信任模拟的局域网设备
+fn trust_lan(manager: &Manager) {
+    manager
+        .set_trusted(vec![Net::one(lan_ip()).unwrap()])
+        .unwrap();
+}
+
 struct World {
     mock: Child,
     ports: Json,
@@ -115,13 +123,13 @@ impl World {
 
     fn with_lan(lan: Option<Ipv4Addr>) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
+        // 进程号会重复使用，以前没删掉的目录里有旧档案，加上时间才不会撞上
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
         let dir = std::env::temp_dir().join(format!(
-            "ioswitch-test-{}-{}",
+            "ioswitch-test-{}-{now}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        // 进程号会重复使用，被中断的测试可能留下同名目录和旧密钥
-        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let mut mock = Command::new("node")
             // 模拟服务不需要窗口；测试进程临时离开控制台时也不会弹出来
@@ -155,6 +163,9 @@ impl World {
         settings.claude_guard = std::sync::Arc::new(|| Some(true));
         // 不看开发的电脑上别的软件设的
         settings.claude_policy = std::sync::Arc::new(|| Ok(vec![]));
+        // 模拟的局域网设备就在这台电脑上，不能当成自己的放行；断网保护的规则也不真的改
+        settings.own_ips = std::sync::Arc::new(Vec::new);
+        settings.lan_rule = std::sync::Arc::new(|_, _, _| Ok(()));
         // 受管终端的窗口助手，由 pnpm test:rust 先构建
         settings.cli = std::env::var_os("IOSWITCH_CLI").map(PathBuf::from);
         Self {
@@ -4355,6 +4366,7 @@ fn ordinary_node_requests_reach_the_lan_through_the_listener() {
     let target = format!("{ip}:{}", world.port("lan_a"));
     let url = format!("http://{target}/");
     assert_eq!(curl(&["--noproxy", "*", &url]).1, "lan");
+    trust_lan(&manager);
     activate(&manager, &world.profile("A"), &[]);
     for script in [
         "fetch(process.argv[1]).then(r => r.text()).then(console.log).catch(() => console.log('closed'))",
@@ -4385,6 +4397,7 @@ fn node_env_decides_whether_the_listener_is_used() {
     let ip = lan_ip();
     let world = World::with_lan(Some(ip));
     let manager = Manager::new(world.settings.clone());
+    trust_lan(&manager);
     let at = activate(&manager, &world.profile("A"), &[]);
     let target = format!("{ip}:{}", world.port("lan_a"));
     let url = format!("http://{target}/");
@@ -5321,21 +5334,116 @@ fn ipv6_target_is_rejected() {
     );
 }
 
-/// 局域网只给终端用，不经过节点。DNS 端口除外；网页版的入口一律拒绝
+/// 局域网默认连不上，信任了的只给终端用，不经过节点。DNS 端口除外；网页版的入口一律拒绝。
+/// 不再信任时，连着的也断开
 #[test]
-fn only_terminals_reach_the_lan() {
+fn only_trusted_devices_are_reachable() {
     let ip = lan_ip();
     let world = World::with_lan(Some(ip));
     let manager = Manager::new(world.settings.clone());
     let at = activate(&manager, &world.profile("A"), &[]);
     let target = format!("{ip}:{}", world.port("lan_a"));
     let url = format!("http://{target}/");
+    world.rejected(at, &url, &target);
+    let other = "192.168.255.254";
+    trust_lan(&manager);
+    assert_eq!(manager.state().endpoint, Some(at), "重启了内核");
     assert_eq!(via(at, &url).1, "lan");
+    world.rejected(at, &format!("http://{other}/"), &format!("{other}:80"));
     for port in [53, 853] {
         world.rejected(at, &format!("http://{ip}:{port}/"), &format!("{ip}:{port}"));
     }
     world.rejected_by("127.0.0.2", at, &url, &target);
     assert!(!world.saw("socks", &ip.to_string()));
+
+    let mut open = TcpStream::connect((Ipv4Addr::LOCALHOST, at.proxy_port)).unwrap();
+    write!(open, "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").unwrap();
+    open.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert!(open.read(&mut [0; 256]).unwrap() > 0);
+    manager.set_trusted(vec![]).unwrap();
+    assert_eq!(open.read(&mut [0; 256]).unwrap_or(0), 0, "旧连接还在用");
+    world.rejected(at, &url, &target);
+}
+
+/// 第一次连局域网里的设备时问用户：SSH 等着，别的程序先失败。答应了马上能连，下次打开还记得；
+/// 没答应的一段时间内不再问。网页版的、云服务器的信息接口不问
+#[test]
+fn lan_devices_are_asked_about_once() {
+    let ip = lan_ip();
+    let world = World::with_lan(Some(ip));
+    let source = world.dir.join("nodes.yaml");
+    fs::write(
+        &source,
+        proxies(&[node("出口", "socks5", world.port("socks"))]),
+    )
+    .unwrap();
+    let core = world.open();
+    let id = import_file(&core, &source);
+    let profile = core.create_profile("工作", &id, "出口").unwrap();
+    core.activate(&profile).unwrap();
+    let at = core.snapshot().manager.endpoint.unwrap();
+    let url = format!("http://{ip}:{}/", world.port("lan_a"));
+    let asked = || core.snapshot().lan.map(|ask| ask.device.net.to_string());
+
+    let _ = via_host(WEB, at, &url);
+    let _ = via(at, "http://169.254.169.254/latest");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(asked(), None);
+
+    assert_ne!(via(at, &url).1, "lan");
+    let log = || fs::read_to_string(&world.settings.log_file).unwrap();
+    assert!(
+        wait(|| asked() == Some(ip.to_string())),
+        "没有问：{}",
+        log()
+    );
+    core.dismiss_lan(core.snapshot().lan.unwrap().seq);
+    let _ = via(at, &url);
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(asked(), None, "说过不要还问");
+    assert!(core.permit_lan(ip).unwrap_err().contains("没有信任"));
+
+    let other: Ipv4Addr = "10.255.255.9".parse().unwrap();
+    thread::scope(|scope| {
+        let ssh = scope.spawn(|| core.permit_lan(other));
+        assert!(wait(|| asked().is_some()));
+        assert!(!ssh.is_finished());
+        core.allow_lan(core.snapshot().lan.unwrap().seq).unwrap();
+        assert_eq!(ssh.join().unwrap(), Ok(()));
+        let ssh = scope.spawn(|| core.permit_lan("10.255.255.8".parse().unwrap()));
+        assert!(wait(|| asked().is_some()));
+        core.dismiss_lan(core.snapshot().lan.unwrap().seq);
+        assert!(ssh.join().unwrap().is_err());
+    });
+
+    for wrong in ["8.8.8.8", "mac", ""] {
+        assert!(core.trust_device(wrong).is_err(), "{wrong}");
+    }
+    core.trust_device(&ip.to_string()).unwrap();
+    assert!(core.trust_device(&ip.to_string()).is_err());
+    assert_eq!(via(at, &url).1, "lan");
+    core.stop().unwrap();
+    drop(core);
+    let core = world.open();
+    assert_eq!(core.snapshot().trusted.len(), 2, "重新打开后忘了");
+    core.activate(&profile).unwrap();
+    let at = core.snapshot().manager.endpoint.unwrap();
+    assert_eq!(via(at, &url).1, "lan");
+    core.untrust_device(Net::one(ip).unwrap()).unwrap();
+    assert_ne!(via(at, &url).1, "lan");
+    assert_eq!(core.snapshot().trusted.len(), 1);
+    core.stop().unwrap();
+}
+
+/// 没有管理员确认就保持原样
+#[test]
+fn a_cancelled_confirmation_trusts_nothing() {
+    let mut world = World::new();
+    world.settings.lan_rule = Arc::new(|_, _, _| Err(Refused::Cancelled));
+    let core = world.open();
+    let error = core.trust_device("192.168.1.20").unwrap_err();
+    assert!(error.contains("没有管理员确认"), "{error}");
+    assert!(core.snapshot().trusted.is_empty());
 }
 
 #[test]

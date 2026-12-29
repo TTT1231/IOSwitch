@@ -11,6 +11,7 @@ use std::{
 use ioswitch_terminal::{
     account::{self, Tool},
     cowork,
+    remote::Way,
 };
 use tauri::State;
 
@@ -111,6 +112,7 @@ impl Core {
                 at_home: (account.kind == Platform::Claude).then(|| self.tell_at_home(&account.id)),
                 unguarded: (account.kind == Platform::Claude)
                     .then(|| self.tell_unguarded(&account.id)),
+                remote: self.tell_remote(account.kind),
                 account: account.id,
             })
             .map_err(|error| error.to_string())
@@ -181,6 +183,23 @@ impl Core {
                 let why = "「直连Claude防护」没有开着".into();
                 core.report_failure(Failed::Unguarded, id.clone(), why);
                 core.raise_app_closed();
+            }
+        })
+    }
+
+    /// 应用会接着重试，只说一遍
+    fn tell_remote(self: &Arc<Self>, kind: Platform) -> Arc<dyn Fn(Way) + Send + Sync> {
+        const REPEAT: Duration = Duration::from_secs(30);
+        let core: Weak<Self> = Arc::downgrade(self);
+        let last: Mutex<Option<(Way, Instant)>> = Mutex::new(None);
+        Arc::new(move |way| {
+            let now = Instant::now();
+            let before = lock(&last).replace((way, now));
+            if before.is_some_and(|(old, at)| old == way && now.duration_since(at) < REPEAT) {
+                return;
+            }
+            if let Some(core) = core.upgrade() {
+                core.raise_remote(kind, way);
             }
         })
     }

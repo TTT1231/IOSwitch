@@ -58,6 +58,8 @@ const OWN_SETUP: [&str; 6] = [
 /// 停住浏览器后等启动它的程序走完创建步骤，再结束它，免得对方报错
 const SETTLE: Duration = Duration::from_millis(200);
 const QUIT: usize = 1;
+/// [`pause`] 停几次，恢复时也要这么多次
+pub(crate) const PAUSES: u32 = 3;
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -334,7 +336,7 @@ pub fn open_new(pid: u32) -> io::Result<Process> {
 /// 停住 [`open_new`] 打开的程序
 pub(crate) fn pause(process: &Process) {
     // 第一次可能早于主线程创建，隔一会儿再停一次
-    for _ in 0..3 {
+    for _ in 0..PAUSES {
         // SAFETY: 句柄具有挂起权限
         unsafe { NtSuspendProcess(process.raw()) };
         thread::sleep(Duration::from_millis(2));

@@ -307,7 +307,10 @@ impl Core {
             .to_vec()
     }
 
-    fn update<T>(&self, change: impl FnOnce(&mut Saved) -> Result<T, String>) -> Result<T, String> {
+    pub(crate) fn update<T>(
+        &self,
+        change: impl FnOnce(&mut Saved) -> Result<T, String>,
+    ) -> Result<T, String> {
         lock(&self.inner).edit(&self.profiles_file, change)
     }
 

@@ -1222,6 +1222,87 @@ fn fence_stops_every_program_from_reaching_claude_directly() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// 从 IOSwitch 打开的程序去连这些地址，报的错误。10013 是被拦
+fn tries_marked(program: &Path, dir: &Path, at: &[(&str, u16)]) -> Vec<i32> {
+    let file = dir.join(format!("{}.txt", protocol::ticket()));
+    let list: Vec<_> = at
+        .iter()
+        .map(|(ip, port)| format!("@('{ip}', {port})"))
+        .collect();
+    let script = format!(
+        "$all = foreach ($at in @({})) {{ $tcp = New-Object Net.Sockets.TcpClient; \
+         try {{ if ($tcp.ConnectAsync($at[0], $at[1]).Wait(800)) {{ 0 }} else {{ -1 }} }} \
+         catch {{ $_.Exception.GetBaseException().NativeErrorCode }} }}; \
+         [IO.File]::WriteAllLines('{}', [string[]]$all)",
+        list.join(", "),
+        file.display()
+    );
+    let done = stray(program, &["-NoProfile", "-Command", &script]);
+    assert_eq!(done.wait(Some(Duration::from_secs(40))).unwrap(), Some(0));
+    let shown = std::fs::read_to_string(file).unwrap();
+    shown.lines().map(|line| line.parse().unwrap()).collect()
+}
+
+/// 局域网默认连不上，信任了哪台才能连哪台，DNS 除外；重装断网保护时留着。
+/// SSH 和桌面应用的主程序信任了也不能自己连，本机的照常
+#[test]
+#[ignore = "会改这台电脑的断网保护，要管理员，只在用完就销毁的机器上跑"]
+fn fence_lets_only_trusted_devices_through() {
+    use ioswitch_terminal::fence;
+    let _alone = FENCE.lock().unwrap_or_else(|error| error.into_inner());
+    let run = |args: &[&str]| {
+        let done = quiet(cli()).arg("__fence").args(args).status().unwrap();
+        assert!(done.success(), "{args:?}");
+    };
+    let dir = temp_dir("lan");
+    let copy = |name: &str| {
+        let path = dir.join(name);
+        std::fs::copy(windows_powershell(), &path).unwrap();
+        path
+    };
+    let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = local.local_addr().unwrap().port();
+    let at = [
+        ("192.168.77.5", 22),
+        ("192.168.77.5", 53),
+        ("192.168.77.6", 22),
+        ("192.168.78.9", 22),
+        ("127.0.0.1", port),
+    ];
+    let blocked = |program: &Path| {
+        let found = tries_marked(program, &dir, &at);
+        assert_eq!(found[4], 0, "{} 连不上本机", program.display());
+        [0, 1, 2, 3].map(|at| found[at] == 10013)
+    };
+    let tool = copy("mysql.exe");
+    let device = "192.168.77.5".parse().unwrap();
+    fence::remove().unwrap();
+    run(&["install"]);
+    assert_eq!(blocked(&tool), [true; 4]);
+    assert!(!fence::trusted(device).unwrap());
+
+    run(&["trust", "192.168.77.5"]);
+    assert!(fence::trusted(device).unwrap() && fence::installed().unwrap());
+    let one = [false, true, true, true];
+    assert_eq!(blocked(&tool), one);
+    for name in ["ssh.exe", "ChatGPT.exe", "Antigravity.exe"] {
+        assert_eq!(blocked(&copy(name)), [true; 4], "{name}");
+    }
+    // 规则换了新版的，等于重装一次
+    fence::install().unwrap();
+    assert_eq!(blocked(&tool), one);
+
+    run(&["trust", "192.168.78.0/24"]);
+    assert_eq!(blocked(&tool), [false, true, true, false]);
+    run(&["distrust", "192.168.77.5"]);
+    assert_eq!(blocked(&tool), [true, true, true, false]);
+    fence::remove().unwrap();
+    run(&["install", "192.168.77.5"]);
+    assert_eq!(blocked(&tool), one);
+    run(&["distrust", "192.168.77.5"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// 扮演等待方：收检查程序的两次报告，按共用规则回复。返回收到的阶段和提醒
 fn serve_checks(
     listener: Listener,

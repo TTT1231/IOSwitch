@@ -5,7 +5,7 @@
 //! CLI 只能传模式、Shell 类型、工作目录和连接标记，不能指定启动命令、程序路径、
 //! 代理入口或要接管的进程。
 
-use std::path::PathBuf;
+use std::{net::Ipv4Addr, path::PathBuf};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -131,6 +131,11 @@ pub enum Request {
     Accounts {
         connection: Option<String>,
     },
+    /// SSH 要连局域网里的这台设备。没信任的等用户决定
+    Lan {
+        ip: Ipv4Addr,
+        connection: Option<String>,
+    },
 }
 
 /// 桌面端回复 CLI
@@ -154,6 +159,8 @@ pub enum Reply {
     Accounts {
         accounts: Vec<(Tool, Account)>,
     },
+    /// 可以连局域网里的这台设备
+    Trusted,
     Failed(Failure),
 }
 
@@ -261,6 +268,8 @@ pub enum Code {
     Launch,
     /// 子 Shell 的代理设置冲突，没能恢复
     Conflict,
+    /// 用户没有信任局域网里的这台设备
+    Untrusted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
