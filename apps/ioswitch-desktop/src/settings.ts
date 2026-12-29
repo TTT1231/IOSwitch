@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-import { appName } from "./accounts";
+import { appName, kindLogo } from "./accounts";
 import { browserLogo, browserName } from "./browsers";
 import type { BrowserEntry, Platform, ShellId, ShellSettings, Snapshot, Window } from "./types";
 import { closeDialog, esc, icon, openDialog, toast } from "./ui";
@@ -114,6 +114,7 @@ function askMove(next: string | null) {
         "更改数据存放位置",
         `<div class="dbody"><p>正在运行的 <strong>${names}</strong> 会关闭</p></div>`,
         '<button type="button" class="btn" data-action="close-dialog">取消</button><button type="button" class="btn primary" autofocus data-action="place-move">更改</button>',
+        "confirm",
     );
 }
 
@@ -121,6 +122,10 @@ function movePlace() {
     moving = true;
     void commit("set_browsers_dir", { dir: place }, "已更改数据存放位置", () => (moving = false));
 }
+
+/** 拦不拦从外面打开的桌面应用，哪个应用看图标 */
+const guardRow = (kind: Platform, id: string, on: boolean) =>
+    `<label class="row pref" data-key="${id}"><span class="with-logo">外部拦截<span class="app-logo" data-tip="${appName(kind)}">${kindLogo(kind)}</span></span><input type="checkbox" role="switch" class="switch" id="${id}" aria-label="外部拦截 ${appName(kind)}" ${on ? "checked" : ""} ${saving ? "disabled" : ""} /></label>`;
 
 /** `menuShell` 是窗口菜单正打开的那种终端 */
 export function settingsPage(snapshot: Snapshot, menuShell: string | null): string {
@@ -130,18 +135,18 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
             <div class="row group-head" data-key="head">${icon("term")}<h2>终端</h2></div>
             <div class="shells" data-key="shells">${snapshot.shells.map(shell => shellRow(shell, shell.id === menuShell)).join("")}</div>
         </section>
-        <section class="card group" data-key="check">
-            <div class="row group-head" data-key="head">${icon("search")}<h2>出口检查</h2></div>
-            ${ipapiRow(snapshot)}
-        </section>
         <section class="card group" data-key="network">
             <div class="row group-head" data-key="head">${icon("network")}<h2>网络</h2></div>
             <label class="row pref" data-key="timezone"><span>时区跟随出口${snapshot.timezone_failed ? '<span class="pref-bad" role="status">没能改 Windows 的时区</span>' : ""}</span><input type="checkbox" role="switch" class="switch" id="follow-timezone" ${snapshot.follow_timezone ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
             <label class="row pref" data-key="claude">直连Claude防护<span class="key-actions">${confirming ? `<span class="place" role="status">${icon("run", "spin")}等待管理员确认</span>` : ""}<input type="checkbox" role="switch" class="switch" id="block-claude" ${snapshot.block_claude ? "checked" : ""} ${saving ? "disabled" : ""} /></span></label>
-            <label class="row pref" data-key="chatgpt">拦下外面打开的 ChatGPT<input type="checkbox" role="switch" class="switch" id="guard-chatgpt" ${snapshot.guard_chatgpt ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
-            <label class="row pref" data-key="guard-claude">拦下外面打开的 Claude<input type="checkbox" role="switch" class="switch" id="guard-claude" ${snapshot.guard_claude ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
-            <label class="row pref" data-key="antigravity">拦下外面打开的 Antigravity<input type="checkbox" role="switch" class="switch" id="guard-antigravity" ${snapshot.guard_antigravity ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
             <label class="row pref" data-key="ipv6">IPv6<input type="checkbox" role="switch" class="switch locked" data-tip="为防止泄露，IPv6 已关闭" aria-description="为防止泄露，IPv6 已关闭" disabled /></label>
+            ${ipapiRow(snapshot)}
+        </section>
+        <section class="card group" data-key="apps">
+            <div class="row group-head" data-key="head">${icon("window")}<h2>应用</h2></div>
+            ${guardRow("GPT", "guard-chatgpt", snapshot.guard_chatgpt)}
+            ${guardRow("Claude", "guard-claude", snapshot.guard_claude)}
+            ${guardRow("Gemini", "guard-antigravity", snapshot.guard_antigravity)}
         </section>
         <section class="card group" data-key="browser">
             <div class="row group-head" data-key="head">${icon("globe")}<h2>浏览器</h2></div>

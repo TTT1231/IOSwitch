@@ -341,7 +341,7 @@ export function usagePage(snapshot: Snapshot): string {
             `<button data-key="${item}" data-action="usage-range" data-id="${item}" aria-pressed="${item === range}">${item === 1 ? "今天" : `${item} 天`}</button>`,
     );
     const wrap = (body: string) =>
-        `<div class="wrap enter" data-key="usage"><h1 class="title">用量</h1><div class="row usage-bar">${kindTabs(kind, "usage-kind")}${kind !== "Claude" ? `<span class="grow"></span><div class="tabs ranges" style="--at: ${RANGES.indexOf(range)}" role="group" aria-label="时间范围">${tabs.join("")}</div>` : ""}</div>${body}</div>`;
+        `<div class="wrap enter" data-key="usage"><div class="row title"><h1>用量</h1></div><div class="row usage-bar">${kindTabs(kind, "usage-kind")}${kind !== "Claude" ? `<span class="grow"></span><div class="tabs ranges" style="--at: ${RANGES.indexOf(range)}" role="group" aria-label="时间范围">${tabs.join("")}</div>` : ""}</div>${body}</div>`;
     if (!report) return wrap(`<div class="loading" data-key="loading">${icon("run", "spin")}</div>`);
     const { today, hour, accounts: books } = report;
     if (kind === "Claude") return wrap(`<div class="empty" data-key="${kind}">暂不支持 ${kind} 的用量</div>`);

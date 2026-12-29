@@ -1065,7 +1065,7 @@ dialog[data-scrolling] .map iframe {
     padding: 0 12px 0 14px;
     text-align: left;
 }
-.picker > svg:last-child,
+:is(.picker, .terminal) > svg:last-child,
 .line .chip > svg:last-child,
 #setup-proxy > svg:last-child {
     transition: rotate var(--fast);
@@ -1682,6 +1682,13 @@ button.chip:is(.warn, .bad):hover:enabled {
     width: 20px;
     height: 20px;
 }
+.app-logo {
+    display: grid;
+}
+.app-logo svg {
+    width: 20px;
+    height: 20px;
+}
 /* 存放位置的路径可能很长，截断后移上去看全部 */
 .place {
     display: flex;
@@ -1906,6 +1913,7 @@ button.chip:is(.warn, .bad):hover:enabled {
 }
 button.tag.on {
     position: relative;
+    border: 0;
 }
 /* 标签矮，点的范围放大一圈 */
 button.tag.on::after {
@@ -2258,18 +2266,6 @@ button.field svg {
 .browser-entry {
     margin-bottom: 0;
 }
-.heirs {
-    margin-bottom: 8px;
-    color: var(--muted);
-}
-.heirs > p {
-    margin: 4px 0 6px;
-    padding: 0 24px;
-}
-.heirs > .choices {
-    max-height: 220px;
-    padding-bottom: 0;
-}
 .browser-note {
     min-height: 20px;
     margin: 10px 0 0;
@@ -2409,6 +2405,22 @@ button.field svg {
     width: 16px;
     height: 16px;
     color: var(--muted);
+}
+/* 哪些档案在用，贴着卡片底边，几张卡片对得齐 */
+.used-by {
+    width: 100%;
+    margin-top: auto;
+    padding-top: 6px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    line-height: 20px;
+    color: var(--muted);
+}
+.used-by svg {
+    width: 14px;
+    height: 14px;
 }
 .pair {
     width: 100%;
@@ -2738,6 +2750,10 @@ dialog.edit {
     height: 16px;
     color: var(--muted);
 }
+#menu[data-kind="account"] .choice[data-id="remove"],
+#menu[data-kind="account"] .choice[data-id="remove"] > svg {
+    color: var(--bad);
+}
 #menu .choice > .tick {
     color: var(--text);
     visibility: hidden;
@@ -2841,12 +2857,6 @@ dialog.edit {
 .choice .name {
     display: block;
 }
-.choice .icon {
-    opacity: 0;
-}
-.choice:is(:hover, :focus-within) .icon {
-    opacity: 1;
-}
 .choice .field {
     height: 36px;
     border-radius: var(--r);
@@ -2873,6 +2883,92 @@ dialog {
 }
 dialog.wide {
     width: min(600px, calc(var(--w) - 40px));
+}
+/* 确认弹窗：小而紧凑。已经有「取消」，不再放关闭 */
+dialog.confirm {
+    width: min(380px, calc(var(--w) - 40px));
+}
+.confirm .dhead {
+    padding: 20px 24px 0;
+}
+.confirm .dhead h2 {
+    min-width: 0;
+    font-size: 16px;
+}
+.confirm .dhead .icon {
+    display: none;
+}
+.confirm .dbody {
+    padding: 8px 24px 0;
+}
+.confirm .dfoot {
+    padding: 20px 24px;
+}
+.confirm .dfoot .btn {
+    min-width: 72px;
+}
+/* 删除前的确认：居中，图标是要删的那个。雅黑没有半粗，只让名字加粗，不然挤成一团 */
+dialog.delete {
+    width: min(312px, calc(var(--w) - 40px));
+    border-radius: 18px;
+}
+.delete .dhead {
+    padding: 30px 24px 0;
+}
+.delete .dhead h2 {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: center;
+    gap: 18px;
+    font-weight: 400;
+}
+.delete :is(.dhead, .dbody) {
+    text-align: center;
+}
+.delete .dbody {
+    padding-top: 4px;
+    font-size: 13px;
+}
+.delete .dbody strong {
+    font-weight: 400;
+}
+.naming {
+    max-width: 100%;
+    display: flex;
+    gap: 5px;
+    white-space: nowrap;
+}
+.naming .cut {
+    min-width: 0;
+    font-weight: 600;
+}
+/* 不垫灰底，和灰色的取消分开 */
+.delete .logo {
+    width: 40px;
+    height: 40px;
+    background: none;
+}
+.delete .logo svg {
+    width: 40px;
+    height: 40px;
+}
+.delete .logo .i {
+    stroke-width: 1.3;
+}
+.delete .dfoot {
+    padding: 26px 18px 18px;
+    gap: 8px;
+}
+.delete .dfoot .btn {
+    flex: 1;
+    border-color: transparent;
+    border-radius: var(--r);
+}
+.delete .dfoot .btn:not(.danger) {
+    background: var(--soft);
+}
+.delete .dfoot .btn:not(.danger):hover:enabled {
+    background: var(--active);
 }
 dialog[open] {
     display: flex;
@@ -3265,7 +3361,8 @@ dialog.file-view {
     width: 100%;
     max-width: var(--page);
     margin: 0 auto;
-    padding: 20px 28px 0;
+    /* 比别的页多 4px：那几页的标题在 36px 高的一行里居中 */
+    padding: 24px 28px 0;
 }
 .orbit {
     flex: 1;
