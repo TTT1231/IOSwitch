@@ -47,6 +47,23 @@ fn bundled(tool: Tool, image: &Path) -> bool {
         .any(|part| part.to_string_lossy().to_lowercase().starts_with(&own))
 }
 
+/// 暂停新进程；确认放行时自动恢复
+struct Guard(Option<Process>);
+
+impl Guard {
+    fn take(mut self) -> Process {
+        self.0.take().expect("尚未取出")
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Some(process) = &self.0 {
+            (0..links::PAUSES).for_each(|_| process::resume(process));
+        }
+    }
+}
+
 /// 新进程是绕过包装程序启动的，就停住它
 pub fn find(pid: u32) -> Option<Direct> {
     let process = links::open_new(pid).ok()?;
@@ -55,19 +72,24 @@ pub fn find(pid: u32) -> Option<Direct> {
     if commands::is_own(image.parent()?) || bundled(tool, &image) {
         return None;
     }
-    let args = links::first_arguments(&process)?;
+    // 先等主线程建好再停住，避免检查参数和读环境变量时程序已经跑完或正在改自己的环境块
+    links::pause(&process);
+    let guard = Guard(Some(process));
+    let process = guard.0.as_ref().unwrap();
+    let args = links::first_arguments(process)?;
     if args.first().is_some_and(|arg| HARMLESS.contains(&&**arg)) {
         return None;
     }
     // 包装程序启动的，和它自己又启动的
-    let parent = process::parent_of(pid).ok()??;
+    let parent = links::parent_id(process)?;
     let from = Process::open_query(parent).and_then(|parent| parent.image());
     if from.is_ok_and(|from| self::tool(&from) == Some(tool)) {
         return None;
     }
     // 读不到它的环境变量时分不清，不拦
-    links::variable(pid, "SystemRoot")?;
-    let started = links::variable(pid, account::STARTED).unwrap_or_default();
+    let [root, started] = links::first_variables(process, ["SystemRoot", account::STARTED])?;
+    root?;
+    let started = started.unwrap_or_default();
     let through = match tool {
         // 账号只在参数里
         Tool::Agy => args.iter().any(|arg| arg.starts_with(agy::DATA)),
@@ -77,9 +99,8 @@ pub fn find(pid: u32) -> Option<Direct> {
     if through {
         return None;
     }
-    links::pause(&process);
     Some(Direct {
-        process,
+        process: guard.take(),
         tool,
         parent,
     })

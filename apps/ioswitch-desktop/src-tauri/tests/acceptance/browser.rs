@@ -125,7 +125,10 @@ impl Web {
     fn open(&self, browser: Browser) -> String {
         self.core.set_webrtc_guard(false).unwrap();
         let id = self.add(Platform::Gpt, browser.name(), browser);
-        self.core.open_web(&id).unwrap();
+        self.core.open_web(&id).unwrap_or_else(|error| {
+            let log = fs::read_to_string(self.world.dir.join("exit-probe.log")).unwrap_or_default();
+            panic!("{browser:?} 打开失败：{error}\n{log}");
+        });
         // 机器忙时，刚打开的进程不一定马上查得到
         assert!(
             wait_long(|| self
@@ -582,7 +585,14 @@ fn web_stays_closed_when_the_check_times_out() {
     web.world.control("web_hang=99");
     web.assert_blocked(&id, "核对超时");
     let log = fs::read_to_string(web.world.dir.join("exit-probe.log")).unwrap();
-    assert!(log.contains("失败：浏览器没有按时交回结果"), "{log}");
+    assert!(log.contains("失败：浏览器没有按时交回结果（"), "{log}");
+    // 机器忙时浏览器 5 秒内可能还没来得及打开核对页
+    assert!(
+        log.contains("未连上核对页")
+            || (log.contains("已打开核对页") && log.contains("未完成：出口")),
+        "{log}"
+    );
+    assert!(!log.contains("主账号"), "{log}");
 }
 
 /// 核对到一半浏览器自己退出时马上报错，不等到超时。再点一次能打开

@@ -557,10 +557,16 @@ impl Shared {
                     break report;
                 }
                 return Err(if running {
-                    self.record_check(launch, "浏览器没有按时交回结果");
+                    self.record_check(
+                        launch,
+                        &format!("浏览器没有按时交回结果（{}）", page.progress()),
+                    );
                     problem(SLOW)
                 } else {
-                    self.record_check(launch, "浏览器没交回结果就退出了");
+                    self.record_check(
+                        launch,
+                        &format!("浏览器没交回结果就退出了（{}）", page.progress()),
+                    );
                     self.broken(launch)
                 });
             }
