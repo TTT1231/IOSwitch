@@ -2647,11 +2647,20 @@ dialog.edit {
 .switch.locked:checked {
     background: #5c5c5c;
 }
-/* 开关周围一圈也算停在开关上 */
-.switch.locked::before {
+/* 禁用输入框不触发鼠标事件，套一层用来停上去看提示，周围一圈也算停在开关上 */
+.switch-lock {
+    position: relative;
+    display: inline-flex;
+    flex: none;
+    cursor: not-allowed;
+}
+.switch-lock::before {
     content: "";
     position: absolute;
     inset: -8px;
+}
+.switch-lock > .switch {
+    pointer-events: none;
 }
 /* 整个弹窗只有一条滚动条，节点标题滚到顶部后停住 */
 .node-list {
