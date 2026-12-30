@@ -2712,16 +2712,20 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                         }
                     }
                     // 暂时连不上不算出口变化：请求只会失败，不会改走其他线路。
-                    // 连续失败才分段测，看是哪一段连不上
+                    // 连续失败才分段测，看是哪一段连不上；节点已不在订阅里时不再重复排查或提前更新
                     Some((_, Err(_))) => {
                         exit_failures += 1;
                         if exit_failures >= STALL_FAILURES && !diagnosed {
-                            diagnosed = true;
-                            let last = lock(&shared.inner)
-                                .session
-                                .as_ref()
-                                .map_or(0, |session| session.chain.len().saturating_sub(1));
-                            diagnosis = Some(diagnose(&shared.settings, at, &secret, last));
+                            let state = lock(&shared.inner).session.as_ref().map(|session| {
+                                (
+                                    session.subscriptions.iter().any(|sub| sub.missing),
+                                    session.chain.len().saturating_sub(1),
+                                )
+                            });
+                            if let Some((false, last)) = state {
+                                diagnosed = true;
+                                diagnosis = Some(diagnose(&shared.settings, at, &secret, last));
+                            }
                         }
                     }
                     None => {}
@@ -2788,30 +2792,36 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                 }
                 _ => return,
             };
+            let missing = |session: &Session| session.subscriptions.iter().any(|sub| sub.missing);
+            let node_missing = inner.session.as_ref().is_some_and(missing);
+            if node_missing {
+                diagnosed = false;
+            }
             // 机场节点连不上时，能提前更新订阅的先更新，结果出来再决定提示什么
             let mut early = None;
-            match diagnosis {
-                Some(Diagnosis::Exit) => inner.state.stalled = Some(Stall::Exit),
-                Some(Diagnosis::Node(index)) => {
-                    let updatable = inner.session.as_ref().is_some_and(|session| {
-                        let hop = &session.chain[index];
-                        (hop.managed() && lock(&shared.updater).is_some())
-                            || hop.download().is_some_and(|sub| sub.proxy == "DIRECT")
-                    });
-                    if updatable {
-                        early = Some((index, inner.outage));
-                    } else {
-                        inner.state.stalled = Some(Stall::Node);
+            if !node_missing {
+                match diagnosis {
+                    Some(Diagnosis::Exit) => inner.state.stalled = Some(Stall::Exit),
+                    Some(Diagnosis::Node(index)) => {
+                        let updatable = inner.session.as_ref().is_some_and(|session| {
+                            let hop = &session.chain[index];
+                            (hop.managed() && lock(&shared.updater).is_some())
+                                || hop.download().is_some_and(|sub| sub.proxy == "DIRECT")
+                        });
+                        if updatable {
+                            early = Some((index, inner.outage));
+                        } else {
+                            inner.state.stalled = Some(Stall::Node);
+                        }
                     }
+                    Some(Diagnosis::Fine) | None => {}
                 }
-                Some(Diagnosis::Fine) | None => {}
             }
             if recovered {
                 inner.state.stalled = None;
                 inner.outage += 1;
             }
-            let missing = |session: &Session| session.subscriptions.iter().any(|sub| sub.missing);
-            let down = inner.state.stalled.is_some() || inner.session.as_ref().is_some_and(missing);
+            let down = inner.state.stalled.is_some() || node_missing;
             if problem.is_some() {
                 // 马上全部关闭，只说那一件
             } else if down && !cut {

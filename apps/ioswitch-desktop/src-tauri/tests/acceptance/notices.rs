@@ -229,7 +229,7 @@ fn notice_tells_when_the_line_breaks_and_recovers() {
     line.notices.expect(&[Notice::Cut, Notice::Back]);
 }
 
-/// 订阅里没有这个节点了，和连不上一样说
+/// 订阅里没有这个节点了，和连不上一样说；不再在后台重复提前更新订阅
 #[test]
 fn notice_tells_when_the_node_is_gone() {
     let line = Line::new(|_| {});
@@ -237,7 +237,13 @@ fn notice_tells_when_the_node_is_gone() {
     let other = proxies(&[node("乙", "socks5", line.world.port("socks"))]);
     line.world.airport(&other);
     line.core.update_proxy(&line.proxy).unwrap();
+    let downloads = line.world.downloads();
     line.notices.expect(&[Notice::Cut]);
+    assert_eq!(
+        line.world.downloads(),
+        downloads,
+        "节点已不在订阅里不该重复提前更新"
+    );
     line.world.airport(&Line::nodes(&line.world));
     line.core.update_proxy(&line.proxy).unwrap();
     line.notices.expect(&[Notice::Cut, Notice::Back]);
