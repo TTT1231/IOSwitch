@@ -586,9 +586,10 @@ fn web_stays_closed_when_the_check_times_out() {
     web.assert_blocked(&id, "核对超时");
     let log = fs::read_to_string(web.world.dir.join("exit-probe.log")).unwrap();
     assert!(log.contains("失败：浏览器没有按时交回结果（"), "{log}");
-    // 机器忙时浏览器 5 秒内可能还没来得及打开核对页
+    // 机器忙时浏览器 5 秒内可能还没来得及打开核对页，或刚打开还没跑到脚本
     assert!(
         log.contains("未连上核对页")
+            || log.contains("已打开核对页，脚本未运行")
             || (log.contains("已打开核对页") && log.contains("未完成：出口")),
         "{log}"
     );
