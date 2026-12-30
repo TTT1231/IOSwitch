@@ -1,11 +1,12 @@
-//! GPT 和 Gemini 账号用了多少 Token。从它们写在本机的对话记录里统计，只取数字、模型名和时间，不存对话内容。
-//! 这里读 Codex 的，Gemini 的在 `gemini_usage.rs`。
+//! GPT、Claude 和 Gemini 账号用了多少 Token。从它们写在本机的对话记录里统计，只取数字、模型名和时间，
+//! 不存对话内容。这里读 Codex 的，Claude 的在 `claude_usage.rs`，Gemini 的在 `gemini_usage.rs`。
 //!
-//! 每次请求有自己的编号，接着聊、分出来的对话和压缩过的旧记录里会再出现一次，按编号去重。
+//! 每次请求有自己的编号，接着聊、分出来的对话和压缩过的旧记录里会再出现一次，按编号去重；
+//! 同一次请求分多行写出时（如 Claude Code 的流式分块），保留最完整的那一条。
 //! 统计好的另外存一份，删了对话也不会变少。
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs,
     io::{self, BufRead, BufReader, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
@@ -22,7 +23,7 @@ use tauri::State;
 use crate::{
     accounts::Platform,
     app::{Core, blocking, lock, now_ms},
-    codex, gemini_usage,
+    claude_usage, codex, gemini_usage,
     quota::{millis, sessions},
 };
 
@@ -90,6 +91,8 @@ pub(crate) struct Place {
     pub offset: u64,
     /// 正在等模型回复，从什么时候开始的
     pub began: Option<u64>,
+    /// 正在接着读的同一条请求的编号，用来给多行流式记录算总耗时
+    pub last: u64,
     /// 数据库上次读的是哪个版本
     pub stamp: u64,
 }
@@ -196,12 +199,17 @@ fn read(from: impl BufRead, place: &mut Place, found: &mut Vec<Record>) -> io::R
     }
 }
 
+/// 同一次请求分多行写出时，后面的行有更完整的用量或耗时
+fn richer(old: &Record, new: &Record) -> bool {
+    (new.output, new.fresh, new.cached, new.took) > (old.output, old.fresh, old.cached, old.took)
+}
+
 /// 一个账号的
 #[derive(Default)]
 struct Book {
     dir: PathBuf,
     records: Vec<Record>,
-    ids: HashSet<u64>,
+    index: HashMap<u64, usize>,
     places: Places,
 }
 
@@ -257,10 +265,24 @@ impl Book {
         let all: Vec<_> = text.lines().filter_map(Record::parse).collect();
         let oldest = now.saturating_sub((KEPT * DAY) as u64);
         let count = all.len();
-        let records: Vec<_> = all
-            .into_iter()
-            .filter(|record| record.at >= oldest)
-            .collect();
+        let mut records: Vec<Record> = vec![];
+        let mut index = HashMap::new();
+        for record in all {
+            if record.at < oldest {
+                continue;
+            }
+            match index.get(&record.id).copied() {
+                Some(at) => {
+                    if richer(&records[at], &record) {
+                        records[at] = record;
+                    }
+                }
+                None => {
+                    index.insert(record.id, records.len());
+                    records.push(record);
+                }
+            }
+        }
         if records.len() < count {
             // 先写到旁边再换上，写一半断电也不丢
             let next = dir.join("usage.tmp");
@@ -270,8 +292,8 @@ impl Book {
         let places = fs::read(dir.join(PLACES)).ok();
         Self {
             dir: dir.into(),
-            ids: records.iter().map(|record| record.id).collect(),
             records,
+            index,
             places: places
                 .and_then(|text| serde_json::from_slice(&text).ok())
                 .unwrap_or_default(),
@@ -283,17 +305,52 @@ impl Book {
         let mut found = vec![];
         let changed = match kind {
             Platform::Gemini => gemini_usage::look(&self.dir, &mut self.places, &mut found),
-            _ => look(&self.dir, &mut self.places, &mut found),
+            Platform::Claude => claude_usage::look(&self.dir, &mut self.places, &mut found),
+            Platform::Gpt => look(&self.dir, &mut self.places, &mut found),
         };
-        found.retain(|record| self.ids.insert(record.id));
-        if !found.is_empty() {
-            let text: String = found.iter().map(Record::line).collect();
+        // 同一次扫描里同一条请求可能出现多行（流式分块），先合并成最完整的一条
+        let mut merged: Vec<Record> = vec![];
+        let mut seen: HashMap<u64, usize> = HashMap::new();
+        for record in found {
+            match seen.get(&record.id).copied() {
+                Some(at) => {
+                    if richer(&merged[at], &record) {
+                        merged[at] = record;
+                    }
+                }
+                None => {
+                    seen.insert(record.id, merged.len());
+                    merged.push(record);
+                }
+            }
+        }
+        let mut write = vec![];
+        for record in merged {
+            match self.index.get(&record.id).copied() {
+                Some(at) => {
+                    if richer(&self.records[at], &record) {
+                        write.push(record);
+                    }
+                }
+                None => write.push(record),
+            }
+        }
+        if !write.is_empty() {
+            let text: String = write.iter().map(Record::line).collect();
             let mut file = fs::File::options()
                 .create(true)
                 .append(true)
                 .open(self.dir.join(RECORDS))?;
             file.write_all(text.as_bytes())?;
-            self.records.append(&mut found);
+            for record in write {
+                match self.index.get(&record.id).copied() {
+                    Some(at) => self.records[at] = record,
+                    None => {
+                        self.index.insert(record.id, self.records.len());
+                        self.records.push(record);
+                    }
+                }
+            }
         }
         if changed {
             fs::write(self.dir.join(PLACES), serde_json::to_vec(&self.places)?)?;
@@ -425,7 +482,7 @@ impl Core {
         }
     }
 
-    /// 全部 GPT 和 Gemini 账号的用量
+    /// 全部 GPT、Claude 和 Gemini 账号的用量
     pub fn usage(&self) -> Report {
         let (local, now) = (self.local_zone(), now_ms());
         let (today, hour) = local.day_and_hour(now);
@@ -588,6 +645,66 @@ mod tests {
             0
         );
         assert_eq!(fs::read_to_string(dir.join(RECORDS)).unwrap(), "");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn streaming_updates_keep_the_richest_record_and_compact_on_open() {
+        let dir =
+            std::env::temp_dir().join(format!("ioswitch-usage-claude-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let chats = dir.join(r".claude\projects\work");
+        fs::create_dir_all(&chats).unwrap();
+        let file = chats.join("a.jsonl");
+        let first = concat!(
+            r#"{"type":"user","timestamp":"2026-12-26T10:00:00.000Z"}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-26T10:00:02.000Z","message":{"id":"msg_1","model":"claude-opus-4-6","usage":{"input_tokens":100,"cache_creation_input_tokens":200,"cache_read_input_tokens":500,"output_tokens":10}}}"#,
+            "\n",
+        );
+        fs::write(&file, first).unwrap();
+        let now = at("12:00:00.000");
+        let mut book = Book::open(&dir, now);
+        book.look(Platform::Claude).unwrap();
+        assert_eq!(book.records.len(), 1);
+        assert_eq!((book.records[0].output, book.records[0].took), (10, 2000));
+
+        // 同一请求后续流式块有更大的 output 和耗时，覆盖旧值；旧分块再次出现时不回退
+        let more = concat!(
+            r#"{"type":"assistant","timestamp":"2026-12-26T10:00:05.000Z","message":{"id":"msg_1","model":"claude-opus-4-6","usage":{"input_tokens":100,"cache_creation_input_tokens":200,"cache_read_input_tokens":500,"output_tokens":180}}}"#,
+            "\n",
+        );
+        fs::write(&file, format!("{first}{more}")).unwrap();
+        fs::write(chats.join("forked.jsonl"), first).unwrap();
+        book.look(Platform::Claude).unwrap();
+        assert_eq!(book.records.len(), 1);
+        assert_eq!(
+            (
+                book.records[0].fresh,
+                book.records[0].cached,
+                book.records[0].output,
+                book.records[0].took,
+            ),
+            (300, 500, 180, 5000)
+        );
+        // 磁盘上先追加，重新打开时自动合并去重
+        assert_eq!(
+            fs::read_to_string(dir.join(RECORDS))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        let reopened = Book::open(&dir, now);
+        assert_eq!(reopened.records.len(), 1);
+        assert_eq!(reopened.records[0].output, 180);
+        assert_eq!(
+            fs::read_to_string(dir.join(RECORDS))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

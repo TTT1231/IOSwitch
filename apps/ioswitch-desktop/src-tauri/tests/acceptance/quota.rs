@@ -748,6 +748,13 @@ fn usage_is_counted_for_each_account() {
     };
     let (a, b) = (add(Platform::Gpt, "一号"), add(Platform::Gpt, "二号"));
     let claude = add(Platform::Claude, "别家");
+    let time = || {
+        let out = Command::new("node")
+            .args(["-p", "new Date().toISOString()"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
     let write = |id: &str, name: &str, tokens: u32| {
         let chats = world
             .dir
@@ -756,12 +763,7 @@ fn usage_is_counted_for_each_account() {
             .join(".codex/sessions/2026/12/26");
         fs::create_dir_all(&chats).unwrap();
         // 今天的，时间由 node 写，格式和 Codex 的一样
-        let time = Command::new("node")
-            .args(["-p", "new Date().toISOString()"])
-            .output()
-            .unwrap();
-        let time = String::from_utf8(time.stdout).unwrap();
-        let line = serde_json::json!({ "timestamp": time.trim(), "type": "token_usage_record", "payload": {
+        let line = serde_json::json!({ "timestamp": time(), "type": "token_usage_record", "payload": {
             "response_id": name, "model": "gpt-x",
             "usage": { "input_tokens": 5000 + tokens, "cached_input_tokens": 5000, "output_tokens": 7 } } });
         fs::write(
@@ -773,8 +775,32 @@ fn usage_is_counted_for_each_account() {
     write(&a, "r1", 100);
     write(&a, "r2", 20);
     write(&b, "r3", 3);
+    // Codex 的记录不会算到 Claude 和 Gemini 头上，它们各自的在 `.claude` 和 `.gemini` 里
     write(&claude, "r4", 900);
-    // Codex 的记录不会算到 Gemini 头上，它自己的在 `.gemini` 里
+    let claude_chats = world
+        .dir
+        .join("browsers")
+        .join(&claude)
+        .join(r".claude\projects\work");
+    fs::create_dir_all(claude_chats.join(r"s1\subagents")).unwrap();
+    let now = time();
+    // 同一请求分两块写出（先输出 4，再输出 16），加上子代理（输入 15、写缓存 5、输出 10），一共 60
+    let main_lines = [
+        serde_json::json!({ "type": "assistant", "timestamp": &now, "message": { "id": "m1", "model": "claude-opus-4-6",
+            "usage": { "input_tokens": 10, "cache_creation_input_tokens": 4, "cache_read_input_tokens": 100, "output_tokens": 4 } } }),
+        serde_json::json!({ "type": "assistant", "timestamp": &now, "message": { "id": "m1", "model": "claude-opus-4-6",
+            "usage": { "input_tokens": 10, "cache_creation_input_tokens": 4, "cache_read_input_tokens": 100, "output_tokens": 16 } } }),
+    ]
+    .map(|v| format!("{v}\n"))
+    .concat();
+    let sub_line = format!(
+        "{}\n",
+        serde_json::json!({ "type": "assistant", "timestamp": &now, "message": { "id": "m2", "model": "claude-sonnet-4-6",
+            "usage": { "input_tokens": 15, "cache_creation_input_tokens": 5, "cache_read_input_tokens": 50, "output_tokens": 10 } } })
+    );
+    fs::write(claude_chats.join("s1.jsonl"), main_lines).unwrap();
+    fs::write(claude_chats.join(r"s1\subagents\agent-1.jsonl"), sub_line).unwrap();
+
     let gemini = add(Platform::Gemini, "一号");
     write(&gemini, "r5", 900);
     let chats = world
@@ -813,10 +839,15 @@ db.prepare("INSERT INTO steps VALUES (1, ?)").run(Buffer.from([0x0a, time.length
         all.sort_by_key(|item| item.1);
         all
     };
-    let wanted = [(b.clone(), 10), (gemini.clone(), 19), (a.clone(), 134)];
+    let wanted = [
+        (b.clone(), 10),
+        (gemini.clone(), 19),
+        (claude.clone(), 60),
+        (a.clone(), 134),
+    ];
     assert_eq!(today(&core), wanted);
     let report = core.usage();
-    assert_eq!(report.accounts.len(), 3);
+    assert_eq!(report.accounts.len(), 4);
     let [row] = &report.accounts[&a].rows[..] else {
         panic!("{report:?}");
     };
@@ -834,6 +865,6 @@ db.prepare("INSERT INTO steps VALUES (1, ?)").run(Buffer.from([0x0a, time.length
     assert_eq!(today(&core), wanted);
     core.remove_account(&profile, &a, None).unwrap();
     core.look_usage();
-    assert_eq!(today(&core), wanted[..2]);
+    assert_eq!(today(&core), wanted[..3]);
     assert!(!world.dir.join("disk").join(&a).exists(), "又建出来了");
 }
