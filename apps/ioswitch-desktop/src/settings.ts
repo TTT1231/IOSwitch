@@ -7,12 +7,22 @@ import type { BrowserEntry, Platform, ShellId, ShellSettings, Snapshot, Window }
 import { closeDialog, esc, icon, openDialog, toast } from "./ui";
 
 /** 刚选下、后端还没保存完的窗口，先显示出来 */
-let pending: { shell: ShellId; window: Window } | null = null;
-let saving = false;
+let pending: { shell: ShellId; window: Window; seq: number } | null = null;
+let pendingSeq = 0;
+/** 刚改下、后端还没保存完的开关，避免轮询快照把开关弹回去 */
+const pendingSwitches = new Map<string, { on: boolean; seq: number }>();
+let switchSeq = 0;
 /** 改了“直连Claude防护”，正在等管理员确认 */
 let confirming = false;
+/** 正在保存或删除 ipapi.is 密钥 */
+let savingKey = false;
+/** 正在打开系统文件/文件夹选择框 */
+let picking = false;
 /** 设置页里正在更换 ipapi.is 密钥 */
 let editingKey = false;
+
+const switchChecked = (id: string, value: boolean | null) =>
+    (pendingSwitches.get(id)?.on ?? Boolean(value)) ? "checked" : "";
 
 /** 夹在中文里的名字，挨着英文的那一边留空格 */
 const spaced = (name: string) =>
@@ -29,7 +39,7 @@ export function windowChanged(shell: ShellSettings | undefined): string {
 
 /** 路径后面跟一个“更改”，没有路径时是“选择”。`menu` 是点了弹出菜单，不直接选文件 */
 const pathLine = (shell: ShellId, path: string, action: string, missing: string, menu = false) =>
-    `<span class="cut ${path ? "" : "s-warn"}" data-tip="${esc(path)}" data-tip-cut>${esc(path || missing)}</span><button type="button" class="link" data-action="${action}" data-shell="${shell}" ${menu ? 'aria-haspopup="listbox"' : ""} ${saving ? "disabled" : ""}>${path ? "更改" : "选择"}</button>`;
+    `<span class="cut ${path ? "" : "s-warn"}" data-tip="${esc(path)}" data-tip-cut>${esc(path || missing)}</span><button type="button" class="link" data-action="${action}" data-shell="${shell}" ${menu ? 'aria-haspopup="listbox"' : ""}>${path ? "更改" : "选择"}</button>`;
 
 /** 一种终端一行：左边名字和程序位置，右边选窗口。选“其他”时下面展开终端程序和参数 */
 function shellRow(shell: ShellSettings, menuOpen: boolean): string {
@@ -42,7 +52,7 @@ function shellRow(shell: ShellSettings, menuOpen: boolean): string {
                 <div class="shell-path">${pathLine(shell.id, shell.program, shell.versions.length ? "pick-program" : "settings-shell", "没有找到", shell.versions.length > 0)}</div>
                 ${shell.window_missing && pending?.shell !== shell.id ? `<div class="shell-note s-warn" data-key="window">${esc(windowChanged(shell))}</div>` : ""}
             </div>
-            <button class="chip select" data-action="pick-window" data-shell="${shell.id}" aria-haspopup="listbox" aria-expanded="${menuOpen}" aria-label="${esc(shell.name)}的窗口" ${saving ? "disabled" : ""}><span class="grow">${windowName(shell, window)}</span>${icon("down")}</button>
+            <button class="chip select" data-action="pick-window" data-shell="${shell.id}" aria-haspopup="listbox" aria-expanded="${menuOpen}" aria-label="${esc(shell.name)}的窗口"><span class="grow">${windowName(shell, window)}</span>${icon("down")}</button>
         </div>
         <div class="fold ${custom ? "shown" : ""}" data-key="custom" ${custom ? "" : "inert"}><div>
             <div class="shell-extra">
@@ -56,45 +66,45 @@ function shellRow(shell: ShellSettings, menuOpen: boolean): string {
 /** ipapi.is 密钥：一行。没填时直接给填写框；填过显示后四位，可以更换、删除 */
 function ipapiRow(snapshot: Snapshot): string {
     const tail = snapshot.ipapi_key_tail;
-    const off = saving ? "disabled" : "";
     const form = (cancel: boolean) => `<form class="key-form" id="ipapi-key-settings">
         <input class="field" name="key" placeholder="需要 ipapi.is 密钥" autocomplete="off" spellcheck="false" aria-label="ipapi.is 密钥" ${cancel ? "autofocus" : ""} />
-        <button type="submit" class="btn primary" ${off}>保存</button>
-        ${cancel ? `<button type="button" class="link" data-action="key-cancel" ${off}>取消</button>` : `<button type="button" class="link" data-action="ipapi-signup">免费申请</button>`}
+        <button type="submit" class="btn primary">保存</button>
+        ${cancel ? `<button type="button" class="link" data-action="key-cancel">取消</button>` : `<button type="button" class="link" data-action="ipapi-signup">免费申请</button>`}
     </form>`;
     const right =
         tail === null
             ? form(false)
             : editingKey
               ? form(true)
-              : `<div class="key-actions">${tail ? `<span class="key-tail" data-tip="已填密钥的后四位">···${esc(tail)}</span>` : ""}<button type="button" class="link" data-action="key-change" ${off}>更换</button><button type="button" class="link danger" data-action="key-clear" ${off}>删除</button></div>`;
+              : `<div class="key-actions">${tail ? `<span class="key-tail" data-tip="已填密钥的后四位">···${esc(tail)}</span>` : ""}<button type="button" class="link" data-action="key-change">更换</button><button type="button" class="link danger" data-action="key-clear">删除</button></div>`;
     return `<div class="key-pref" data-key="ipapi"><span class="key-name">ipapi.is 密钥</span>${right}</div>`;
 }
 
 function setIpapiKey(key: string | null) {
-    if (saving) return;
+    if (savingKey) return;
+    savingKey = true;
     const [command, args, done] =
         key === null
             ? (["clear_ipapi_key", {}, "已删除密钥"] as const)
             : (["set_ipapi_key", { key }, "已保存密钥"] as const);
     void commit(command, args, done, ok => {
+        savingKey = false;
         if (ok) editingKey = false;
     });
 }
 
 /** Edge 和 Chrome 用哪个程序。自动找到的直接用，装了几个版本或装在别处时可以换 */
 function browserRow({ id, name, program }: BrowserEntry): string {
-    return `<div class="key-pref" data-key="${id}"><span class="key-name with-logo">${browserLogo(id)}${name}</span><div class="key-actions"><span class="place cut" data-tip="${esc(program)}" data-tip-cut>${esc(program || "未安装")}</span><button type="button" class="link" data-action="pick-program" data-shell="${id}" aria-haspopup="listbox" ${saving ? "disabled" : ""}>${program ? "更改" : "选择"}</button></div></div>`;
+    return `<div class="key-pref" data-key="${id}"><span class="key-name with-logo">${browserLogo(id)}${name}</span><div class="key-actions"><span class="place cut" data-tip="${esc(program)}" data-tip-cut>${esc(program || "未安装")}</span><button type="button" class="link" data-action="pick-program" data-shell="${id}" aria-haspopup="listbox">${program ? "更改" : "选择"}</button></div></div>`;
 }
 
 /** 正在搬浏览器数据，可能要一会儿 */
 let moving = false;
 
 function placeRow(snapshot: Snapshot): string {
-    const off = saving ? "disabled" : "";
     const right = moving
         ? `<span class="place" role="status">${icon("run", "spin")}正在移动</span>`
-        : `<span class="place cut" data-tip="${esc(snapshot.browsers_dir)}" data-tip-cut>${esc(snapshot.browsers_dir)}</span><button type="button" class="link" data-action="place-change" ${off}>更改</button>${snapshot.browsers_moved ? `<button type="button" class="link" data-action="place-reset" ${off}>恢复默认</button>` : ""}`;
+        : `<span class="place cut" data-tip="${esc(snapshot.browsers_dir)}" data-tip-cut>${esc(snapshot.browsers_dir)}</span><button type="button" class="link" data-action="place-change">更改</button>${snapshot.browsers_moved ? `<button type="button" class="link" data-action="place-reset">恢复默认</button>` : ""}`;
     return `<div class="key-pref" data-key="place"><span class="key-name">数据存放位置</span><div class="key-actions">${right}</div></div>`;
 }
 
@@ -103,6 +113,7 @@ let place: string | null = null;
 
 /** 开着的网页版和桌面应用要先关掉，问过再动 */
 function askMove(next: string | null) {
+    if (moving) return;
     const snapshot = host?.snapshot();
     const { web = [], desktop = [] } = snapshot?.manager ?? {};
     const accounts = snapshot?.profiles.flatMap(profile => profile.accounts) ?? [];
@@ -120,13 +131,15 @@ function askMove(next: string | null) {
 }
 
 function movePlace() {
+    if (moving) return;
     moving = true;
+    host?.draw();
     void commit("set_browsers_dir", { dir: place }, "已更改数据存放位置", () => (moving = false));
 }
 
 /** 拦不拦从外面打开的桌面应用，哪个应用看图标 */
 const guardRow = (kind: Platform, id: string, on: boolean) =>
-    `<label class="row pref" data-key="${id}"><span class="with-logo">外部拦截<span class="app-logo" data-tip="${appName(kind)}">${kindLogo(kind)}</span></span><input type="checkbox" role="switch" class="switch" id="${id}" aria-label="外部拦截 ${appName(kind)}" ${on ? "checked" : ""} ${saving ? "disabled" : ""} /></label>`;
+    `<div class="row pref" data-key="${id}"><span class="with-logo">外部拦截<span class="app-logo" data-tip="${appName(kind)}">${kindLogo(kind)}</span></span><input type="checkbox" role="switch" class="switch" id="${id}" aria-label="外部拦截 ${appName(kind)}" ${switchChecked(id, on)} /></div>`;
 
 /** `menuShell` 是窗口菜单正打开的那种终端 */
 export function settingsPage(snapshot: Snapshot, menuShell: string | null): string {
@@ -138,9 +151,9 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
         </section>
         <section class="card group" data-key="network">
             <div class="row group-head" data-key="head">${icon("network")}<h2>网络</h2></div>
-            <label class="row pref" data-key="timezone"><span>时区跟随出口${snapshot.timezone_failed ? '<span class="pref-bad" role="status">没能改 Windows 的时区</span>' : ""}</span><input type="checkbox" role="switch" class="switch" id="follow-timezone" ${snapshot.follow_timezone ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
-            <label class="row pref" data-key="claude">直连Claude防护<span class="key-actions">${confirming ? `<span class="place" role="status">${icon("run", "spin")}等待管理员确认</span>` : ""}<input type="checkbox" role="switch" class="switch" id="block-claude" ${snapshot.block_claude ? "checked" : ""} ${saving ? "disabled" : ""} /></span></label>
-            <label class="row pref" data-key="ipv6">IPv6<input type="checkbox" role="switch" class="switch locked" data-tip="为防止泄露，IPv6 已关闭" aria-description="为防止泄露，IPv6 已关闭" disabled /></label>
+            <div class="row pref" data-key="timezone"><span>时区跟随出口${snapshot.timezone_failed ? '<span class="pref-bad" role="status">没能改 Windows 的时区</span>' : ""}</span><input type="checkbox" role="switch" class="switch" id="follow-timezone" aria-label="时区跟随出口" ${switchChecked("follow-timezone", snapshot.follow_timezone)} /></div>
+            <div class="row pref" data-key="claude"><span>直连Claude防护</span><span class="key-actions">${confirming ? `<span class="place" role="status">${icon("run", "spin")}等待管理员确认</span>` : ""}<input type="checkbox" role="switch" class="switch" id="block-claude" aria-label="直连Claude防护" ${switchChecked("block-claude", snapshot.block_claude)} ${confirming ? "disabled" : ""} /></span></div>
+            <div class="row pref" data-key="ipv6"><span>IPv6</span><span class="switch-lock" data-tip="为防止泄露，IPv6 已关闭"><input type="checkbox" role="switch" class="switch locked" aria-label="IPv6" aria-description="为防止泄露，IPv6 已关闭" disabled /></span></div>
             ${lanRow(snapshot)}
             ${ipapiRow(snapshot)}
         </section>
@@ -153,13 +166,13 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
         <section class="card group" data-key="browser">
             <div class="row group-head" data-key="head">${icon("globe")}<h2>浏览器</h2></div>
             ${snapshot.browsers.map(browserRow).join("")}
-            <label class="row pref" data-key="language">语言跟随出口<input type="checkbox" role="switch" class="switch" id="follow-language" ${snapshot.follow_language ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
-            <label class="row pref" data-key="trackers">防广告跟踪<input type="checkbox" role="switch" class="switch" id="block-trackers" ${snapshot.block_trackers ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
-            <label class="row pref" data-key="webrtc">WebRTC 防护<input type="checkbox" role="switch" class="switch locked" checked disabled /></label>
+            <div class="row pref" data-key="language"><span>语言跟随出口</span><input type="checkbox" role="switch" class="switch" id="follow-language" aria-label="语言跟随出口" ${switchChecked("follow-language", snapshot.follow_language)} /></div>
+            <div class="row pref" data-key="trackers"><span>防广告跟踪</span><input type="checkbox" role="switch" class="switch" id="block-trackers" aria-label="防广告跟踪" ${switchChecked("block-trackers", snapshot.block_trackers)} /></div>
+            <div class="row pref" data-key="webrtc"><span>WebRTC 防护</span><span class="switch-lock" data-tip="为防止泄露，WebRTC 防护已开启"><input type="checkbox" role="switch" class="switch locked" aria-label="WebRTC 防护" aria-description="为防止泄露，WebRTC 防护已开启" checked disabled /></span></div>
             ${placeRow(snapshot)}
         </section>
         <section class="card group" data-key="quit">
-            <label class="row pref" data-key="confirm">退出前确认<input type="checkbox" role="switch" class="switch" id="confirm-quit" ${snapshot.confirm_quit ? "checked" : ""} ${saving ? "disabled" : ""} /></label>
+            <div class="row pref" data-key="confirm"><span>退出前确认</span><input type="checkbox" role="switch" class="switch" id="confirm-quit" aria-label="退出前确认" ${switchChecked("confirm-quit", snapshot.confirm_quit)} /></div>
         </section>
     </div>`;
 }
@@ -227,23 +240,25 @@ interface Host {
 }
 
 let host: Host | null = null;
+let queue: Promise<void> = Promise.resolve();
 
-/** 调后端保存设置，期间锁住设置页。`settle` 在重画前收尾 */
-async function commit(command: string, args: Record<string, unknown>, done: string, settle?: (ok: boolean) => void) {
-    if (!host) return;
-    saving = true;
-    host.draw();
-    let problem = "";
-    try {
-        await invoke(command, args);
-    } catch (error) {
-        problem = String(error);
-    }
-    await host.refresh();
-    saving = false;
-    settle?.(!problem);
-    host.draw();
-    toast(problem || done, Boolean(problem));
+/** 排着队调后端保存设置，避免连续点击互相覆盖，也不锁整页导致无关按钮闪烁 */
+function commit(command: string, args: Record<string, unknown>, done: string, settle?: (ok: boolean) => void) {
+    if (!host) return Promise.resolve();
+    const run = async () => {
+        let problem = "";
+        try {
+            await invoke(command, args);
+        } catch (error) {
+            problem = String(error);
+        }
+        await host?.refresh();
+        settle?.(!problem);
+        host?.draw();
+        toast(problem || done, Boolean(problem));
+    };
+    queue = queue.then(run, run);
+    return queue;
 }
 
 let finding = false;
@@ -263,15 +278,21 @@ export async function findWindows() {
 }
 
 /** 保存某个终端的一部分设置 */
-const save = (shell: ShellId, patch: Patch, done: string) =>
-    commit("set_shell", { patch: { shell, ...patch } }, done, () => (pending = null));
+const save = (shell: ShellId, patch: Patch, done: string, seq?: number) =>
+    commit("set_shell", { patch: { shell, ...patch } }, done, () => {
+        if (seq !== undefined && pending?.seq === seq) pending = null;
+    });
 
 async function pick(command: "pick_program" | "pick_folder"): Promise<string | null> {
+    if (picking) return null;
+    picking = true;
     try {
         return await invoke<string | null>(command);
     } catch (error) {
         toast(String(error), true);
         return null;
+    } finally {
+        picking = false;
     }
 }
 
@@ -288,9 +309,9 @@ const changed = (shell: ShellSettings) => `已换成选择的${spaced(shell.name
 /** 程序菜单里选了一项 */
 export function chooseProgram(id: string, value: string) {
     const browser = host?.snapshot()?.browsers.find(item => item.id === id);
-    if (browser && !saving) return void chooseBrowser(browser, value);
+    if (browser) return void chooseBrowser(browser, value);
     const shell = findShell(id);
-    if (!shell || saving) return;
+    if (!shell) return;
     if (value === BROWSE) return void pickThen(shell.id, program => ({ program }), changed(shell));
     const version = shell.versions.find(item => item.program === value);
     if (!version || samePath(value, shell.program)) return;
@@ -300,11 +321,12 @@ export function chooseProgram(id: string, value: string) {
 /** 窗口菜单里选了一项 */
 export function chooseWindow(id: string, value: string) {
     const shell = findShell(id);
-    if (!shell || saving) return;
+    if (!shell) return;
     const custom = value === "custom";
     const item = shell.windows.find(window => window.id === value);
+    const current = pending?.shell === shell.id ? pending.window : shell.window;
     // 自动换上的窗口点一下就定下来，以后不再提示
-    if ((!custom && !item) || (value === shell.window && !shell.window_missing)) return;
+    if ((!custom && !item) || (value === current && !shell.window_missing)) return;
     const where = item?.name ?? "选择的终端程序";
     const done = `${spaced(shell.name).trimStart()}以后在${spaced(where)}里打开`;
     // 还没选终端程序时先选
@@ -313,16 +335,22 @@ export function chooseWindow(id: string, value: string) {
         return;
     }
     const window = item?.id ?? "custom";
-    pending = { shell: shell.id, window };
-    void save(shell.id, { window }, done);
+    const seq = ++pendingSeq;
+    pending = { shell: shell.id, window, seq };
+    host?.draw();
+    void save(shell.id, { window }, done, seq);
 }
 
-/** 开关类设置：没存成功就回到原来的位置 */
+/** 开关类设置：先按新位置显示，没存成功再回到原来的位置 */
 function setSwitch(input: HTMLInputElement, command: string, done: string, more: Record<string, unknown> = {}) {
-    const on = input.checked;
+    const { id, checked: on } = input;
+    const seq = ++switchSeq;
+    pendingSwitches.set(id, { on, seq });
+    host?.draw();
     void commit(command, { on, ...more }, done, ok => {
-        confirming = false;
-        if (!ok) input.checked = !on;
+        if (id === "block-claude") confirming = false;
+        if (pendingSwitches.get(id)?.seq === seq) pendingSwitches.delete(id);
+        if (!ok && !pendingSwitches.has(id)) input.checked = !on;
     });
 }
 
@@ -336,16 +364,17 @@ export function bindSettings(next: Host) {
     host = next;
     document.addEventListener("click", event => {
         const target = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>("button[data-action]");
-        if (!target || target.disabled || saving) return;
+        if (!target || target.disabled) return;
         const { action } = target.dataset;
         if (action === "key-change" || action === "key-cancel") {
+            if (savingKey) return;
             editingKey = action === "key-change";
             host?.draw();
             if (editingKey) document.querySelector<HTMLInputElement>("#ipapi-key-settings input")?.focus();
             return;
         }
         if (action === "key-clear") return setIpapiKey(null);
-        if (action === "place-change") return void pick("pick_folder").then(dir => dir && askMove(dir));
+        if (action === "place-change") return void (!moving && pick("pick_folder").then(dir => dir && askMove(dir)));
         if (action === "place-reset") return askMove(null);
         if (action === "place-move") {
             closeDialog();
@@ -397,6 +426,7 @@ export function bindSettings(next: Host) {
         if (input.id === "guard-antigravity") return setGuard(input, "Gemini");
         if (input.id === "guard-claude") return setGuard(input, "Claude");
         if (input.id === "block-claude") {
+            if (confirming) return;
             confirming = true;
             return setSwitch(input, "set_block_claude", on ? "已打开直连Claude防护" : "已关闭直连Claude防护");
         }

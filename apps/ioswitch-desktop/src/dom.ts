@@ -36,11 +36,16 @@ function syncNode(old: Node, next: Node) {
         old.nodeValue = next.nodeValue;
         return;
     }
-    for (const { name } of Array.from(old.attributes)) if (!next.hasAttribute(name)) old.removeAttribute(name);
+    for (const { name } of Array.from(old.attributes)) {
+        if (next.hasAttribute(name)) continue;
+        old.removeAttribute(name);
+        if (name === "checked" && old instanceof HTMLInputElement) old.checked = false;
+    }
     for (const { name, value } of Array.from(next.attributes)) {
         if (old.getAttribute(name) === value) continue;
         old.setAttribute(name, value);
         if (name === "value" && old instanceof HTMLInputElement && old !== document.activeElement) old.value = value;
+        if (name === "checked" && old instanceof HTMLInputElement) old.checked = true;
     }
     syncChildren(old, next);
 }
@@ -145,16 +150,24 @@ export function moveTo(element: HTMLElement, left: number, top: number) {
     element.style.top = `${top / zoom}px`;
 }
 
-/** 把弹出层放到按钮下方，放不下时收缩高度 */
+/** 把弹出层放到按钮下方；下面放不下且上面更宽敞时向上翻开，再放不下才收缩高度 */
 export function placeMenu(menu: HTMLElement, anchor: HTMLElement) {
     const from = anchor.getBoundingClientRect();
-    const top = from.bottom + 6;
     const zoom = zoomOf(menu);
-    menu.style.maxHeight = `${Math.min(420, (innerHeight - top - 12) / zoom)}px`;
+    const gap = 6;
+    const pad = 12;
+    const below = innerHeight - from.bottom - gap - pad;
+    const above = from.top - gap - pad;
+    menu.style.maxHeight = "420px";
+    const natural = menu.offsetHeight * zoom;
+    const up = below < natural && above > below;
+    menu.style.maxHeight = `${Math.max(0, Math.min(420, (up ? above : below) / zoom))}px`;
+    const height = menu.offsetHeight * zoom;
+    const top = up ? Math.max(pad, from.top - gap - height) : from.bottom + gap;
     const width = menu.offsetWidth * zoom;
     // 按钮在右半边时与它右对齐
     const right = from.left + from.width / 2 > innerWidth / 2;
     const left = right ? from.right - width : from.left;
     moveTo(menu, Math.max(8, Math.min(left, innerWidth - width - 8)), top);
-    menu.style.transformOrigin = right ? "top right" : "top left";
+    menu.style.transformOrigin = `${up ? "bottom" : "top"} ${right ? "right" : "left"}`;
 }
