@@ -2,6 +2,7 @@ import { morph } from "./dom";
 import { plainError } from "./errors";
 
 const ICONS: Record<string, string> = {
+    download: '<path d="M12 3v12m-5-5 5 5 5-5M3.5 15v3a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-3"/>',
     layers: '<path d="m12 3 9 5-9 5-9-5zM3 12.5l9 5 9-5M3 17l9 5 9-5"/>',
     plane: '<path d="M21 3 10.5 13.5M21 3l-6.5 18-4-7.5L3 9.5z"/>',
     // 检查结果：实心圆，形状和颜色都不同，不用看字也分得清

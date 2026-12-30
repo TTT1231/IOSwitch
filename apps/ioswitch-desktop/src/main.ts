@@ -1,3 +1,4 @@
+import { bindDownloads, checkApps } from "./downloads";
 // 档案页：激活、换节点、切档、终端菜单
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -1090,7 +1091,10 @@ function goTo(page: Page) {
     if (S.page === page) return;
     S.page = page;
     draw(true);
-    if (page === "settings") void findWindows();
+    if (page === "settings") {
+        void findWindows();
+        void checkApps();
+    }
     if (page === "usage") void refreshUsage();
 }
 
@@ -1131,6 +1135,7 @@ function bindEvents() {
     bindUsage(document.querySelector<HTMLElement>("#facts")!, { draw });
     bindProxies({ snapshot: () => S.snapshot, refresh: () => refresh(true) });
     bindProtection({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
+    bindDownloads(draw);
     bindSettings({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
     bindLan({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
 

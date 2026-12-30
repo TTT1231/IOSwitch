@@ -32,7 +32,10 @@ fn launch(args: Vec<OsString>) -> Result<i32, String> {
     let own = std::env::current_exe().map_err(|error| error.to_string())?;
     let var = |name: &str| std::env::var_os(name).unwrap_or_default();
     let skip = own.parent().unwrap_or(Path::new("."));
-    let program = agy::find(&var("PATH"), &var("LOCALAPPDATA"), skip).ok_or("没有找到 agy")?;
+    let program = Tool::Agy
+        .installed()
+        .or_else(|| agy::find(&var("PATH"), &var("LOCALAPPDATA"), skip))
+        .ok_or("没有找到 agy")?;
     let account = account::ask(Tool::Agy)?;
     account::begin(Tool::Agy, &account);
     let mut all = vec![agy::data(&account.dir)];

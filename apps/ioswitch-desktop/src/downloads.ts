@@ -1,0 +1,175 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { kindLogo, KINDS } from "./accounts";
+import { closeDialog, dialog, esc, icon, openDialog, toast } from "./ui";
+
+const apps = ["ChatGPT", "Claude Desktop", "Antigravity", "Codex CLI", "Claude CLI", "Agy CLI"].map((name, index) => ({
+    name,
+    index,
+    installed: "",
+    latest: "",
+    progress: "",
+    error: "",
+    waiting: false,
+}));
+type App = (typeof apps)[number];
+let draw: () => void;
+let checking = false;
+let checked = 0;
+let local = false;
+const busy = () => apps.some(a => a.progress || a.waiting);
+function newer(a: App) {
+    const parts = a.installed.split(".").map(Number);
+    for (const [i, n] of a.latest.split(".").map(Number).entries()) {
+        if (n !== (parts[i] ?? 0)) return n > (parts[i] ?? 0);
+    }
+    return false;
+}
+const pending = () => apps.filter(a => a.installed && a.latest && newer(a) && !a.progress && !a.waiting);
+
+export async function checkApps(force = false) {
+    if (checking || busy() || (!force && Date.now() - checked < 15 * 60_000)) return;
+    checking = true;
+    draw();
+    try {
+        const versions = await invoke<string[]>("installed_apps");
+        if (versions.length !== apps.length) throw new Error("没有读到应用版本");
+        local = true;
+        for (const a of apps) {
+            a.installed = versions[a.index];
+            a.error = "";
+        }
+        draw();
+        await Promise.all(
+            apps.map(async a => {
+                try {
+                    a.latest = await invoke<string>("latest_app", { index: a.index });
+                } catch (e) {
+                    a.error = String(e);
+                }
+                draw();
+            }),
+        );
+        checked = Date.now();
+        const failed = apps.filter(a => a.error);
+        if (force) {
+            const count = pending().length;
+            if (failed.length) toast(failed[0].error, true);
+            else toast(count ? "有 " + count + " 项可更新" : "暂无可用更新");
+        }
+    } catch (e) {
+        toast(String(e), true);
+        local = false;
+    } finally {
+        checking = false;
+        draw();
+    }
+}
+
+function product(a: App, logo = "") {
+    const btn = (action: string, text: string, hint: string, disabled = false) =>
+        `<button class="dl-action" data-download="${action}" data-index="${a.index}" aria-label="${text} ${a.name}" data-tip="${esc(hint)}" ${disabled ? "disabled" : ""}>${text}</button>`;
+    const status = a.progress || a.installed;
+    const action = a.installed ? "更新" : "安装";
+    let op = "";
+    if (a.progress) {
+        if (a.progress !== "安装中") op = btn("cancel", "取消", "取消下载", a.progress === "取消中");
+    } else if (a.waiting) op = btn("resume", "继续", "关闭程序后继续");
+    else if (!local || (!a.latest && !a.error)) op = checking ? icon("run", "spin") : btn("check", "重试", "重新检查");
+    else if (a.error) op = btn(a.latest ? "start" : "check", "重试", a.error, checking);
+    else if (!a.installed || newer(a)) op = btn("start", action, action + "至 " + a.latest, checking);
+    else
+        op = `<span class="dl-latest" role="img" aria-label="${a.name} 已是最新版本" data-tip="已是最新版本">${icon("check")}</span>`;
+    const percent = /^\d+%$/.test(status) ? `<progress max="100" value="${parseInt(status)}"></progress>` : "";
+    return `<div class="dl-item" data-key="app-${a.index}">${logo}<span class="dl-name">${a.name}</span><span class="dl-version">${percent}${esc(status)}</span><div class="dl-op">${op}</div></div>`;
+}
+export function downloads() {
+    return `<section class="card group" data-key="downloads">
+ <div class="row group-head">${icon("download")}<h2 class="grow">下载和安装</h2>
+ <button class="link dl-scan" data-download="check" aria-label="检查更新" data-tip="检查更新" ${checking || busy() ? "disabled" : ""}>${icon("sync", checking ? "spin" : "")}</button>
+ ${pending().length > 1 ? `<button class="link" data-download="all" ${checking ? "disabled" : ""}>全部更新</button>` : ""}</div>
+ ${KINDS.map((kind, i) => `<div class="dl-pair" data-key="${kind}">${product(apps[i], kindLogo(kind).replaceAll("gemini-", "download-"))}${product(apps[i + 3])}</div>`).join("")}
+ </section>`;
+}
+function confirmClose(a: App) {
+    if (dialog.open) return;
+    const action = a.installed ? "更新" : "安装";
+    openDialog(
+        action + a.name,
+        `<div class="dbody"><p>继续会关闭正在运行的 ${a.name}，未保存的内容可能丢失。请先保存工作。</p></div>`,
+        `<button class="btn" data-action="close-dialog" autofocus>取消</button><button class="btn primary" data-download="confirm" data-index="${a.index}">关闭并${action}</button>`,
+        "confirm",
+    );
+    dialog.addEventListener(
+        "close",
+        () => {
+            a.waiting = false;
+            draw();
+        },
+        { once: true },
+    );
+}
+
+async function install(a: App, confirmed = false) {
+    if (a.progress || checking || !a.latest) return;
+    a.progress = "下载中";
+    a.error = "";
+    a.waiting = false;
+    draw();
+    try {
+        const result = await invoke<string>("install_app", { index: a.index, ver: a.latest, confirmed });
+        if (result === "running") {
+            a.waiting = true;
+            confirmClose(a);
+        } else {
+            toast(a.name + (a.installed ? " 已更新" : " 已安装"));
+            a.installed = a.latest;
+        }
+    } catch (e) {
+        if (String(e) !== "已取消") {
+            a.error = String(e);
+            toast(a.name + "：" + a.error, true);
+        }
+    } finally {
+        a.progress = "";
+        draw();
+    }
+}
+
+export function bindDownloads(redraw: () => void) {
+    draw = redraw;
+    void listen<[number, string]>("app-download", ({ payload: [i, text] }) => {
+        const a = apps[i];
+        if (!a?.progress || a.progress === "取消中") return;
+        a.progress = text;
+        draw();
+    });
+    document.addEventListener("click", e => {
+        const button = (e.target as Element).closest<HTMLButtonElement>("[data-download]");
+        if (!button || button.disabled) return;
+        const a = apps[Number(button.dataset.index)];
+        switch (button.dataset.download) {
+            case "check":
+                void checkApps(true);
+                break;
+            case "all":
+                for (const item of pending()) void install(item);
+                break;
+            case "start":
+                void install(a);
+                break;
+            case "resume":
+                confirmClose(a);
+                break;
+            case "confirm":
+                closeDialog();
+                void install(a, true);
+                break;
+            case "cancel":
+                a.progress = "取消中";
+                draw();
+                void invoke("cancel_download", { index: a.index });
+                break;
+        }
+    });
+}

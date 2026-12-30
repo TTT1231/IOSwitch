@@ -36,8 +36,11 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
 fn launch(args: Vec<OsString>) -> Result<i32, String> {
     let own = std::env::current_exe().map_err(|error| error.to_string())?;
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let (program, mut all) =
-        codex::find(&path, own.parent().unwrap_or(Path::new("."))).ok_or("没有找到 codex")?;
+    let (program, mut all) = Tool::Codex
+        .installed()
+        .map(|p| (p, vec![]))
+        .or_else(|| codex::find(&path, own.parent().unwrap_or(Path::new("."))))
+        .ok_or("没有找到 codex")?;
     all.extend(args);
     let opened = std::env::var_os(CODEX_HOME);
     let account = account::ask(Tool::Codex)?;

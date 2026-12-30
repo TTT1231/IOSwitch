@@ -3907,3 +3907,95 @@ dialog.file-view {
         display: none;
     }
 }
+
+.card.group[data-key="downloads"] {
+    gap: 0;
+    padding-top: 16px;
+}
+.dl-scan {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    color: var(--muted);
+    border-radius: var(--r-tag);
+}
+.dl-scan:hover:enabled {
+    background: var(--soft);
+}
+.dl-pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 52px;
+    position: relative;
+}
+.dl-pair + .dl-pair {
+    border-top: 1px solid var(--line);
+}
+.dl-pair::before {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: calc(50% - 9px);
+    height: 18px;
+    width: 1px;
+    background: var(--line);
+}
+.dl-item {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    min-height: 56px;
+}
+.dl-item > svg {
+    width: 21px;
+    height: 21px;
+}
+.dl-name {
+    font-weight: 500;
+    white-space: nowrap;
+}
+.dl-version,
+.dl-op {
+    display: flex;
+    align-items: center;
+    font-size: 13px;
+    color: var(--muted);
+}
+.dl-version {
+    font-variant-numeric: tabular-nums;
+    gap: 6px;
+    font-size: 12.5px;
+}
+.dl-version progress {
+    width: 56px;
+    height: 5px;
+    accent-color: var(--text);
+}
+.dl-op {
+    margin-left: auto;
+    justify-content: center;
+    min-width: 60px;
+}
+.dl-action {
+    background: var(--soft);
+    color: var(--text);
+    padding: 0 12px;
+    min-width: 60px;
+    height: 29px;
+    border: none;
+    border-radius: var(--r-pill);
+}
+.dl-action:hover:enabled {
+    background: var(--active);
+}
+.dl-latest {
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 28px;
+    color: var(--ok);
+}
+.dl-latest svg {
+    stroke-width: 2;
+}
