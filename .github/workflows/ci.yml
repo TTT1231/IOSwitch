@@ -2,7 +2,7 @@ name: CI
 
 on:
     push:
-        branches: [main, codex/downloads-windows]
+        branches: [main]
     pull_request:
 
 permissions: { contents: read }
