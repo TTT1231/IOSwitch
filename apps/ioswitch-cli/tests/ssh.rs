@@ -378,6 +378,168 @@ fn ssh_started_by_a_desktop_app_is_refused() {
     assert_eq!(world.proxy.targets(1), ["mac.test:22"]);
 }
 
+/// Claude 桌面应用自带的进程内 SSH（ssh2）连接本机端口映射前会先跑 `ssh -G`：
+/// 返回带拒绝 ProxyCommand 的合成配置，执行它不会触达本机监听端口；
+/// 能力探测、版本查询、本机 AI 跑 SSH 和普通 localhost 服务都不受影响
+#[test]
+fn claude_in_process_ssh_config_eval_is_blocked_without_breaking_local_ai() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits: Arc<Mutex<usize>> = Arc::default();
+    let count = hits.clone();
+    thread::spawn(move || {
+        for _ in listener.incoming().flatten() {
+            *count.lock().unwrap() += 1;
+        }
+    });
+
+    let world = World::new();
+    let cmd = std::env::var_os("ComSpec").unwrap();
+    let app = world.root.join(r"AnthropicClaude\app-1.0.0\claude.exe");
+    let helper = world.root.join("claude-ssh-broker.exe");
+    let code = world.root.join(r"code\claude.exe");
+    for file in [&app, &helper, &code] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::copy(&cmd, file).unwrap();
+    }
+    let config = world.config(&format!(
+        "Host vm-local\n  HostName 127.0.0.1\n  Port {port}\n"
+    ));
+
+    let shim_exe = world.root.join(r"cli\ssh\ssh.exe");
+    let run_as = |program: &Path, script_body: &str, extra: &[(&str, &str)]| {
+        let shim = world.shim("ssh", &windows_ssh());
+        let script = world.root.join("run.cmd");
+        std::fs::write(&script, script_body).unwrap();
+        let mut command = Command::new(program);
+        for (name, value) in shim.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        // 通过环境变量传含空格和中文的路径，避免 cmd.exe 按 OEM 代码页读 UTF-8 脚本时乱码
+        command
+            .env("T_SSH", &shim_exe)
+            .env("T_CONFIG", &config)
+            .env("T_HELPER", &helper)
+            .env("T_CODE", &code);
+        for (key, value) in extra {
+            command.env(key, value);
+        }
+        // 带上 --type=test：本机若开着 IOSwitch 的 Claude 外部拦截，不会误杀测试用的假进程
+        command
+            .args(["/d", "/q", "/c"])
+            .arg(&script)
+            .arg("--type=test")
+            .creation_flags(NO_WINDOW);
+        finish(&mut command)
+    };
+
+    // 1. Claude 桌面应用直接查 127.0.0.1、localhost 和别名配置：返回拒绝 ProxyCommand，不暴露真实主机
+    for line in [
+        format!("@\"%T_SSH%\" -G -p {port} -- 127.0.0.1\r\n"),
+        format!("@\"%T_SSH%\" -vvv -N -G -p {port} -- localhost\r\n"),
+        "@\"%T_SSH%\" -F \"%T_CONFIG%\" -G -- vm-local\r\n".into(),
+    ] {
+        let output = run_as(&app, &line, &[]);
+        assert!(output.status.success(), "{line}: {}", text(&output.stderr));
+        assert_eq!(text(&output.stdout), ssh::BLOCKED_CONFIG, "{line}");
+    }
+
+    // 2. 经 claude-ssh-* 辅助程序查配置也一样
+    let helper_script = world.root.join("helper.cmd");
+    std::fs::write(&helper_script, "@\"%T_SSH%\" -G -- 127.0.0.1\r\n").unwrap();
+    let helper_script_str = helper_script.to_string_lossy().into_owned();
+    let via_helper = run_as(
+        &app,
+        "@\"%T_HELPER%\" /d /q /c \"%T_NEXT%\"\r\n",
+        &[("T_NEXT", &helper_script_str)],
+    );
+    assert!(via_helper.status.success(), "{}", text(&via_helper.stderr));
+    assert_eq!(text(&via_helper.stdout), ssh::BLOCKED_CONFIG);
+
+    // 3. 像 Claude 的 Ta() 那样用 sh -c 执行返回的 ProxyCommand：立即以 255 退出，零连接到达本机端口
+    let proxy_cmd = ssh::BLOCKED_CONFIG
+        .lines()
+        .find_map(|line| line.strip_prefix("proxycommand "))
+        .unwrap();
+    let sh = git_root().join(r"usr\bin\sh.exe");
+    let ran = finish(
+        Command::new(&sh)
+            .args(["-c", proxy_cmd])
+            .creation_flags(NO_WINDOW),
+    );
+    assert_eq!(ran.status.code(), Some(255));
+    assert!(
+        text(&ran.stderr).contains("已拦下应用自带的 SSH"),
+        "{}",
+        text(&ran.stderr)
+    );
+    assert_eq!(*hits.lock().unwrap(), 0, "被拦下前收到了本机连接");
+
+    // 4. 客户端能力探测和版本查询照常放行
+    let probe = run_as(
+        &app,
+        "@\"%T_SSH%\" -F NUL -o RemoteCommand=none -G -- localhost\r\n",
+        &[],
+    );
+    assert!(probe.status.success(), "{}", text(&probe.stderr));
+    assert!(text(&probe.stdout).contains("hostname localhost"));
+    let version = run_as(&app, "@\"%T_SSH%\" -V\r\n", &[]);
+    assert!(version.status.success(), "{}", text(&version.stderr));
+    assert!(text(&version.stderr).contains("OpenSSH"));
+
+    // 5. 本机 AI（Claude Code CLI -> cmd -> ssh）查配置和连本机端口映射都不受影响
+    let quiet = QUIET.join(" ");
+    let ai_shell_eval = world.root.join("ai-eval.cmd");
+    std::fs::write(
+        &ai_shell_eval,
+        "@\"%T_SSH%\" -F \"%T_CONFIG%\" -G -- vm-local\r\n",
+    )
+    .unwrap();
+    let ai_code_eval = world.root.join("code-eval.cmd");
+    std::fs::write(&ai_code_eval, "@cmd /d /q /c \"%T_SHELL%\"\r\n").unwrap();
+    let ai_eval = run_as(
+        &app,
+        "@\"%T_CODE%\" /d /q /c \"%T_NEXT%\"\r\n",
+        &[
+            ("T_NEXT", &ai_code_eval.to_string_lossy()),
+            ("T_SHELL", &ai_shell_eval.to_string_lossy()),
+        ],
+    );
+    assert!(ai_eval.status.success(), "{}", text(&ai_eval.stderr));
+    let ai_out = text(&ai_eval.stdout);
+    assert!(ai_out.contains("hostname 127.0.0.1"), "{ai_out}");
+    assert!(!ai_out.contains("已拦下应用自带的 SSH"), "{ai_out}");
+
+    let ai_shell_conn = world.root.join("ai-conn.cmd");
+    std::fs::write(
+        &ai_shell_conn,
+        format!("@\"%T_SSH%\" {quiet} -p {port} 127.0.0.1\r\n"),
+    )
+    .unwrap();
+    let ai_code_conn = world.root.join("code-conn.cmd");
+    std::fs::write(&ai_code_conn, "@cmd /d /q /c \"%T_SHELL%\"\r\n").unwrap();
+    let _ = run_as(
+        &app,
+        "@\"%T_CODE%\" /d /q /c \"%T_NEXT%\"\r\n",
+        &[
+            ("T_NEXT", &ai_code_conn.to_string_lossy()),
+            ("T_SHELL", &ai_shell_conn.to_string_lossy()),
+        ],
+    );
+    assert_eq!(*hits.lock().unwrap(), 1, "本机 AI 执行 SSH 被误拦了");
+
+    // 6. 普通 localhost 服务直连不受影响
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+    let end = Instant::now() + Duration::from_secs(2);
+    while *hits.lock().unwrap() < 2 && Instant::now() < end {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(*hits.lock().unwrap(), 2, "普通 localhost 服务受影响了");
+}
+
 /// 连不上时说清楚原因，不改成直连
 #[test]
 fn failures_are_explained() {

@@ -146,6 +146,45 @@ fn claude_does_not_work_on_other_machines() {
     assert_eq!(apps.open_ones(), [id], "应用也被关了");
 }
 
+/// 进程内 SSH 连前查配置（`ssh -G`）：经 `cli/ssh` 时返回拒绝配置并弹窗提示，能力探测不弹窗
+#[test]
+fn claude_in_process_ssh_config_eval_raises_notice() {
+    let apps = Apps::with(|world| {
+        let mut options = stand_in(world);
+        let app = world.dir.join(r"AnthropicClaude\app-1.0.0\claude.exe");
+        fs::create_dir_all(app.parent().unwrap()).unwrap();
+        fs::copy(cmd(), &app).unwrap();
+        options.program = Some(app);
+        world.settings.claude = options;
+        world.settings.cli = Some(super::terminal_cli::cli(world));
+    });
+    let notices = Notices::watch(&apps.core);
+    let id = apps.add(Platform::Claude, "一号");
+    apps.core.open_desktop(&id).unwrap();
+    let probe = apps.world.dir.join("probe.txt");
+    let blocked = apps.world.dir.join("blocked.txt");
+    let done = apps.world.dir.join("done.txt");
+    let run = format!(
+        "@ssh -F NUL -o RemoteCommand=none -G -- localhost > \"{}\" 2>nul\r\n\
+         @ssh -G -- 127.0.0.1 > \"{}\" 2>nul\r\n\
+         @echo x> \"{}\"\r\n",
+        probe.display(),
+        blocked.display(),
+        done.display(),
+    );
+    fs::write(apps.dir(&id).join("run.cmd"), run).unwrap();
+    assert!(wait_long(|| done.exists()), "应用卡住了");
+    let probe = fs::read_to_string(&probe).unwrap();
+    assert!(probe.contains("hostname localhost"), "{probe}");
+    let blocked = fs::read_to_string(&blocked).unwrap().replace("\r\n", "\n");
+    assert_eq!(blocked, ioswitch_terminal::ssh::BLOCKED_CONFIG);
+    notices.expect(&[Notice::Remote {
+        platform: Platform::Claude,
+        wsl: false,
+    }]);
+    assert_eq!(apps.open_ones(), [id], "应用也被关了");
+}
+
 /// 网页版里点了「打开 Claude」：商店应用由 Windows 启动，不在浏览器的作业里。是 Claude 账号就把链接
 /// 交给它自己的窗口，没开着就先打开，关了「外部拦截」也一样；别的账号没有，拦下并说一声
 #[test]

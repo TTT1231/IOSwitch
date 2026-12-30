@@ -238,11 +238,39 @@ struct Parsed {
     explicit: bool,
     /// 只查询信息，不联网
     offline: bool,
+    /// `-G` 查生效配置
+    config_eval: bool,
+    /// `-V` 查版本
+    version: bool,
 }
+
+/// Claude 桌面应用自带的进程内 SSH（ssh2）和连前 TCP 探测都会先执行 `ssh -G`。
+/// 返回带拒绝 ProxyCommand 的配置：ssh2 走 `sock` 不建直连 TCP（含 127.0.0.1 端口映射），
+/// 也不读用户私钥、不连 ssh-agent、不查 known_hosts。
+/// 不输出 `user` 行：Claude 用临时配置传特殊用户名时会核对它，不匹配反而会退回裸主机直连。
+pub const BLOCKED_CONFIG: &str = concat!(
+    "identitiesonly yes\n",
+    "identityagent none\n",
+    "userknownhostsfile none\n",
+    "globalknownhostsfile none\n",
+    "stricthostkeychecking yes\n",
+    "proxyjump none\n",
+    "proxycommand printf 'IOSwitch：已拦下应用自带的 SSH，它会在那台机器上用真实 IP 登录账号\\n' >&2; exit 255\n",
+);
 
 /// 只看版本和配置，不联网
 pub fn offline(args: &[OsString]) -> bool {
     parse(args).offline
+}
+
+/// 是查主机配置的 `ssh -G`。带 `-F NUL` / `-F /dev/null` 的只用于探测客户端能力，不算
+pub fn config_eval(args: &[OsString]) -> bool {
+    let parsed = parse(args);
+    parsed.config_eval
+        && !parsed.version
+        && !parsed.config.as_deref().is_some_and(|path| {
+            path.eq_ignore_ascii_case("nul") || path.eq_ignore_ascii_case("/dev/null")
+        })
 }
 
 fn parse(args: &[OsString]) -> Parsed {
@@ -268,6 +296,8 @@ fn parse(args: &[OsString]) -> Parsed {
         for (at, flag) in text[1..].char_indices() {
             if !WITH_VALUE.contains(flag) {
                 parsed.offline |= "GV".contains(flag);
+                parsed.config_eval |= flag == 'G';
+                parsed.version |= flag == 'V';
                 flags.push(flag);
                 continue;
             }
@@ -747,5 +777,61 @@ mod tests {
             git_command(Path::new(r"C:\it's\ssh")),
             r"'C:/it'\''s/ssh/ssh' __git"
         );
+    }
+
+    #[test]
+    fn config_eval_distinguishes_host_lookups_from_capability_probes() {
+        for args in [
+            &["-G", "--", "127.0.0.1"][..],
+            &[
+                "-vvv",
+                "-N",
+                "-G",
+                "-p",
+                "2222",
+                "-l",
+                "alice",
+                "--",
+                "localhost",
+            ],
+            &["-NG", "vm-local"],
+            &["-F", r"C:\temp\login.cfg", "-G", "--", "127.0.0.1"],
+        ] {
+            assert!(config_eval(&os(args)), "应当识别为主机配置查询：{args:?}");
+        }
+        for args in [
+            &[
+                "-F",
+                "NUL",
+                "-o",
+                "RemoteCommand=none",
+                "-G",
+                "--",
+                "localhost",
+            ][..],
+            &["-F", "nul", "-G", "localhost"],
+            &[
+                "-G",
+                "-F",
+                "/dev/null",
+                "-o",
+                "RemoteCommand=x",
+                "trialhost",
+            ],
+            &["-V"],
+            &["-VG", "127.0.0.1"],
+            &["-Q", "key"],
+            &["-i", "G", "127.0.0.1"],
+            &["127.0.0.1", "grep", "-G", "x"],
+            &["-p", "2222", "127.0.0.1"],
+        ] {
+            assert!(!config_eval(&os(args)), "不该算成主机配置查询：{args:?}");
+        }
+        // Claude 用临时配置文件传用户名时会核对 user 行，输出里不能带它；ProxyCommand 也不能含 % 展开符
+        assert!(setting(BLOCKED_CONFIG, "proxycommand").is_some());
+        assert!(setting(BLOCKED_CONFIG, "proxyjump").is_none());
+        assert_eq!(setting(BLOCKED_CONFIG, "identitiesonly"), Some("yes"));
+        assert_eq!(setting(BLOCKED_CONFIG, "user"), None);
+        assert!(!BLOCKED_CONFIG.contains('%'));
     }
 }

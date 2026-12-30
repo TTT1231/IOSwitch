@@ -94,10 +94,19 @@ pub struct Remote {
     pub way: Way,
     /// `cli/ssh` 里的，它自己会拒绝，应用里能看到原因
     own: bool,
+    /// Claude 绕过 `cli/ssh` 直接跑 `ssh -G` 时，不能马上结束：非超时退出会让进程内 ssh2
+    /// 退回裸主机直连。保持挂起直到超时，它会按超时中止而不建 TCP 连接
+    stall: bool,
 }
 
-/// 新进程是应用自带的 SSH 或 WSL 功能，就停住它
-pub fn find(pid: u32, app: impl Fn(&Path) -> bool) -> Option<Remote> {
+fn claude_config(args: &[String]) -> bool {
+    let args: Vec<OsString> = args.iter().map(Into::into).collect();
+    ssh::config_eval(&args)
+}
+
+/// 新进程是应用自带的 SSH 或 WSL 功能，就停住它。
+/// `claude` 为真时按 Claude 桌面应用处理：它自带进程内 SSH，连前会先跑 `ssh -G`
+pub fn find(pid: u32, claude: bool, app: impl Fn(&Path) -> bool) -> Option<Remote> {
     let process = links::open_new(pid).ok()?;
     let image = process.image().ok()?;
     let way = way(&image)?;
@@ -109,18 +118,32 @@ pub fn find(pid: u32, app: impl Fn(&Path) -> bool) -> Option<Remote> {
         // 先停住再看参数，它启动后几十毫秒就会联网
         links::pause(&process);
     }
-    if links::first_arguments(&process).is_some_and(|args| harmless(way, &args)) {
+    let args = links::first_arguments(&process);
+    if claude && named(&image, "ssh.exe") && args.as_deref().is_some_and(claude_config) {
+        return Some(Remote {
+            process,
+            way,
+            own,
+            stall: !own,
+        });
+    }
+    if args.as_deref().is_some_and(|args| harmless(way, args)) {
         if !own {
             (0..links::PAUSES).for_each(|_| resume(&process));
         }
         return None;
     }
-    Some(Remote { process, way, own })
+    Some(Remote {
+        process,
+        way,
+        own,
+        stall: false,
+    })
 }
 
 impl Remote {
     pub fn stop(self) {
-        if self.own {
+        if self.own || self.stall {
             return;
         }
         thread::spawn(move || {
@@ -217,7 +240,7 @@ mod tests {
             let found = Arc::new(Mutex::new(vec![]));
             let seen = found.clone();
             let watch = links::watch_new(job.as_handle(), move |pid| {
-                if let Some(remote) = find(pid, is_app) {
+                if let Some(remote) = find(pid, false, is_app) {
                     seen.lock().unwrap().push(remote.way);
                     remote.stop();
                 }
@@ -253,6 +276,98 @@ mod tests {
         assert_eq!(run(format!("cmd /d /c {connect}")), (true, vec![]));
         let look = format!("{} -F NUL -G mac", ssh.display());
         assert_eq!(run(look), (false, vec![]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Claude 绕过 `cli/ssh` 直接跑 `ssh -G` 时，不能直接杀（非超时退出会退回裸主机直连），
+    /// 要保持挂起且不输出真实配置；能力探测、版本查询和本机 CLI 子分支不受影响
+    #[test]
+    fn claude_bypassed_ssh_config_eval_is_stalled() {
+        let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let ssh = root.join(r"System32\OpenSSH\ssh.exe");
+        let dir =
+            std::env::temp_dir().join(format!("ioswitch-claude-stall-{}", std::process::id()));
+        let app = dir.join(r"AnthropicClaude\app-1.0.0\claude.exe");
+        let cli = dir.join(r"code\claude.exe");
+        std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        std::fs::copy(root.join(r"System32\cmd.exe"), &app).unwrap();
+        std::fs::copy(root.join(r"System32\cmd.exe"), &cli).unwrap();
+
+        let run = |line: String, limit: Duration| {
+            let job = Job::new().unwrap();
+            let found = Arc::new(Mutex::new(vec![]));
+            let seen = found.clone();
+            let watch = links::watch_new(job.as_handle(), move |pid| {
+                if let Some(remote) = find(pid, true, is_app) {
+                    seen.lock().unwrap().push(remote.way);
+                    remote.stop();
+                }
+            })
+            .unwrap();
+            // 带上 --type=test：开发机若开着 IOSwitch 的 Claude 外部拦截，不会把测试用的假进程当成外部启动拦掉
+            let script = dir.join("run.cmd");
+            std::fs::write(&script, format!("@set /p x=>nul 2>nul\r\n@{line}\r\n")).unwrap();
+            let mut child = Command::new(&app)
+                .args(["/d", "/q", "/c"])
+                .arg(&script)
+                .arg("--type=test")
+                .creation_flags(0x0800_0000)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            job.assign(&Process::open_for_job(child.id()).unwrap())
+                .unwrap();
+            drop(child.stdin.take());
+            let end = Instant::now() + limit;
+            let exited = loop {
+                if child.try_wait().unwrap().is_some() {
+                    break true;
+                }
+                if Instant::now() >= end {
+                    break false;
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            drop(job);
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            drop(watch);
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let found = found.lock().unwrap().clone();
+            (exited, stdout, found)
+        };
+
+        // 绕过 cli/ssh 查主机配置：保持挂起（超时前不退出、不吐真实配置），同时触发拦截通知
+        let eval = format!("{} -G -- 127.0.0.1", ssh.display());
+        let (exited, stdout, found) = run(eval, Duration::from_millis(600));
+        assert!(!exited, "绕过 cli/ssh 的 ssh -G 提前退出了：{stdout}");
+        assert!(stdout.trim().is_empty(), "吐出了真实配置：{stdout}");
+        assert_eq!(found, vec![Way::Ssh]);
+
+        // 带 -F NUL 的能力探测照常完成
+        let probe = format!(
+            "{} -F NUL -o RemoteCommand=none -G -- localhost",
+            ssh.display()
+        );
+        let (exited, stdout, found) = run(probe, Duration::from_secs(10));
+        assert!(exited);
+        assert!(stdout.contains("hostname localhost"), "{stdout}");
+        assert!(found.is_empty());
+
+        // 本机 Claude Code CLI（不是桌面应用主程序）查配置照常完成
+        let local_cli = format!(
+            "\"{}\" /d /q /c \"{} -G -- 127.0.0.1\"",
+            cli.display(),
+            ssh.display()
+        );
+        let (exited, stdout, found) = run(local_cli, Duration::from_secs(10));
+        assert!(exited);
+        assert!(stdout.contains("hostname 127.0.0.1"), "{stdout}");
+        assert!(found.is_empty());
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

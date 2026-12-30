@@ -273,6 +273,7 @@ impl Shared {
         self.follow_zone();
         let (link, at_home) = (launch.link.clone(), launch.at_home.clone());
         let (remote, program) = (launch.remote.clone(), launch.program.clone());
+        let claude = launch.platform == Platform::Claude;
         let default = links::default_browser();
         // 要在作业里有进程之前看着
         let watch = links::watch_new(ticket.job().as_handle(), move |pid| {
@@ -283,7 +284,7 @@ impl Shared {
             {
                 links::stop_new(process);
                 at_home();
-            } else if let Some(found) = remote::find(pid, |image| {
+            } else if let Some(found) = remote::find(pid, claude, |image| {
                 remote::is_app(image) || same_file(image, &program)
             }) {
                 remote(found.way);

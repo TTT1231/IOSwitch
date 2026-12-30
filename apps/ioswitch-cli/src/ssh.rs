@@ -93,6 +93,13 @@ pub fn run(name: &str, args: &[OsString]) -> ExitCode {
         }
     }
     let result = match first {
+        _ if claude_config(name, args) => {
+            print!("{}", ssh::BLOCKED_CONFIG);
+            let _ = io::stdout().flush();
+            // 留一点时间让桌面端读到参数并弹窗，免得退出太快漏掉提示
+            thread::sleep(Duration::from_millis(50));
+            Ok(0)
+        }
         _ if first != Some(TUNNEL) && by_app(args) => {
             Err("已拦下应用自带的 SSH，它会在那台机器上用真实 IP 登录账号".into())
         }
@@ -116,6 +123,14 @@ pub fn run(name: &str, args: &[OsString]) -> ExitCode {
             ExitCode::from(255)
         }
     }
+}
+
+/// Claude 桌面应用自带的进程内 SSH 和连前探测都会先跑 `ssh -G`。
+/// 返回带拒绝 ProxyCommand 的合成配置，阻止它不经 `ssh.exe` 直连本机端口映射
+fn claude_config(name: &str, args: &[OsString]) -> bool {
+    name == "ssh"
+        && ssh::config_eval(args)
+        && remote::started_by(&Process::current(), remote::is_claude)
 }
 
 /// 桌面应用自带的 SSH 功能启动的。只看配置的不算
