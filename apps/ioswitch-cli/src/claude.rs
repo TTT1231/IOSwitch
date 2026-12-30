@@ -47,12 +47,16 @@ fn launch(mut args: Vec<OsString>) -> Result<i32, String> {
             args.remove(0);
             program
         }
-        None => claude::find(
-            &std::env::var_os("PATH").unwrap_or_default(),
-            &home,
-            own.parent().unwrap_or(Path::new(".")),
-        )
-        .ok_or("没有找到 claude")?,
+        None => Tool::Claude
+            .installed()
+            .or_else(|| {
+                claude::find(
+                    &std::env::var_os("PATH").unwrap_or_default(),
+                    &home,
+                    own.parent().unwrap_or(Path::new(".")),
+                )
+            })
+            .ok_or("没有找到 claude")?,
     };
     let first = args.first().map(|arg| arg.to_string_lossy());
     if !first.is_some_and(|arg| direct::HARMLESS.contains(&&*arg)) {

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 import { appName, kindLogo } from "./accounts";
 import { browserLogo, browserName } from "./browsers";
+import { downloads } from "./downloads";
 import { lanRow } from "./lan";
 import type { BrowserEntry, Platform, ShellId, ShellSettings, Snapshot, Window } from "./types";
 import { closeDialog, esc, icon, openDialog, toast } from "./ui";
@@ -157,6 +158,7 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
             ${lanRow(snapshot)}
             ${ipapiRow(snapshot)}
         </section>
+        ${downloads()}
         <section class="card group" data-key="apps">
             <div class="row group-head" data-key="head">${icon("window")}<h2>应用</h2></div>
             ${guardRow("GPT", "guard-chatgpt", snapshot.guard_chatgpt)}

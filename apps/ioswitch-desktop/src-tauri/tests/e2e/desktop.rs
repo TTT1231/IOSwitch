@@ -427,6 +427,7 @@ pub(super) fn run(dir: &Path, input: &Input, report: &mut Report) -> Check {
     );
 
     next.press("设置")?;
+    next.downloads_visible()?;
     next.hide()?;
     end_core(restarted.at.core_pid)?;
     next.open_notice("应用已全部关闭")?;

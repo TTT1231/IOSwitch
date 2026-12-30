@@ -7,6 +7,7 @@ mod claude_usage;
 pub mod cli;
 mod codex;
 mod desktop;
+mod downloads;
 mod gemini;
 mod gemini_usage;
 pub mod ipc;
@@ -85,6 +86,10 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            downloads::installed_apps,
+            downloads::latest_app,
+            downloads::install_app,
+            downloads::cancel_download,
             app::snapshot,
             app::activate,
             app::create_profile,

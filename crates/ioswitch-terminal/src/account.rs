@@ -36,6 +36,19 @@ pub struct Account {
 impl Tool {
     pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Agy];
 
+    /// 设置里安装的命令，各档案共用
+    pub fn installed(self) -> Option<PathBuf> {
+        let dir = PathBuf::from(std::env::var_os("USERPROFILE")?)
+            .join(".ioswitch/tools")
+            .join(self.name());
+        let exe = dir.join(match self {
+            Self::Codex => "codex-x86_64-pc-windows-msvc.exe",
+            Self::Agy => "agy.exe",
+            Self::Claude => "claude.exe",
+        });
+        (dir.is_absolute() && dir.join("version").is_file() && exe.is_file()).then_some(exe)
+    }
+
     /// 敲的命令
     pub fn name(self) -> &'static str {
         match self {

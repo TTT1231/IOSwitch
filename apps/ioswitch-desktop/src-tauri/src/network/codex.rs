@@ -44,6 +44,9 @@ fn find() -> Option<(PathBuf, Vec<OsString>)> {
         Some((files.max()?.1, vec![]))
     };
     let installed = || {
+        if let Some(file) = ioswitch_terminal::account::Tool::Codex.installed() {
+            return Some((file, vec![]));
+        }
         let path = std::env::var_os("PATH")?;
         std::env::split_paths(&path).find_map(|dir| {
             let program = dir.join("codex.exe");

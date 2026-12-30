@@ -17,6 +17,7 @@ import {
 } from "./accounts";
 import { bindEnvironment, environmentSection } from "./browsers";
 import { bindLimits, bindTips, morph, placeMenu } from "./dom";
+import { bindDownloads, checkApps } from "./downloads";
 import { needsNode, plainError } from "./errors";
 import { offerAtStart, offerFence } from "./fence";
 import { googleChip, googleDownChip, googleSection } from "./google";
@@ -1091,7 +1092,10 @@ function goTo(page: Page) {
     if (S.page === page) return;
     S.page = page;
     draw(true);
-    if (page === "settings") void findWindows();
+    if (page === "settings") {
+        void findWindows();
+        void checkApps();
+    }
     if (page === "usage") void refreshUsage();
 }
 
@@ -1136,6 +1140,7 @@ function bindEvents() {
     bindUsage(document.querySelector<HTMLElement>("#facts")!, { draw });
     bindProxies({ snapshot: () => S.snapshot, refresh: () => refresh(true) });
     bindProtection({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
+    bindDownloads(draw);
     bindSettings({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
     bindLan({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
 

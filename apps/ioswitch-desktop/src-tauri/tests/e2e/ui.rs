@@ -208,6 +208,22 @@ impl Ui {
         .map_err(|_| (Failed, "无法调用界面控件"))
     }
 
+    pub fn downloads_visible(&self) -> Check {
+        for name in [
+            "ChatGPT",
+            "Claude Desktop",
+            "Antigravity",
+            "Codex CLI",
+            "Claude CLI",
+            "Agy CLI",
+        ] {
+            wait(10, "设置未列出可下载的应用", || {
+                self.control(self.main, UIA_TextControlTypeId, name)
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn press(&self, name: &str) -> Check {
         self.click(self.main, UIA_ButtonControlTypeId, name, 10)
     }
