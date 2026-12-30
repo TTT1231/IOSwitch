@@ -119,7 +119,7 @@ process.stdin.resume().on("end", () => { appendFileSync(dir + "/quit.txt", "x");
 "#;
 
 /// 只登录了终端里的 `agy` 就让 `agy` 查，登录了 Antigravity 就让它自带的程序查。用的都是账号自己的登录，
-/// 但不用它的对话和配置。Antigravity 开着时不查，关了再查
+/// 但不用它的对话和配置。Antigravity 开着时也能查
 #[test]
 fn gemini_quota_comes_from_where_it_signed_in() {
     let mut world = World::new();
@@ -250,22 +250,17 @@ fn gemini_quota_comes_from_where_it_signed_in() {
     core.open_desktop(&id).unwrap();
     core.look_quotas();
     core.check_quotas();
-    assert!(
-        core.check_quota(&id, true)
-            .unwrap_err()
-            .contains("Antigravity")
-    );
-    assert_eq!(runs(&dir).len(), count, "开着时也查了");
+    assert_eq!(runs(&dir).len(), count, "刚查过又查");
+    core.check_quota(&id, true).unwrap();
+    assert_eq!(runs(&dir).len(), count + 1, "开着时没有查");
+    assert!(shown().problem.is_none());
     core.close_desktop(&id);
     core.look_quotas();
     core.check_quotas();
-    assert_eq!(runs(&dir).len(), count, "没有重新打开也查了");
+    assert_eq!(runs(&dir).len(), count + 1, "没有重新打开也查了");
     core.opened();
     core.check_quotas();
-    assert_eq!(runs(&dir).len(), count + 1, "重新打开没有查");
-    assert!(shown().problem.is_none());
-    core.check_quotas();
-    assert_eq!(runs(&dir).len(), count + 1);
+    assert_eq!(runs(&dir).len(), count + 1, "刚查过又查");
 
     core.stop().unwrap();
     drop(core);
@@ -645,6 +640,11 @@ fn desktop_apps_open_once_per_real_account() {
     core.activate(&profile).unwrap();
     core.watch_same();
 
+    let told = |id: &str, by: &str| {
+        let failures = core.snapshot().web_failures;
+        let mut mine = failures.iter().filter(|item| item.account == id);
+        mine.any(|item| item.what == Failed::Same && item.message.contains(by))
+    };
     let gemini = ["一号", "二号"].map(|name| {
         let id = add(Platform::Gemini, name);
         let home = own(&id).join(".gemini");
@@ -652,20 +652,27 @@ fn desktop_apps_open_once_per_real_account() {
         fs::write(home.join("jetski-standalone-oauth-token-unified"), "").unwrap();
         id
     });
-    // 开着时不查，要先知道第一个是谁
+    // 开着时也能查邮箱
     core.look_quotas();
-    core.check_quotas();
     core.open_desktop(&gemini[0]).unwrap();
     refused(&gemini[1]);
+    // 没登录时能一起开，开着的时候登录成同一个的，关掉后登录的
+    let login = own(&gemini[1]).join(r".gemini\jetski-standalone-oauth-token-unified");
+    fs::remove_file(&login).unwrap();
+    core.look_quotas();
+    core.open_desktop(&gemini[1]).unwrap();
+    fs::write(&login, "").unwrap();
+    core.look_quotas();
+    assert!(
+        wait_long(|| open() == [gemini[0].clone()]),
+        "没有关后登录的"
+    );
+    assert!(wait(|| told(&gemini[1], "一号")), "没有说一声");
     core.close_desktop(&gemini[0]);
+    fs::remove_file(own(&gemini[1]).join("running")).unwrap();
     core.open_desktop(&gemini[1]).unwrap();
     core.close_desktop(&gemini[1]);
 
-    let told = |id: &str, by: &str| {
-        let failures = core.snapshot().web_failures;
-        let mut mine = failures.iter().filter(|item| item.account == id);
-        mine.any(|item| item.what == Failed::Same && item.message.contains(by))
-    };
     // Claude 看桌面应用自己记的，终端里的 `claude` 登录的是谁不算
     let [a, b] = ["一号", "二号"].map(|name| add(Platform::Claude, name));
     let cli = own(&b).join(".claude");
@@ -683,7 +690,7 @@ fn desktop_apps_open_once_per_real_account() {
     app_signs_in(&own(&b), "y");
     thread::sleep(Duration::from_secs(5));
     assert_eq!(open().len(), 2, "关了不是同一个的");
-    assert!(core.snapshot().web_failures.is_empty());
+    assert!(!told(&a, "") && !told(&b, ""));
     // 开着的时候登录成同一个的
     app_signs_in(&own(&b), "x");
     assert!(wait_long(|| open() == [a.clone()]), "没有关后登录的");

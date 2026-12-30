@@ -43,13 +43,8 @@ impl Core {
         if account.kind == Platform::Gemini && gemini::login(&own) != Some(Login::Antigravity) {
             return None;
         }
-        let open = self.manager.has_desktop(&account.id);
         let known = || {
             let quotas = lock(&self.quotas);
-            // 关掉前里面可能换了账号
-            if quotas.used.contains(&account.id) && !open {
-                return None;
-            }
             let quota = quotas.shown.get(&account.id)?;
             let email = quota.email.as_ref().filter(|_| quota.signed_in)?;
             Some(email.to_lowercase())
