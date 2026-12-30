@@ -395,9 +395,7 @@ impl Core {
 
     /// 能看到用量的账号
     pub(crate) fn counted_accounts(&self) -> (PathBuf, Vec<(String, Platform)>) {
-        let (root, mut all) = self.every_account();
-        all.retain(|(_, kind)| *kind != Platform::Claude);
-        (root, all)
+        self.every_account()
     }
 
     /// 退出登录以后，可能换另一个账号登录

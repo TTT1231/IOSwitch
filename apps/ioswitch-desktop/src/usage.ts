@@ -341,16 +341,19 @@ export function usagePage(snapshot: Snapshot): string {
             `<button data-key="${item}" data-action="usage-range" data-id="${item}" aria-pressed="${item === range}">${item === 1 ? "今天" : `${item} 天`}</button>`,
     );
     const wrap = (body: string) =>
-        `<div class="wrap enter" data-key="usage"><div class="row title"><h1>用量</h1></div><div class="row usage-bar">${kindTabs(kind, "usage-kind")}${kind !== "Claude" ? `<span class="grow"></span><div class="tabs ranges" style="--at: ${RANGES.indexOf(range)}" role="group" aria-label="时间范围">${tabs.join("")}</div>` : ""}</div>${body}</div>`;
+        `<div class="wrap enter" data-key="usage"><div class="row title"><h1>用量</h1></div><div class="row usage-bar">${kindTabs(kind, "usage-kind")}<span class="grow"></span><div class="tabs ranges" style="--at: ${RANGES.indexOf(range)}" role="group" aria-label="时间范围">${tabs.join("")}</div></div>${body}</div>`;
     if (!report) return wrap(`<div class="loading" data-key="loading">${icon("run", "spin")}</div>`);
     const { today, hour, accounts: books } = report;
-    if (kind === "Claude") return wrap(`<div class="empty" data-key="${kind}">暂不支持 ${kind} 的用量</div>`);
     // 颜色按账号的先后分，换时间也不变。一直没用过的不占颜色
     const known = accounts.filter(({ value }) => books[value]?.days.length).map(item => item.value);
-    if (!known.length)
-        return wrap(
-            `<div class="empty" data-key="empty">还没有用量，用 ${kind} 账号的 ${kind === "GPT" ? "ChatGPT 或 codex" : "Antigravity 或 agy"} 聊过就有了</div>`,
-        );
+    if (!known.length) {
+        const tools = {
+            GPT: "ChatGPT 或 codex ",
+            Claude: "Claude Code 或桌面应用的 Code 页",
+            Gemini: "Antigravity 或 agy ",
+        }[kind];
+        return wrap(`<div class="empty" data-key="empty">还没有用量，用 ${kind} 账号的 ${tools}聊过就有了</div>`);
+    }
 
     const people = accounts.map(({ value, name }): Person => {
         const at = known.indexOf(value) + 1;
