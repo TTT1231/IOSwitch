@@ -36,6 +36,9 @@ const KEPT: i64 = 372;
 const RECORDS: &str = "usage.csv";
 /// 每个对话记录读到哪了
 const PLACES: &str = "usage.json";
+/// 算输出速度时只取足够长的样本，免得几个字的回复或瞬间返回把速度拉偏
+const SPEED_MIN_OUTPUT: u64 = 64;
+const SPEED_MIN_MS: u64 = 500;
 
 /// 一次请求
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,6 +199,36 @@ fn read(from: impl BufRead, place: &mut Place, found: &mut Vec<Record>) -> io::R
                 .take()
                 .map_or(0, |began| at.saturating_sub(began)),
         });
+    }
+}
+
+/// 单次请求的输出速度，单位 0.1 Token/秒。样本太短时不算
+fn speed_tenth(record: &Record) -> Option<u32> {
+    if record.output < SPEED_MIN_OUTPUT || record.took < SPEED_MIN_MS {
+        return None;
+    }
+    let tenth = (u128::from(record.output) * 10_000 + u128::from(record.took) / 2)
+        / u128::from(record.took);
+    u32::try_from(tenth).ok().filter(|&value| value > 0)
+}
+
+#[derive(Default)]
+struct Bucket {
+    fresh: u64,
+    cached: u64,
+    output: u64,
+    /// 各档速度（0.1 Token/秒）出现了几次，前端按任意范围合并算中位数
+    speeds: BTreeMap<u32, u32>,
+}
+
+impl Bucket {
+    fn add(&mut self, record: &Record) {
+        self.fresh += record.fresh;
+        self.cached += record.cached;
+        self.output += record.output;
+        if let Some(speed) = speed_tenth(record) {
+            *self.speeds.entry(speed).or_default() += 1;
+        }
     }
 }
 
@@ -360,48 +393,39 @@ impl Book {
 
     fn count(&self, local: &Local, now: u64) -> Usage {
         let (today, _) = local.day_and_hour(now);
-        let mut rows = BTreeMap::<(i64, u32, &str), [u64; 4]>::new();
-        let mut days = BTreeMap::<i64, [u64; 4]>::new();
+        let mut rows = BTreeMap::<(i64, u32, &str), Bucket>::new();
+        let mut days = BTreeMap::<i64, Bucket>::new();
         for record in &self.records {
             let (day, hour) = local.day_and_hour(record.at);
             let ago = today - day;
             if !(0..KEPT).contains(&ago) {
                 continue;
             }
-            let values = [record.fresh, record.cached, record.output, record.took];
-            let sums = days.entry(day).or_default();
-            for (sum, value) in sums.iter_mut().zip(values) {
-                *sum += value;
-            }
+            days.entry(day).or_default().add(record);
             if ago < DETAIL {
                 // 只有今天按小时看
                 let hour = if ago == 0 { hour } else { 0 };
-                let row = rows.entry((day, hour, &record.model)).or_default();
-                for (sum, value) in row.iter_mut().zip(values) {
-                    *sum += value;
-                }
+                rows.entry((day, hour, &record.model))
+                    .or_default()
+                    .add(record);
             }
         }
-        let rows = rows
-            .into_iter()
-            .map(|((day, hour, model), [fresh, cached, output, took])| Row {
-                day,
-                hour,
-                model: model.into(),
-                fresh,
-                cached,
-                output,
-                took,
-            });
-        let days = days
-            .into_iter()
-            .map(|(day, [fresh, cached, output, took])| Day {
-                day,
-                fresh,
-                cached,
-                output,
-                took,
-            });
+        let rows = rows.into_iter().map(|((day, hour, model), bucket)| Row {
+            day,
+            hour,
+            model: model.into(),
+            fresh: bucket.fresh,
+            cached: bucket.cached,
+            output: bucket.output,
+            speeds: bucket.speeds.into_iter().collect(),
+        });
+        let days = days.into_iter().map(|(day, bucket)| Day {
+            day,
+            fresh: bucket.fresh,
+            cached: bucket.cached,
+            output: bucket.output,
+            speeds: bucket.speeds.into_iter().collect(),
+        });
         Usage {
             rows: rows.collect(),
             days: days.collect(),
@@ -419,7 +443,8 @@ pub struct Row {
     pub fresh: u64,
     pub cached: u64,
     pub output: u64,
-    pub took: u64,
+    /// 合格样本的速度分布，每项是 `(0.1 Token/秒, 次数)`
+    pub speeds: Vec<(u32, u32)>,
 }
 
 /// 一天里全部模型的
@@ -429,7 +454,8 @@ pub struct Day {
     pub fresh: u64,
     pub cached: u64,
     pub output: u64,
-    pub took: u64,
+    /// 合格样本的速度分布，每项是 `(0.1 Token/秒, 次数)`
+    pub speeds: Vec<(u32, u32)>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
@@ -603,7 +629,8 @@ mod tests {
         assert_eq!(whole.fresh + whole.output, 400 + 80 + 20 + 15 + 2 + 7);
         let sum = |pick: fn(&Row) -> u64| usage.rows.iter().map(pick).sum::<u64>();
         assert_eq!(whole.cached, sum(|row| row.cached));
-        assert_eq!(whole.took, sum(|row| row.took));
+        // 只有 r1（80 token / 4000ms = 20.0 token/s）达到样本门槛
+        assert_eq!(whole.speeds, [(200, 1)]);
         let models: Vec<_> = usage
             .rows
             .iter()
@@ -706,5 +733,39 @@ mod tests {
             1
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn output_speed_filters_short_samples_and_keeps_distribution() {
+        let now = at("12:00:00.000");
+        let make = |id: u64, output: u64, took: u64| Record {
+            id,
+            at: now,
+            model: "gpt-x".into(),
+            fresh: 100,
+            cached: 0,
+            output,
+            took,
+        };
+        let book = Book {
+            records: vec![
+                // 输出不足 64，跳过
+                make(1, 63, 1000),
+                // 耗时不足 0.5 秒或无耗时，跳过
+                make(2, 100, 499),
+                make(3, 100, 0),
+                // 刚好过门槛：64 / 0.5s = 128.0 token/s
+                make(4, 64, 500),
+                // 正常请求两次：100 / 2.0s = 50.0 token/s
+                make(5, 100, 2000),
+                make(6, 100, 2000),
+                // 异常卡顿：100 / 20.0s = 5.0 token/s
+                make(7, 100, 20_000),
+            ],
+            ..Book::default()
+        };
+        let usage = book.count(&Local::utc(), now);
+        assert_eq!(usage.days[0].speeds, [(50, 1), (500, 2), (1280, 1)]);
+        assert_eq!(usage.rows[0].speeds, [(50, 1), (500, 2), (1280, 1)]);
     }
 }
