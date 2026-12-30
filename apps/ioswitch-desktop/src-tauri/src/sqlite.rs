@@ -42,6 +42,7 @@ unsafe extern "system" {
     fn sqlite3_bind_int64(statement: *mut c_void, at: c_int, value: i64) -> c_int;
     fn sqlite3_step(statement: *mut c_void) -> c_int;
     fn sqlite3_column_int64(statement: *mut c_void, at: c_int) -> i64;
+    fn sqlite3_column_text(statement: *mut c_void, at: c_int) -> *const c_char;
     fn sqlite3_column_blob(statement: *mut c_void, at: c_int) -> *const c_void;
     fn sqlite3_column_bytes(statement: *mut c_void, at: c_int) -> c_int;
     fn sqlite3_finalize(statement: *mut c_void) -> c_int;
@@ -124,6 +125,52 @@ impl Reader {
                     slice::from_raw_parts(data.cast::<u8>(), size as usize)
                 };
                 each(sqlite3_column_int64(statement, 0), data);
+            };
+            sqlite3_finalize(statement);
+            if code == DONE { Ok(()) } else { Err(code) }
+        }
+    }
+
+    /// 每行是三个文本列和一段二进制，给只读查询 Chromium Cookies 用
+    pub fn cookie_rows(
+        &self,
+        sql: &str,
+        mut each: impl FnMut(&str, &str, &str, &[u8]),
+    ) -> Result<(), i32> {
+        let sql = CString::new(sql).map_err(|_| ERROR)?;
+        let mut statement = ptr::null_mut();
+        // SAFETY: 语句字符串在调用期间有效；列切片只在下一次 step 之前使用
+        unsafe {
+            let code =
+                sqlite3_prepare_v2(self.0, sql.as_ptr(), -1, &mut statement, ptr::null_mut());
+            if code != 0 {
+                return Err(code);
+            }
+            let text = |stmt: *mut c_void, col: c_int| -> String {
+                let ptr = sqlite3_column_text(stmt, col);
+                let size = sqlite3_column_bytes(stmt, col);
+                if ptr.is_null() || size <= 0 {
+                    return String::new();
+                }
+                let bytes = slice::from_raw_parts(ptr.cast::<u8>(), size as usize);
+                String::from_utf8_lossy(bytes).into_owned()
+            };
+            let code = loop {
+                let code = sqlite3_step(statement);
+                if code != ROW {
+                    break code;
+                }
+                let host = text(statement, 0);
+                let name = text(statement, 1);
+                let value = text(statement, 2);
+                let blob = sqlite3_column_blob(statement, 3);
+                let size = sqlite3_column_bytes(statement, 3);
+                let data = if blob.is_null() || size <= 0 {
+                    &[]
+                } else {
+                    slice::from_raw_parts(blob.cast::<u8>(), size as usize)
+                };
+                each(&host, &name, &value, data);
             };
             sqlite3_finalize(statement);
             if code == DONE { Ok(()) } else { Err(code) }

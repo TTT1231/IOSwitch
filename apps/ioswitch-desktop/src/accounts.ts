@@ -146,19 +146,12 @@ function quotaNote({ kind, quota, signedIn }: Account): string {
     if (quota.checking) return "正在查额度";
     if (quota.at === null && quota.problem) return quota.problem;
     const none = {
-        GPT: "还没有额度，用过一次就有了",
-        Claude: "还没有额度，打开 Claude 桌面应用后会自己更新",
-        Gemini: "还没查过额度",
+        GPT: "还没查过额度，点右侧刷新或用过一次就有了",
+        Claude: "还没查过额度，点右侧刷新查询",
+        Gemini: "还没查过额度，点右侧刷新查询",
     }[kind];
     const at = quota.at === null ? none : `额度更新于 ${formatAgo(quota.at)}`;
     return quota.problem ? `${quota.problem} · ${at}` : at;
-}
-
-/** 正在显示账号时定时调用，打开 IOSwitch 后每个账号只会真的查一次 */
-export function checkQuotas() {
-    const snapshot = host?.snapshot();
-    if (snapshot?.manager.status !== "running") return;
-    if (Object.values(snapshot.quotas).some(item => item.signed_in)) void invoke("check_quotas").catch(() => {});
 }
 
 /** 刚点了刷新额度，快照里还没有 */
@@ -177,27 +170,7 @@ async function refreshQuota(account: Account) {
     await host?.refresh();
     refreshing.delete(account.id);
     host?.draw();
-    // 没授权的 Claude 由桌面应用隔几分钟更新，点了只是重新看一遍
-    const at =
-        account.kind === "Claude" && account.email === null ? host?.snapshot()?.quotas[account.id]?.at : undefined;
-    const done =
-        at === undefined ? "的额度已更新" : at === null ? "还没有额度，稍等再看" : `的额度更新于 ${formatAgo(at)}`;
-    toast(problem || `${account.name} ${done}`, Boolean(problem));
-}
-
-/** 请用户在网页上授权 Claude Code，正在等的时候再点就是取消 */
-async function linkClaude(account: Account) {
-    let problem = "";
-    let linked = false;
-    try {
-        const asked = invoke<boolean>("link_claude", { id: account.id });
-        window.setTimeout(() => void host?.refresh(), 100);
-        linked = await asked;
-    } catch (error) {
-        problem = String(error);
-    }
-    await host?.refresh();
-    if (problem || linked) toast(problem || `${account.name} 已授权`, Boolean(problem));
+    toast(problem || `${account.name} 的额度已更新`, Boolean(problem));
 }
 
 const findAccount = (profile: Profile | undefined, id: string) => accountsOf(profile).find(item => item.id === id);
@@ -395,8 +368,6 @@ function card(
     const expired = account.quota?.problem === SIGN_IN;
     const who = account.signedIn ? (account.email ?? "已登录") : "未登录";
     const email = masked && account.email !== null ? "****@****" : esc(who);
-    const link = account.quota?.linking === true ? "取消授权" : account.quota?.linkable === true ? "显示恢复时间" : "";
-    const online = host?.snapshot()?.manager.status === "running";
     const app = appName(account.kind);
     const act = running || stopping ? "停止" : "启动";
     const button = (action: string, label: string, tip: string, mark: string, busy: boolean, off = false, on = false) =>
@@ -405,7 +376,7 @@ function card(
         <div class="logo">${LOGO[account.kind]}</div>
         <div class="who">
             <div class="row"><h2 class="cut" data-tip="${esc(name)}" data-tip-cut>${esc(name)}</h2>${account.plan ? planBadge(account.kind, account.plan) : ""}${cli ? `<button class="tag cli" data-key="cli" data-action="pick-cli" data-id="${account.kind}" data-tip="${cliTip(account.kind)}" aria-label="终端用的是这个账号，点击更换" aria-haspopup="listbox"><i>&gt;_</i>${COMMANDS[account.kind]}</button>` : ""}${account.ticket === undefined ? "" : `<span class="tag" data-key="ticket">${icon("ticket")}${account.ticket}</span>`}${running ? (offline ? '<span class="tag bad enter" data-key="lost">已断网</span>' : runningTag(id, name, app)) : ""}</div>
-            <div class="small muted cut">${expired ? `<span class="s-warn" data-key="expired">${SIGN_IN}</span>` : email}${link ? ` · <button class="link" data-key="link" data-action="account-link-claude" data-id="${id}" data-tip="${link === "取消授权" ? "正在等你在网页上点同意" : "在网页上授权一次，还能看到邮箱和套餐"}" ${online ? "" : "disabled"}>${link}</button>` : ""}</div>
+            <div class="small muted cut">${expired ? `<span class="s-warn" data-key="expired">${SIGN_IN}</span>` : email}</div>
         </div>
         ${
             account.signedIn
@@ -680,7 +651,6 @@ export function bindAccounts(next: Host) {
             openAdd();
         } else if (action === "account-link" && asking) void openLink(asking, id);
         else if (action === "account-quota" && account) void refreshQuota(account);
-        else if (action === "account-link-claude" && account) void linkClaude(account);
         else if (action === "account-web" && account) void openWeb(account);
         else if (action === "account-run" && account) void runDesktop(account, isRunning(id));
         else if (action === "account-show" && account) void runDesktop(account, false);

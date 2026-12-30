@@ -329,10 +329,6 @@ export interface Quota {
     /** 什么时候的数，毫秒 */
     at: number | null;
     checking: boolean;
-    /** 装了 Claude Code 还没登录，授权后能知道恢复时间 */
-    linkable: boolean;
-    /** 正在等用户在网页上点同意 */
-    linking: boolean;
     /** 上次联网没查到的原因 */
     problem: string | null;
 }

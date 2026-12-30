@@ -183,8 +183,12 @@ pub struct Settings {
     pub accounts_dir: Option<PathBuf>,
     /// 测试用：代替 `codex` 的程序和参数。为空时用电脑上装的
     pub codex: Option<(PathBuf, Vec<OsString>)>,
-    /// 测试用：登录、查额度时代替 Claude Code 的程序和参数。为空时用电脑上装的
+    /// 测试用：查额度时代替 Claude Code 的程序和参数。为空时用电脑上装的
     pub claude_code: Option<(PathBuf, Vec<OsString>)>,
+    /// 测试用：替换 Claude OAuth 接口地址（默认 `https://api.anthropic.com`）
+    pub claude_api_base: Option<String>,
+    /// 测试用：替换 Claude 网页/桌面端接口地址（默认 `https://claude.ai`）
+    pub claude_web_base: Option<String>,
     /// 测试用：代替 Antigravity 后台程序的程序和参数。为空时用电脑上装的
     pub antigravity_service: Option<(PathBuf, Vec<OsString>)>,
     /// 测试用：代替 `agy` 的程序和参数。为空时用电脑上装的
@@ -244,6 +248,8 @@ impl Settings {
             accounts_dir: None,
             codex: None,
             claude_code: None,
+            claude_api_base: None,
+            claude_web_base: None,
             antigravity_service: None,
             agy: None,
             zone: None,
@@ -343,11 +349,14 @@ pub type Updater = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// 接住受管终端里打开的外部网页
 pub type Linker = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// 官方程序查到的账号和额度
+pub(crate) use claude::DirectError;
+
+/// 查到的账号和额度
 pub(crate) enum Answers {
     Codex(codex::Answer),
     Gemini(antigravity::Answer),
     Claude(claude::Answer),
+    ClaudeDirect(claude::DirectAnswer),
 }
 
 /// 终端打开时给命令行工具设的数据目录
@@ -965,6 +974,15 @@ impl Manager {
         self.0.ask_codex(home)
     }
 
+    /// 经档案代理直接调用 Claude 官方接口查邮箱、套餐和额度
+    pub(crate) fn ask_claude_direct(
+        &self,
+        creds: &crate::claude::Credentials,
+        expected_id: Option<&str>,
+    ) -> Result<claude::DirectAnswer, claude::DirectError> {
+        self.0.ask_claude_direct(creds, expected_id)
+    }
+
     /// 让官方的 Claude Code 查账号和额度，`home` 是账号的数据目录
     pub(crate) fn ask_claude(&self, home: &Path) -> Result<claude::Answer, Error> {
         self.0.ask_claude(home)
@@ -972,16 +990,6 @@ impl Manager {
 
     pub(crate) fn has_claude_code(&self) -> bool {
         self.0.has_claude_code()
-    }
-
-    /// 让账号自己的 Claude Code 登录，网页交给 `link`。`stop` 变成真时不等了
-    pub(crate) fn sign_in_claude(
-        &self,
-        home: &Path,
-        link: Arc<dyn Fn(&str) + Send + Sync>,
-        stop: &std::sync::atomic::AtomicBool,
-    ) -> Result<(), Error> {
-        self.0.sign_in_claude(home, link, stop)
     }
 
     /// 在哪登录的就让谁查账号和额度，`account` 是账号自己的目录

@@ -775,34 +775,6 @@ fn claude_real_code_answers_about_usage() {
     assert!(!world.saw("http", "anthropic"), "用了设置里的代理");
 }
 
-/// 真的 Claude Code 登录时打开的网页交给账号自己的浏览器，取消后不留下
-#[test]
-#[ignore = "要装 Claude Code"]
-fn claude_real_code_signs_in_through_the_account_browser() {
-    let apps = Apps::with(|world| {
-        move_home(world);
-        world.settings.cli = Some(super::terminal_cli::cli(world));
-    });
-    let core = &apps.core;
-    let id = apps.add(Platform::Claude, "一号");
-    thread::scope(|scope| {
-        let waiting = scope.spawn(|| core.link_claude(&id));
-        // 只有它打开网页时，才会打开账号的浏览器
-        let shown = || {
-            let web = core.snapshot().manager.web;
-            web.iter().any(|web| web.account == id && web.open)
-        };
-        wait_long(|| shown() || waiting.is_finished());
-        if waiting.is_finished() {
-            panic!("没有等用户点同意：{:?}", waiting.join().unwrap());
-        }
-        let opened = shown();
-        assert!(!core.link_claude(&id).unwrap());
-        assert!(!waiting.join().unwrap().unwrap());
-        assert!(opened, "没有打开登录页");
-    });
-}
-
 /// 只在测试里用的插件：打开 Claude 的面板
 const PANEL: &str = r#"
 const vscode = require("vscode");

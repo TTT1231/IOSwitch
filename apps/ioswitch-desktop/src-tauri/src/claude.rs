@@ -5,9 +5,11 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    ptr, slice,
     time::Duration,
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use ioswitch_terminal::{
     account::Tool,
     cowork,
@@ -16,12 +18,19 @@ use ioswitch_terminal::{
     process::{self, Entry, Process, same_file},
     vscode,
 };
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
+use windows_sys::Win32::{
+    Foundation::LocalFree,
+    Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData},
+};
 
 use crate::{
     accounts::Platform,
-    app::{Core, lock},
+    app::{Core, lock, now_ms},
+    sqlite,
 };
 
 pub(crate) const FOLDER: &str = ".claude";
@@ -65,12 +74,11 @@ pub(crate) fn window(account: &Path) -> PathBuf {
 pub(crate) struct App {
     pub id: String,
     /// 正在用的组织，额度按组织分
-    org: Option<String>,
+    pub org: Option<String>,
 }
 
 /// 和终端里的各登各的。退出登录后编号还留着，要连「上次是不是登录着」一起看。没记过时按编号在不在算，
-/// 它自己也是这样。都没写进官方文档，是从 19.39161.7 的程序里看出来的。
-/// 只取这几项，同一个文件里加密的登录不看
+/// 它自己也是这样。都没写进官方文档，是从 Claude 桌面端程序里看出来的
 pub(crate) fn app_login(account: &Path) -> Option<App> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -127,6 +135,350 @@ pub(crate) fn app_usage(account: &Path, app: &App) -> Option<Usage> {
         five_hour: last.u.fh,
         week: last.u.sd,
     })
+}
+
+/// 从本机只读解出的 Claude 凭据，只在用户手动点刷新时于内存里经档案代理发请求。
+/// 不落盘、不写日志、不主动刷 refresh token（免得和桌面端/CLI 争抢一次性 refresh token 导致掉登）
+#[derive(Clone, Default)]
+pub(crate) struct Credentials {
+    /// 按优先级排好的 OAuth Access Token（`sk-ant-oat01-...`）
+    pub oauth_tokens: Vec<String>,
+    /// 桌面端 `Cookies` 里的 `sessionKey`（`sk-ant-sid01-...`）
+    pub session_key: Option<String>,
+    /// 同一个 `Cookies` 库里的 `cf_clearance`
+    pub cf_clearance: Option<String>,
+    /// 正在用的组织编号（来自 `config.json` 或 `lastActiveOrg` Cookie）
+    pub org_id: Option<String>,
+    /// `Cookies` 文件存在但被桌面端独占锁住，暂时读不到
+    pub cookies_locked: bool,
+    /// 本地读到的 OAuth Token 全部已过记录的过期时间
+    pub oauth_expired: bool,
+}
+
+/// 本地 OAuth Token 候选排序权重：优先未过期、带 `user:profile`、桌面端 V2/V1、匹配当前账号与组织、过期时间晚
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct TokenRank {
+    unexpired: bool,
+    has_profile: bool,
+    tier: u8,
+    acct_matches: bool,
+    org_matches: bool,
+    expires_at: u64,
+}
+
+type TokenCandidate = (TokenRank, String);
+
+/// 只读提取当前账号对应的本地凭据。桌面端与 CLI 登录了不同账号时，只用桌面端的，不混用 CLI 凭据
+pub(crate) fn credentials(account: &Path, app: Option<&App>, cli: Option<&Who>) -> Credentials {
+    let mut out = Credentials {
+        org_id: app.and_then(|app| app.org.clone()),
+        ..Credentials::default()
+    };
+    let now = now_ms();
+    let mut candidates: Vec<TokenCandidate> = vec![];
+    if let Some(app) = app {
+        let dir = window(account);
+        let master = os_crypt_key(&dir);
+        collect_desktop_oauth(&dir, app, master.as_ref(), now, &mut candidates);
+        read_desktop_cookies(&dir, master.as_ref(), &mut out);
+    }
+    let cli_matches = cli.is_some_and(|cli| app.is_none_or(|app| app.id == cli.id));
+    if cli_matches {
+        collect_cli_oauth(account, now, &mut candidates);
+    }
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
+    let any_valid = candidates.iter().any(|(rank, _)| rank.unexpired);
+    if !candidates.is_empty() && !any_valid {
+        out.oauth_expired = true;
+    }
+    for (rank, token) in candidates {
+        // 有未过期的就只试未过期的；全过期时留最新的一条，防止本机时钟略快误杀
+        if any_valid && !rank.unexpired {
+            continue;
+        }
+        if !out.oauth_tokens.contains(&token) {
+            out.oauth_tokens.push(token);
+        }
+        if !any_valid {
+            break;
+        }
+    }
+    out
+}
+
+fn unprotect_dpapi(blob: &[u8]) -> Option<Vec<u8>> {
+    let len = u32::try_from(blob.len()).ok()?;
+    if len == 0 {
+        return None;
+    }
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: len,
+        pbData: blob.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: ptr::null_mut(),
+    };
+    // SAFETY: `input` 指向有效缓冲区，`output` 由 Windows 分配并在拷贝后立即 LocalFree
+    let ok = unsafe {
+        CryptUnprotectData(
+            &input,
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 || output.pbData.is_null() {
+        return None;
+    }
+    // SAFETY: CryptUnprotectData 成功返回时 `output.pbData` 长度为 `output.cbData`
+    let plain = unsafe {
+        let bytes = slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        LocalFree(output.pbData.cast());
+        bytes
+    };
+    Some(plain)
+}
+
+/// 读取 Electron/Chromium `Local State` 里由 DPAPI 保护的 32 字节 AES-256 主密钥
+fn os_crypt_key(window_dir: &Path) -> Option<[u8; 32]> {
+    let text = fs::read(window_dir.join("Local State")).ok()?;
+    let state: Value = serde_json::from_slice(&text).ok()?;
+    let encoded = state["os_crypt"]["encrypted_key"].as_str()?.trim();
+    let decoded = BASE64.decode(encoded).ok()?;
+    let protected = decoded.strip_prefix(b"DPAPI")?;
+    unprotect_dpapi(protected)?.try_into().ok()
+}
+
+/// 解密 Electron `safeStorage` / Chromium `os_crypt` 密文：
+/// - `v10`/`v11`: 3 字节前缀 + 12 字节 nonce + AES-256-GCM 密文与 16 字节 tag
+/// - `v20`: App-Bound Encryption，无提权服务解不开，直接跳过
+/// - 其余: 旧版直接 DPAPI 保护的数据块
+fn decrypt_os_crypt(blob: &[u8], key: Option<&[u8; 32]>) -> Option<Vec<u8>> {
+    if blob.starts_with(b"v20") {
+        return None;
+    }
+    if blob.starts_with(b"v10") || blob.starts_with(b"v11") {
+        let key = key?;
+        if blob.len() < 3 + 12 + 16 {
+            return None;
+        }
+        let nonce = Nonce::try_assume_unique_for_key(&blob[3..15]).ok()?;
+        let unbound = UnboundKey::new(&AES_256_GCM, key).ok()?;
+        let opening = LessSafeKey::new(unbound);
+        let mut buf = blob[15..].to_vec();
+        let plain = opening.open_in_place(nonce, Aad::empty(), &mut buf).ok()?;
+        return Some(plain.to_vec());
+    }
+    unprotect_dpapi(blob)
+}
+
+/// 解析桌面端 `oauth:tokenCache` 键：`[acct:<accountUuid>|]<clientId>:<orgId>:<apiHost>:<scope>`
+fn parse_oauth_key(key: &str) -> (Option<&str>, Option<&str>, Option<&str>, &str) {
+    let (acct, rest) = match key.strip_prefix("acct:") {
+        Some(after) => match after.split_once('|') {
+            Some((acct, rest)) => (Some(acct), rest),
+            None => (None, key),
+        },
+        None => (None, key),
+    };
+    let Some((_, after_client)) = rest.split_once(':') else {
+        return (acct, None, None, "");
+    };
+    let Some((org, after_org)) = after_client.split_once(':') else {
+        return (acct, None, None, "");
+    };
+    let org = (!org.is_empty()).then_some(org);
+    // `apiHost` 形如 `https://api.anthropic.com`，里面带一个 `:`，要在 `://` 之后再拆 scope
+    let scheme_end = after_org.find("://").map_or(0, |pos| pos + "://".len());
+    match after_org[scheme_end..].find(':') {
+        Some(rel) => {
+            let split = scheme_end + rel;
+            (
+                acct,
+                org,
+                Some(&after_org[..split]),
+                &after_org[split + 1..],
+            )
+        }
+        None => (acct, org, Some(after_org), ""),
+    }
+}
+
+fn normalize_ms(raw: u64) -> u64 {
+    if raw > 0 && raw < 10_000_000_000 {
+        raw.saturating_mul(1000)
+    } else {
+        raw
+    }
+}
+
+fn collect_desktop_oauth(
+    window_dir: &Path,
+    app: &App,
+    master: Option<&[u8; 32]>,
+    now: u64,
+    out: &mut Vec<TokenCandidate>,
+) {
+    let Ok(raw) = fs::read(window_dir.join("config.json")) else {
+        return;
+    };
+    let Ok(config) = serde_json::from_slice::<Value>(&raw) else {
+        return;
+    };
+    for (tier, key_name) in [(3u8, "oauth:tokenCacheV2"), (2u8, "oauth:tokenCache")] {
+        let Some(encoded) = config[key_name].as_str() else {
+            continue;
+        };
+        let Ok(bytes) = BASE64.decode(encoded.trim()) else {
+            continue;
+        };
+        let Some(plain) = decrypt_os_crypt(&bytes, master) else {
+            continue;
+        };
+        let Ok(map) = serde_json::from_slice::<Map<String, Value>>(&plain) else {
+            continue;
+        };
+        for (cache_key, entry) in map {
+            let Some(token) = entry["token"]
+                .as_str()
+                .or_else(|| entry["accessToken"].as_str())
+                .filter(|token| !token.is_empty())
+            else {
+                continue;
+            };
+            let (acct, org, host, scope) = parse_oauth_key(&cache_key);
+            if let Some(acct) = acct
+                && !acct.eq_ignore_ascii_case(&app.id)
+            {
+                continue;
+            }
+            if let Some(host) = host {
+                let lower = host.to_ascii_lowercase();
+                if lower.contains("staging")
+                    || lower.contains("localhost")
+                    || lower.contains("127.0.0.1")
+                {
+                    continue;
+                }
+                if !lower.contains("api.anthropic.com") {
+                    continue;
+                }
+            }
+            if let (Some(active_org), Some(org)) = (app.org.as_deref(), org)
+                && !org.eq_ignore_ascii_case(active_org)
+            {
+                continue;
+            }
+            let expires_at = normalize_ms(entry["expiresAt"].as_u64().unwrap_or(0));
+            let unexpired = expires_at == 0 || expires_at > now.saturating_add(30_000);
+            let has_profile = scope.split_whitespace().any(|s| s == "user:profile");
+            let acct_matches = acct.is_some_and(|a| a.eq_ignore_ascii_case(&app.id));
+            let org_matches = app
+                .org
+                .as_deref()
+                .zip(org)
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+            out.push((
+                TokenRank {
+                    unexpired,
+                    has_profile,
+                    tier,
+                    acct_matches,
+                    org_matches,
+                    expires_at,
+                },
+                token.to_owned(),
+            ));
+        }
+    }
+}
+
+fn collect_cli_oauth(account: &Path, now: u64, out: &mut Vec<TokenCandidate>) {
+    let Ok(raw) = fs::read(account.join(FOLDER).join(LOGIN)) else {
+        return;
+    };
+    let Ok(data) = serde_json::from_slice::<Value>(&raw) else {
+        return;
+    };
+    let oauth = &data["claudeAiOauth"];
+    let Some(token) = oauth["accessToken"]
+        .as_str()
+        .filter(|token| !token.is_empty())
+    else {
+        return;
+    };
+    let expires_at = normalize_ms(oauth["expiresAt"].as_u64().unwrap_or(0));
+    let unexpired = expires_at == 0 || expires_at > now.saturating_add(30_000);
+    let has_profile = oauth["scopes"]
+        .as_array()
+        .is_none_or(|scopes| scopes.iter().any(|s| s.as_str() == Some("user:profile")));
+    out.push((
+        TokenRank {
+            unexpired,
+            has_profile,
+            tier: 1,
+            acct_matches: true,
+            org_matches: true,
+            expires_at,
+        },
+        token.to_owned(),
+    ));
+}
+
+fn read_desktop_cookies(window_dir: &Path, master: Option<&[u8; 32]>, out: &mut Credentials) {
+    let candidates = [
+        window_dir.join("Network").join("Cookies"),
+        window_dir.join("Cookies"),
+    ];
+    let Some(path) = candidates.into_iter().find(|path| path.is_file()) else {
+        return;
+    };
+    let Ok(reader) = sqlite::Reader::open(&path) else {
+        out.cookies_locked = true;
+        return;
+    };
+    const SQL: &str = "SELECT host_key, name, value, encrypted_value FROM cookies \
+        WHERE host_key IN ('claude.ai', '.claude.ai') \
+        AND name IN ('sessionKey', 'cf_clearance', 'lastActiveOrg') \
+        ORDER BY last_update_utc DESC";
+    let result = reader.cookie_rows(SQL, |host, name, plain, encrypted| {
+        let decoded = if !plain.is_empty() {
+            Some(plain.to_owned())
+        } else if !encrypted.is_empty() {
+            decrypt_os_crypt(encrypted, master).and_then(|bytes| decode_cookie_bytes(host, &bytes))
+        } else {
+            None
+        };
+        let Some(value) = decoded.filter(|v| !v.is_empty()) else {
+            return;
+        };
+        match name {
+            "sessionKey" if out.session_key.is_none() => out.session_key = Some(value),
+            "cf_clearance" if out.cf_clearance.is_none() => out.cf_clearance = Some(value),
+            "lastActiveOrg" if out.org_id.is_none() => out.org_id = Some(value),
+            _ => {}
+        }
+    });
+    if result.is_err() && out.session_key.is_none() {
+        out.cookies_locked = true;
+    }
+}
+
+/// Chromium Cookies 数据库版本 >= 24 会在密文明文前拼 32 字节 `SHA256(host_key)`，解出后按精确哈希剥掉
+fn decode_cookie_bytes(host: &str, plain: &[u8]) -> Option<String> {
+    let hash = Sha256::digest(host.as_bytes());
+    let body = if plain.len() >= 32 && plain[..32] == hash[..] {
+        &plain[32..]
+    } else {
+        plain
+    };
+    let text = String::from_utf8(body.to_vec()).ok()?;
+    let trimmed = text.trim_matches('\0').trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 pub(crate) fn home(root: &Path, id: &str) -> PathBuf {
@@ -415,5 +767,146 @@ mod tests {
         });
         assert_eq!(used(), wanted);
         fs::remove_dir_all(local).unwrap();
+    }
+
+    fn protect_dpapi(plain: &[u8]) -> Vec<u8> {
+        use windows_sys::Win32::Security::Cryptography::CryptProtectData;
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: plain.len() as u32,
+            pbData: plain.as_ptr().cast_mut(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: ptr::null_mut(),
+        };
+        // SAFETY: 测试数据有效，返回缓冲区拷贝后立即 LocalFree
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        assert_ne!(ok, 0, "CryptProtectData 失败");
+        unsafe {
+            let bytes = slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+            LocalFree(output.pbData.cast());
+            bytes
+        }
+    }
+
+    fn encrypt_v10(key: &[u8; 32], nonce: &[u8; 12], plain: &[u8]) -> Vec<u8> {
+        let unbound = UnboundKey::new(&AES_256_GCM, key).unwrap();
+        let sealing = LessSafeKey::new(unbound);
+        let mut buf = plain.to_vec();
+        sealing
+            .seal_in_place_append_tag(Nonce::assume_unique_for_key(*nonce), Aad::empty(), &mut buf)
+            .unwrap();
+        let mut out = b"v10".to_vec();
+        out.extend_from_slice(nonce);
+        out.extend_from_slice(&buf);
+        out
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02X}")).collect()
+    }
+
+    #[test]
+    fn desktop_oauth_cache_and_cookies_are_decrypted_read_only() {
+        let name = format!("ioswitch-claude-creds-{}", std::process::id());
+        let account = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&account);
+        let win = window(&account);
+        fs::create_dir_all(win.join("Network")).unwrap();
+        fs::create_dir_all(account.join(FOLDER)).unwrap();
+
+        let key = [0x42u8; 32];
+        let mut dpapi_key = b"DPAPI".to_vec();
+        dpapi_key.extend_from_slice(&protect_dpapi(&key));
+        let local_state = json!({ "os_crypt": { "encrypted_key": BASE64.encode(&dpapi_key) } });
+        fs::write(win.join("Local State"), local_state.to_string()).unwrap();
+
+        let future = now_ms() + 3_600_000;
+        let past = now_ms().saturating_sub(3_600_000);
+        let cache_v2 = json!({
+            "acct:acct-a|cid:org-1:https://api.anthropic.com:user:inference": { "token": "tok-no-profile", "expiresAt": future + 5000 },
+            "acct:acct-a|cid:org-1:https://api.anthropic.com:user:inference user:profile": { "token": "tok-best", "expiresAt": future },
+            "acct:acct-b|cid:org-1:https://api.anthropic.com:user:profile": { "token": "tok-other-acct", "expiresAt": future + 9000 },
+            "acct:acct-a|cid:org-2:https://api.anthropic.com:user:profile": { "token": "tok-other-org", "expiresAt": future + 9000 },
+            "acct:acct-a|cid:org-1:https://api-staging.anthropic.com:user:profile": { "token": "tok-staging", "expiresAt": future + 9000 },
+            "acct:acct-a|cid:org-1:https://api.anthropic.com:user:profile": { "token": "tok-expired", "expiresAt": past },
+        });
+        let cache_v1 = json!({
+            "cid:org-1:https://api.anthropic.com:user:profile": { "token": "tok-v1", "expiresAt": future },
+        });
+        let enc_v2 = encrypt_v10(&key, &[1u8; 12], cache_v2.to_string().as_bytes());
+        // V1 用直接 DPAPI 格式覆盖旧版分支
+        let enc_v1 = protect_dpapi(cache_v1.to_string().as_bytes());
+        let config = json!({
+            "lastKnownAccountUuid": "acct-a",
+            "lastActiveOrgUuid": "org-1",
+            "windowSizeWasSignedIn": true,
+            "oauth:tokenCacheV2": BASE64.encode(&enc_v2),
+            "oauth:tokenCache": BASE64.encode(&enc_v1),
+        });
+        fs::write(win.join("config.json"), config.to_string()).unwrap();
+
+        // Chromium v24+ Cookies 密文前拼 32 字节 SHA256(host_key)
+        let mut sid_plain = Sha256::digest(b".claude.ai").to_vec();
+        sid_plain.extend_from_slice(b"sk-ant-sid01-demo");
+        let sid_enc = encrypt_v10(&key, &[2u8; 12], &sid_plain);
+        let cf_enc = encrypt_v10(&key, &[3u8; 12], b"cf-demo");
+        let cookies_db = win.join("Network").join("Cookies");
+        sqlite::run(
+            &cookies_db,
+            &format!(
+                "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, last_update_utc INTEGER);
+                 INSERT INTO cookies VALUES ('.claude.ai', 'sessionKey', '', X'{}', 200);
+                 INSERT INTO cookies VALUES ('claude.ai', 'cf_clearance', '', X'{}', 150);",
+                hex(&sid_enc),
+                hex(&cf_enc)
+            ),
+        )
+        .unwrap();
+
+        // 同账号的 CLI 凭据也参与候选，排在桌面端 V2/V1 之后
+        fs::write(
+            account.join(FOLDER).join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"acct-a","emailAddress":"a@b.test"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            account.join(FOLDER).join(LOGIN),
+            json!({ "claudeAiOauth": { "accessToken": "tok-cli", "expiresAt": future } })
+                .to_string(),
+        )
+        .unwrap();
+
+        let app = app_login(&account).unwrap();
+        let cli = cli_login(&account).unwrap();
+        let creds = credentials(&account, Some(&app), Some(&cli));
+        assert_eq!(
+            creds.oauth_tokens,
+            ["tok-best", "tok-v1", "tok-cli", "tok-no-profile"]
+        );
+        assert_eq!(creds.session_key.as_deref(), Some("sk-ant-sid01-demo"));
+        assert_eq!(creds.cf_clearance.as_deref(), Some("cf-demo"));
+        assert_eq!(creds.org_id.as_deref(), Some("org-1"));
+        assert!(!creds.oauth_expired && !creds.cookies_locked);
+
+        // CLI 登录的是另一个账号时，不混入它的 token
+        let other_cli = Who {
+            id: "acct-other".into(),
+            email: "o@b.test".into(),
+        };
+        let creds = credentials(&account, Some(&app), Some(&other_cli));
+        assert!(!creds.oauth_tokens.iter().any(|t| t == "tok-cli"));
+
+        fs::remove_dir_all(account).unwrap();
     }
 }
