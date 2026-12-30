@@ -8,6 +8,7 @@ use std::{
         Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    thread,
     time::Duration,
 };
 
@@ -75,6 +76,51 @@ fn client(timeout: u64) -> ureq::Agent {
         .new_agent()
 }
 
+fn fetch(url: &str, timeout: u64, base_delay: Duration, prefix: &str) -> Result<Vec<u8>> {
+    const MAX_ATTEMPTS: u32 = 4;
+    let agent = ureq::Agent::config_builder()
+        .user_agent("IOSwitch")
+        .timeout_global(Some(Duration::from_secs(timeout)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let mut last = String::new();
+    for attempt in 0..MAX_ATTEMPTS {
+        match agent.get(url).call() {
+            Ok(mut response) => {
+                let status = response.status().as_u16();
+                if status == 200 {
+                    return response
+                        .body_mut()
+                        .read_to_vec()
+                        .map_err(|e| format!("{prefix}：{e}"));
+                }
+                last = format!("http status: {status}");
+                let retryable = status == 429 || (500..600).contains(&status);
+                if !retryable || attempt + 1 == MAX_ATTEMPTS {
+                    return Err(format!("{prefix}：{last}"));
+                }
+                let retry_after = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+                    .map(|secs| Duration::from_secs(secs.min(15)));
+                let delay = retry_after.unwrap_or_else(|| base_delay * (1 << attempt));
+                thread::sleep(delay);
+            }
+            Err(error) => {
+                last = error.to_string();
+                let retryable = matches!(error, ureq::Error::Timeout(_));
+                if !retryable || attempt + 1 == MAX_ATTEMPTS {
+                    return Err(format!("{prefix}：{last}"));
+                }
+                thread::sleep(base_delay * (1 << attempt));
+            }
+        }
+    }
+    Err(format!("{prefix}：{last}"))
+}
+
 fn manifest_dir(p: &Package) -> String {
     format!("{}/{}", p.id[..1].to_lowercase(), p.id.replace('.', "/"))
 }
@@ -89,11 +135,7 @@ fn releases(p: &Package) -> Result<Vec<String>> {
         "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/{}",
         manifest_dir(p)
     );
-    let data = client(20)
-        .get(url)
-        .call()
-        .and_then(|mut r| r.body_mut().read_to_vec())
-        .map_err(|e| format!("检查更新失败：{e}"))?;
+    let data = fetch(&url, 20, Duration::from_secs(2), "检查更新失败")?;
     let entries: Vec<Entry> = serde_json::from_slice(&data).map_err(|_| "版本列表无效")?;
     let mut versions: Vec<_> = entries
         .into_iter()
@@ -135,11 +177,7 @@ fn installer(p: &Package, v: &str) -> Result<Installer> {
         manifest_dir(p),
         p.id
     );
-    let data = client(30)
-        .get(url)
-        .call()
-        .and_then(|mut r| r.body_mut().read_to_vec())
-        .map_err(|e| format!("获取安装信息失败：{e}"))?;
+    let data = fetch(&url, 30, Duration::from_secs(2), "获取安装信息失败")?;
     select(p, v, &data)
 }
 fn select(p: &Package, v: &str, data: &[u8]) -> Result<Installer> {
@@ -504,5 +542,42 @@ mod tests {
         assert_eq!(file, data);
         assert!(transfer(&data[..2], std::io::sink(), hash, |_| Ok(())).is_err());
         assert!(transfer(data, std::io::sink(), hash, |_| Err("取消".into())).is_err());
+    }
+
+    #[test]
+    fn fetch_retries_transient_429_and_5xx() {
+        use std::io::BufRead;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let replies = [
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            ];
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(&stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let data = fetch(
+            &format!("http://{addr}/manifest.yaml"),
+            5,
+            Duration::from_millis(10),
+            "获取安装信息失败",
+        )
+        .unwrap();
+        assert_eq!(data, b"ok");
+        server.join().unwrap();
     }
 }
