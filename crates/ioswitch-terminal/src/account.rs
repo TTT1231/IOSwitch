@@ -41,7 +41,11 @@ impl Tool {
         let dir = PathBuf::from(std::env::var_os("USERPROFILE")?)
             .join(".ioswitch/tools")
             .join(self.name());
-        let exe = dir.join(format!("{}.exe", self.name()));
+        let exe = dir.join(match self {
+            Self::Codex => "codex-x86_64-pc-windows-msvc.exe",
+            Self::Agy => "agy.exe",
+            Self::Claude => "claude.exe",
+        });
         (dir.is_absolute() && dir.join("version").is_file() && exe.is_file()).then_some(exe)
     }
 

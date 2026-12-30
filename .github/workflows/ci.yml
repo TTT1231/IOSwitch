@@ -142,6 +142,8 @@ jobs:
                   Move-Item mihomo-windows-amd64-v1.exe mihomo-x86_64-pc-windows-msvc.exe
                   node ../../../../scripts/check-core.ts
                   if ($LASTEXITCODE) { exit 1 }
+            - name: Build app install tests
+              run: cargo test --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --lib --no-run
             - name: Install previous versions, upgrade, verify and check cleanup
               run: cargo test --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --lib real_install_updates -- --ignored --nocapture
 

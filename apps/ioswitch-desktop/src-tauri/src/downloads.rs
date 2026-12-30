@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    os::windows::process::CommandExt,
+    os::windows::{fs::OpenOptionsExt, process::CommandExt},
     path::Path,
     process::Command,
     sync::{
@@ -291,11 +291,14 @@ fn install(
         }
     };
     canceled()?;
-    let cached = File::open(&path).is_ok_and(|f| {
-        transfer(f, std::io::sink(), &info.installer_sha256, |_| canceled()).is_ok()
-    });
+    // 一直持有只允许共享读取的文件句柄，避免校验之后到安装之前文件被替换。
+    let open = || File::options().read(true).share_mode(1).open(&path);
+    let valid = |f: &File| transfer(f, std::io::sink(), &info.installer_sha256, |_| canceled());
+    let cached = open().ok().filter(|file| valid(file).is_ok());
     canceled()?;
-    if !cached {
+    let checked = if let Some(file) = cached {
+        file
+    } else {
         let mut response = client(1800)
             .get(&info.installer_url)
             .call()
@@ -332,7 +335,10 @@ fn install(
             let _ = fs::remove_file(&path);
             return Err(e);
         }
-    }
+        let file = open().map_err(|e| e.to_string())?;
+        valid(&file)?;
+        file
+    };
     canceled()?;
     progress("安装中".into());
     let result = script(
@@ -341,6 +347,7 @@ fn install(
         &path,
         ver,
     )?;
+    drop(checked);
     if result == "running" {
         return Ok(result);
     }
@@ -377,14 +384,16 @@ mod tests {
                         return Err("下载未清理".into());
                     }
                     if index >= 3 {
-                        let tool = ["codex", "claude", "agy"][index - 3];
+                        use ioswitch_terminal::account::Tool;
+                        let command = [Tool::Codex, Tool::Claude, Tool::Agy][index - 3];
+                        let tool = command.name();
                         let dir = home.join(".ioswitch/tools");
                         if dir.join(format!("{tool}.old")).exists()
                             || dir.join(format!("{tool}.new")).exists()
                         {
                             return Err("旧版本未清理".into());
                         }
-                        let output = Command::new(dir.join(tool).join(format!("{tool}.exe")))
+                        let output = Command::new(command.installed().ok_or("受管终端未找到命令")?)
                             .arg("--version")
                             .output()
                             .map_err(|e| e.to_string())?;
@@ -407,6 +416,56 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    #[test]
+    fn cli_update_waits_for_exit_and_replaces_old_files() {
+        use std::process::Stdio;
+        let root =
+            std::env::temp_dir().join(format!("ioswitch-download-test-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let dir = root.join(".ioswitch/tools/agy");
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("agy.exe");
+        let cmd = std::env::var_os("SystemRoot").unwrap();
+        let system = Path::new(&cmd).join("System32");
+        fs::copy(system.join("cmd.exe"), &exe).unwrap();
+        fs::write(dir.join("version"), "1.0").unwrap();
+        let source = root.join("test-package");
+        fs::write(&source, b"replacement").unwrap();
+        let mut child = Command::new(&exe)
+            .args(["/d", "/q"])
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        // 只允许测试自己启动的进程进入候选列表。
+        let ps = include_str!("downloads.ps1").replace(
+            "Get-Process -Name $processNames",
+            &format!("Get-Process -Id {}", child.id()),
+        );
+        let run = |action: &str| {
+            let out = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+                .creation_flags(0x08000000)
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                .env("USERPROFILE", &root)
+                .env("IOSW_ACTION", action)
+                .env("IOSW_INDEX", "5")
+                .env("IOSW_PACKAGE", &source)
+                .env("IOSW_VERSION", "999.1")
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(run("install"), "running");
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(run("close"), "ok");
+        assert!(child.try_wait().unwrap().is_some());
+        assert_eq!(fs::read(exe).unwrap(), b"replacement");
+        assert!(!dir.with_extension("old").exists());
+        assert!(!dir.with_extension("new").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

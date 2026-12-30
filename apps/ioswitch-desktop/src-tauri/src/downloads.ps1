@@ -3,6 +3,7 @@ $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $tools = Join-Path $env:USERPROFILE '.ioswitch\tools'
 $names = 'ChatGPT','Claude','Antigravity','codex','claude','agy'
+$codexExe = 'codex-x86_64-pc-windows-msvc.exe'
 $anti = Join-Path $env:LOCALAPPDATA 'Programs\antigravity\Antigravity.exe'
 $legacy = Join-Path $env:LOCALAPPDATA 'AnthropicClaude'
 $action = $env:IOSW_ACTION
@@ -27,18 +28,22 @@ function Get-Installed($i) {
     }
     if ($i -eq 2) { return Read-Version $anti }
     $name = $names[$i]
+    $binary = if ($i -eq 3) { $codexExe } else { "$name.exe" }
     $managed = "$tools\$name"
-    if (Test-Path -LiteralPath "$managed\$name.exe") {
-        $v = Read-Version "$managed\$name.exe"
+    if (Test-Path -LiteralPath "$managed\$binary") {
+        $v = Read-Version "$managed\$binary"
         if ($v) { return $v }
         return [string](Get-Content -LiteralPath "$managed\version" -First 1)
     }
+    $unknown = $false
     $exes = @(Get-Command "$name.exe" -All -CommandType Application -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
     $exes += "$env:USERPROFILE\.local\bin\$name.exe","$env:LOCALAPPDATA\agy\bin\$name.exe"
     foreach ($exe in $exes) {
         if ($exe -match '\\(WindowsApps|AnthropicClaude|OpenAI\\Codex|cli\\(codex|claude|agy))\\') { continue }
+        if (![IO.File]::Exists($exe)) { continue }
         $v = Read-Version $exe
         if ($v) { return $v }
+        $unknown = $true
     }
     if ($i -lt 5) {
         $npm = @('@openai\codex','@anthropic-ai\claude-code')[$i-3]
@@ -47,6 +52,7 @@ function Get-Installed($i) {
             if ([IO.File]::Exists($json)) { return [string]((Get-Content -Raw -LiteralPath $json | ConvertFrom-Json).version) }
         }
     }
+    if ($unknown) { return '已安装' }
     return ''
 }
 
@@ -68,33 +74,43 @@ function Get-Targets($i) {
         $path = $proc.Path
         if ($path -notmatch $patterns[$i]) { continue }
         if ($i -ge 3 -and $path -match '\\(WindowsApps|AnthropicClaude|OpenAI\\Codex|\.vscode[^\\]*\\extensions|cli\\(codex|claude|agy))\\') { continue }
+        if ($i -ge 3) {
+            $dir = [IO.Path]::GetDirectoryName($path)
+            $known = $dir -eq "$tools\$exe" -or $dir -eq "$env:USERPROFILE\.local\bin" -or
+                $dir -eq "$env:LOCALAPPDATA\agy\bin" -or $dir -in $env:PATH.Split(';') -or
+                $path -match '\\(node_modules\\(@openai\\codex|@anthropic-ai\\claude-code)|WinGet\\Packages\\(OpenAI\.Codex|Anthropic\.ClaudeCode|Google\.AntigravityCLI))'
+            if (!$known) { continue }
+        }
         $proc
     }
 }
 
 function Install-Tool($i) {
     $name = $names[$i]
+    $binary = if ($i -eq 3) { $codexExe } else { "$name.exe" }
     $dest = "$tools\$name"
     $stage = "$tools\$name.new"
     $old = "$tools\$name.old"
     [IO.Directory]::CreateDirectory($tools) | Out-Null
     if ([IO.Directory]::Exists($dest) -and ![IO.File]::Exists("$dest\version")) { throw '安装目录被占用' }
+    if ([IO.Directory]::Exists($dest)) {
+        $owned = @($binary,"version")
+        if ($i -eq 3) { $owned += "bin","codex-path","codex-resources","codex-code-mode-host.exe","codex-package.json","codex-command-runner.exe","codex-windows-sandbox-setup.exe" }
+        foreach ($file in [IO.Directory]::EnumerateFileSystemEntries($dest)) {
+            if ([IO.Path]::GetFileName($file) -notin $owned) {
+                throw "安装目录内有其他文件，请先移出 $dest"
+            }
+        }
+    }
     if ([IO.Directory]::Exists($stage) -or [IO.Directory]::Exists($old)) { throw "请检查未完成的安装目录 $tools" }
     [IO.Directory]::CreateDirectory($stage) | Out-Null
     try {
         if ($i -eq 3) {
             Add-Type -AssemblyName System.IO.Compression.FileSystem
-            $zip = [IO.Compression.ZipFile]::OpenRead($source)
-            try {
-                foreach ($file in $zip.Entries) {
-                    if ($file.Name -eq 'codex-x86_64-pc-windows-msvc.exe') { $out = 'codex.exe' }
-                    elseif ($file.Name -in 'codex-command-runner.exe','codex-windows-sandbox-setup.exe') { $out = $file.Name }
-                    else { continue }
-                    [IO.Compression.ZipFileExtensions]::ExtractToFile($file,"$stage\$out")
-                }
-            } finally { $zip.Dispose() }
-        } else { [IO.File]::Copy($source,"$stage\$name.exe") }
-        if (![IO.File]::Exists("$stage\$name.exe")) { throw '安装包中没有找到程序' }
+            # 根目录和 codex-resources 下有同名文件，沙箱还要按原来的目录找它们。
+            [IO.Compression.ZipFile]::ExtractToDirectory($source,$stage)
+        } else { [IO.File]::Copy($source,"$stage\$binary") }
+        if (![IO.File]::Exists("$stage\$binary")) { throw '安装包中没有找到程序' }
         [IO.File]::WriteAllText("$stage\version",$target)
         if ([IO.Directory]::Exists($dest)) { [IO.Directory]::Move($dest,$old) }
         try { [IO.Directory]::Move($stage,$dest) }
@@ -115,18 +131,24 @@ function Invoke-Package {
     }
     if ($action -notin 'close','install' -or !$source -or !$target) { throw '安装参数无效' }
     $prior = Get-Installed $index
-    if ($prior -and [version]$prior -ge [version]$target) { throw '当前版本已更新，请重新检查' }
+    if ($prior -and $prior -ne '已安装' -and [version]$prior -ge [version]$target) { throw '当前版本已更新，请重新检查' }
     $running = @(Get-Targets $index)
     if ($running.Count -and $action -ne 'close') { return 'running' }
     foreach ($proc in $running) {
-        if (!$proc.HasExited -and $proc.CloseMainWindow()) { [void]$proc.WaitForExit(3000) }
+        if ($index -lt 3 -and !$proc.HasExited -and $proc.CloseMainWindow()) { [void]$proc.WaitForExit(3000) }
     }
     foreach ($proc in $running) {
         if (!$proc.HasExited) { $proc.Kill(); [void]$proc.WaitForExit(5000) }
     }
     if (@(Get-Targets $index).Count) { throw '程序还在运行，请关闭后重试' }
     if ($index -lt 2) {
-        Add-AppxPackage -Path $source
+        # 主进程退出后，Windows 仍可能有正在使用这个包的后台任务。
+        try {
+            Add-AppxPackage -Path $source -ForceTargetApplicationShutdown:($action -eq 'close')
+        } catch {
+            if ($action -ne 'close' -and ($_ | Out-String) -match '80073D02') { return 'running' }
+            throw
+        }
     } elseif ($index -eq 2) {
         $p = Start-Process -FilePath $source -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
         if ($p.ExitCode -ne 0) { throw "安装失败，退出码 $($p.ExitCode)" }

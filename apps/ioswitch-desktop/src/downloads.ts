@@ -19,13 +19,15 @@ let checked = 0;
 let local = false;
 const busy = () => apps.some(a => a.progress || a.waiting);
 function newer(a: App) {
+    if (a.installed === "已安装") return true;
     const parts = a.installed.split(".").map(Number);
     for (const [i, n] of a.latest.split(".").map(Number).entries()) {
         if (n !== (parts[i] ?? 0)) return n > (parts[i] ?? 0);
     }
     return false;
 }
-const pending = () => apps.filter(a => a.installed && a.latest && newer(a) && !a.progress && !a.waiting);
+const pending = () =>
+    apps.filter(a => a.installed && a.installed !== "已安装" && a.latest && newer(a) && !a.progress && !a.waiting);
 
 export async function checkApps(force = false) {
     if (checking || busy() || (!force && Date.now() - checked < 15 * 60_000)) return;
@@ -45,6 +47,7 @@ export async function checkApps(force = false) {
                 try {
                     a.latest = await invoke<string>("latest_app", { index: a.index });
                 } catch (e) {
+                    a.latest = "";
                     a.error = String(e);
                 }
                 draw();
@@ -77,7 +80,8 @@ function product(a: App, logo = "") {
     } else if (a.waiting) op = btn("resume", "继续", "关闭程序后继续");
     else if (!local || (!a.latest && !a.error)) op = checking ? icon("run", "spin") : btn("check", "重试", "重新检查");
     else if (a.error) op = btn(a.latest ? "start" : "check", "重试", a.error, checking);
-    else if (!a.installed || newer(a)) op = btn("start", action, action + "至 " + a.latest, checking);
+    else if (!a.installed || newer(a))
+        op = btn("start", action, action + (a.installed ? "至 " : " ") + a.latest, checking);
     else
         op = `<span class="dl-latest" role="img" aria-label="${a.name} 已是最新版本" data-tip="已是最新版本">${icon("check")}</span>`;
     const percent = /^\d+%$/.test(status) ? `<progress max="100" value="${parseInt(status)}"></progress>` : "";

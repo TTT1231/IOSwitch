@@ -1,4 +1,3 @@
-import { bindDownloads, checkApps } from "./downloads";
 // 档案页：激活、换节点、切档、终端菜单
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -18,6 +17,7 @@ import {
 } from "./accounts";
 import { bindEnvironment, environmentSection } from "./browsers";
 import { bindLimits, bindTips, morph, placeMenu } from "./dom";
+import { bindDownloads, checkApps } from "./downloads";
 import { needsNode, plainError } from "./errors";
 import { offerAtStart, offerFence } from "./fence";
 import { googleChip, googleDownChip, googleSection } from "./google";
