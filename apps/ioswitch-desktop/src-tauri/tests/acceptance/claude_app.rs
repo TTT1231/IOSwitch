@@ -492,6 +492,33 @@ fn windows_of_claude() -> Vec<(u32, String)> {
     mine.filter(|(pid, _)| alive(*pid)).collect()
 }
 
+/// Edge 打开自定义协议链接时弹出的「此站点正在尝试打开 …」确认框，点「打开」
+const OPEN_PROTOCOL: &str = r#"
+param([int]$Id)
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+$A=[Windows.Automation.AutomationElement]; $T=[Windows.Automation.TreeScope]
+$mine=New-Object Windows.Automation.PropertyCondition($A::ProcessIdProperty,$Id)
+$win=New-Object Windows.Automation.PropertyCondition($A::ControlTypeProperty,[Windows.Automation.ControlType]::Window)
+$btn=New-Object Windows.Automation.PropertyCondition($A::ControlTypeProperty,[Windows.Automation.ControlType]::Button)
+$end=(Get-Date).AddSeconds(25)
+while((Get-Date) -lt $end){
+  foreach($top in $A::RootElement.FindAll($T::Children,$mine)){
+    $dialogs=@($top) + @($top.FindAll($T::Descendants,$win))
+    foreach($dialog in $dialogs){
+      if($dialog.Current.Name -match '尝试打开|trying to open'){
+        foreach($found in $dialog.FindAll($T::Descendants,$btn)){
+          if($found.Current.Name -match '^(打开|Open)$'){
+            $found.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); exit 0
+          }
+        }
+      }
+    }
+  }
+  Start-Sleep -Milliseconds 300
+}
+exit 0
+"#;
+
 /// 真的 Claude，没登录：同时开两个，都带断网标记，点 × 不退出；网页版里点的链接交给同一个账号，不留下
 /// 用平时那份数据的窗口；外面打开的拦下
 #[test]
@@ -550,11 +577,27 @@ fn claude_real_app_runs_side_by_side() {
     core.open_link(&page.to_string_lossy()).unwrap();
     let seq = core.snapshot().link.unwrap().seq;
     core.choose_link(seq, &ids[1]).unwrap();
-    assert!(
-        wait_long(|| apps.open_ones().contains(&ids[1])),
-        "链接没有交给账号的窗口：{:?}",
-        windows_of_claude()
-    );
+    // 新版 Edge 打开 file:// 里的 claude:// 时会弹确认框，有弹窗就点「打开」
+    let web = apps.dir(&ids[1]).join(Browser::Edge.folder());
+    let mut clicker = wait(|| !apps.using(&web).is_empty()).then(|| {
+        let edge = apps.using(&web)[0];
+        let script = apps.world.dir.join("open-protocol.ps1");
+        fs::write(&script, format!("\u{feff}{OPEN_PROTOCOL}")).unwrap();
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script)
+            .args(["-Id", &edge.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    });
+    let handed = wait_long(|| apps.open_ones().contains(&ids[1]));
+    if let Some(child) = &mut clicker {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(handed, "链接没有交给账号的窗口：{:?}", windows_of_claude());
     let strays = || {
         let all = windows_of_claude();
         all.iter()
