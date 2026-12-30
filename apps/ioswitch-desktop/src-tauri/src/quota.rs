@@ -1,21 +1,17 @@
-//! 账号的邮箱、套餐和额度。写在本机的一直看着，不用联网。联网查只在用户打开 IOSwitch 时查一次，
-//! 或者点了刷新才查：额度看得不多，不用一直更新。
+//! 账号的邮箱、套餐和额度。写在本机的一直看着，不用联网。联网查全部采用延迟懒惰查询，
+//! 只有用户主动点刷新时才发起（同时开两个桌面应用但还不知道邮箱时例外，仅用于防同账号双开）。
 //!
-//! GPT 看 Codex 写在对话记录里的，让官方的 `codex` 经档案线路查。Gemini 的没有写在本机，都让
-//! Antigravity 自带的程序或者 `agy` 查。Claude 看桌面应用写在本机的百分比，不用装 Claude Code；
-//! 装了又授权过的，让它补上邮箱、套餐和恢复时间。
-//!
-//! 不读登录凭据，只看登录文件在不在。
+//! GPT 看 Codex 写在对话记录里的，联网查让官方 `codex` 经档案线路查。Gemini 的没有写在本机，
+//! 联网查让 Antigravity 自带的程序或 `agy` 查。Claude 平时看桌面应用写在本机的百分比，
+//! 点刷新时只在内存里只读桌面端或同账号 CLI 的本地凭据，经档案线路直查官方接口拿完整额度、
+//! 恢复时间、邮箱和套餐；不落盘、不写日志，也不主动刷 refresh token。
 
 use std::{
     collections::HashMap,
     fs,
     io::{self, Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     thread,
     time::{Duration, SystemTime},
 };
@@ -29,12 +25,12 @@ use crate::{
     app::{Core, blocking, lock, now_ms},
     claude, codex,
     gemini::{self, Login},
-    network::Answers,
+    network::{Answers, DirectError},
 };
 
 /// 多久看一次本机的记录
 const LOOK: Duration = Duration::from_secs(5);
-/// 本机的记录这么久以内的算新，打开时不用再查。要知道是谁又查不到时，也隔这么久再查
+/// 防同账号双开要知道是谁又查不到时，隔这么久再试
 const STALE: u64 = 10 * 60 * 1000;
 /// 只读对话记录的结尾，额度每次回复后都会写
 const TAIL: u64 = 512 * 1024;
@@ -45,9 +41,7 @@ const FILE: &str = "quota.json";
 pub(crate) const SIGN_IN: &str = "需要重新登录";
 
 const NO_LOGIN: &str = "还没有登录";
-const CLOSED: &str = "打开 Claude 桌面应用后才会更新额度";
 const NO_PLAN: &str = "这个账号没有额度可查";
-const OTHER: &str = "浏览器里登录的和 Claude 桌面应用不是同一个账号";
 const NO_LIMITS: &str = "没有查到额度，请稍后再试";
 const WEEK: u64 = 7 * 24 * 60;
 
@@ -76,12 +70,6 @@ pub struct Quota {
     /// Claude 账号的编号，换了账号就不能再用原来的数
     #[serde(default)]
     pub who: Option<String>,
-    /// 授权 Claude Code 后能知道恢复时间：装了，还没登录
-    #[serde(skip_deserializing)]
-    pub linkable: bool,
-    /// 正在等用户在网页上点同意
-    #[serde(skip_deserializing)]
-    pub linking: bool,
     /// 上次联网没查到的原因
     #[serde(skip_deserializing)]
     pub problem: Option<String>,
@@ -100,10 +88,8 @@ pub(crate) struct Quotas {
     pub shown: HashMap<String, Quota>,
     /// 上次读的是哪个文件的哪个版本，没变就不重读
     seen: HashMap<String, (PathBuf, SystemTime)>,
-    /// 上次联网查是什么时候。用户打开 IOSwitch 时清空，每个账号就再查一次
+    /// 防同账号双开查不到邮箱时，上次查是什么时候，避免频繁重试
     asked: HashMap<String, u64>,
-    /// 正在授权的，变成真就不等了
-    linking: HashMap<String, Arc<AtomicBool>>,
     /// Gemini 账号显示的是在哪登录的
     logins: HashMap<String, Login>,
 }
@@ -341,11 +327,9 @@ pub(crate) fn sessions(home: &Path) -> Vec<(PathBuf, fs::Metadata)> {
 /// 为什么联网查
 #[derive(Clone, Copy, PartialEq)]
 enum Why {
-    /// 用户打开了 IOSwitch，每个账号查一次
-    Opened,
-    /// 要知道桌面应用里登录的是谁
+    /// 要知道桌面应用里登录的是谁（仅同时打开多个桌面应用防串号时触发）
     Who,
-    /// 用户点了刷新
+    /// 用户主动点了刷新
     Asked,
 }
 
@@ -434,9 +418,7 @@ impl Core {
         let changed =
             |file: &Path| Some((file.to_path_buf(), file.metadata().ok()?.modified().ok()?));
         let file = claude::usage_file(dir);
-        let installed = self.manager.has_claude_code();
         let mut quotas = lock(&self.quotas);
-        let linking = quotas.linking.contains_key(&id);
         let quota = quotas.shown.entry(id.clone()).or_default();
         if !quota.signed_in {
             *quota = Quota::load(dir);
@@ -456,9 +438,9 @@ impl Core {
         let Some(quota) = quotas.shown.get_mut(&id) else {
             return;
         };
-        quota.linkable = app.is_some() && cli.is_none() && installed;
-        quota.linking = linking;
-        quota.email = cli.filter(|cli| cli.id == who).map(|cli| cli.email);
+        if let Some(email) = cli.filter(|cli| cli.id == who).map(|cli| cli.email) {
+            quota.email = Some(email);
+        }
         let newest = changed(&file).filter(|now| Some(now) != seen.as_ref());
         let (Some(app), Some(newest)) = (app, newest) else {
             return;
@@ -529,31 +511,88 @@ impl Core {
         }
     }
 
-    /// 用户打开了 IOSwitch
-    pub fn opened(&self) {
-        lock(&self.quotas).asked.clear();
-    }
-
-    /// 界面显示账号时一直调用。用户打开 IOSwitch 后，每个账号只查一次
-    pub fn check_quotas(&self) {
-        let current = {
-            let inner = lock(&self.inner);
-            let current = inner.saved.current.as_deref().unwrap_or_default();
-            let accounts = inner.saved.find(current).map(|item| item.accounts.clone());
-            accounts.unwrap_or_default()
-        };
-        for account in current {
-            let _ = self.ask_quota(&account.id, Why::Opened);
-        }
-    }
-
-    /// 联网查一个账号。`force` 是用户点的，不然只是要知道登录的是谁
+    /// 联网查一个账号。`force` 是用户主动点的，不然只是同时开两个桌面应用时要知道登录的是谁
     pub fn check_quota(&self, id: &str, force: bool) -> Result<(), String> {
         self.ask_quota(id, if force { Why::Asked } else { Why::Who })
     }
 
+    fn ask_claude_quota(
+        &self,
+        id: &str,
+        root: &Path,
+        app: Option<&claude::App>,
+        cli: Option<&claude::Who>,
+    ) -> Result<Answers, (Option<String>, Option<String>, String)> {
+        let own = root.join(id);
+        let expected_id = app
+            .map(|app| app.id.as_str())
+            .or_else(|| cli.map(|cli| cli.id.as_str()));
+        let cli_matches = cli.is_some_and(|cli| app.is_none_or(|app| app.id == cli.id));
+        let creds = claude::credentials(&own, app, cli);
+        let direct = self.manager.ask_claude_direct(&creds, expected_id);
+        match direct {
+            Ok(answer) => Ok(Answers::ClaudeDirect(answer)),
+            Err(DirectError::Gate(error)) => Err((None, None, error.to_string())),
+            Err(DirectError::NoLimits { email, plan }) => Err((email, plan, NO_PLAN.into())),
+            Err(error) => {
+                // 同账号的 Claude Code 已安装时，在本地 Token 过期/缺失或被拒时回退给官方 CLI，
+                // 由官方进程自己刷新令牌，IOSwitch 绝不主动动 refresh token
+                let can_fallback = cli_matches
+                    && self.manager.has_claude_code()
+                    && matches!(
+                        error,
+                        DirectError::NoCredentials { .. }
+                            | DirectError::Unauthorized { .. }
+                            | DirectError::Forbidden
+                            | DirectError::RateLimited
+                            | DirectError::Failed(_)
+                    );
+                if can_fallback {
+                    return self
+                        .manager
+                        .ask_claude(&claude::home(root, id))
+                        .map(Answers::Claude)
+                        .map_err(|cli_err| (None, None, cli_err.to_string()));
+                }
+                let desktop_open = self.manager.has_desktop(id);
+                let message = match error {
+                    DirectError::RateLimited => "查询太频繁，请稍后再试".into(),
+                    DirectError::Forbidden => "Claude 拒绝读取额度，请稍后再试".into(),
+                    DirectError::Unauthorized {
+                        session_rejected: true,
+                        ..
+                    } => SIGN_IN.into(),
+                    DirectError::Unauthorized { oauth_expired, .. } => {
+                        if app.is_some() && !desktop_open {
+                            "登录凭据已过期，请打开 Claude 桌面应用后再试".into()
+                        } else if app.is_some() && oauth_expired {
+                            "登录凭据已过期，请在 Claude 桌面应用里刷新或重新登录".into()
+                        } else {
+                            SIGN_IN.into()
+                        }
+                    }
+                    DirectError::NoCredentials {
+                        cookies_locked: true,
+                    } => "Claude 桌面应用正占着登录文件，关闭它后再试".into(),
+                    DirectError::NoCredentials {
+                        cookies_locked: false,
+                    } => {
+                        if app.is_some() {
+                            "没有读到登录凭据，请打开 Claude 桌面应用后再试".into()
+                        } else {
+                            SIGN_IN.into()
+                        }
+                    }
+                    DirectError::Failed(message) => message,
+                    DirectError::Gate(error) => error.to_string(),
+                    DirectError::NoLimits { .. } => NO_PLAN.into(),
+                };
+                Err((None, None, message))
+            }
+        }
+    }
+
     fn ask_quota(&self, id: &str, why: Why) -> Result<(), String> {
-        let force = why == Why::Asked;
         let Some(run) = self.manager.run() else {
             return Err("请先激活档案".into());
         };
@@ -567,21 +606,19 @@ impl Core {
         let login = (kind == Platform::Gemini)
             .then(|| gemini::login(&own).ok_or(NO_LOGIN))
             .transpose()?;
-        let mut app = None;
+        let (mut app, mut cli) = (None, None);
         if kind == Platform::Claude {
             self.look_claude(id.into(), &own);
             app = claude::app_login(&own);
-            let same = |cli: claude::Who| app.as_ref().is_none_or(|app| app.id == cli.id);
-            let linked = claude::cli_login(&own).is_some_and(same);
-            if app.is_some() && !(linked && self.manager.has_claude_code()) {
-                // 百分比由桌面应用自己更新
-                return if force && !self.manager.has_desktop(id) {
-                    Err(CLOSED.into())
-                } else {
-                    Ok(())
-                };
+            cli = claude::cli_login(&own);
+            if app.is_none() && cli.is_none() {
+                return Err(NO_LOGIN.into());
             }
         }
+        let expected_who = app
+            .as_ref()
+            .map(|app| app.id.clone())
+            .or_else(|| cli.as_ref().map(|cli| cli.id.clone()));
         {
             let now = now_ms();
             let mut quotas = lock(&self.quotas);
@@ -590,177 +627,124 @@ impl Core {
                 return Err(NO_LOGIN.into());
             };
             let fresh = |at: Option<u64>| at.is_some_and(|at| now.saturating_sub(at) < STALE);
-            // 桌面应用记的没有恢复时间
-            let full =
-                kind != Platform::Claude || quota.windows.iter().all(|item| item.reset.is_some());
-            let known = fresh(quota.at) && quota.email.is_some() && full;
             let due = match why {
-                Why::Opened => asked.is_none(),
                 Why::Who => !fresh(asked) && quota.email.is_none(),
                 Why::Asked => true,
             };
             if quota.checking || !due {
                 return Ok(());
             }
-            let skip = why == Why::Opened && known;
-            quota.checking = !skip;
+            quota.checking = true;
             quotas.asked.insert(id.into(), now);
-            if skip {
-                return Ok(());
-            }
         }
         // 查的时候不能换存放位置
         let _data = self.use_web_data();
         let root = self.browsers_root(&lock(&self.inner).saved);
-        let answer = match login {
+        let mut partial_meta: (Option<String>, Option<String>) = (None, None);
+        let answer: Result<Answers, String> = match login {
             Some(login) => self
                 .manager
                 .ask_gemini(&root.join(id), login)
-                .map(Answers::Gemini),
-            None if kind == Platform::Claude => self
-                .manager
-                .ask_claude(&claude::home(&root, id))
-                .map(Answers::Claude),
+                .map(Answers::Gemini)
+                .map_err(|error| error.to_string()),
+            None if kind == Platform::Claude => {
+                match self.ask_claude_quota(id, &root, app.as_ref(), cli.as_ref()) {
+                    Ok(answer) => Ok(answer),
+                    Err((email, plan, message)) => {
+                        partial_meta = (email, plan);
+                        Err(message)
+                    }
+                }
+            }
             None => self
                 .manager
                 .ask_codex(&codex::home(&root, id))
-                .map(Answers::Codex),
+                .map(Answers::Codex)
+                .map_err(|error| error.to_string()),
         };
         let mut quotas = lock(&self.quotas);
         let Some(quota) = quotas.shown.get_mut(id) else {
             return Ok(());
         };
         quota.checking = false;
-        let done = answer
-            .map_err(|error| error.to_string())
-            .and_then(|answer| {
-                let answer = match answer {
-                    Answers::Codex(answer) => answer,
-                    Answers::Gemini(answer) => {
-                        quota.email = Some(answer.email);
-                        quota.plan = answer.plan;
-                        let windows = gemini_windows(&answer.limits.unwrap_or_default());
-                        if windows.is_empty() {
-                            return Err(NO_LIMITS.into());
-                        }
-                        quota.windows = windows;
-                        quota.at = Some(now_ms());
-                        return Ok(());
+        // 查询途中 Claude 切换了真实账号，丢弃在途旧结果
+        if kind == Platform::Claude && expected_who.is_some() && quota.who != expected_who {
+            return Ok(());
+        }
+        if let Some(email) = partial_meta.0 {
+            quota.email = Some(email);
+        }
+        if let Some(plan) = partial_meta.1 {
+            quota.plan = Some(plan);
+        }
+        let done = answer.and_then(|answer| {
+            let answer = match answer {
+                Answers::Codex(answer) => answer,
+                Answers::Gemini(answer) => {
+                    quota.email = Some(answer.email);
+                    quota.plan = answer.plan;
+                    let windows = gemini_windows(&answer.limits.unwrap_or_default());
+                    if windows.is_empty() {
+                        return Err(NO_LIMITS.into());
                     }
-                    Answers::Claude(answer) => {
-                        let email = text(&answer.account["email"]);
-                        // 查的时候换了账号，下次再查
-                        if email.is_some() && email != quota.email {
-                            return Ok(());
-                        }
-                        let usage = answer.usage.map_err(|_| NO_LIMITS)?;
-                        if usage["rate_limits_available"] == false {
-                            let signed_in = email.is_some();
-                            return Err(if signed_in { NO_PLAN } else { SIGN_IN }.into());
-                        }
-                        quota.plan = text(&usage["subscription_type"]).or(quota.plan.take());
-                        let windows = claude_windows(&usage["rate_limits"]);
-                        if windows.is_empty() {
-                            return Err(NO_LIMITS.into());
-                        }
-                        quota.windows = windows;
-                        quota.at = Some(now_ms());
-                        return Ok(());
-                    }
-                };
-                let account = &answer.account["account"];
-                if account.is_null() {
-                    return Err(SIGN_IN.to_string());
+                    quota.windows = windows;
+                    quota.at = Some(now_ms());
+                    return Ok(());
                 }
-                quota.email = text(&account["email"]);
-                quota.plan = text(&account["planType"]).or(quota.plan.take());
-                let limits = answer.limits.map_err(|_| NO_LIMITS)?;
-                quota.take(Found {
-                    plan: text(&limits["rateLimits"]["planType"]),
-                    windows: windows(&limits["rateLimits"]),
-                    at: now_ms(),
-                });
-                Ok(())
+                Answers::ClaudeDirect(answer) => {
+                    if let Some(email) = answer.email {
+                        quota.email = Some(email);
+                    }
+                    quota.plan = answer.plan.or(quota.plan.take());
+                    let windows = claude_windows(&answer.limits);
+                    if windows.is_empty() {
+                        return Err(NO_LIMITS.into());
+                    }
+                    quota.windows = windows;
+                    quota.at = Some(now_ms());
+                    return Ok(());
+                }
+                Answers::Claude(answer) => {
+                    let email = text(&answer.account["email"]);
+                    // 查的时候换了账号，下次再查
+                    if email.is_some() && quota.email.is_some() && email != quota.email {
+                        return Ok(());
+                    }
+                    if let Some(email) = email.clone() {
+                        quota.email = Some(email);
+                    }
+                    let usage = answer.usage.map_err(|_| NO_LIMITS)?;
+                    if usage["rate_limits_available"] == false {
+                        let signed_in = email.is_some();
+                        return Err(if signed_in { NO_PLAN } else { SIGN_IN }.into());
+                    }
+                    quota.plan = text(&usage["subscription_type"]).or(quota.plan.take());
+                    let windows = claude_windows(&usage["rate_limits"]);
+                    if windows.is_empty() {
+                        return Err(NO_LIMITS.into());
+                    }
+                    quota.windows = windows;
+                    quota.at = Some(now_ms());
+                    return Ok(());
+                }
+            };
+            let account = &answer.account["account"];
+            if account.is_null() {
+                return Err(SIGN_IN.to_string());
+            }
+            quota.email = text(&account["email"]);
+            quota.plan = text(&account["planType"]).or(quota.plan.take());
+            let limits = answer.limits.map_err(|_| NO_LIMITS)?;
+            quota.take(Found {
+                plan: text(&limits["rateLimits"]["planType"]),
+                windows: windows(&limits["rateLimits"]),
+                at: now_ms(),
             });
-        // Claude Code 的登录失效了，桌面应用的数还是好的
-        quota.problem = done.as_ref().err().filter(|_| app.is_none()).cloned();
+            Ok(())
+        });
+        quota.problem = done.as_ref().err().cloned();
         quota.save(&root.join(id));
         done
-    }
-
-    /// 让用户授权账号自己的 Claude Code，之后才查得到邮箱、套餐和恢复时间。正在等的时候再调用就不等了。
-    /// 返回是不是授权好了
-    pub fn link_claude(self: &Arc<Self>, id: &str) -> Result<bool, String> {
-        let stop = Arc::new(AtomicBool::new(false));
-        {
-            let mut quotas = lock(&self.quotas);
-            if let Some(waiting) = quotas.linking.remove(id) {
-                waiting.store(true, Ordering::Relaxed);
-                return Ok(false);
-            }
-            quotas.linking.insert(id.into(), stop.clone());
-        }
-        let own = self.browsers_root(&lock(&self.inner).saved).join(id);
-        self.look_claude(id.into(), &own);
-        // 网页打不开就不用等了
-        let unopened = Arc::new(Mutex::new(None));
-        let link = {
-            let (core, id) = (Arc::downgrade(self), id.to_owned());
-            let (unopened, stop) = (unopened.clone(), stop.clone());
-            move |url: &str| {
-                let Some(core) = core.upgrade() else {
-                    return;
-                };
-                let (id, url) = (id.clone(), url.to_owned());
-                let (unopened, stop) = (unopened.clone(), stop.clone());
-                // 打开浏览器要核对几秒，不能挡着后面的
-                thread::spawn(move || {
-                    if let Err(message) = core.open_account(&id, Some(&url)) {
-                        *lock(&unopened) = Some(message);
-                        stop.store(true, Ordering::Relaxed);
-                    }
-                });
-            }
-        };
-        let done = {
-            let ready = {
-                let _data = self.use_web_data();
-                let home = own.join(claude::FOLDER);
-                claude::prepare(&home).map(|()| home)
-            };
-            let ready = ready.map_err(|_| "账号的数据目录不能用，请重试".to_string());
-            ready.and_then(|home| {
-                let done = self.manager.sign_in_claude(&home, Arc::new(link), &stop);
-                done.map_err(|error| error.to_string())
-            })
-        };
-        let unopened = lock(&unopened).take();
-        // 取消的已经去掉了，这时可能又点了一次，那个不能动
-        if stop.load(Ordering::Relaxed) && unopened.is_none() {
-            return Ok(false);
-        }
-        lock(&self.quotas).linking.remove(id);
-        self.look_claude(id.into(), &own);
-        if let Some(message) = unopened {
-            return Err(message);
-        }
-        done?;
-        let cli = claude::cli_login(&own).ok_or("没有授权成功，请重试")?;
-        if claude::app_login(&own).is_some_and(|app| app.id != cli.id) {
-            return Err(OTHER.into());
-        }
-        self.check_quota(id, true).map(|()| true)
-    }
-
-    /// 不等授权了。`id` 为空时全部不等，换数据的位置前用
-    pub(crate) fn stop_linking(&self, id: Option<&str>) {
-        lock(&self.quotas).linking.retain(|own, stop| {
-            let keep = id.is_some_and(|id| id != own);
-            if !keep {
-                stop.store(true, Ordering::Relaxed);
-            }
-            keep
-        });
     }
 
     pub fn watch_quotas(self: &Arc<Self>) {
@@ -776,22 +760,8 @@ impl Core {
 }
 
 #[tauri::command]
-pub async fn check_quotas(core: State<'_, Arc<Core>>) -> Result<(), String> {
-    blocking(core, |core| {
-        core.check_quotas();
-        Ok(())
-    })
-    .await
-}
-
-#[tauri::command]
 pub async fn refresh_quota(core: State<'_, Arc<Core>>, id: String) -> Result<(), String> {
     blocking(core, move |core| core.check_quota(&id, true)).await
-}
-
-#[tauri::command]
-pub async fn link_claude(core: State<'_, Arc<Core>>, id: String) -> Result<bool, String> {
-    blocking(core, move |core| core.link_claude(&id)).await
 }
 
 #[cfg(test)]

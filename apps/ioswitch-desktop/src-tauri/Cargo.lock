@@ -1513,11 +1513,13 @@ dependencies = [
 name = "ioswitch-desktop"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "clean-env",
  "getrandom 0.3.4",
  "ioswitch-terminal",
  "rcgen",
  "regex",
+ "ring",
  "ruzstd",
  "serde",
  "serde_json",

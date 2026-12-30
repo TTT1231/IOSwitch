@@ -7,7 +7,6 @@ import {
     accountsSection,
     askLink,
     bindAccounts,
-    checkQuotas,
     cliMenu,
     isMasked,
     pickAccountMenu,
@@ -1340,10 +1339,6 @@ async function measureSpeed() {
 window.setInterval(() => void measureSpeed(), SPEED_EVERY);
 // “几分钟前”随时间变化
 window.setInterval(() => draw(), 60_000);
-// 打开 IOSwitch 后看到账号时才联网查额度，每个账号一次，缩到托盘后不查
-window.setInterval(() => {
-    if (!document.hidden && S.page === "profiles") checkQuotas();
-}, 3_000);
 window.setInterval(() => {
     if (!document.hidden && S.page === "usage") void refreshUsage();
 }, 5_000);

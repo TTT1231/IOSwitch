@@ -36,6 +36,7 @@ const events = {
     exit_failures: 0,
     check: [],
     web_exit: 0,
+    claude_requests: [],
 };
 const mode = {
     socks: "on",
@@ -56,6 +57,8 @@ const mode = {
     check_score: "6",
     check_risk: "",
     relay_key: "k1",
+    claude_oauth: "ok",
+    claude_web: "ok",
 };
 const sockets = new Set();
 let releaseIpapi;
@@ -230,9 +233,91 @@ async function ipCheck(url, res) {
     res.end(JSON.stringify({ ip: name, country_code: country(name) }));
 }
 
+function claudeApi(req, url, res) {
+    events.claude_requests.push({
+        path: url.pathname,
+        auth: req.headers.authorization || "",
+        beta: req.headers["anthropic-beta"] || "",
+        cookie: req.headers.cookie || "",
+    });
+    res.setHeader("content-type", "application/json");
+    if (url.pathname === "/api/oauth/profile") {
+        if (["401", "403", "429"].includes(mode.claude_oauth)) {
+            res.statusCode = Number(mode.claude_oauth);
+            return res.end();
+        }
+        if (mode.claude_oauth === "free") {
+            return res.end(
+                JSON.stringify({
+                    account: { uuid: "a", email: "free@b.test", has_claude_max: false, has_claude_pro: false },
+                    organization: { uuid: "org-a", organization_type: "claude_free" },
+                }),
+            );
+        }
+        return res.end(
+            JSON.stringify({
+                account: { uuid: "a", email: "desktop@b.test", has_claude_max: true, has_claude_pro: false },
+                organization: { uuid: "org-a", organization_type: "claude_max" },
+            }),
+        );
+    }
+    if (url.pathname === "/api/oauth/usage") {
+        const code = { 401: 401, usage_401: 401, 403: 403, usage_403: 403, 429: 429, usage_429: 429 }[
+            mode.claude_oauth
+        ];
+        if (code) {
+            res.statusCode = code;
+            return res.end();
+        }
+        if (mode.claude_oauth === "free") return res.end(JSON.stringify({}));
+        return res.end(
+            JSON.stringify({
+                five_hour: { utilization: 28.4, resets_at: "2027-01-01T05:00:00.000000+00:00" },
+                seven_day: { utilization: 61.0, resets_at: "2027-01-07T00:00:00.000000+00:00" },
+            }),
+        );
+    }
+    if (url.pathname === "/api/account") {
+        if (["401", "403", "429"].includes(mode.claude_web)) {
+            res.statusCode = Number(mode.claude_web);
+            return res.end();
+        }
+        return res.end(
+            JSON.stringify({
+                uuid: "a",
+                email_address: "web@b.test",
+                memberships: [
+                    {
+                        organization: {
+                            uuid: "org-a",
+                            organization_type: "claude_pro",
+                            capabilities: ["chat", "claude_pro"],
+                        },
+                    },
+                ],
+            }),
+        );
+    }
+    if (/^\/api\/organizations\/[^/]+\/usage$/.test(url.pathname)) {
+        if (["401", "403", "429"].includes(mode.claude_web)) {
+            res.statusCode = Number(mode.claude_web);
+            return res.end();
+        }
+        return res.end(
+            JSON.stringify({
+                five_hour: { utilization: 42.0, resets_at: "2027-01-01T06:00:00+00:00" },
+                seven_day: { utilization: 70.0, resets_at: "2027-01-07T00:00:00+00:00" },
+            }),
+        );
+    }
+    res.statusCode = 404;
+    return res.end();
+}
+
 // 默认 TLS 服务处理出口探测；两台解析器各有独立入口，便于按解析器核对 DoH 走向。
 const tls = https.createServer(tlsOptions, async (req, res) => {
     const url = new URL(req.url, "https://mock");
+    if (url.pathname.startsWith("/api/")) return claudeApi(req, url, res);
     if (/^\/(trace|dnsdetection|json|browserleaks|surfshark|ipapi|google|rdap|asn|map)\/|^\/ippure$/.test(url.pathname))
         return ipCheck(url, res);
     const callback = url.searchParams.get("callback");

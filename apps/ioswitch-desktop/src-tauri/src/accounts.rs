@@ -177,7 +177,6 @@ impl Core {
     /// 关掉全部网页版和桌面应用，等正在打开的停下来，之后不会再有程序用这些数据
     fn claim_web_data(&self) -> Result<RwLockWriteGuard<'_, ()>, String> {
         let close = || {
-            self.stop_linking(None);
             let state = self.manager.state();
             for web in state.web {
                 self.manager.close_browser(&web.account);
@@ -391,7 +390,6 @@ impl Core {
             return Err(BUSY.into());
         }
         if kind == Platform::Claude {
-            self.stop_linking(Some(id));
             claude::stop_services(&[claude::home(&root, id)]);
         }
         codex::stop_service(&root, id);
