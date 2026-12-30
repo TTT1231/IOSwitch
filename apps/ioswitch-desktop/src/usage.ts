@@ -11,8 +11,8 @@ interface Sum {
     fresh: number;
     cached: number;
     output: number;
-    /** 模型回复用的毫秒数 */
-    took: number;
+    /** 合格样本的速度分布，每项是 [0.1 Token/秒, 次数] */
+    speeds: [number, number][];
 }
 
 interface Row extends Sum {
@@ -78,7 +78,7 @@ const add = (rows: Sum[]): Sum => ({
     fresh: rows.reduce((sum, row) => sum + row.fresh, 0),
     cached: rows.reduce((sum, row) => sum + row.cached, 0),
     output: rows.reduce((sum, row) => sum + row.output, 0),
-    took: rows.reduce((sum, row) => sum + row.took, 0),
+    speeds: rows.flatMap(row => row.speeds),
 });
 
 const dateOf = (day: number) => new Date(day * DAY);
@@ -94,7 +94,29 @@ function tickText(value: number): string {
 
 const cacheText = (sum: Sum) =>
     sum.fresh + sum.cached ? `${((sum.cached / (sum.fresh + sum.cached)) * 100).toFixed(1)}%` : "—";
-const speedText = (sum: Sum) => (sum.took ? (sum.output / (sum.took / 1000)).toFixed(1) : "—");
+
+/** 合格样本输出速度的中位数（Token/秒），没有样本时为空 */
+function medianSpeed(speeds: [number, number][]): number | null {
+    const count = speeds.reduce((sum, [, n]) => sum + n, 0);
+    if (!count) return null;
+    const sorted = [...speeds].sort((a, b) => a[0] - b[0]);
+    const pick = (target: number) => {
+        let seen = 0;
+        for (const [value, n] of sorted) {
+            seen += n;
+            if (seen > target) return value;
+        }
+        return sorted.at(-1)![0];
+    };
+    const mid = Math.floor(count / 2);
+    const tenth = count % 2 ? pick(mid) : (pick(mid - 1) + pick(mid)) / 2;
+    return tenth / 10;
+}
+
+const speedText = (sum: Sum) => {
+    const speed = medianSpeed(sum.speeds);
+    return speed === null ? "—" : speed.toFixed(1);
+};
 /** 占多少，用了一点点的不写成 0.0% */
 const partText = (part: number) => (part < 0.001 ? "&lt;0.1%" : `${(part * 100).toFixed(1)}%`);
 
@@ -107,12 +129,14 @@ function factsOf(people: Person[], sumOf: (person: Person) => Sum): Fact[] {
     const sums = people.map(person => ({ person, sum: sumOf(person) })).filter(item => total(item.sum));
     const whole = add(sums.map(item => item.sum));
     if (!sums.length) return [];
-    if (people.length === 1)
+    if (people.length === 1) {
+        const speed = speedText(whole);
         return [
             { name: "Token", value: shortTokens(total(whole)) },
             { name: "缓存命中", value: cacheText(whole) },
-            { name: "输出速度", value: `${speedText(whole)} Token/秒` },
+            { name: "输出速度", value: speed === "—" ? "—" : `${speed} Token/秒` },
         ];
+    }
     sums.sort((a, b) => total(b.sum) - total(a.sum));
     const facts: Fact[] = sums.map(({ person, sum }) => ({
         color: person.color,
@@ -198,8 +222,9 @@ function chartHtml(people: Person[], slots: Slot[], wide: number, alone: boolean
             facts: () => factsOf(people, person => lines.find(line => line.id === person.id)?.sums[at] ?? add([])),
         });
     const sum = add(people.flatMap(person => person.rows));
+    const speed = speedText(sum);
     const rates = total(sum)
-        ? `<span data-tip="输入里有多少是从缓存读的，越高越省">缓存命中率 <b>${cacheText(sum)}</b></span><span data-tip="模型每秒写出多少 Token">输出速度 <b>${speedText(sum)}</b> Token/秒</span>`
+        ? `<span data-tip="输入里有多少是从缓存读的，越高越省">缓存命中率 <b>${cacheText(sum)}</b></span><span data-tip="输出不少于 64 Token 且耗时不少于 0.5 秒的请求中，每秒写出 Token 数的中位数">输出速度 <b>${speed}</b>${speed === "—" ? "" : " Token/秒"}</span>`
         : "";
     const [person] = people;
     const lead =
