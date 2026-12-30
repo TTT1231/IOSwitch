@@ -3,6 +3,7 @@ pub mod app;
 mod badge;
 pub mod browser;
 mod claude;
+mod claude_usage;
 pub mod cli;
 mod codex;
 mod desktop;

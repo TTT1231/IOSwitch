@@ -119,7 +119,7 @@ process.stdin.resume().on("end", () => { appendFileSync(dir + "/quit.txt", "x");
 "#;
 
 /// 只登录了终端里的 `agy` 就让 `agy` 查，登录了 Antigravity 就让它自带的程序查。用的都是账号自己的登录，
-/// 但不用它的对话和配置。Antigravity 开着时不查，关了再查
+/// 但不用它的对话和配置。Antigravity 开着时也能查
 #[test]
 fn gemini_quota_comes_from_where_it_signed_in() {
     let mut world = World::new();
@@ -250,22 +250,17 @@ fn gemini_quota_comes_from_where_it_signed_in() {
     core.open_desktop(&id).unwrap();
     core.look_quotas();
     core.check_quotas();
-    assert!(
-        core.check_quota(&id, true)
-            .unwrap_err()
-            .contains("Antigravity")
-    );
-    assert_eq!(runs(&dir).len(), count, "开着时也查了");
+    assert_eq!(runs(&dir).len(), count, "刚查过又查");
+    core.check_quota(&id, true).unwrap();
+    assert_eq!(runs(&dir).len(), count + 1, "开着时没有查");
+    assert!(shown().problem.is_none());
     core.close_desktop(&id);
     core.look_quotas();
     core.check_quotas();
-    assert_eq!(runs(&dir).len(), count, "没有重新打开也查了");
+    assert_eq!(runs(&dir).len(), count + 1, "没有重新打开也查了");
     core.opened();
     core.check_quotas();
-    assert_eq!(runs(&dir).len(), count + 1, "重新打开没有查");
-    assert!(shown().problem.is_none());
-    core.check_quotas();
-    assert_eq!(runs(&dir).len(), count + 1);
+    assert_eq!(runs(&dir).len(), count + 1, "刚查过又查");
 
     core.stop().unwrap();
     drop(core);
@@ -645,6 +640,11 @@ fn desktop_apps_open_once_per_real_account() {
     core.activate(&profile).unwrap();
     core.watch_same();
 
+    let told = |id: &str, by: &str| {
+        let failures = core.snapshot().web_failures;
+        let mut mine = failures.iter().filter(|item| item.account == id);
+        mine.any(|item| item.what == Failed::Same && item.message.contains(by))
+    };
     let gemini = ["一号", "二号"].map(|name| {
         let id = add(Platform::Gemini, name);
         let home = own(&id).join(".gemini");
@@ -652,20 +652,27 @@ fn desktop_apps_open_once_per_real_account() {
         fs::write(home.join("jetski-standalone-oauth-token-unified"), "").unwrap();
         id
     });
-    // 开着时不查，要先知道第一个是谁
+    // 开着时也能查邮箱
     core.look_quotas();
-    core.check_quotas();
     core.open_desktop(&gemini[0]).unwrap();
     refused(&gemini[1]);
+    // 没登录时能一起开，开着的时候登录成同一个的，关掉后登录的
+    let login = own(&gemini[1]).join(r".gemini\jetski-standalone-oauth-token-unified");
+    fs::remove_file(&login).unwrap();
+    core.look_quotas();
+    core.open_desktop(&gemini[1]).unwrap();
+    fs::write(&login, "").unwrap();
+    core.look_quotas();
+    assert!(
+        wait_long(|| open() == [gemini[0].clone()]),
+        "没有关后登录的"
+    );
+    assert!(wait(|| told(&gemini[1], "一号")), "没有说一声");
     core.close_desktop(&gemini[0]);
+    fs::remove_file(own(&gemini[1]).join("running")).unwrap();
     core.open_desktop(&gemini[1]).unwrap();
     core.close_desktop(&gemini[1]);
 
-    let told = |id: &str, by: &str| {
-        let failures = core.snapshot().web_failures;
-        let mut mine = failures.iter().filter(|item| item.account == id);
-        mine.any(|item| item.what == Failed::Same && item.message.contains(by))
-    };
     // Claude 看桌面应用自己记的，终端里的 `claude` 登录的是谁不算
     let [a, b] = ["一号", "二号"].map(|name| add(Platform::Claude, name));
     let cli = own(&b).join(".claude");
@@ -683,7 +690,7 @@ fn desktop_apps_open_once_per_real_account() {
     app_signs_in(&own(&b), "y");
     thread::sleep(Duration::from_secs(5));
     assert_eq!(open().len(), 2, "关了不是同一个的");
-    assert!(core.snapshot().web_failures.is_empty());
+    assert!(!told(&a, "") && !told(&b, ""));
     // 开着的时候登录成同一个的
     app_signs_in(&own(&b), "x");
     assert!(wait_long(|| open() == [a.clone()]), "没有关后登录的");
@@ -741,6 +748,13 @@ fn usage_is_counted_for_each_account() {
     };
     let (a, b) = (add(Platform::Gpt, "一号"), add(Platform::Gpt, "二号"));
     let claude = add(Platform::Claude, "别家");
+    let time = || {
+        let out = Command::new("node")
+            .args(["-p", "new Date().toISOString()"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
     let write = |id: &str, name: &str, tokens: u32| {
         let chats = world
             .dir
@@ -749,12 +763,7 @@ fn usage_is_counted_for_each_account() {
             .join(".codex/sessions/2026/12/26");
         fs::create_dir_all(&chats).unwrap();
         // 今天的，时间由 node 写，格式和 Codex 的一样
-        let time = Command::new("node")
-            .args(["-p", "new Date().toISOString()"])
-            .output()
-            .unwrap();
-        let time = String::from_utf8(time.stdout).unwrap();
-        let line = serde_json::json!({ "timestamp": time.trim(), "type": "token_usage_record", "payload": {
+        let line = serde_json::json!({ "timestamp": time(), "type": "token_usage_record", "payload": {
             "response_id": name, "model": "gpt-x",
             "usage": { "input_tokens": 5000 + tokens, "cached_input_tokens": 5000, "output_tokens": 7 } } });
         fs::write(
@@ -766,8 +775,32 @@ fn usage_is_counted_for_each_account() {
     write(&a, "r1", 100);
     write(&a, "r2", 20);
     write(&b, "r3", 3);
+    // Codex 的记录不会算到 Claude 和 Gemini 头上，它们各自的在 `.claude` 和 `.gemini` 里
     write(&claude, "r4", 900);
-    // Codex 的记录不会算到 Gemini 头上，它自己的在 `.gemini` 里
+    let claude_chats = world
+        .dir
+        .join("browsers")
+        .join(&claude)
+        .join(r".claude\projects\work");
+    fs::create_dir_all(claude_chats.join(r"s1\subagents")).unwrap();
+    let now = time();
+    // 同一请求分两块写出（先输出 4，再输出 16），加上子代理（输入 15、写缓存 5、输出 10），一共 60
+    let main_lines = [
+        serde_json::json!({ "type": "assistant", "timestamp": &now, "message": { "id": "m1", "model": "claude-opus-4-6",
+            "usage": { "input_tokens": 10, "cache_creation_input_tokens": 4, "cache_read_input_tokens": 100, "output_tokens": 4 } } }),
+        serde_json::json!({ "type": "assistant", "timestamp": &now, "message": { "id": "m1", "model": "claude-opus-4-6",
+            "usage": { "input_tokens": 10, "cache_creation_input_tokens": 4, "cache_read_input_tokens": 100, "output_tokens": 16 } } }),
+    ]
+    .map(|v| format!("{v}\n"))
+    .concat();
+    let sub_line = format!(
+        "{}\n",
+        serde_json::json!({ "type": "assistant", "timestamp": &now, "message": { "id": "m2", "model": "claude-sonnet-4-6",
+            "usage": { "input_tokens": 15, "cache_creation_input_tokens": 5, "cache_read_input_tokens": 50, "output_tokens": 10 } } })
+    );
+    fs::write(claude_chats.join("s1.jsonl"), main_lines).unwrap();
+    fs::write(claude_chats.join(r"s1\subagents\agent-1.jsonl"), sub_line).unwrap();
+
     let gemini = add(Platform::Gemini, "一号");
     write(&gemini, "r5", 900);
     let chats = world
@@ -806,10 +839,15 @@ db.prepare("INSERT INTO steps VALUES (1, ?)").run(Buffer.from([0x0a, time.length
         all.sort_by_key(|item| item.1);
         all
     };
-    let wanted = [(b.clone(), 10), (gemini.clone(), 19), (a.clone(), 134)];
+    let wanted = [
+        (b.clone(), 10),
+        (gemini.clone(), 19),
+        (claude.clone(), 60),
+        (a.clone(), 134),
+    ];
     assert_eq!(today(&core), wanted);
     let report = core.usage();
-    assert_eq!(report.accounts.len(), 3);
+    assert_eq!(report.accounts.len(), 4);
     let [row] = &report.accounts[&a].rows[..] else {
         panic!("{report:?}");
     };
@@ -827,6 +865,6 @@ db.prepare("INSERT INTO steps VALUES (1, ?)").run(Buffer.from([0x0a, time.length
     assert_eq!(today(&core), wanted);
     core.remove_account(&profile, &a, None).unwrap();
     core.look_usage();
-    assert_eq!(today(&core), wanted[..2]);
+    assert_eq!(today(&core), wanted[..3]);
     assert!(!world.dir.join("disk").join(&a).exists(), "又建出来了");
 }

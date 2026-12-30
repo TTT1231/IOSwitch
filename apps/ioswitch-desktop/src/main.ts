@@ -401,6 +401,7 @@ function menuItems(snapshot: Snapshot, menu: NonNullable<UiState["menu"]>): Menu
 function openMenu(kind: MenuKind, anchor: HTMLElement, owner = "") {
     const { snapshot } = S;
     if (!snapshot) return;
+    menuAnchor = anchor;
     S.menu = { kind, owner, active: 0 };
     S.menu.active = Math.max(
         0,
@@ -1107,7 +1108,11 @@ function arrive(page: Page) {
     else goTo(page);
 }
 
+let menuAnchor: HTMLElement | null = null;
+let closedAnchor: HTMLElement | null = null;
 let menuClosedAt = -Infinity;
+/** 菜单打开时再点同一个按钮会先自动收起，这一次点击不再重新打开；点别的按钮照常打开 */
+const justClosed = (target: HTMLElement) => target === closedAnchor && performance.now() - menuClosedAt <= 250;
 
 function bindEvents() {
     // 焦点框只给键盘操作看。用鼠标点开弹窗时，默认按钮不该带一圈框
@@ -1157,8 +1162,7 @@ function bindEvents() {
         if (action === "close-dialog") closeDialog();
         else if (action === "activate") void activateProfile(id);
         else if (action?.startsWith("pick-") && target.hasAttribute("aria-haspopup")) {
-            // 菜单打开时点按钮会先触发自动收起，这一次点击不再打开
-            if (performance.now() - menuClosedAt <= 250) return;
+            if (justClosed(target)) return;
             if (action === "pick-profile") openMenu("profile", target);
             else if (action === "pick-proxy") openMenu("proxy", target);
             else if (action === "pick-setup-proxy") openMenu("setup-proxy", target);
@@ -1198,8 +1202,7 @@ function bindEvents() {
         else if (action === "refresh-subscription") void refreshSubscription();
         else if (action === "change-node") {
             // 再点一次是收起
-            if (performance.now() - menuClosedAt > 250)
-                openMenu("node", target, findProfile(snapshot, snapshot.current)?.proxy);
+            if (!justClosed(target)) openMenu("node", target, findProfile(snapshot, snapshot.current)?.proxy);
         }
     });
 
@@ -1262,10 +1265,13 @@ function bindEvents() {
     menuEl.addEventListener("beforetoggle", event => {
         if ((event as ToggleEvent).newState !== "closed") return;
         menuClosedAt = performance.now();
+        closedAnchor = menuAnchor;
+        menuAnchor = null;
         S.menu = null;
         queueMicrotask(draw);
     });
     window.addEventListener("resize", closeMenu);
+    main.addEventListener("scroll", closeMenu);
     // 设置页开着，切出去装完终端再回来
     window.addEventListener("focus", () => S.page === "settings" && void findWindows());
 

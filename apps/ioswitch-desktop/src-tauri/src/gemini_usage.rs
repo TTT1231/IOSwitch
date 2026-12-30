@@ -76,20 +76,28 @@ fn time(data: &[u8]) -> u64 {
     number(data, 1).saturating_mul(1000) + number(data, 2) / 1_000_000
 }
 
-/// `gen_metadata` 里的一行，是一次请求。时间要到第几步里找。
+/// `gen_metadata` 里的一行，是一次请求。时间优先到第几步里找，找不到时用 `chat_start_metadata` 的。
 /// 编号是 Antigravity 2.40.1 里 `CortexStepGeneratorMetadata` 的，`agy` 1.6.4 一样
-fn request(data: &[u8]) -> Option<(Record, i64)> {
+fn request(data: &[u8]) -> Option<(Record, Option<i64>)> {
     let chat = bytes(data, 1)?;
     let usage = bytes(chat, 4)?;
-    let id = text(usage, 11).or_else(|| text(usage, 7))?;
-    let step = match fields(data).find(|(id, _)| *id == 2)?.1 {
-        Field::Number(step) => step,
-        Field::Bytes(mut steps) => varint(&mut steps)?,
-    };
+    let id = text(usage, 11)
+        .or_else(|| text(usage, 7))
+        .or_else(|| text(usage, 12))?;
+    let step = fields(data)
+        .find(|(id, _)| *id == 2)
+        .and_then(|(_, value)| match value {
+            Field::Number(step) => Some(step),
+            Field::Bytes(mut steps) => varint(&mut steps),
+        })
+        .and_then(|step| i64::try_from(step).ok());
     let took = |at| bytes(chat, at).map_or(0, time);
+    let started = bytes(chat, 9)
+        .and_then(|start| bytes(start, 4))
+        .map_or(0, time);
     let record = Record {
         id: short_id(id),
-        at: 0,
+        at: started,
         model: plain(
             text(chat, 21)
                 .or_else(|| text(chat, 19))
@@ -98,12 +106,12 @@ fn request(data: &[u8]) -> Option<(Record, i64)> {
         // 新写进缓存的也是新输入
         fresh: number(usage, 2) + number(usage, 4),
         cached: number(usage, 5),
-        // 含思考
-        output: number(usage, 3),
+        // 含思考；有的版本把思考和回复分开写，取较大值免得漏算
+        output: number(usage, 3).max(number(usage, 9) + number(usage, 10)),
         // 等第一个字，加上写完
         took: took(11) + took(12),
     };
-    Some((record, i64::try_from(step).ok()?))
+    Some((record, step))
 }
 
 /// 最后一行可能还在写，下次再读一遍，编号会去重
@@ -128,15 +136,17 @@ fn read_conversation(path: &Path, place: &mut Place, found: &mut Vec<Record>) ->
     place.offset = last.unwrap_or(0);
     for (mut record, step) in requests {
         let mut at = None;
-        reader.rows(
-            "SELECT idx, metadata FROM steps WHERE idx = ?1",
-            step,
-            |_, data| {
-                at = bytes(data, 1).map(time);
-            },
-        )?;
+        if let Some(step) = step {
+            reader.rows(
+                "SELECT idx, metadata FROM steps WHERE idx = ?1",
+                step,
+                |_, data| {
+                    at = bytes(data, 1).map(time);
+                },
+            )?;
+        }
         // 不知道是哪天的就不算
-        if let Some(at) = at {
+        if let Some(at) = at.or_else(|| (record.at > 0).then_some(record.at)) {
             record.at = at;
             found.push(record);
         }
@@ -312,6 +322,41 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         sqlite::run(&dir.join("a.db"), &format!("{tables}{}", turn(0, "c0"))).unwrap();
         assert_eq!(ids(&mut places), [short_id("c0")]);
+        look(&account, &mut places, &mut found);
+
+        // 没有 step 时间和 response_id 时，用 chat_start_metadata 的时间和 provider_assigned_message_id；
+        // thinking + response 大于 output 时按两者之和算
+        let fallback_usage = [
+            num(2, 100),
+            num(3, 50),
+            num(9, 30),
+            num(10, 50),
+            part(12, b"p0"),
+        ]
+        .concat();
+        let fallback_start = part(4, &[num(1, 1_798_000_050)].concat());
+        let fallback_chat = [
+            part(4, &fallback_usage),
+            part(9, &fallback_start),
+            part(21, b"Gemini 3.1 Pro"),
+        ]
+        .concat();
+        let fallback_data = part(1, &fallback_chat);
+        sqlite::run(
+            &dir.join("b.db"),
+            &format!(
+                "{tables}{}",
+                insert("gen_metadata", 0, "data", &fallback_data)
+            ),
+        )
+        .unwrap();
+        let mut extra = vec![];
+        assert!(look(&account, &mut places, &mut extra));
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].id, short_id("p0"));
+        assert_eq!(extra[0].at, 1_798_000_050_000);
+        assert_eq!(extra[0].output, 80);
+
         fs::remove_dir_all(account).unwrap();
     }
 }
