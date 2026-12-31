@@ -2,13 +2,13 @@
 //! 不存对话内容。这里读 Codex 的，Claude 的在 `claude_usage.rs`，Gemini 的在 `gemini_usage.rs`。
 //!
 //! 每次请求有自己的编号，接着聊、分出来的对话和压缩过的旧记录里会再出现一次，按编号去重；
-//! 同一次请求分多行写出时（如 Claude Code 的流式分块），保留最完整的那一条。
+//! 同一次请求分多行写出时（如 Claude Code 的流式分块），合并不同分块上的输入和输出。
 //! 统计好的另外存一份，删了对话也不会变少。
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
-    io::{self, BufRead, BufReader, Seek as _, SeekFrom, Write as _},
+    io::{self, BufRead, BufReader, Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -44,6 +44,8 @@ const SPEED_MIN_MS: u64 = 500;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Record {
     pub id: u64,
+    /// 同一请求早期分块里只有备用编号，后续分块才给出正式编号
+    pub aliases: Vec<u64>,
     /// 毫秒
     pub at: u64,
     pub model: String,
@@ -59,6 +61,7 @@ impl Record {
     fn line(&self) -> String {
         let Self {
             id,
+            aliases,
             at,
             model,
             fresh,
@@ -66,7 +69,12 @@ impl Record {
             output,
             took,
         } = self;
-        format!("{id:016x},{at},{model},{fresh},{cached},{output},{took}\n")
+        let mut line = format!("{id:016x},{at},{model},{fresh},{cached},{output},{took}");
+        for alias in aliases {
+            line.push_str(&format!(",{alias:016x}"));
+        }
+        line.push('\n');
+        line
     }
 
     fn parse(line: &str) -> Option<Self> {
@@ -83,7 +91,32 @@ impl Record {
             cached: number()?,
             output: number()?,
             took: number()?,
+            aliases: parts
+                .filter_map(|s| u64::from_str_radix(s, 16).ok())
+                .collect(),
         })
+    }
+
+    fn merge(&mut self, other: &Self) {
+        // 输入和输出可能分块给出。输入与其中的缓存量必须取自同一份，不能分别取最大值。
+        let input = |r: &Self| (r.fresh.saturating_add(r.cached), r.cached);
+        if input(other) > input(self) {
+            self.fresh = other.fresh;
+            self.cached = other.cached;
+        }
+        if other.output > self.output {
+            self.output = other.output;
+            self.at = other.at;
+        }
+        self.took = self.took.max(other.took);
+        if self.model.is_empty() {
+            self.model.clone_from(&other.model);
+        }
+        for &alias in &other.aliases {
+            if alias != self.id && !self.aliases.contains(&alias) {
+                self.aliases.push(alias);
+            }
+        }
     }
 }
 
@@ -96,8 +129,21 @@ pub(crate) struct Place {
     pub began: Option<u64>,
     /// 正在接着读的同一条请求的编号，用来给多行流式记录算总耗时
     pub last: u64,
-    /// 数据库上次读的是哪个版本
+    /// 文件上次读的是哪个版本
     pub stamp: u64,
+    /// 增量读取前核对上次读到的位置，避免把重写当成追加
+    boundary: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    codex: Option<Box<CodexProgress>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct CodexProgress {
+    model: String,
+    turn: Option<u64>,
+    total: Option<Tokens>,
+    pending: Option<(u64, Tokens)>,
+    detailed: Option<Tokens>,
 }
 
 pub(crate) type Places = HashMap<String, Place>;
@@ -121,14 +167,39 @@ struct Payload {
     response_id: Option<String>,
     model: Option<String>,
     usage: Option<Tokens>,
+    turn_id: Option<String>,
+    thread_token_usage: Option<Tokens>,
+    info: Option<Info>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
+struct Info {
+    total_token_usage: Tokens,
+    last_token_usage: Option<Tokens>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct Tokens {
     input_tokens: u64,
     cached_input_tokens: u64,
     output_tokens: u64,
+}
+
+impl Tokens {
+    fn record(self, id: u64, at: u64, model: &str, began: Option<u64>) -> Record {
+        let cached = self.cached_input_tokens.min(self.input_tokens);
+        Record {
+            id,
+            aliases: vec![],
+            at,
+            model: plain(model),
+            fresh: self.input_tokens - cached,
+            cached,
+            output: self.output_tokens,
+            took: began.map_or(0, |start| at.saturating_sub(start)),
+        }
+    }
 }
 
 pub(crate) fn short_id(id: &str) -> u64 {
@@ -155,24 +226,69 @@ fn starts(line: &Line<'_>) -> bool {
 }
 
 /// 接着往下读。最后一行可能还没写完，留到下次
-fn read(from: impl BufRead, place: &mut Place, found: &mut Vec<Record>) -> io::Result<()> {
-    let mut from = from;
+fn read(from: &mut dyn BufRead, place: &mut Place, found: &mut Vec<Record>) -> io::Result<()> {
     let mut line = vec![];
     loop {
         line.clear();
         let size = from.read_until(b'\n', &mut line)?;
-        if line.last() != Some(&b'\n') {
+        if size == 0 {
             return Ok(());
         }
-        place.offset += size as u64;
+        // 没有换行但整条 JSON 已写完也算。保留位置，下次从同一行重读。
+        if line.last() == Some(&b'\n') {
+            place.offset += size as u64;
+        }
         let Ok(line) = serde_json::from_slice::<Line>(&line) else {
             continue;
         };
         let Some(at) = millis(line.timestamp) else {
             continue;
         };
+        let state = place.codex.get_or_insert_with(Default::default);
+        if let Some(turn) = line.payload.turn_id.as_deref().map(short_id)
+            && matches!(line.kind, "turn_context" | "event_msg")
+            && state.turn != Some(turn)
+        {
+            state.turn = Some(turn);
+            state.pending = None;
+            state.detailed = None;
+        }
+        if line.kind == "turn_context" {
+            state.model = plain(line.payload.model.as_deref().unwrap_or_default());
+        }
         if starts(&line) {
             place.began = Some(at);
+            state.pending = None;
+            state.detailed = None;
+        }
+        if line.kind == "event_msg" && line.payload.kind.as_deref() == Some("token_count") {
+            let Some(info) = line.payload.info else {
+                continue;
+            };
+            let total = info.total_token_usage;
+            // 只更新额度也会重发上一笔。累计数没变时不能再加 last_token_usage。
+            let previous = state.total.replace(total);
+            if previous == Some(total) {
+                state.detailed = None;
+                continue;
+            }
+            let Some(usage) = info.last_token_usage else {
+                continue;
+            };
+            if state.detailed.take() == Some(usage) {
+                continue;
+            }
+            if usage.input_tokens == 0 && usage.output_tokens == 0 {
+                continue;
+            }
+            // 旧版没有 response_id。分支、归档中复制过来的原始时间和累计数不变。
+            let id = short_id(&format!(
+                "codex:{:?}:{at}:{}:{}",
+                state.turn, total.input_tokens, total.output_tokens
+            ));
+            state.pending = Some((id, usage));
+            found.push(usage.record(id, at, &state.model, place.began.take()));
+            continue;
         }
         if line.kind != "token_usage_record" {
             continue;
@@ -186,19 +302,28 @@ fn read(from: impl BufRead, place: &mut Place, found: &mut Vec<Record>) -> io::R
         else {
             continue;
         };
-        let model = model.unwrap_or_default();
-        found.push(Record {
-            id: short_id(&id),
+        if id.is_empty() {
+            continue;
+        }
+        let mut record = usage.record(
+            short_id(&id),
             at,
-            model: plain(&model),
-            fresh: usage.input_tokens.saturating_sub(usage.cached_input_tokens),
-            cached: usage.cached_input_tokens,
-            output: usage.output_tokens,
-            took: place
-                .began
-                .take()
-                .map_or(0, |began| at.saturating_sub(began)),
-        });
+            model.as_deref().unwrap_or(&state.model),
+            place.began.take(),
+        );
+        state.detailed = Some(usage);
+        if let Some((alias, prior)) = state.pending.take()
+            && prior == usage
+        {
+            record.aliases.push(alias);
+            state.detailed = None;
+        }
+        if let Some(total) = line.payload.thread_token_usage
+            && state.detailed.is_some()
+        {
+            state.total = Some(total);
+        }
+        found.push(record);
     }
 }
 
@@ -232,58 +357,76 @@ impl Bucket {
     }
 }
 
-/// 同一次请求分多行写出时，后面的行有更完整的用量或耗时
-fn richer(old: &Record, new: &Record) -> bool {
-    (new.output, new.fresh, new.cached, new.took) > (old.output, old.fresh, old.cached, old.took)
-}
-
 /// 一个账号的
 #[derive(Default)]
 struct Book {
     dir: PathBuf,
     records: Vec<Record>,
     index: HashMap<u64, usize>,
+    aliases: HashMap<u64, u64>,
+    dirty: HashSet<u64>,
+    progress_dirty: bool,
     places: Places,
 }
 
-/// 读新写的，返回有没有往下读
-fn look(account: &Path, places: &mut Places, found: &mut Vec<Record>) -> bool {
+fn boundary(file: &mut fs::File, offset: u64) -> io::Result<u64> {
+    let mut tail = [0; 1024];
+    let len = offset.min(tail.len() as u64) as usize;
+    file.seek(SeekFrom::Start(offset - len as u64))?;
+    file.read_exact(&mut tail[..len])?;
+    let hash = Sha256::digest(&tail[..len]);
+    Ok(u64::from_be_bytes(std::array::from_fn(|i| hash[i])))
+}
+
+/// GPT 与 Claude 共用增量读取。同名的归档、项目和分支各记各的位置。
+pub(crate) fn scan_logs(
+    root: &Path,
+    files: Vec<(PathBuf, fs::Metadata)>,
+    places: &mut Places,
+    found: &mut Vec<Record>,
+    read: fn(&mut dyn BufRead, &mut Place, &mut Vec<Record>) -> io::Result<()>,
+) -> bool {
     let mut changed = false;
-    for (path, info) in sessions(&account.join(codex::FOLDER)) {
+    for (path, info) in files {
         let name = path
-            .file_name()
-            .unwrap_or_default()
+            .strip_prefix(root)
+            .unwrap_or(&path)
             .to_string_lossy()
             .into_owned();
+        let stamp = info
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |time| time.as_nanos() as u64);
         let known = places.get(&name).cloned().unwrap_or_default();
-        if known.offset == info.len() {
+        if known.offset == info.len() && known.stamp == stamp {
             continue;
         }
-        let packed = name.ends_with(".zst");
-        // 变短了是重写过
-        let mut place = if packed || known.offset > info.len() {
-            Place::default()
-        } else {
-            known.clone()
-        };
-        let read = fs::File::open(&path).and_then(|mut file| {
-            if packed {
+        let mut place = Place::default();
+        let result = fs::File::open(&path).and_then(|mut file| {
+            if name.ends_with(".zst") {
                 let unpacked = ruzstd::decoding::StreamingDecoder::new(BufReader::new(file))
                     .map_err(io::Error::other)?;
-                return read(BufReader::new(unpacked), &mut place, found);
+                read(&mut BufReader::new(unpacked), &mut place, found)?;
+                place.offset = info.len();
+                return Ok(());
             }
-            file.seek(SeekFrom::Start(place.offset))?;
-            read(BufReader::new(file), &mut place, found)
+            if known.offset > 0
+                && known.offset < info.len()
+                && boundary(&mut file, known.offset)? == known.boundary
+            {
+                place = known.clone();
+            } else {
+                file.seek(SeekFrom::Start(0))?;
+            }
+            read(&mut BufReader::new(&mut file), &mut place, found)?;
+            place.boundary = boundary(&mut file, place.offset)?;
+            Ok(())
         });
-        if packed {
-            // 坏了的也不再读
-            place = Place {
-                offset: info.len(),
-                ..Place::default()
-            };
-        } else if read.is_err() {
+        if result.is_err() {
             continue;
         }
+        place.stamp = stamp;
         if place != known {
             changed = true;
             places.insert(name, place);
@@ -292,48 +435,84 @@ fn look(account: &Path, places: &mut Places, found: &mut Vec<Record>) -> bool {
     changed
 }
 
+fn look(account: &Path, places: &mut Places, found: &mut Vec<Record>) -> bool {
+    let home = account.join(codex::FOLDER);
+    scan_logs(&home, sessions(&home), places, found, read)
+}
+
+// 旧版只有文件位置。升级后重读一次还能找到的记录，原有统计按请求编号合并。
+#[derive(Serialize, Deserialize)]
+struct Progress<T = Places> {
+    files: T,
+}
+
 impl Book {
-    fn open(dir: &Path, now: u64) -> Self {
-        let text = fs::read_to_string(dir.join(RECORDS)).unwrap_or_default();
-        let all: Vec<_> = text.lines().filter_map(Record::parse).collect();
-        let oldest = now.saturating_sub((KEPT * DAY) as u64);
-        let count = all.len();
-        let mut records: Vec<Record> = vec![];
-        let mut index = HashMap::new();
-        for record in all {
-            if record.at < oldest {
+    /// 磁盘回放和本次扫描走同一条去重路径。备用编号只匹配缺少正式编号的旧记录。
+    fn add(&mut self, mut record: Record) {
+        if let Some(id) = self.aliases.get(&record.id) {
+            record.id = *id;
+        }
+        let id = record.id;
+        let mut next = 0;
+        while let Some(&alias) = record.aliases.get(next) {
+            next += 1;
+            if alias == id {
                 continue;
             }
-            match index.get(&record.id).copied() {
-                Some(at) => {
-                    if richer(&records[at], &record) {
-                        records[at] = record;
-                    }
+            self.aliases.insert(alias, id);
+            if let Some(slot) = self.index.remove(&alias) {
+                let partial = self.records.swap_remove(slot);
+                if let Some(moved) = self.records.get(slot) {
+                    self.index.insert(moved.id, slot);
                 }
-                None => {
-                    index.insert(record.id, records.len());
-                    records.push(record);
-                }
+                record.merge(&partial);
+                self.dirty.remove(&alias);
+                self.dirty.insert(id);
             }
         }
-        if records.len() < count {
-            // 先写到旁边再换上，写一半断电也不丢
-            let next = dir.join("usage.tmp");
-            let text: String = records.iter().map(Record::line).collect();
-            let _ = fs::write(&next, text).and_then(|()| fs::rename(next, dir.join(RECORDS)));
+        if let Some(&slot) = self.index.get(&id) {
+            let saved = &mut self.records[slot];
+            let old = saved.clone();
+            saved.merge(&record);
+            if *saved == old {
+                return;
+            }
+        } else {
+            self.index.insert(id, self.records.len());
+            self.records.push(record);
         }
-        let places = fs::read(dir.join(PLACES)).ok();
-        Self {
-            dir: dir.into(),
-            records,
-            index,
-            places: places
-                .and_then(|text| serde_json::from_slice(&text).ok())
-                .unwrap_or_default(),
-        }
+        self.dirty.insert(id);
     }
 
-    /// 读新写的。先存数字再存读到哪，中间断了只是下次重读，编号会去重
+    fn open(dir: &Path, now: u64) -> Self {
+        let mut book = Self {
+            dir: dir.into(),
+            ..Self::default()
+        };
+        let text = fs::read_to_string(dir.join(RECORDS)).unwrap_or_default();
+        let oldest = now.saturating_sub((KEPT * DAY) as u64);
+        let mut count = 0;
+        for line in text.lines() {
+            count += 1;
+            if let Some(record) = Record::parse(line).filter(|r| r.at >= oldest) {
+                book.add(record);
+            }
+        }
+        book.dirty.clear();
+        if book.records.len() < count || (!text.is_empty() && !text.ends_with('\n')) {
+            let next = dir.join("usage.tmp");
+            let text: String = book.records.iter().map(Record::line).collect();
+            let _ = fs::write(&next, text).and_then(|()| fs::rename(next, dir.join(RECORDS)));
+        }
+        if !text.is_empty()
+            && let Ok(bytes) = fs::read(dir.join(PLACES))
+            && let Ok(progress) = serde_json::from_slice::<Progress>(&bytes)
+        {
+            book.places = progress.files;
+        }
+        book
+    }
+
     fn look(&mut self, kind: Platform) -> io::Result<()> {
         let mut found = vec![];
         let changed = match kind {
@@ -341,52 +520,39 @@ impl Book {
             Platform::Claude => claude_usage::look(&self.dir, &mut self.places, &mut found),
             Platform::Gpt => look(&self.dir, &mut self.places, &mut found),
         };
-        // 同一次扫描里同一条请求可能出现多行（流式分块），先合并成最完整的一条
-        let mut merged: Vec<Record> = vec![];
-        let mut seen: HashMap<u64, usize> = HashMap::new();
+        self.progress_dirty |= changed;
         for record in found {
-            match seen.get(&record.id).copied() {
-                Some(at) => {
-                    if richer(&merged[at], &record) {
-                        merged[at] = record;
-                    }
-                }
-                None => {
-                    seen.insert(record.id, merged.len());
-                    merged.push(record);
-                }
-            }
+            self.add(record);
         }
-        let mut write = vec![];
-        for record in merged {
-            match self.index.get(&record.id).copied() {
-                Some(at) => {
-                    if richer(&self.records[at], &record) {
-                        write.push(record);
-                    }
-                }
-                None => write.push(record),
-            }
-        }
-        if !write.is_empty() {
-            let text: String = write.iter().map(Record::line).collect();
+        // 先存数字再存位置。写入失败时即使文件没有新增内容，下次也继续补写。
+        if !self.dirty.is_empty() {
+            let mut slots: Vec<_> = self.dirty.iter().map(|id| self.index[id]).collect();
+            slots.sort_unstable();
+            let text: String = slots
+                .into_iter()
+                .map(|slot| self.records[slot].line())
+                .collect();
             let mut file = fs::File::options()
                 .create(true)
                 .append(true)
                 .open(self.dir.join(RECORDS))?;
-            file.write_all(text.as_bytes())?;
-            for record in write {
-                match self.index.get(&record.id).copied() {
-                    Some(at) => self.records[at] = record,
-                    None => {
-                        self.index.insert(record.id, self.records.len());
-                        self.records.push(record);
-                    }
-                }
+            let len = file.metadata()?.len();
+            if let Err(error) = file.write_all(text.as_bytes()) {
+                let _ = file.set_len(len);
+                return Err(error);
             }
+            self.dirty.clear();
         }
-        if changed {
-            fs::write(self.dir.join(PLACES), serde_json::to_vec(&self.places)?)?;
+        if self.progress_dirty {
+            let next = self.dir.join("usage-progress.tmp");
+            fs::write(
+                &next,
+                serde_json::to_vec(&Progress {
+                    files: &self.places,
+                })?,
+            )?;
+            fs::rename(next, self.dir.join(PLACES))?;
+            self.progress_dirty = false;
         }
         Ok(())
     }
@@ -467,6 +633,7 @@ pub struct Usage {
 
 #[derive(Debug, Serialize)]
 pub struct Report {
+    pub profile: Option<String>,
     pub today: i64,
     pub hour: u32,
     pub accounts: HashMap<String, Usage>,
@@ -484,13 +651,28 @@ impl Core {
         Local::new(zone.and_then(|zone| zone.original()).as_ref())
     }
 
+    /// 和扫描按同一顺序拿锁。等旧扫描结束再清理，后续扫描只能拿到新名单。
+    pub(crate) fn prune_account_stats(&self) {
+        let mut books = lock(&self.usage);
+        let inner = lock(&self.inner);
+        let ids: HashSet<_> = inner
+            .saved
+            .profiles
+            .iter()
+            .flat_map(|p| &p.accounts)
+            .map(|a| &a.id)
+            .collect();
+        books.all.retain(|id, _| ids.contains(id));
+        lock(&self.quotas).retain_accounts(&ids);
+    }
+
     /// 读一遍新写的对话记录
     pub fn look_usage(&self) {
         // 读的时候不能换存放位置
         let _data = self.use_web_data();
+        let mut books = lock(&self.usage);
         let (root, all) = self.counted_accounts();
         let now = now_ms();
-        let mut books = lock(&self.usage);
         books
             .all
             .retain(|id, _| all.iter().any(|(own, _)| own == id));
@@ -503,21 +685,36 @@ impl Core {
             if book.dir != dir {
                 *book = Book::open(&dir, now);
             }
-            // 存不下来时下次再读一遍
+            // 存不下来时留在内存，下次补写
             let _ = book.look(kind);
         }
     }
 
-    /// 全部 GPT、Claude 和 Gemini 账号的用量
+    /// 只汇总当前正在运行的档案，停止时仍记住的上次档案不算。
     pub fn usage(&self) -> Report {
         let (local, now) = (self.local_zone(), now_ms());
         let (today, hour) = local.day_and_hour(now);
         let books = lock(&self.usage);
-        let accounts = books
-            .all
-            .iter()
-            .map(|(id, book)| (id.clone(), book.count(&local, now)));
+        let run = self.manager.run();
+        let (profile, ids) = {
+            let inner = lock(&self.inner);
+            let active = run
+                .as_ref()
+                .filter(|run| inner.saved.current.as_ref() == Some(&run.profile))
+                .and_then(|run| inner.saved.find(&run.profile).ok());
+            let ids = active
+                .into_iter()
+                .flat_map(|p| &p.accounts)
+                .map(|a| a.id.clone())
+                .collect::<Vec<_>>();
+            (active.map(|p| p.id.clone()), ids)
+        };
+        let accounts = ids.into_iter().filter_map(|id| {
+            let book = books.all.get(&id)?;
+            Some((id, book.count(&local, now)))
+        });
         Report {
+            profile,
             today,
             hour,
             accounts: accounts.collect(),
@@ -542,6 +739,9 @@ pub async fn usage(core: State<'_, Arc<Core>>) -> Result<Report, String> {
 }
 
 #[cfg(test)]
+mod ten_million;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -560,6 +760,216 @@ mod tests {
 
     fn at(time: &str) -> u64 {
         millis(&format!("2026-12-26T{time}Z")).unwrap()
+    }
+
+    fn fixture(name: &str, folder: &str) -> (PathBuf, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("ioswitch-usage-{name}-{}", std::process::id()));
+        let chats = dir.join(folder);
+        fs::create_dir_all(&chats).unwrap();
+        (dir, chats)
+    }
+
+    #[test]
+    fn old_codex_snapshots_and_new_response_records_count_once() {
+        let (dir, chats) = fixture("mixed", ".codex/sessions");
+        let file = chats.join("rollout-mixed.jsonl");
+        let count = |time, n: u64| {
+            let payload = serde_json::json!({
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {"input_tokens": n*100, "cached_input_tokens": n*80, "output_tokens": n*10},
+                    "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 80, "output_tokens": 10, "reasoning_output_tokens": 8}
+                }
+            });
+            line(time, "event_msg", &payload.to_string())
+        };
+        let old = [
+            line("10:00:00", "turn_context", r#"{"model":"gpt-old"}"#),
+            count("10:00:01", 1),
+            count("10:00:02", 1),
+            count("10:00:03", 2),
+        ]
+        .concat();
+        fs::write(&file, &old).unwrap();
+        let now = at("12:00:00");
+        let mut book = Book::open(&dir, now);
+        book.look(Platform::Gpt).unwrap();
+        assert_eq!(book.records.len(), 2);
+        assert_eq!(book.records[0].model, "gpt-old");
+        let more = [
+            old.clone(),
+            line("10:01:00", "event_msg", r#"{"type":"task_started"}"#),
+            count("10:01:01", 3),
+        ]
+        .concat();
+        fs::write(&file, &more).unwrap();
+        book.look(Platform::Gpt).unwrap();
+        let mut book = Book::open(&dir, now);
+        let detailed = [
+            more,
+            reply("10:01:02", "r3", "gpt-new", [100, 80, 10]),
+            count("10:01:03", 3),
+            reply("10:01:04", "r4", "gpt-new", [100, 80, 10]),
+            count("10:01:05", 4),
+        ]
+        .concat();
+        fs::write(&file, detailed).unwrap();
+        fs::write(chats.join("rollout-copy.jsonl"), old).unwrap();
+        book.look(Platform::Gpt).unwrap();
+        let book = Book::open(&dir, now);
+        assert_eq!(book.records.len(), 4);
+        let day = &book.count(&Local::utc(), now).days[0];
+        assert_eq!((day.fresh, day.cached, day.output), (80, 320, 40));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn claude_partial_blocks_keep_input_and_link_request_to_message() {
+        let (dir, chats) = fixture("chunks", ".claude/projects/work");
+        let file = chats.join("a.jsonl");
+        let block = |time, id: Option<&str>, usage: serde_json::Value| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type":"assistant","timestamp":time,"requestId":"request-1",
+                    "message":{"id":id,"model":"claude-test","usage":usage}
+                })
+            )
+        };
+        let first = block(
+            "2026-12-26T10:00:00Z",
+            None,
+            serde_json::json!({
+                "input_tokens":40,"cache_creation_input_tokens":10,"cache_read_input_tokens":700,"output_tokens":8
+            }),
+        );
+        fs::write(&file, &first).unwrap();
+        let now = at("12:00:00");
+        let mut book = Book::open(&dir, now);
+        book.look(Platform::Claude).unwrap();
+        let last = block(
+            "2026-12-26T10:00:01Z",
+            Some("m1"),
+            serde_json::json!({"output_tokens":90}),
+        );
+        fs::write(&file, format!("{first}{last}")).unwrap();
+        book.look(Platform::Claude).unwrap();
+        let mut book = Book::open(&dir, now);
+        fs::write(chats.join("copy.jsonl"), first).unwrap();
+        book.look(Platform::Claude).unwrap();
+        assert_eq!(book.records.len(), 1);
+        let day = &book.count(&Local::utc(), now).days[0];
+        assert_eq!((day.fresh, day.cached, day.output), (50, 700, 90));
+        let next = block("2026-12-26T10:00:02Z", Some("m2"), serde_json::json!({
+            "input_tokens":30,"cache_creation":null,"cache_read_input_tokens":null,"output_tokens":3
+        })).replace("request-1", "request-2");
+        fs::write(chats.join("next.jsonl"), next).unwrap();
+        book.look(Platform::Claude).unwrap();
+        assert_eq!(book.records.len(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gemini_progressive_ids_and_copies_from_both_clients_merge() {
+        let (dir, chats) = fixture("gemini-ids", ".gemini/antigravity/conversations");
+        let cli = dir.join(".gemini/antigravity-cli/conversations");
+        fs::create_dir_all(&cli).unwrap();
+        let db = chats.join("a.db");
+        let copied = cli.join("copy.db");
+        let now = at("12:00:00");
+        let mut book = Book::open(&dir, now);
+        // 同一行先有服务商编号，随后补齐请求编号和响应编号。
+        let create = "CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+            CREATE TABLE steps (idx integer PRIMARY KEY, metadata blob);
+            INSERT INTO steps VALUES (1,x'0a0608a1a0bed906');";
+        let row = |ids: &str| {
+            let usage = format!("100a18092814{ids}");
+            let size = usage.len() / 2;
+            format!(
+                "INSERT OR REPLACE INTO gen_metadata VALUES(0,x'10010a{:02x}22{size:02x}{usage}');",
+                size + 2
+            )
+        };
+        let first = format!("{create}{}", row("620161"));
+        crate::sqlite::run(&db, &first).unwrap();
+        book.look(Platform::Gemini).unwrap();
+        assert_eq!(book.records.len(), 1);
+        for ids in ["3a0162620161", "5a01633a0162"] {
+            crate::sqlite::run(&db, &row(ids)).unwrap();
+            book.look(Platform::Gemini).unwrap();
+        }
+        crate::sqlite::run(&copied, &first).unwrap();
+        book.look(Platform::Gemini).unwrap();
+        assert_eq!(book.records.len(), 1);
+        assert_eq!(book.records[0].id, short_id("c"));
+        let mut reopened = Book::open(&dir, now);
+        reopened.look(Platform::Gemini).unwrap();
+        assert_eq!(reopened.records.len(), 1);
+        let r = &reopened.records[0];
+        assert_eq!(r.at, at("10:00:01"));
+        assert_eq!((r.fresh, r.cached, r.output), (10, 20, 9));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rewritten_and_archived_logs_backfill_existing_usage_once() {
+        let (dir, chats) = fixture("rewritten", ".codex/sessions");
+        let file = chats.join("rollout-a.jsonl");
+        let archived = dir.join(".codex/archived_sessions");
+        fs::create_dir_all(&archived).unwrap();
+        let entry = |id| reply("10:00:01", id, "gpt", [100, 80, 10]);
+        fs::write(&file, entry("r1")).unwrap();
+        fs::write(archived.join("rollout-a.jsonl"), entry("r2")).unwrap();
+        let now = at("12:00:00");
+        // 旧版保存的用量和文件位置。已删对话的 r0 不能丢。
+        fs::write(
+            dir.join(RECORDS),
+            format!("{:016x},{now},gpt,20,80,10,0\n", short_id("r0")),
+        )
+        .unwrap();
+        fs::write(
+            dir.join(PLACES),
+            serde_json::json!({"rollout-a.jsonl":{"offset":entry("r1").len()}}).to_string(),
+        )
+        .unwrap();
+        let mut book = Book::open(&dir, now);
+        book.look(Platform::Gpt).unwrap();
+        assert_eq!(book.records.len(), 3);
+        fs::write(&file, entry("r3")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1000))
+            .unwrap();
+        book.look(Platform::Gpt).unwrap();
+        assert_eq!(book.records.len(), 4);
+        fs::write(&file, entry("r4") + entry("r5").trim_end()).unwrap();
+        book.look(Platform::Gpt).unwrap();
+        let mut book = Book::open(&dir, now);
+        fs::write(&file, entry("r4") + &entry("r5")).unwrap();
+        book.look(Platform::Gpt).unwrap();
+        assert_eq!(book.records.len(), 6);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_usage_write_retries_without_losing_the_request() {
+        let (dir, chats) = fixture("retry", ".codex/sessions");
+        let now = at("12:00:00");
+        fs::write(
+            chats.join("rollout-a.jsonl"),
+            reply("10:00:01", "r1", "gpt", [10, 0, 5]),
+        )
+        .unwrap();
+        let mut book = Book::open(&dir, now);
+        fs::create_dir(dir.join(RECORDS)).unwrap();
+        assert!(book.look(Platform::Gpt).is_err());
+        fs::remove_dir(dir.join(RECORDS)).unwrap();
+        book.look(Platform::Gpt).unwrap();
+        assert_eq!(Book::open(&dir, now).records.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -740,6 +1150,7 @@ mod tests {
         let now = at("12:00:00.000");
         let make = |id: u64, output: u64, took: u64| Record {
             id,
+            aliases: vec![],
             at: now,
             model: "gpt-x".into(),
             fresh: 100,

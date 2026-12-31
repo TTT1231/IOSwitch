@@ -1,16 +1,13 @@
 // 用量页：每个账号用了多少，一种颜色一个账号，曲线和模型里也用它。数字来自本机的对话记录
 import { invoke } from "@tauri-apps/api/core";
 
+import { type Tokens, tokenTip, total } from "./account-metrics";
 import { KINDS, kindTabs } from "./accounts";
 import { moveTo } from "./dom";
 import type { Snapshot } from "./types";
 import { esc, icon } from "./ui";
 
-interface Sum {
-    /** 不算缓存的输入 */
-    fresh: number;
-    cached: number;
-    output: number;
+interface Sum extends Tokens {
     /** 合格样本的速度分布，每项是 [0.1 Token/秒, 次数] */
     speeds: [number, number][];
 }
@@ -24,6 +21,7 @@ interface Row extends Sum {
 }
 
 interface Report {
+    profile: string | null;
     today: number;
     hour: number;
     /** days 是最近一年每天的 */
@@ -73,7 +71,6 @@ function shortTokens(count: number): string {
     return count >= 1000 ? `${(count / 1000).toFixed(1)}K` : String(count);
 }
 
-const total = (sum: Sum) => sum.fresh + sum.output;
 const add = (rows: Sum[]): Sum => ({
     fresh: rows.reduce((sum, row) => sum + row.fresh, 0),
     cached: rows.reduce((sum, row) => sum + row.cached, 0),
@@ -133,6 +130,9 @@ function factsOf(people: Person[], sumOf: (person: Person) => Sum): Fact[] {
         const speed = speedText(whole);
         return [
             { name: "Token", value: shortTokens(total(whole)) },
+            { name: "新输入", value: shortTokens(whole.fresh) },
+            { name: "缓存读取", value: shortTokens(whole.cached) },
+            { name: "输出", value: shortTokens(whole.output) },
             { name: "缓存命中", value: cacheText(whole) },
             { name: "输出速度", value: speed === "—" ? "—" : `${speed} Token/秒` },
         ];
@@ -146,14 +146,8 @@ function factsOf(people: Person[], sumOf: (person: Person) => Sum): Fact[] {
     return facts.length > 1 ? [...facts, { name: "总计", value: shortTokens(total(whole)) }] : facts;
 }
 
-/** 停在大数字上时用“万”再说一遍 */
-function wordsOf(count: number): string {
-    const size = count >= 1e8 ? `约 ${(count / 1e8).toFixed(2)} 亿` : `约 ${Math.round(count / 1e4)} 万`;
-    return `${count >= 1e4 ? size : count} Token，新输入加输出，不算缓存`;
-}
-
 const sumHtml = (sum: Sum) =>
-    `<span class="person-sum"><strong ${total(sum) ? `data-tip="${wordsOf(total(sum))}"` : ""}>${shortTokens(total(sum))}</strong>${total(sum) ? "Token" : "没有使用"}</span>`;
+    `<span class="person-sum"><strong ${total(sum) ? `data-tip="${tokenTip(sum)}"` : ""}>${shortTokens(total(sum))}</strong>${total(sum) ? "Token" : "没有使用"}</span>`;
 
 /** 每个账号一张卡片，点了只看它，再点一次看全部。只有一个账号时不用选，数字写在曲线上面 */
 function peopleHtml(people: Person[]): string {
@@ -344,21 +338,35 @@ function heatHtml(people: Person[], today: number): string {
     </section>`;
 }
 
-/** 正在看的应用的全部账号，不同档案里重名的带上档案名 */
-function usageAccounts(snapshot: Snapshot): { value: string; name: string }[] {
-    const all = snapshot.profiles.flatMap(profile =>
-        profile.accounts
-            .filter(item => item.kind === kind)
-            .map(item => ({ value: item.id, name: item.name, profile: profile.name })),
-    );
-    return all.map(({ value, name, profile }) => ({
-        value,
-        name: all.filter(item => item.name === name).length > 1 ? `${name} · ${profile}` : name,
-    }));
+const activeProfile = (snapshot: Snapshot) =>
+    snapshot.manager.status === "running" ? snapshot.profiles.find(p => p.id === snapshot.current) : undefined;
+
+let scope = "";
+let request = 0;
+let factsTip: HTMLElement | undefined;
+
+export function syncUsage(snapshot: Snapshot, visible: boolean) {
+    const profile = activeProfile(snapshot);
+    const next = profile ? [profile.id, ...profile.accounts.map(a => a.id)].join(":") : "";
+    if (next === scope) return;
+    scope = next;
+    request++;
+    report = null;
+    who = "";
+    hot = "";
+    spots.clear();
+    if (factsTip?.matches(":popover-open")) factsTip.hidePopover();
+    factsTip?.replaceChildren();
+    if (visible && profile) void refreshUsage();
 }
 
 export function usagePage(snapshot: Snapshot): string {
-    const accounts = usageAccounts(snapshot);
+    const profile = activeProfile(snapshot);
+    if (!profile)
+        return '<div class="wrap enter" data-key="usage"><h1>用量</h1><div class="empty" data-key="empty">激活档案后可查看用量</div></div>';
+    const accounts = profile.accounts
+        .filter(item => item.kind === kind)
+        .map(item => ({ value: item.id, name: item.name }));
     // 选中的账号可能刚删掉
     if (who && !accounts.some(item => item.value === who)) who = "";
     const tabs = RANGES.map(
@@ -367,7 +375,8 @@ export function usagePage(snapshot: Snapshot): string {
     );
     const wrap = (body: string) =>
         `<div class="wrap enter" data-key="usage"><div class="row title"><h1>用量</h1></div><div class="row usage-bar">${kindTabs(kind, "usage-kind")}<span class="grow"></span><div class="tabs ranges" style="--at: ${RANGES.indexOf(range)}" role="group" aria-label="时间范围">${tabs.join("")}</div></div>${body}</div>`;
-    if (!report) return wrap(`<div class="loading" data-key="loading">${icon("run", "spin")}</div>`);
+    if (!report || report.profile !== profile.id)
+        return wrap(`<div class="loading" data-key="loading">${icon("run", "spin")}</div>`);
     const { today, hour, accounts: books } = report;
     // 颜色按账号的先后分，换时间也不变。一直没用过的不占颜色
     const known = accounts.filter(({ value }) => books[value]?.days.length).map(item => item.value);
@@ -422,8 +431,12 @@ interface Host {
 let host: Host | null = null;
 
 export async function refreshUsage() {
+    if (!scope) return;
+    const current = ++request;
     try {
-        report = await invoke<Report>("usage");
+        const next = await invoke<Report>("usage");
+        if (current !== request) return;
+        report = next;
     } catch {
         // 下次再读，先留着原来的
         return;
@@ -474,6 +487,7 @@ function hover(tip: HTMLElement, target: HTMLElement | null) {
 
 export function bindUsage(tip: HTMLElement, next: Host) {
     host = next;
+    factsTip = tip;
     const hide = () => hover(tip, null);
     document.addEventListener("pointerover", event =>
         hover(tip, event.target instanceof Element ? event.target.closest<HTMLElement>("[data-spot]") : null),

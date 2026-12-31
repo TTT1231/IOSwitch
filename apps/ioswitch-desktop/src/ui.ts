@@ -176,8 +176,6 @@ export function usageLevel(used: number): string {
     return used >= 80 ? "high" : "";
 }
 
-const clock = (at: Date) => `${two(at.getHours())}:${two(at.getMinutes())}`;
-
 /** 还有多久恢复，例如 1小时50分 */
 export function formatReset(ms: number): string {
     const left = Math.ceil((ms - Date.now()) / 60_000);
@@ -185,9 +183,4 @@ export function formatReset(ms: number): string {
     const hours = Math.floor(left / 60);
     const rest = left % 60;
     return `${hours ? `${hours}小时` : ""}${rest || !hours ? `${rest}分` : ""}`;
-}
-
-export function formatDay(ms: number): string {
-    const at = new Date(ms);
-    return `${two(at.getMonth() + 1)}/${two(at.getDate())} ${clock(at)}`;
 }

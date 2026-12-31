@@ -7,11 +7,11 @@
 //! 恢复时间、邮箱和套餐；不落盘、不写日志，也不主动刷 refresh token。
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{self, Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, MutexGuard},
     thread,
     time::{Duration, SystemTime},
 };
@@ -19,6 +19,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::State;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     accounts::Platform,
@@ -55,6 +56,20 @@ pub struct Window {
     pub reset: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetSource {
+    Local(u64),
+    Online(u64),
+}
+
+/// GPT 的周恢复时间同时有本机和联网两份。卡片用联网的，本机的留给用户对照。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeekCheck {
+    pub online_at: u64,
+    pub local_reset: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Quota {
     #[serde(skip_deserializing)]
@@ -63,6 +78,9 @@ pub struct Quota {
     /// 官方给的套餐代号，例如 `plus`、`g1-pro-tier`
     pub plan: Option<String>,
     pub windows: Vec<Window>,
+    /// Claude 本机更新百分比时会沿用联网查到的恢复时间，两个时间可能不同
+    pub reset_source: Option<ResetSource>,
+    pub week_check: Option<WeekCheck>,
     /// 什么时候的数，毫秒
     pub at: Option<u64>,
     #[serde(skip_deserializing)]
@@ -94,27 +112,24 @@ pub(crate) struct Quotas {
     logins: HashMap<String, Login>,
 }
 
-/// Codex 记的时间，固定是 `2026-12-26T18:56:31.573Z`
+/// 对话和额度里的时间既有 Z 也有显式时差，统一存成 Unix 毫秒
 pub(crate) fn millis(text: &str) -> Option<u64> {
-    let part = |from: usize, to: usize| text.get(from..to)?.parse::<u64>().ok();
-    if text.len() < 20 || !text.ends_with('Z') {
-        return None;
-    }
-    let (year, month, day) = (part(0, 4)?, part(5, 7)?, part(8, 10)?);
-    let (hour, minute, second) = (part(11, 13)?, part(14, 16)?, part(17, 19)?);
-    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let fraction = text.get(20..text.len() - 1).unwrap_or("");
-    let fraction: u64 = format!("{fraction:0<3}").get(..3)?.parse().ok()?;
-    // 从 3 月算一年的开头，闰日就在最后
-    let (y, m) = if month > 2 {
-        (year, month - 3)
+    let at = OffsetDateTime::parse(text, &Rfc3339).ok()?;
+    u64::try_from(at.unix_timestamp_nanos().div_euclid(1_000_000)).ok()
+}
+
+/// 联网查时优先取 Codex 自己的额度，旧版只有 rateLimits
+fn codex_limits(answer: &Value) -> Option<&Value> {
+    let limits = &answer["rateLimitsByLimitId"]["codex"];
+    let limits = if limits.is_null() {
+        &answer["rateLimits"]
     } else {
-        (year - 1, month + 9)
+        limits
     };
-    let days = y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 1 - 719_468;
-    Some((((days * 24 + hour) * 60 + minute) * 60 + second) * 1000 + fraction)
+    limits["limitId"]
+        .as_str()
+        .is_none_or(|id| id == "codex")
+        .then_some(limits)
 }
 
 /// 本机记录和联网查到的字段名写法不同，意思一样
@@ -194,7 +209,7 @@ fn gemini_windows(summary: &Value) -> Vec<Window> {
         })
         .filter_map(|group| group["buckets"].as_array())
         .flatten();
-    let mut windows: Vec<Window> = vec![];
+    let mut remaining = BTreeMap::new();
     for bucket in buckets {
         let names = ["window", "displayName"].iter();
         let minutes = names
@@ -211,23 +226,20 @@ fn gemini_windows(summary: &Value) -> Vec<Window> {
         if bucket["disabled"] == true {
             continue;
         }
-        let window = Window {
+        // 先按原始剩余量选同一组的百分比和恢复时间，取整后可能分不出哪组更少。
+        let current = remaining.entry(minutes).or_insert((left, reset));
+        if left < current.0 || (left == current.0 && current.1.is_none()) {
+            *current = (left, reset);
+        }
+    }
+    remaining
+        .into_iter()
+        .map(|(minutes, (left, reset))| Window {
             minutes,
             used: ((1.0 - left) * 100.0).round().clamp(0.0, 100.0) as u32,
             reset,
-        };
-        // 一样长的几份，剩得最少的先用完
-        match windows.iter_mut().find(|item| item.minutes == minutes) {
-            Some(item) if item.used < window.used => *item = window,
-            Some(item) if item.used == window.used && item.reset.is_none() => {
-                item.reset = window.reset;
-            }
-            Some(_) => {}
-            None => windows.push(window),
-        }
-    }
-    windows.sort_by_key(|window| window.minutes);
-    windows
+        })
+        .collect()
 }
 
 /// Claude Code 查到的。单独给某个模型算的不要
@@ -236,13 +248,10 @@ fn claude_windows(limits: &Value) -> Vec<Window> {
     all.iter()
         .filter_map(|(name, minutes)| {
             let window = &limits[*name];
-            // 写的是 `+00:00`，不是 `Z`
-            let reset = window["resets_at"].as_str();
-            let reset = reset.map(|at| at.replace("+00:00", "Z"));
             Some(Window {
                 minutes: *minutes,
                 used: window["utilization"].as_f64()?.round().clamp(0.0, 100.0) as u32,
-                reset: reset.as_deref().and_then(millis),
+                reset: window["resets_at"].as_str().and_then(millis),
             })
         })
         .collect()
@@ -333,15 +342,72 @@ enum Why {
     Asked,
 }
 
+fn week_reset(windows: &[Window]) -> Option<u64> {
+    windows.iter().find(|w| w.minutes == WEEK)?.reset
+}
+
 impl Quota {
-    /// 同一个账号的，只用更新的那份
-    fn take(&mut self, found: Found) -> bool {
+    fn online(&mut self, windows: Vec<Window>, at: u64) -> Result<(), String> {
+        if windows.is_empty() {
+            return Err(NO_LIMITS.into());
+        }
+        let local = match &self.week_check {
+            Some(check) => check.local_reset,
+            None if matches!(self.reset_source, Some(ResetSource::Local(_))) => {
+                week_reset(&self.windows)
+            }
+            None => None,
+        };
+        self.week_check = local
+            .filter(|reset| *reset > at && week_reset(&windows).is_some_and(|end| end > at))
+            .map(|reset| WeekCheck {
+                online_at: at,
+                local_reset: Some(reset),
+            });
+        self.windows = windows;
+        self.at = Some(at);
+        self.reset_source = Some(ResetSource::Online(at));
+        Ok(())
+    }
+
+    /// 本机记录不能盖过刚查到的结果
+    fn take_local(&mut self, mut found: Found) -> bool {
         if self.at.is_some_and(|at| at >= found.at) {
             return false;
+        }
+        // token_count 的时间是写入时间，里面的额度可能沿用之前的快照。
+        // 百分比和 5 小时额度继续更新，当前周的恢复时间优先用联网查到的。
+        let same_plan = self
+            .plan
+            .as_ref()
+            .zip(found.plan.as_ref())
+            .is_none_or(|(a, b)| a == b);
+        let checked = match self.reset_source {
+            Some(ResetSource::Online(at)) => Some(at),
+            _ => self.week_check.as_ref().map(|check| check.online_at),
+        };
+        let prior = self.week_check.take();
+        if same_plan
+            && let Some(online_at) = checked
+            && let Some(saved) = self.windows.iter().find(|w| w.minutes == WEEK)
+            && saved.reset.is_some_and(|end| end > found.at)
+        {
+            let local_reset =
+                if let Some(week) = found.windows.iter_mut().find(|w| w.minutes == WEEK) {
+                    std::mem::replace(&mut week.reset, saved.reset)
+                } else {
+                    found.windows.push(saved.clone());
+                    prior.and_then(|check| check.local_reset)
+                };
+            self.week_check = Some(WeekCheck {
+                online_at,
+                local_reset,
+            });
         }
         self.plan = found.plan.or(self.plan.take());
         self.windows = found.windows;
         self.at = Some(found.at);
+        self.reset_source = Some(ResetSource::Local(found.at));
         self.problem = None;
         true
     }
@@ -361,7 +427,28 @@ impl Quota {
     }
 }
 
+impl Quotas {
+    pub(crate) fn retain_accounts(&mut self, ids: &HashSet<&String>) {
+        self.shown.retain(|id, _| ids.contains(id));
+        self.seen.retain(|id, _| ids.contains(id));
+        self.asked.retain(|id, _| ids.contains(id));
+        self.logins.retain(|id, _| ids.contains(id));
+    }
+}
+
 impl Core {
+    // 扫描文件期间账号可能已被删除，写回前和快照一样先锁账号名单再锁额度。
+    fn quotas_for(&self, id: &str) -> Option<MutexGuard<'_, Quotas>> {
+        let inner = lock(&self.inner);
+        inner
+            .saved
+            .profiles
+            .iter()
+            .flat_map(|p| &p.accounts)
+            .find(|a| a.id == id)?;
+        Some(lock(&self.quotas))
+    }
+
     pub(crate) fn gpt_accounts(&self) -> (PathBuf, Vec<String>) {
         let inner = lock(&self.inner);
         let accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
@@ -384,7 +471,9 @@ impl Core {
 
     /// 退出登录以后，可能换另一个账号登录
     fn forget_quota(&self, id: &str, dir: &Path) {
-        let mut quotas = lock(&self.quotas);
+        let Some(mut quotas) = self.quotas_for(id) else {
+            return;
+        };
         quotas.shown.insert(id.into(), Quota::default());
         quotas.asked.remove(id);
         quotas.seen.remove(id);
@@ -395,12 +484,17 @@ impl Core {
         let Some(login) = gemini::login(dir) else {
             return self.forget_quota(&id, dir);
         };
-        let old = lock(&self.quotas).logins.insert(id.clone(), login);
+        let Some(mut quotas) = self.quotas_for(&id) else {
+            return;
+        };
+        let old = quotas.logins.insert(id.clone(), login);
         // 两边可能不是同一个 Google 账号
         if old.is_some_and(|old| old != login) {
-            self.forget_quota(&id, dir);
+            quotas.shown.remove(&id);
+            quotas.asked.remove(&id);
+            quotas.seen.remove(&id);
+            let _ = fs::remove_file(dir.join(FILE));
         }
-        let mut quotas = lock(&self.quotas);
         let quota = quotas.shown.entry(id).or_default();
         if !quota.signed_in {
             *quota = Quota::load(dir);
@@ -418,7 +512,9 @@ impl Core {
         let changed =
             |file: &Path| Some((file.to_path_buf(), file.metadata().ok()?.modified().ok()?));
         let file = claude::usage_file(dir);
-        let mut quotas = lock(&self.quotas);
+        let Some(mut quotas) = self.quotas_for(&id) else {
+            return;
+        };
         let quota = quotas.shown.entry(id.clone()).or_default();
         if !quota.signed_in {
             *quota = Quota::load(dir);
@@ -496,13 +592,15 @@ impl Core {
                 .filter_map(|(path, _)| last_recorded(path).ok().flatten())
                 .max_by_key(|found| found.at);
             let saved = Quota::load(&dir);
-            let mut quotas = lock(&self.quotas);
+            let Some(mut quotas) = self.quotas_for(&id) else {
+                continue;
+            };
             let quota = quotas.shown.entry(id.clone()).or_default();
             if !quota.signed_in {
                 *quota = saved;
                 quota.signed_in = true;
             }
-            if found.is_some_and(|found| quota.take(found)) {
+            if found.is_some_and(|found| quota.take_local(found)) {
                 quota.save(&dir);
             }
             if let Some(newest) = newest {
@@ -683,26 +781,15 @@ impl Core {
                 Answers::Gemini(answer) => {
                     quota.email = Some(answer.email);
                     quota.plan = answer.plan;
-                    let windows = gemini_windows(&answer.limits.unwrap_or_default());
-                    if windows.is_empty() {
-                        return Err(NO_LIMITS.into());
-                    }
-                    quota.windows = windows;
-                    quota.at = Some(now_ms());
-                    return Ok(());
+                    return quota
+                        .online(gemini_windows(&answer.limits.unwrap_or_default()), now_ms());
                 }
                 Answers::ClaudeDirect(answer) => {
                     if let Some(email) = answer.email {
                         quota.email = Some(email);
                     }
                     quota.plan = answer.plan.or(quota.plan.take());
-                    let windows = claude_windows(&answer.limits);
-                    if windows.is_empty() {
-                        return Err(NO_LIMITS.into());
-                    }
-                    quota.windows = windows;
-                    quota.at = Some(now_ms());
-                    return Ok(());
+                    return quota.online(claude_windows(&answer.limits), now_ms());
                 }
                 Answers::Claude(answer) => {
                     let email = text(&answer.account["email"]);
@@ -719,27 +806,31 @@ impl Core {
                         return Err(if signed_in { NO_PLAN } else { SIGN_IN }.into());
                     }
                     quota.plan = text(&usage["subscription_type"]).or(quota.plan.take());
-                    let windows = claude_windows(&usage["rate_limits"]);
-                    if windows.is_empty() {
-                        return Err(NO_LIMITS.into());
-                    }
-                    quota.windows = windows;
-                    quota.at = Some(now_ms());
-                    return Ok(());
+                    return quota.online(claude_windows(&usage["rate_limits"]), now_ms());
                 }
             };
             let account = &answer.account["account"];
             if account.is_null() {
                 return Err(SIGN_IN.to_string());
             }
-            quota.email = text(&account["email"]);
+            let email = text(&account["email"]);
+            if quota.email.is_some() && email.is_some() && quota.email != email {
+                quota.windows.clear();
+                quota.week_check = None;
+                quota.reset_source = None;
+                quota.at = None;
+                quota.plan = None;
+            }
+            quota.email = email;
+            let old_plan = quota.plan.clone();
             quota.plan = text(&account["planType"]).or(quota.plan.take());
             let limits = answer.limits.map_err(|_| NO_LIMITS)?;
-            quota.take(Found {
-                plan: text(&limits["rateLimits"]["planType"]),
-                windows: windows(&limits["rateLimits"]),
-                at: now_ms(),
-            });
+            let limits = codex_limits(&limits).ok_or(NO_LIMITS)?;
+            quota.online(windows(limits), now_ms())?;
+            quota.plan = text(&limits["planType"]).or(quota.plan.take());
+            if old_plan.is_some() && old_plan != quota.plan {
+                quota.week_check = None;
+            }
             Ok(())
         });
         quota.problem = done.as_ref().err().cloned();
@@ -776,10 +867,142 @@ mod tests {
         for bad in [
             "",
             "2026-12-26",
-            "2026-12-26T18:56:31+08:00",
+            "2026-12-26T18:56:31",
             "2026-13-26T18:56:31Z",
         ] {
             assert_eq!(millis(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn codex_week_survives_later_local_events_and_restart() {
+        let at = millis("2026-12-31T06:00:00Z").unwrap();
+        let online = millis("2027-01-06T05:24:00Z").unwrap();
+        let local = millis("2027-01-06T05:41:00Z").unwrap();
+        let event = |time: &str, used: u32| {
+            let line = serde_json::json!({
+                "timestamp": time, "type": "event_msg", "payload": {
+                    "type": "token_count", "rate_limits": {
+                        "limit_id": "codex",
+                        "primary": {"window_minutes": 300, "used_percent": 12, "resets_at": 1798711200},
+                        "secondary": {"window_minutes": WEEK, "used_percent": used, "resets_at": local / 1000}
+                    }
+                }
+            });
+            recorded(&line.to_string()).unwrap()
+        };
+        let mut quota = Quota::default();
+        assert!(quota.take_local(event("2026-12-31T05:58:00Z", 28)));
+        assert_eq!(quota.windows[1].reset, Some(local));
+        let answer = |reset| {
+            vec![Window {
+                minutes: WEEK,
+                used: 31,
+                reset: Some(reset),
+            }]
+        };
+        quota.online(answer(online), at).unwrap();
+        let comparison = Some(WeekCheck {
+            online_at: at,
+            local_reset: Some(local),
+        });
+        assert_eq!(quota.week_check, comparison);
+        assert!(!quota.take_local(event("2026-12-31T05:59:00Z", 29)));
+        assert!(quota.take_local(event("2026-12-31T06:01:00Z", 32)));
+        assert_eq!(quota.windows[1].used, 32);
+        assert_eq!(quota.windows[1].reset, Some(online));
+        assert_eq!(quota.week_check, comparison);
+        assert_eq!(quota.windows[0].reset, Some(1_798_711_200_000));
+        // 只有 5 小时额度的本机快照不能清掉仍有效的联网周额度。
+        let mut partial = event("2026-12-31T06:01:30Z", 0);
+        partial.windows.truncate(1);
+        partial.windows[0].used = 15;
+        assert!(quota.take_local(partial.clone()));
+        assert_eq!(quota.windows[0].used, 15);
+        assert_eq!(week_reset(&quota.windows), Some(online));
+        assert_eq!(quota.windows[1].used, 32);
+        assert_eq!(quota.week_check, comparison);
+        let mut expired = quota.clone();
+        partial.at = online;
+        assert!(expired.take_local(partial));
+        assert_eq!(week_reset(&expired.windows), None);
+        assert_eq!(expired.week_check, None);
+        let saved = serde_json::to_vec(&quota).unwrap();
+        let mut quota: Quota = serde_json::from_slice(&saved).unwrap();
+        assert!(quota.take_local(event("2026-12-31T06:02:00Z", 33)));
+        assert_eq!(quota.windows[1].reset, Some(online));
+        assert_eq!(quota.week_check, comparison);
+        assert!(quota.online(vec![], at + 150_000).is_err());
+        assert_eq!(quota.week_check, comparison);
+        let mut refreshed = quota.clone();
+        refreshed.online(answer(local), at + 180_000).unwrap();
+        assert_eq!(refreshed.windows[0].reset, Some(local));
+        let mut switched = quota.clone();
+        switched.plan = Some("plus".into());
+        let mut new_plan = event("2026-12-31T06:03:00Z", 1);
+        new_plan.plan = Some("pro".into());
+        assert!(switched.take_local(new_plan));
+        assert_eq!(switched.windows[1].reset, Some(local));
+        assert_eq!(switched.week_check, None);
+        assert!(quota.take_local(event("2027-01-06T05:25:00Z", 1)));
+        assert_eq!(quota.windows[1].reset, Some(local));
+        assert_eq!(quota.week_check, None);
+    }
+
+    #[test]
+    fn weekly_reset_is_the_same_in_all_three_formats() {
+        let expected = Some(1_799_213_040_000);
+        let answer = serde_json::json!({
+            "rateLimits": { "limitId": "codex_other", "secondary": {
+                "windowDurationMins": WEEK, "usedPercent": 12, "resetsAt": 1799156460
+            }},
+            "rateLimitsByLimitId": { "codex": { "secondary": {
+                "windowDurationMins": WEEK, "usedPercent": 37, "resetsAt": 1799213040
+            }}}
+        });
+        let gpt = windows(codex_limits(&answer).unwrap());
+        let claude = claude_windows(&serde_json::json!({
+            "seven_day": { "utilization": 37, "resets_at": "2027-01-05T21:24:00-08:00" }
+        }));
+        let gemini = gemini_windows(&serde_json::json!({
+            "response": { "groups": [{ "displayName": "Gemini", "buckets": [
+                { "window": "weekly", "remainingFraction": 0.63, "resetTime": "2027-01-06T13:24:00+08:00" }
+            ]}] }
+        }));
+        for result in [gpt, claude, gemini] {
+            assert_eq!(
+                result,
+                [Window {
+                    minutes: WEEK,
+                    used: 37,
+                    reset: expected
+                }]
+            );
+        }
+        assert!(codex_limits(&serde_json::json!({"rateLimits": answer["rateLimits"]})).is_none());
+    }
+
+    #[test]
+    fn weekly_times_belong_to_the_selected_limit() {
+        let other = "2027-01-06T05:41:00Z";
+        let expected = "2027-01-06T05:24:00Z";
+        let claude = claude_windows(&serde_json::json!({
+            "seven_day": { "utilization": 37, "resets_at": expected },
+            "seven_day_opus": { "utilization": 80, "resets_at": other }
+        }));
+        assert_eq!(week_reset(&claude), millis(expected));
+        let group = |name: &str, left: f64, reset: &str| {
+            serde_json::json!({
+                "displayName": name, "buckets": [
+                    { "window": "weekly", "remainingFraction": left, "resetTime": reset }
+                ]
+            })
+        };
+        let flash = group("Gemini Flash", 0.634, other);
+        let pro = group("Gemini Pro", 0.626, expected);
+        for groups in [[&flash, &pro], [&pro, &flash]] {
+            let summary = serde_json::json!({ "response": { "groups": groups } });
+            assert_eq!(week_reset(&gemini_windows(&summary)), millis(expected));
         }
     }
 
@@ -898,8 +1121,8 @@ mod tests {
             }]
         );
         let mut quota = Quota::default();
-        assert!(quota.take(found.clone()));
-        assert!(!quota.take(Found {
+        assert!(quota.take_local(found.clone()));
+        assert!(!quota.take_local(Found {
             at: found.at - 1,
             ..found
         }));

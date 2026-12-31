@@ -5,7 +5,7 @@
 
 use std::{
     fs,
-    io::{self, BufRead, BufReader, Seek as _, SeekFrom},
+    io::{self, BufRead},
     path::{Path, PathBuf},
 };
 
@@ -14,7 +14,7 @@ use serde::Deserialize;
 use crate::{
     claude,
     quota::millis,
-    usage::{Place, Places, Record, plain, short_id},
+    usage::{Place, Places, Record, plain, scan_logs, short_id},
 };
 
 /// 合成的报错或本地提示，不是实际请求
@@ -53,34 +53,28 @@ struct CacheCreation {
 #[serde(default)]
 struct Usage {
     input_tokens: u64,
-    cache_creation_input_tokens: u64,
-    cache_creation: CacheCreation,
-    cache_read_input_tokens: u64,
+    cache_creation_input_tokens: Option<u64>,
+    cache_creation: Option<CacheCreation>,
+    cache_read_input_tokens: Option<u64>,
     output_tokens: u64,
 }
 
-fn parse_time(text: &str) -> Option<u64> {
-    millis(text).or_else(|| {
-        let utc = text.strip_suffix("+00:00")?;
-        millis(&format!("{utc}Z"))
-    })
-}
-
 /// 接着往下读。最后一行可能还没写完，留到下次
-fn read(from: impl BufRead, place: &mut Place, found: &mut Vec<Record>) -> io::Result<()> {
-    let mut from = from;
+fn read(from: &mut dyn BufRead, place: &mut Place, found: &mut Vec<Record>) -> io::Result<()> {
     let mut line = vec![];
     loop {
         line.clear();
         let size = from.read_until(b'\n', &mut line)?;
-        if line.last() != Some(&b'\n') {
+        if size == 0 {
             return Ok(());
         }
-        place.offset += size as u64;
+        if line.last() == Some(&b'\n') {
+            place.offset += size as u64;
+        }
         let Ok(line) = serde_json::from_slice::<Line>(&line) else {
             continue;
         };
-        let Some(at) = parse_time(line.timestamp) else {
+        let Some(at) = millis(line.timestamp) else {
             continue;
         };
         if line.kind == "user" {
@@ -103,28 +97,33 @@ fn read(from: impl BufRead, place: &mut Place, found: &mut Vec<Record>) -> io::R
         let Some(usage) = message.usage else {
             continue;
         };
-        let Some(raw_id) = message
+        let request = line
+            .request_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(short_id);
+        let message_id = message
             .id
             .as_deref()
             .filter(|id| !id.is_empty())
-            .or_else(|| line.request_id.as_deref().filter(|id| !id.is_empty()))
-        else {
+            .map(short_id);
+        let Some(id) = message_id.or(request) else {
             continue;
         };
-        let cache_write = usage.cache_creation_input_tokens.max(
-            usage.cache_creation.ephemeral_5m_input_tokens
-                + usage.cache_creation.ephemeral_1h_input_tokens,
-        );
+        let creation = usage.cache_creation.unwrap_or_default();
+        let cache_write = usage
+            .cache_creation_input_tokens
+            .unwrap_or_default()
+            .max(creation.ephemeral_5m_input_tokens + creation.ephemeral_1h_input_tokens);
         // 新写进缓存的也是新输入
         let fresh = usage.input_tokens + cache_write;
-        let cached = usage.cache_read_input_tokens;
+        let cached = usage.cache_read_input_tokens.unwrap_or_default();
         let output = usage.output_tokens;
         if fresh == 0 && cached == 0 && output == 0 {
             continue;
         }
-        let id = short_id(raw_id);
         // 同一次请求的分块共用这次的开始时间，换了请求但中间没有新的用户输入时不把等待算进去
-        let took = if place.last == 0 || place.last == id {
+        let took = if place.last == 0 || place.last == id || Some(place.last) == request {
             place.last = id;
             place.began.map_or(0, |began| at.saturating_sub(began))
         } else {
@@ -133,6 +132,7 @@ fn read(from: impl BufRead, place: &mut Place, found: &mut Vec<Record>) -> io::R
         };
         found.push(Record {
             id,
+            aliases: request.filter(|&other| other != id).into_iter().collect(),
             at,
             model: plain(model),
             fresh,
@@ -172,36 +172,7 @@ fn transcripts(root: &Path) -> Vec<(PathBuf, fs::Metadata)> {
 /// 读新写的，返回有没有往下读。`account` 是账号自己的目录
 pub(crate) fn look(account: &Path, places: &mut Places, found: &mut Vec<Record>) -> bool {
     let root = account.join(claude::FOLDER).join("projects");
-    let mut changed = false;
-    for (path, info) in transcripts(&root) {
-        let name = path
-            .strip_prefix(&root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .into_owned();
-        let known = places.get(&name).cloned().unwrap_or_default();
-        if known.offset == info.len() {
-            continue;
-        }
-        // 变短了是重写过
-        let mut place = if known.offset > info.len() {
-            Place::default()
-        } else {
-            known.clone()
-        };
-        let done = fs::File::open(&path).and_then(|mut file| {
-            file.seek(SeekFrom::Start(place.offset))?;
-            read(BufReader::new(file), &mut place, found)
-        });
-        if done.is_err() {
-            continue;
-        }
-        if place != known {
-            changed = true;
-            places.insert(name, place);
-        }
-    }
-    changed
+    scan_logs(&root, transcripts(&root), places, found, read)
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 // 账号列表：添加、换浏览器、打开网页版和桌面应用
 import { invoke } from "@tauri-apps/api/core";
 
+import { resetDay, resetTip } from "./account-metrics";
 import { browserLogo, browserName, browserPicker, defaultBrowser } from "./browsers";
 import { type Switched, switchedText } from "./cli";
 import { offerFence } from "./fence";
@@ -11,7 +12,6 @@ import {
     errorLine,
     esc,
     formatAgo,
-    formatDay,
     formatReset,
     formatStale,
     icon,
@@ -360,8 +360,10 @@ function card(
         const left = used === null ? null : Math.max(0, 100 - used);
         const level = minutes < spent ? "idle" : usageLevel(used ?? 0);
         const text = left === null ? "—" : left === 0 ? "已用完" : `剩 ${left}%`;
-        const until = reset === null ? "" : (minutes < 1440 ? formatReset : formatDay)(reset);
-        return `<span class="muted">${label}</span><span class="meter ${level}" role="img" aria-label="${label} ${left === null ? "还不知道" : text}"><i style="width:${left ?? 0}%"></i></span><span class="left ${level}">${text}</span><span class="until muted" ${reset === null ? "" : `data-tip="${formatDay(reset)} 恢复"`}>${until ? `${icon("clock")}${until}` : ""}</span>`;
+        const until = reset === null ? "" : (minutes < 1440 ? formatReset : resetDay)(reset);
+        const week = minutes === WEEK ? account.quota?.week_check : null;
+        const tip = reset === null ? "" : `data-tip="${resetTip(reset, account.quota?.reset_source, week)}"`;
+        return `<span class="muted">${label}</span><span class="meter ${level}" role="img" aria-label="${label} ${left === null ? "还不知道" : text}"><i style="width:${left ?? 0}%"></i></span><span class="left ${level}">${text}</span><span class="until muted" ${tip}>${until ? `${icon("clock")}${until}` : ""}</span>`;
     };
     const note = quotaNote(account);
     const checking = refreshing.has(id) || account.quota?.checking === true;
