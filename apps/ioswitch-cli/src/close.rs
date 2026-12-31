@@ -112,10 +112,12 @@ fn scan(dir: &Path) -> io::Result<Found> {
 /// 请桌面端退出，和从托盘退出一样，不再问一次
 fn ask_quit() -> bool {
     let mut name = QUIT_EVENT.to_owned();
-    // 桌面界面验收用自己的名字，不碰正在用的 IOSwitch
-    if cfg!(debug_assertions)
-        && let Ok(run) = std::env::var("IOSWITCH_E2E_RUN")
-    {
+    // 测试构建不碰正在用的 IOSwitch：退出事件按会话共享，单独的桌面也挡不住。
+    // 桌面界面验收用自己的名字，其余测试只直接结束安装目录里的副本
+    if cfg!(debug_assertions) && std::env::var_os("IOSWITCH_CLOSE_ALL").is_none() {
+        let Ok(run) = std::env::var("IOSWITCH_E2E_RUN") else {
+            return false;
+        };
         name = format!("{name}-{run}");
     }
     let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
