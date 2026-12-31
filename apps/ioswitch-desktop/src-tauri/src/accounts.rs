@@ -403,6 +403,9 @@ impl Core {
             }
             Ok(())
         });
+        if result.is_ok() {
+            self.prune_account_stats();
+        }
         if let Some(gone) = gone {
             match result {
                 // 没删完的下次打开软件时接着删

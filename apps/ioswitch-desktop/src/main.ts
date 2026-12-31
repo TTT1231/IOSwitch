@@ -64,7 +64,7 @@ import {
     regionName,
     toast,
 } from "./ui";
-import { bindUsage, refreshUsage, usagePage } from "./usage";
+import { bindUsage, refreshUsage, syncUsage, usagePage } from "./usage";
 
 const PAGES = ["profiles", "proxies", "usage", "protection", "settings"] as const;
 
@@ -906,6 +906,7 @@ function applySnapshot(next: Snapshot, force: boolean) {
     if (S.page === "settings" && running && !wasRunning) void checkApps(true);
     wasRunning = running;
     if (!changed && !force) return;
+    syncUsage(next, S.page === "usage");
     draw();
     drawMenu();
     drawProxyDialogs();

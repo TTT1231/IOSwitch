@@ -326,6 +326,9 @@ export interface Quota {
     plan: string | null;
     /** 每段时间已用的百分比，`reset` 是恢复时间，毫秒 */
     windows: { minutes: number; used: number; reset: number | null }[];
+    /** 恢复时间来自哪次记录，旧版保存的额度没有来源 */
+    reset_source: { local: number } | { online: number } | null;
+    week_check: { online_at: number; local_reset: number | null } | null;
     /** 什么时候的数，毫秒 */
     at: number | null;
     checking: boolean;

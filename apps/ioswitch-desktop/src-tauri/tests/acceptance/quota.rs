@@ -7,7 +7,7 @@ use ioswitch_desktop_lib::{
     app::Core,
     browser::Browser,
     network::DesktopOptions,
-    quota::Window,
+    quota::{ResetSource, Window},
 };
 use ioswitch_terminal::{fence, process::Process};
 
@@ -29,9 +29,16 @@ lines.on("line", line => {
     say({ method: "remoteControl/status/changed", params: {} });
     if (method === "account/read" && ready)
         say({ id, result: { account: mode === "out" ? null : { type: "chatgpt", email: existsSync(own) ? readFileSync(own, "utf8") : "a@b.test", planType: "pro" } } });
-    if (method === "account/rateLimits/read")
-        say(mode === "error" ? { id, error: { code: 1, message: "x" } } : { id, result: { rateLimits: {
-            planType: "pro", primary: { usedPercent: 30, windowDurationMins: 300, resetsAt: 1900000000 }, secondary: null } } });
+    if (method === "account/rateLimits/read") {
+        const rateLimits = { planType: "pro", primary: { usedPercent: 30, windowDurationMins: 300, resetsAt: 1900000000 }, secondary: null };
+        const week = resetsAt => ({ usedPercent: 37, windowDurationMins: 10080, resetsAt });
+        if (mode === "multiple") say({ id, result: {
+            rateLimits: { ...rateLimits, limitId: "codex_other", secondary: week(1799156460) },
+            rateLimitsByLimitId: { codex: { ...rateLimits, secondary: week(1799213040) } }
+        } });
+        else if (mode === "empty") say({ id, result: { rateLimits: {} } });
+        else say(mode === "error" ? { id, error: { code: 1, message: "x" } } : { id, result: { rateLimits } });
+    }
 });
 lines.on("close", () => process.exit());
 "#;
@@ -306,6 +313,10 @@ fn quota_comes_from_local_records_then_codex() {
     assert!(local.signed_in && local.email.is_none());
     assert_eq!(local.plan.as_deref(), Some("plus"));
     assert_eq!(local.at, Some(1_798_311_391_573));
+    assert_eq!(
+        local.reset_source,
+        Some(ResetSource::Local(1_798_311_391_573))
+    );
     let used: Vec<_> = local
         .windows
         .iter()
@@ -339,6 +350,7 @@ fn quota_comes_from_local_records_then_codex() {
         reset: Some(1_900_000_000_000),
     };
     assert_eq!(online.windows, [window]);
+    assert_eq!(online.reset_source, online.at.map(ResetSource::Online));
     assert!(!online.checking && online.problem.is_none());
     let pid = runs(&dir)[0]["pid"].as_u64().unwrap() as u32;
     assert!(wait(|| !alive(pid)), "查完没有结束");
@@ -346,12 +358,21 @@ fn quota_comes_from_local_records_then_codex() {
     assert!(core.check_quota(&other, true).is_err());
     assert!(core.check_quota(&claude, true).is_err());
 
-    for (mode, reason) in [("out", "需要重新登录"), ("error", "没有查到额度")] {
+    fs::write(dir.join("mode.txt"), "multiple").unwrap();
+    core.check_quota(&id, true).unwrap();
+    let online = shown(&id);
+    assert_eq!(online.windows[1].reset, Some(1_799_213_040_000));
+    for (mode, reason) in [
+        ("out", "需要重新登录"),
+        ("error", "没有查到额度"),
+        ("empty", "没有查到额度"),
+    ] {
         fs::write(dir.join("mode.txt"), mode).unwrap();
         let error = core.check_quota(&id, true).unwrap_err();
         assert!(error.contains(reason), "{error}");
         let kept = shown(&id);
         assert_eq!((kept.windows, kept.at), (online.windows.clone(), online.at));
+        assert_eq!(kept.reset_source, online.reset_source);
         assert_eq!(kept.problem, Some(error));
     }
     // 旧的本机记录不会盖过新查到的；重新打开软件后还在
@@ -373,6 +394,7 @@ fn quota_comes_from_local_records_then_codex() {
     core.look_quotas();
     let quota = core.snapshot().quotas.remove(&id).unwrap();
     assert_eq!((quota.email, quota.at), (online.email, online.at));
+    assert_eq!(quota.reset_source, online.reset_source);
     fs::remove_file(home.join("auth.json")).unwrap();
     core.look_quotas();
     assert_eq!(core.snapshot().quotas.remove(&id), Some(Default::default()));
@@ -605,6 +627,7 @@ fn claude_desktop_quota_comes_from_direct_api_without_claude_code() {
     let newer = shown();
     assert_eq!(newer.email.as_deref(), Some("desktop@b.test"));
     assert_eq!(newer.plan.as_deref(), Some("max"));
+    assert_eq!(newer.reset_source, full.at.map(ResetSource::Online));
     assert_eq!(
         (newer.windows[0].used, newer.windows[0].reset),
         (35, Some(1_798_779_600_000))
@@ -927,7 +950,11 @@ fn usage_is_counted_for_each_account() {
     let world = World::new();
     let core = world.open();
     let file = world.dir.join("airport.yaml");
-    fs::write(&file, proxies(&[node("出口", "socks5", 1)])).unwrap();
+    fs::write(
+        &file,
+        proxies(&[node("出口", "socks5", world.port("socks"))]),
+    )
+    .unwrap();
     let proxy = import_file(&core, &file);
     let profile = core.create_profile("工作", &proxy, "出口").unwrap();
     let add = |kind, name| {
@@ -963,6 +990,11 @@ fn usage_is_counted_for_each_account() {
     write(&a, "r1", 100);
     write(&a, "r2", 20);
     write(&b, "r3", 3);
+    let other = core.create_profile("其他", &proxy, "出口").unwrap();
+    let same = core
+        .add_account(&other, Platform::Gpt, "一号", Browser::Edge)
+        .unwrap();
+    write(&same, "another", 99);
     // Codex 的记录不会算到 Claude 和 Gemini 头上，它们各自的在 `.claude` 和 `.gemini` 里
     write(&claude, "r4", 900);
     let claude_chats = world
@@ -972,7 +1004,7 @@ fn usage_is_counted_for_each_account() {
         .join(r".claude\projects\work");
     fs::create_dir_all(claude_chats.join(r"s1\subagents")).unwrap();
     let now = time();
-    // 同一请求分两块写出（先输出 4，再输出 16），加上子代理（输入 15、写缓存 5、输出 10），一共 60
+    // 同一请求分两块写出，取最后的输出 16。加上子代理和两次缓存读取，一共 210
     let main_lines = [
         serde_json::json!({ "type": "assistant", "timestamp": &now, "message": { "id": "m1", "model": "claude-opus-4-6",
             "usage": { "input_tokens": 10, "cache_creation_input_tokens": 4, "cache_read_input_tokens": 100, "output_tokens": 4 } } }),
@@ -1021,18 +1053,27 @@ db.prepare("INSERT INTO steps VALUES (1, ?)").run(Buffer.from([0x0a, time.length
             .into_iter()
             .map(|(id, usage)| {
                 let today = usage.days.iter().filter(|item| item.day == report.today);
-                (id, today.map(|item| item.fresh + item.output).sum::<u64>())
+                (
+                    id,
+                    today
+                        .map(|item| item.fresh + item.cached + item.output)
+                        .sum::<u64>(),
+                )
             })
             .collect();
         all.sort_by_key(|item| item.1);
         all
     };
     let wanted = [
-        (b.clone(), 10),
-        (gemini.clone(), 19),
-        (claude.clone(), 60),
-        (a.clone(), 134),
+        (gemini.clone(), 39),
+        (claude.clone(), 210),
+        (b.clone(), 5_010),
+        (a.clone(), 10_134),
     ];
+    assert!(today(&core).is_empty());
+    core.activate(&other).unwrap();
+    assert_eq!(today(&core), [(same.clone(), 5106)]);
+    core.activate(&profile).unwrap();
     assert_eq!(today(&core), wanted);
     let report = core.usage();
     assert_eq!(report.accounts.len(), 4);
@@ -1042,17 +1083,35 @@ db.prepare("INSERT INTO steps VALUES (1, ?)").run(Buffer.from([0x0a, time.length
     assert_eq!(row.day, report.today);
     assert_eq!((row.fresh, row.cached, row.output), (120, 10_000, 14));
 
+    core.stop().unwrap();
+    assert!(today(&core).is_empty());
     fs::remove_dir_all(world.dir.join("browsers").join(&a).join(".codex")).unwrap();
     core.set_browsers_dir(Some(&world.dir.join("disk")))
         .unwrap();
     core.look_usage();
+    core.activate(&profile).unwrap();
     assert_eq!(today(&core), wanted);
+    core.stop().unwrap();
     drop(core);
     let core = world.open();
     core.look_usage();
+    assert!(today(&core).is_empty());
+    core.activate(&profile).unwrap();
     assert_eq!(today(&core), wanted);
+    core.look_quotas();
+    assert!(core.snapshot().quotas.contains_key(&a));
     core.remove_account(&profile, &a, None).unwrap();
+    assert_eq!(today(&core), wanted[..3]);
+    assert!(!core.snapshot().quotas.contains_key(&a));
     core.look_usage();
     assert_eq!(today(&core), wanted[..3]);
     assert!(!world.dir.join("disk").join(&a).exists(), "又建出来了");
+    core.activate(&other).unwrap();
+    assert_eq!(today(&core), [(same.clone(), 5106)]);
+    core.delete_profile(&other).unwrap();
+    assert!(today(&core).is_empty());
+    assert!(!core.snapshot().quotas.contains_key(&same));
+    core.activate(&profile).unwrap();
+    assert_eq!(today(&core), wanted[..3]);
+    core.stop().unwrap();
 }

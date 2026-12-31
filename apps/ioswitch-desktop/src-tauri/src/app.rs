@@ -1197,6 +1197,7 @@ impl Core {
             gone.iter().for_each(|dir| files::unretire(dir));
             return Err(error);
         }
+        self.prune_account_stats();
         self.manager.forget(id);
         for dir in gone {
             // 没删完的下次打开软件时接着删
