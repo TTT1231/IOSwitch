@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $tools = Join-Path $env:USERPROFILE '.ioswitch\tools'
@@ -13,7 +13,38 @@ $source = $env:IOSW_PACKAGE
 
 function Read-Version($exe) {
     if (Test-Path -LiteralPath $exe -PathType Leaf) {
-        return [regex]::Match([Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductVersion + '', '\d+(\.\d+){1,3}').Value
+        $v = [regex]::Match([Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductVersion + '', '\d+(\.\d+){1,3}').Value
+        if ($v -and $v -notmatch '^0(\.0+)*$') { return $v }
+    }
+    return ''
+}
+
+function Read-CliVersion($exe) {
+    $v = Read-Version $exe
+    if ($v) { return $v }
+    if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { return '' }
+    $psi = [Diagnostics.ProcessStartInfo]::new($exe, '--version')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.EnvironmentVariables['AGY_CLI_DISABLE_AUTO_UPDATE'] = '1'
+    $p = $null
+    try {
+        $p = [Diagnostics.Process]::Start($psi)
+        $out = $p.StandardOutput.ReadToEndAsync()
+        $err = $p.StandardError.ReadToEndAsync()
+        if (!$p.WaitForExit(5000)) {
+            try { $p.Kill() } catch {}
+            return ''
+        }
+        $text = $out.GetAwaiter().GetResult() + "`n" + $err.GetAwaiter().GetResult()
+        if ($p.ExitCode -eq 0) {
+            return [regex]::Match($text, '\d+(\.\d+){1,3}').Value
+        }
+    } catch {}
+    finally {
+        if ($p) { $p.Dispose() }
     }
     return ''
 }
@@ -31,17 +62,18 @@ function Get-Installed($i) {
     $binary = if ($i -eq 3) { $codexExe } else { "$name.exe" }
     $managed = "$tools\$name"
     if (Test-Path -LiteralPath "$managed\$binary") {
-        $v = Read-Version "$managed\$binary"
+        $v = Read-CliVersion "$managed\$binary"
         if ($v) { return $v }
         return [string](Get-Content -LiteralPath "$managed\version" -First 1)
     }
     $unknown = $false
     $exes = @(Get-Command "$name.exe" -All -CommandType Application -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
-    $exes += "$env:USERPROFILE\.local\bin\$name.exe","$env:LOCALAPPDATA\agy\bin\$name.exe"
+    $exes += "$env:USERPROFILE\.local\bin\$name.exe"
+    if ($i -eq 5) { $exes += "$env:LOCALAPPDATA\agy\bin\$name.exe" }
     foreach ($exe in $exes) {
         if ($exe -match '\\(WindowsApps|AnthropicClaude|OpenAI\\Codex|cli\\(codex|claude|agy))\\') { continue }
         if (![IO.File]::Exists($exe)) { continue }
-        $v = Read-Version $exe
+        $v = Read-CliVersion $exe
         if ($v) { return $v }
         $unknown = $true
     }

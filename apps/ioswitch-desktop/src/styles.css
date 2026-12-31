@@ -3921,6 +3921,11 @@ dialog.file-view {
     gap: 0;
     padding-top: 16px;
 }
+.dl-note {
+    color: var(--muted);
+    font-size: 12.5px;
+    white-space: nowrap;
+}
 .dl-scan {
     display: grid;
     place-items: center;

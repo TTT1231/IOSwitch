@@ -377,7 +377,7 @@ ChatGPT、Claude 和 Antigravity 桌面应用都能连到别的机器或 WSL，�
 
 ### 下载和安装
 
-在「设置」的「应用」上方，可以安装和更新 ChatGPT、Claude Desktop、Antigravity、Codex CLI、Claude CLI 和 Agy CLI。所有档案共用，没创建或激活档案也能用。检查版本和下载安装包使用本机网络，不经过档案。
+在「设置」的「应用」上方，可以安装和更新 ChatGPT、Claude Desktop、Antigravity、Codex CLI、Claude CLI 和 Agy CLI。所有档案共用。检查版本和下载安装包经过正在运行的档案代理，不走本机网络，没有运行中的档案时只显示已安装的版本。
 
 - 名字旁边是已安装的版本。鼠标停在「更新」上看新版本。对勾表示已是最新，「全部更新」只更新已安装的。
 - 下载时可以取消。下载完需要关程序时，先提示保存工作。确认后关闭对应的桌面应用或结束对应的命令，关不掉就不安装。
