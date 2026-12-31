@@ -5,8 +5,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const CORE = "apps/ioswitch-desktop/src-tauri/binaries/mihomo-x86_64-pc-windows-msvc.exe";
-/** v1.19.33 的 mihomo-windows-amd64-v1.exe */
-const SHA256 = "a4fbf2b8bc2b5416ce2d0d392ac59f2e0a234ea4fcf635b66bd21e62ea9641b9";
+/** v1.19.36 的 mihomo-windows-amd64-v1.exe */
+const SHA256 = "2f36ba5c4168001334f949a3017a6baed7a31dafe106a0d5ac3f492eb1cebcad";
 
 export const official = (program: Buffer) => createHash("sha256").update(program).digest("hex") === SHA256;
 
