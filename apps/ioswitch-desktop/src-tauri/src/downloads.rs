@@ -1,11 +1,11 @@
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     os::windows::{fs::OpenOptionsExt, process::CommandExt},
     path::Path,
     process::Command,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -14,7 +14,9 @@ use std::{
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, State};
+
+use crate::app::Core;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -68,32 +70,71 @@ fn version(s: &str) -> Option<[u32; 4]> {
     Some(parts)
 }
 
-fn client(timeout: u64) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .user_agent("IOSwitch")
-        .timeout_global(Some(Duration::from_secs(timeout)))
-        .build()
-        .new_agent()
+fn proxy_port(core: &Core) -> Result<u16> {
+    core.network()
+        .run()
+        .map(|run| run.proxy_port)
+        .ok_or_else(|| "请先激活档案".into())
 }
 
-fn fetch(url: &str, timeout: u64, base_delay: Duration, prefix: &str) -> Result<Vec<u8>> {
-    const MAX_ATTEMPTS: u32 = 4;
-    let agent = ureq::Agent::config_builder()
+fn agent(proxy: Option<u16>, timeout: u64, status_as_error: bool) -> Result<ureq::Agent> {
+    let mut builder = ureq::Agent::config_builder()
         .user_agent("IOSwitch")
         .timeout_global(Some(Duration::from_secs(timeout)))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
+        .http_status_as_error(status_as_error);
+    builder = match proxy {
+        Some(port) => {
+            let proxy =
+                ureq::Proxy::new(&format!("http://127.0.0.1:{port}")).map_err(|e| e.to_string())?;
+            builder.proxy(Some(proxy))
+        }
+        None => builder.proxy(None),
+    };
+    Ok(builder.build().new_agent())
+}
+
+fn retryable_error(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::Timeout(_) => true,
+        ureq::Error::Io(io) => matches!(
+            io.kind(),
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::BrokenPipe
+                | ErrorKind::TimedOut
+                | ErrorKind::Interrupted
+        ),
+        _ => false,
+    }
+}
+
+fn fetch(
+    url: &str,
+    proxy: Option<u16>,
+    timeout: u64,
+    base_delay: Duration,
+    prefix: &str,
+) -> Result<Vec<u8>> {
+    const MAX_ATTEMPTS: u32 = 4;
+    let agent = agent(proxy, timeout, false)?;
     let mut last = String::new();
     for attempt in 0..MAX_ATTEMPTS {
         match agent.get(url).call() {
             Ok(mut response) => {
                 let status = response.status().as_u16();
                 if status == 200 {
-                    return response
-                        .body_mut()
-                        .read_to_vec()
-                        .map_err(|e| format!("{prefix}：{e}"));
+                    match response.body_mut().read_to_vec() {
+                        Ok(data) => return Ok(data),
+                        Err(error) => {
+                            last = error.to_string();
+                            if !retryable_error(&error) || attempt + 1 == MAX_ATTEMPTS {
+                                return Err(format!("{prefix}：{last}"));
+                            }
+                            thread::sleep(base_delay * (1 << attempt));
+                            continue;
+                        }
+                    }
                 }
                 last = format!("http status: {status}");
                 let retryable = status == 429 || (500..600).contains(&status);
@@ -110,8 +151,7 @@ fn fetch(url: &str, timeout: u64, base_delay: Duration, prefix: &str) -> Result<
             }
             Err(error) => {
                 last = error.to_string();
-                let retryable = matches!(error, ureq::Error::Timeout(_));
-                if !retryable || attempt + 1 == MAX_ATTEMPTS {
+                if !retryable_error(&error) || attempt + 1 == MAX_ATTEMPTS {
                     return Err(format!("{prefix}：{last}"));
                 }
                 thread::sleep(base_delay * (1 << attempt));
@@ -130,12 +170,12 @@ struct Entry {
     name: String,
 }
 
-fn releases(p: &Package) -> Result<Vec<String>> {
+fn releases(p: &Package, proxy: Option<u16>) -> Result<Vec<String>> {
     let url = format!(
         "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/{}",
         manifest_dir(p)
     );
-    let data = fetch(&url, 20, Duration::from_secs(2), "检查更新失败")?;
+    let data = fetch(&url, proxy, 20, Duration::from_secs(2), "检查更新失败")?;
     let entries: Vec<Entry> = serde_json::from_slice(&data).map_err(|_| "版本列表无效")?;
     let mut versions: Vec<_> = entries
         .into_iter()
@@ -146,8 +186,8 @@ fn releases(p: &Package) -> Result<Vec<String>> {
     Ok(versions.into_iter().map(|e| e.1).collect())
 }
 
-fn latest(p: &Package) -> Result<String> {
-    releases(p)?
+fn latest(p: &Package, proxy: Option<u16>) -> Result<String> {
+    releases(p, proxy)?
         .into_iter()
         .next()
         .ok_or("没有找到可安装的版本".into())
@@ -168,7 +208,7 @@ struct Installer {
     installer_sha256: String,
 }
 
-fn installer(p: &Package, v: &str) -> Result<Installer> {
+fn installer(p: &Package, v: &str, proxy: Option<u16>) -> Result<Installer> {
     if version(v).is_none() {
         return Err("无效版本".into());
     }
@@ -177,7 +217,7 @@ fn installer(p: &Package, v: &str) -> Result<Installer> {
         manifest_dir(p),
         p.id
     );
-    let data = fetch(&url, 30, Duration::from_secs(2), "获取安装信息失败")?;
+    let data = fetch(&url, proxy, 30, Duration::from_secs(2), "获取安装信息失败")?;
     select(p, v, &data)
 }
 fn select(p: &Package, v: &str, data: &[u8]) -> Result<Installer> {
@@ -245,8 +285,9 @@ pub async fn installed_apps() -> Result<Vec<String>> {
 }
 
 #[tauri::command]
-pub async fn latest_app(index: usize) -> Result<String> {
-    worker(move || latest(PACKAGES.get(index).ok_or("未知应用")?)).await
+pub async fn latest_app(core: State<'_, Arc<Core>>, index: usize) -> Result<String> {
+    let port = proxy_port(&core)?;
+    worker(move || latest(PACKAGES.get(index).ok_or("未知应用")?, Some(port))).await
 }
 
 #[tauri::command]
@@ -293,13 +334,15 @@ fn transfer(
 #[tauri::command]
 pub async fn install_app(
     app: tauri::AppHandle,
+    core: State<'_, Arc<Core>>,
     index: usize,
     ver: String,
     confirmed: bool,
 ) -> Result<String> {
+    let port = proxy_port(&core)?;
     worker(move || {
         let home = app.path().home_dir().map_err(|e| e.to_string())?;
-        install(&home, index, &ver, confirmed, |status| {
+        install(&home, index, &ver, confirmed, Some(port), |status| {
             let _ = app.emit_to("main", "app-download", (index, status));
         })
     })
@@ -311,6 +354,7 @@ fn install(
     index: usize,
     ver: &str,
     confirmed: bool,
+    proxy: Option<u16>,
     progress: impl Fn(String),
 ) -> Result<String> {
     let p = PACKAGES.get(index).ok_or("未知应用")?;
@@ -318,8 +362,8 @@ fn install(
     let flag = &CANCEL[index];
     flag.store(false, Ordering::Release);
     let dir = home.join(".ioswitch/download").join(p.id);
+    let info = installer(p, ver, proxy)?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let info = installer(p, ver)?;
     let path = dir.join(format!("installer.{}", p.extension));
     let canceled = || {
         if flag.load(Ordering::Acquire) {
@@ -337,10 +381,13 @@ fn install(
     let checked = if let Some(file) = cached {
         file
     } else {
-        let mut response = client(1800)
+        let mut response = agent(proxy, 1800, true)?
             .get(&info.installer_url)
             .call()
-            .map_err(|e| format!("下载失败：{e}"))?;
+            .map_err(|e| {
+                let _ = fs::remove_dir(&dir);
+                format!("下载失败：{e}")
+            })?;
         let size = response
             .headers()
             .get("content-length")
@@ -371,6 +418,7 @@ fn install(
         });
         if let Err(e) = done {
             let _ = fs::remove_file(&path);
+            let _ = fs::remove_dir(&dir);
             return Err(e);
         }
         let file = open().map_err(|e| e.to_string())?;
@@ -411,11 +459,12 @@ mod tests {
         let mut failed = vec![];
         for (index, p) in PACKAGES.iter().enumerate() {
             let run = || -> Result<()> {
-                let versions = releases(p)?;
+                let versions = releases(p, None)?;
                 for v in [versions.get(1).ok_or("没有旧版")?, &versions[0]] {
                     println!("{} {v}", p.id);
-                    let result = install(&home, index, v, false, |_| {})?;
-                    if result == "running" && install(&home, index, v, true, |_| {})? != "ok" {
+                    let result = install(&home, index, v, false, None, |_| {})?;
+                    if result == "running" && install(&home, index, v, true, None, |_| {})? != "ok"
+                    {
                         return Err("关闭失败".into());
                     }
                     if home.join(".ioswitch/download").join(p.id).exists() {
@@ -572,6 +621,7 @@ mod tests {
         });
         let data = fetch(
             &format!("http://{addr}/manifest.yaml"),
+            None,
             5,
             Duration::from_millis(10),
             "获取安装信息失败",
@@ -579,5 +629,170 @@ mod tests {
         .unwrap();
         assert_eq!(data, b"ok");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn fetch_retries_connection_reset() {
+        use std::io::BufRead;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            // 第一次直接关闭连接模拟意外断开，第二次正常返回
+            let (stream, _) = listener.accept().unwrap();
+            drop(stream);
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(&stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                line.clear();
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+        let data = fetch(
+            &format!("http://{addr}/manifest.yaml"),
+            None,
+            5,
+            Duration::from_millis(10),
+            "获取安装信息失败",
+        )
+        .unwrap();
+        assert_eq!(data, b"ok");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn fetch_uses_profile_proxy_without_direct_fallback() {
+        use std::io::BufRead;
+        use std::net::TcpListener;
+
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                line.clear();
+            }
+            if request_line.starts_with("CONNECT example.invalid:80 ") {
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .unwrap();
+                request_line.clear();
+                reader.read_line(&mut request_line).unwrap();
+                line.clear();
+                while reader.read_line(&mut line).unwrap() > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                assert!(
+                    request_line.starts_with("GET /manifest.yaml "),
+                    "代理隧道内请求不对：{request_line}"
+                );
+            } else {
+                assert!(
+                    request_line.starts_with("GET http://example.invalid/manifest.yaml "),
+                    "请求没有经代理发出：{request_line}"
+                );
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nproxy",
+                )
+                .unwrap();
+        });
+        let data = fetch(
+            "http://example.invalid/manifest.yaml",
+            Some(proxy_port),
+            5,
+            Duration::from_millis(10),
+            "获取安装信息失败",
+        )
+        .unwrap();
+        assert_eq!(data, b"proxy");
+        server.join().unwrap();
+
+        // 代理已关闭，目标本地端口仍在线，也不能退回直连
+        let direct = TcpListener::bind("127.0.0.1:0").unwrap();
+        let direct_addr = direct.local_addr().unwrap();
+        let result = fetch(
+            &format!("http://{direct_addr}/manifest.yaml"),
+            Some(proxy_port),
+            2,
+            Duration::from_millis(10),
+            "获取安装信息失败",
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn cli_version_falls_back_to_stdout_when_pe_version_missing() {
+        // -Command 传入带 UTF-8 BOM 的脚本会让首行 $ErrorActionPreference = 'Stop' 失效
+        assert!(!include_str!("downloads.ps1").starts_with('\u{feff}'));
+        let root =
+            std::env::temp_dir().join(format!("ioswitch-cli-version-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let agy_dir = root.join(r"local\agy\bin");
+        fs::create_dir_all(&agy_dir).unwrap();
+        let exe = agy_dir.join("agy.exe");
+        let cmd = std::env::var_os("SystemRoot").unwrap();
+        let ps = Path::new(&cmd).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        // 编译一个不带 PE FileVersionInfo、但 --version 输出 1.6.5 的真 .exe
+        let compile = Command::new(&ps)
+            .creation_flags(0x08000000)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Add-Type -OutputType ConsoleApplication -OutputAssembly $env:IOSW_OUT -TypeDefinition 'public class P { public static void Main() { System.Console.WriteLine(\"1.6.5\"); } }'",
+            ])
+            .env("IOSW_OUT", &exe)
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "编译测试 exe 失败：{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let out = Command::new(&ps)
+            .creation_flags(0x08000000)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                include_str!("downloads.ps1"),
+            ])
+            .env("USERPROFILE", &root)
+            .env("LOCALAPPDATA", root.join("local"))
+            .env("PATH", "")
+            .env("IOSW_ACTION", "list")
+            .env("IOSW_INDEX", "0")
+            .env("IOSW_PACKAGE", "")
+            .env("IOSW_VERSION", "")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "读取版本失败：{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let versions: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(versions[5], "1.6.5");
+        let _ = fs::remove_dir_all(&root);
     }
 }

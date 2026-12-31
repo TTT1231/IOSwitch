@@ -894,12 +894,17 @@ function testCurrent(snapshot: Snapshot) {
     testNode(proxy, profile.node);
 }
 
+let wasRunning = false;
+
 function applySnapshot(next: Snapshot, force: boolean) {
     const serialized = JSON.stringify(next);
     const changed = serialized !== S.lastSnapshot;
+    const running = next.manager.status === "running";
     S.snapshot = next;
     S.lastSnapshot = serialized;
     testCurrent(next);
+    if (S.page === "settings" && running && !wasRunning) void checkApps(true);
+    wasRunning = running;
     if (!changed && !force) return;
     draw();
     drawMenu();
@@ -1093,7 +1098,7 @@ function goTo(page: Page) {
     draw(true);
     if (page === "settings") {
         void findWindows();
-        void checkApps();
+        void checkApps(S.snapshot?.manager.status === "running");
     }
     if (page === "usage") void refreshUsage();
 }
@@ -1139,7 +1144,7 @@ function bindEvents() {
     bindUsage(document.querySelector<HTMLElement>("#facts")!, { draw });
     bindProxies({ snapshot: () => S.snapshot, refresh: () => refresh(true) });
     bindProtection({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
-    bindDownloads(draw);
+    bindDownloads(draw, () => S.snapshot?.manager.status === "running");
     bindSettings({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
     bindLan({ snapshot: () => S.snapshot, draw, refresh: () => refresh(true) });
 

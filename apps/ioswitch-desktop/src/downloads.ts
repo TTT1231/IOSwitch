@@ -14,6 +14,7 @@ const apps = ["ChatGPT", "Claude Desktop", "Antigravity", "Codex CLI", "Claude C
 }));
 type App = (typeof apps)[number];
 let draw: () => void;
+let isRunning: () => boolean = () => false;
 let checking = false;
 let checked = 0;
 let local = false;
@@ -29,8 +30,31 @@ function newer(a: App) {
 const pending = () =>
     apps.filter(a => a.installed && a.installed !== "已安装" && a.latest && newer(a) && !a.progress && !a.waiting);
 
-export async function checkApps(force = false) {
-    if (checking || busy() || (!force && Date.now() - checked < 15 * 60_000)) return;
+export async function checkApps(running: boolean, force = false) {
+    if (checking || busy()) return;
+    if (!running) {
+        if (local && !force) return;
+        checking = true;
+        draw();
+        try {
+            const versions = await invoke<string[]>("installed_apps");
+            if (versions.length !== apps.length) throw new Error("没有读到应用版本");
+            local = true;
+            for (const a of apps) {
+                a.installed = versions[a.index];
+                a.error = "";
+            }
+        } catch (e) {
+            toast(String(e), true);
+            local = false;
+        } finally {
+            checking = false;
+            draw();
+        }
+        return;
+    }
+    const fresh = checked > 0 && Date.now() - checked < 15 * 60_000 && apps.every(a => a.latest && !a.error);
+    if (!force && fresh) return;
     checking = true;
     draw();
     try {
@@ -69,7 +93,7 @@ export async function checkApps(force = false) {
     }
 }
 
-function product(a: App, logo = "") {
+function product(a: App, running: boolean, logo = "") {
     const btn = (action: string, text: string, hint: string, disabled = false) =>
         `<button class="dl-action" data-download="${action}" data-index="${a.index}" aria-label="${text} ${a.name}" data-tip="${esc(hint)}" ${disabled ? "disabled" : ""}>${text}</button>`;
     const status = a.progress || a.installed;
@@ -78,6 +102,7 @@ function product(a: App, logo = "") {
     if (a.progress) {
         if (a.progress !== "安装中") op = btn("cancel", "取消", "取消下载", a.progress === "取消中");
     } else if (a.waiting) op = btn("resume", "继续", "关闭程序后继续");
+    else if (!running) op = "";
     else if (!local || (!a.latest && !a.error)) op = checking ? icon("run", "spin") : btn("check", "重试", "重新检查");
     else if (a.error) op = btn(a.latest ? "start" : "check", "重试", a.error, checking);
     else if (!a.installed || newer(a))
@@ -87,12 +112,13 @@ function product(a: App, logo = "") {
     const percent = /^\d+%$/.test(status) ? `<progress max="100" value="${parseInt(status)}"></progress>` : "";
     return `<div class="dl-item" data-key="app-${a.index}">${logo}<span class="dl-name">${a.name}</span><span class="dl-version">${percent}${esc(status)}</span><div class="dl-op">${op}</div></div>`;
 }
-export function downloads() {
+export function downloads(running: boolean) {
     return `<section class="card group" data-key="downloads">
  <div class="row group-head">${icon("download")}<h2 class="grow">下载和安装</h2>
- <button class="link dl-scan" data-download="check" aria-label="检查更新" data-tip="检查更新" ${checking || busy() ? "disabled" : ""}>${icon("sync", checking ? "spin" : "")}</button>
- ${pending().length > 1 ? `<button class="link" data-download="all" ${checking ? "disabled" : ""}>全部更新</button>` : ""}</div>
- ${KINDS.map((kind, i) => `<div class="dl-pair" data-key="${kind}">${product(apps[i], kindLogo(kind).replaceAll("gemini-", "download-"))}${product(apps[i + 3])}</div>`).join("")}
+ ${running ? "" : `<span class="dl-note">激活档案后可检查更新和安装</span>`}
+ <button class="link dl-scan" data-download="check" aria-label="检查更新" data-tip="${running ? "检查更新" : "请先激活档案"}" ${checking || busy() || !running ? "disabled" : ""}>${icon("sync", checking ? "spin" : "")}</button>
+ ${running && pending().length > 1 ? `<button class="link" data-download="all" ${checking ? "disabled" : ""}>全部更新</button>` : ""}</div>
+ ${KINDS.map((kind, i) => `<div class="dl-pair" data-key="${kind}">${product(apps[i], running, kindLogo(kind).replaceAll("gemini-", "download-"))}${product(apps[i + 3], running)}</div>`).join("")}
  </section>`;
 }
 function confirmClose(a: App) {
@@ -140,8 +166,9 @@ async function install(a: App, confirmed = false) {
     }
 }
 
-export function bindDownloads(redraw: () => void) {
+export function bindDownloads(redraw: () => void, running: () => boolean) {
     draw = redraw;
+    isRunning = running;
     void listen<[number, string]>("app-download", ({ payload: [i, text] }) => {
         const a = apps[i];
         if (!a?.progress || a.progress === "取消中") return;
@@ -154,7 +181,7 @@ export function bindDownloads(redraw: () => void) {
         const a = apps[Number(button.dataset.index)];
         switch (button.dataset.download) {
             case "check":
-                void checkApps(true);
+                void checkApps(isRunning(), true);
                 break;
             case "all":
                 for (const item of pending()) void install(item);

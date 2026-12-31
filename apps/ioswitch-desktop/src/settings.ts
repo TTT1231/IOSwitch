@@ -158,7 +158,7 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
             ${lanRow(snapshot)}
             ${ipapiRow(snapshot)}
         </section>
-        ${downloads()}
+        ${downloads(snapshot.manager.status === "running")}
         <section class="card group" data-key="apps">
             <div class="row group-head" data-key="head">${icon("window")}<h2>应用</h2></div>
             ${guardRow("GPT", "guard-chatgpt", snapshot.guard_chatgpt)}
