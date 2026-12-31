@@ -741,6 +741,8 @@ mod tests {
 
     #[test]
     fn cli_version_falls_back_to_stdout_when_pe_version_missing() {
+        // -Command 传入带 UTF-8 BOM 的脚本会让首行 $ErrorActionPreference = 'Stop' 失效
+        assert!(!include_str!("downloads.ps1").starts_with('\u{feff}'));
         let root =
             std::env::temp_dir().join(format!("ioswitch-cli-version-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
