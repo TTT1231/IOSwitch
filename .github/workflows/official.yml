@@ -1,19 +1,14 @@
 name: Official lists
 
-# 官网改了支持地区或 Claude 的服务器地址时，这里会失败并发邮件，由人核对后改代码
+# 官网改了支持地区或 Claude 的服务器地址时，自动创建或更新 upstream-drift Issue，由人核对后改代码
 on:
     schedule:
         - cron: "17 1 * * 1"
     workflow_dispatch:
-    # 改到名单和脚本的 PR 也跑，不用等到下周才知道写错
-    pull_request:
-        paths:
-            - .github/workflows/official.yml
-            - scripts/check-official.ts
-            - apps/ioswitch-desktop/src-tauri/src/network/rules.rs
-            - crates/ioswitch-terminal/src/fence.rs
 
-permissions: { contents: read }
+permissions:
+    contents: read
+    issues: write
 
 jobs:
     compare:
@@ -24,4 +19,6 @@ jobs:
               with: { persist-credentials: false }
             - uses: actions/setup-node@v7
               with: { node-version: 24, package-manager-cache: false }
-            - run: node scripts/check-official.ts
+            - run: node scripts/check-official.ts --sync-issue
+              env:
+                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

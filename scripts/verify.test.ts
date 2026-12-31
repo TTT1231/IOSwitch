@@ -59,6 +59,7 @@ test("没有哪个文件会选到完整验收，它包含的段都选得到", ()
 test("发布前跑到每个标了 #[ignore] 的用例，只能在 CI 上跑的除外", () => {
     const [full, ...parts] = covers("pnpm test:e2e");
     assert.ok(release.includes(full));
+    assert.ok(release.includes("pnpm verify:claude-exes"));
     for (const part of parts) assert.ok(!release.includes(part), part);
 
     const root = join(import.meta.dirname, "..");
@@ -111,6 +112,7 @@ test("区分 CI 跑的命令", () => {
     }
     for (const command of [
         "pnpm test:e2e",
+        "pnpm verify:claude-exes",
         "pnpm test:rust windows_terminal -- --ignored",
         "cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored",
         "pnpm -C apps/ioswitch-desktop bundle",
