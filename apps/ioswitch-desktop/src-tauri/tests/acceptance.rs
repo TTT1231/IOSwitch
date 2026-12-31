@@ -3957,7 +3957,7 @@ fn controller_requires_secret() {
     let (code, version) = controller(port, "/version", Some(&world.secret()));
     assert_eq!(code, "200");
     // 规则、日志格式和订阅行为都按这个版本核对过，换内核要重新验收
-    assert_eq!(version["version"], "v1.19.33");
+    assert_eq!(version["version"], "v1.19.36");
 }
 
 #[test]

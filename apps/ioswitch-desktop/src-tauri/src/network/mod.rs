@@ -2363,7 +2363,7 @@ fn provider_error_class(line: &str) -> &'static str {
 
 fn error_class(message: &str) -> &'static str {
     let message = message.trim_end_matches(['"', '\r']);
-    // v1.19.33 的 Get 错误带 URL，读取响应体超时则是裸 context 错误。
+    // v1.19.36 的 Get 错误带 URL，读取响应体超时则是裸 context 错误。
     let detail = message.rsplit_once("\": ").map_or(message, |(_, e)| e);
     match detail {
         s if s.contains("TLS handshake timeout") => "tls_timeout",

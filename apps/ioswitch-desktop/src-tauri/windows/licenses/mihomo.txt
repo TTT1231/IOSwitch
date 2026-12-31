@@ -1,5 +1,5 @@
-IOSwitch 附带的 mihomo.exe 是 Mihomo v1.19.33，没有改过。
+IOSwitch 附带的 mihomo.exe 是 Mihomo v1.19.36，没有改过。
 它以 GNU 通用公共许可证第 3 版（GPL-3.0）发布，全文见同一文件夹里的 GPL-3.0.txt。
 
-源码：https://github.com/MetaCubeX/mihomo/tree/v1.19.33
-下载：https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.33
+源码：https://github.com/MetaCubeX/mihomo/tree/v1.19.36
+下载：https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36
