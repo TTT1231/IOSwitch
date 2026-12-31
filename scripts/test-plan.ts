@@ -15,6 +15,7 @@ const e2e = `${tauri}tests/e2e/`;
 
 /** 按这个顺序跑：快的在前，抢焦点、弹 UAC 和打包放最后。 */
 const steps = [
+    "pnpm verify:claude-exes",
     "pnpm test:rust store_powershell -- --ignored",
     "pnpm test:rust windows_terminal -- --ignored",
     "pnpm test:rust chatgpt_real -- --ignored",

@@ -7,6 +7,8 @@ const root = join(import.meta.dirname, "..");
 const RULES = "apps/ioswitch-desktop/src-tauri/src/network/rules.rs";
 const FENCE = "crates/ioswitch-terminal/src/fence.rs";
 const ADDRESSES = "https://platform.claude.com/docs/en/api/ip-addresses.md";
+export const DRIFT_LABEL = "upstream-drift";
+export const DRIFT_TITLE = "官方名单或 Claude IP 段检查异常";
 const REGIONS = [
     { name: "Claude", list: "CLAUDE", url: "https://www.anthropic.com/legal/supported-regions" },
     { name: "GPT", list: "GPT", url: "https://help.openai.com/en/articles/7947663" },
@@ -107,11 +109,54 @@ export function listed(source: string, name: string): Set<string> {
     return new Set(Array.from(body.matchAll(/"([A-Z]{2})"/g), match => match[1]));
 }
 
+/** 规范化 IPv4 / IPv6 CIDR（小写并按 RFC 5952 压缩零段），避免因写法不同误报。 */
+export function normalizeCidr(cidr: string): string {
+    const [rawIp, prefix] = cidr.trim().split("/");
+    if (!rawIp || !prefix) return cidr.trim().toLowerCase();
+    if (!rawIp.includes(":")) return `${rawIp}/${prefix}`;
+    const lower = rawIp.toLowerCase();
+    const halves = lower.split("::");
+    if (halves.length > 2) return `${lower}/${prefix}`;
+    const left = halves[0] ? halves[0].split(":") : [];
+    const right = halves[1] ? halves[1].split(":") : [];
+    const missing = halves.length === 2 ? 8 - left.length - right.length : 0;
+    if (missing < 0 || (halves.length === 1 && left.length !== 8)) return `${lower}/${prefix}`;
+    const groups = [...left, ...Array<string>(missing).fill("0"), ...right].map(part =>
+        Number.parseInt(part, 16).toString(16),
+    );
+    if (groups.some(part => part === "NaN")) return `${lower}/${prefix}`;
+    let bestStart = -1;
+    let bestLen = 0;
+    for (let i = 0; i < groups.length;) {
+        if (groups[i] !== "0") {
+            i++;
+            continue;
+        }
+        let end = i;
+        while (end < groups.length && groups[end] === "0") end++;
+        const len = end - i;
+        if (len >= 2 && len > bestLen) {
+            bestStart = i;
+            bestLen = len;
+        }
+        i = end;
+    }
+    if (bestStart === -1) return `${groups.join(":")}/${prefix}`;
+    const head = groups.slice(0, bestStart).join(":");
+    const tail = groups.slice(bestStart + bestLen).join(":");
+    return `${head}::${tail}/${prefix}`;
+}
+
 /** 官方文档里别人连 Claude 用的地址段。同一页还有 Claude 往外连的，不能混进来。 */
 export function inbound(markdown: string): Set<string> {
-    const part = /^## Inbound IP addresses$([\s\S]*?)(?=^## )/m.exec(markdown)?.[1] ?? "";
+    const part = /(?:^|\r?\n)## Inbound IP addresses\r?\n([\s\S]*?)(?=\r?\n## |$)/.exec(markdown)?.[1] ?? "";
     const blocks = Array.from(part.matchAll(/^```.*$([\s\S]*?)^```$/gm), match => match[1]);
-    return new Set(blocks.flatMap(block => block.split(/\s+/)).filter(line => /^[\da-f.:]+\/\d+$/i.test(line)));
+    return new Set(
+        blocks
+            .flatMap(block => block.split(/\s+/))
+            .filter(line => /^[\da-f.:]+\/\d+$/i.test(line))
+            .map(normalizeCidr),
+    );
 }
 
 /** `fence.rs` 里拦直连 Claude 的地址段。 */
@@ -126,7 +171,7 @@ export function blocked(source: string): Set<string> {
                 .split(",")
                 .map(part => Number(part).toString(16))
                 .join(":");
-            return `${address.replace(/(?::0)+$/, "::")}/${prefix}`;
+            return normalizeCidr(`${address}/${prefix}`);
         }),
     ]);
 }
@@ -156,7 +201,113 @@ async function download(url: string): Promise<string> {
     throw new Error(`打不开 ${url}：${reason}`);
 }
 
+export function issueBody(problems: string[], runUrl?: string): string {
+    const lines = [
+        "定时巡检发现官方名单或 Claude 服务器 IP 段与代码不一致，或官网页面拉取/解析失败：",
+        "",
+        ...problems.map(problem => `- ${problem}`),
+        "",
+        `核对官网后请更新 \`${RULES}\` 或 \`${FENCE}\`。`,
+    ];
+    if (runUrl) lines.push("", `巡检记录：${runUrl}`);
+    return lines.join("\n");
+}
+
+interface SyncIssueOptions {
+    repo: string;
+    token: string;
+    problems: string[];
+    runUrl?: string;
+    apiBase?: string;
+    request?: typeof fetch;
+}
+
+interface GitHubIssue {
+    number: number;
+    pull_request?: unknown;
+}
+
+/** 失败时创建或更新唯一一条带 `upstream-drift` 标签的 Issue；恢复一致时自动关闭。 */
+export async function syncIssue({
+    repo,
+    token,
+    problems,
+    runUrl,
+    apiBase = "https://api.github.com",
+    request = fetch,
+}: SyncIssueOptions): Promise<"created" | "updated" | "closed" | "noop"> {
+    const base = apiBase.replace(/\/$/, "");
+    const headers = {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${token}`,
+        "User-Agent": "ioswitch-official-check",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "Content-Type": "application/json",
+    };
+    const api = async (path: string, init: RequestInit = {}, acceptStatuses: number[] = []) => {
+        const reply = await request(`${base}${path}`, {
+            ...init,
+            headers: { ...headers, ...(init.headers as Record<string, string> | undefined) },
+            signal: AbortSignal.timeout(20_000),
+        });
+        if (!reply.ok && !acceptStatuses.includes(reply.status)) {
+            throw new Error(`GitHub API ${init.method ?? "GET"} ${path} 失败：HTTP ${reply.status}`);
+        }
+        return reply;
+    };
+
+    const listReply = await api(
+        `/repos/${repo}/issues?state=open&labels=${encodeURIComponent(DRIFT_LABEL)}&per_page=10`,
+    );
+    const items = (await listReply.json()) as GitHubIssue[];
+    const existing = items.find(item => !("pull_request" in item && item.pull_request));
+
+    if (!problems.length) {
+        if (!existing) return "noop";
+        const note = runUrl
+            ? `最新巡检已与官网一致，自动关闭。\n\n巡检记录：${runUrl}`
+            : "最新巡检已与官网一致，自动关闭。";
+        await api(`/repos/${repo}/issues/${existing.number}/comments`, {
+            method: "POST",
+            body: JSON.stringify({ body: note }),
+        });
+        await api(`/repos/${repo}/issues/${existing.number}`, {
+            method: "PATCH",
+            body: JSON.stringify({ state: "closed" }),
+        });
+        return "closed";
+    }
+
+    const body = issueBody(problems, runUrl);
+    if (existing) {
+        await api(`/repos/${repo}/issues/${existing.number}`, {
+            method: "PATCH",
+            body: JSON.stringify({ title: DRIFT_TITLE, body }),
+        });
+        return "updated";
+    }
+
+    await api(
+        `/repos/${repo}/labels`,
+        {
+            method: "POST",
+            body: JSON.stringify({
+                name: DRIFT_LABEL,
+                color: "d93f0b",
+                description: "上游官方 IP 段或支持地区列表发生变更",
+            }),
+        },
+        [422],
+    );
+    await api(`/repos/${repo}/issues`, {
+        method: "POST",
+        body: JSON.stringify({ title: DRIFT_TITLE, body, labels: [DRIFT_LABEL] }),
+    });
+    return "created";
+}
+
 if (import.meta.main) {
+    const sync = process.argv.includes("--sync-issue");
     const rules = readFileSync(join(root, RULES), "utf8");
     const checks = [
         async () => {
@@ -183,5 +334,24 @@ if (import.meta.main) {
         process.exitCode = 1;
     } else {
         console.log("和官网一致");
+    }
+    if (sync) {
+        const repo = process.env.GITHUB_REPOSITORY;
+        const token = process.env.GITHUB_TOKEN;
+        if (!repo || !token) {
+            console.error("缺少 GITHUB_REPOSITORY 或 GITHUB_TOKEN，无法同步告警 Issue");
+            process.exitCode = 1;
+        } else {
+            const server = process.env.GITHUB_SERVER_URL || "https://github.com";
+            const runId = process.env.GITHUB_RUN_ID;
+            const runUrl = runId ? `${server}/${repo}/actions/runs/${runId}` : undefined;
+            try {
+                const action = await syncIssue({ repo, token, problems, runUrl });
+                if (action !== "noop") console.log(`告警 Issue：${action}`);
+            } catch (error) {
+                console.error(error instanceof Error ? error.message : String(error));
+                process.exitCode = 1;
+            }
+        }
     }
 }
