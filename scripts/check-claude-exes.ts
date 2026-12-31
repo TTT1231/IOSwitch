@@ -3,7 +3,7 @@
 // 只读扫描程序安装目录，不读取任何账号数据或配置，也不改动防火墙规则。
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 
 const root = join(import.meta.dirname, "..");
@@ -22,7 +22,11 @@ export const IGNORED: Record<string, string> = {
 
 /** 仅允许扫描 Claude Desktop 专属安装目录，防止误扫公共目录。 */
 export function isClaudeInstallDir(dir: string): boolean {
-    const name = basename(dir.replace(/[\\/]+$/, ""));
+    const name =
+        dir
+            .replace(/[\\/]+$/, "")
+            .split(/[\\/]/)
+            .pop() ?? "";
     return /^claude_.+__pzs8sxrjxfjjc$/i.test(name) || /^anthropicclaude$/i.test(name);
 }
 
