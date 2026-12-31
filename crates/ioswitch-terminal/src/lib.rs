@@ -8,6 +8,8 @@ pub mod account;
 pub mod agy;
 pub mod check;
 pub mod claude;
+#[cfg(windows)]
+pub mod claude_policy;
 pub mod codex;
 pub mod commands;
 #[cfg(windows)]

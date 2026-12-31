@@ -213,7 +213,7 @@ function switches(key: string, snapshot: Snapshot): string[] {
     ];
 }
 
-/** 开启点的那项。断网保护没装时先装它，直连 Claude 防护会一起装上 */
+/** 开启点的那项。断网保护没装时先装它，Claude防护 会一起装上 */
 async function turnOn(key: string, { snapshot, draw, refresh }: Host) {
     const now = snapshot();
     if (turning || !now) return;

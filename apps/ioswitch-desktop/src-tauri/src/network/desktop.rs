@@ -39,7 +39,7 @@ const WATCH: Duration = Duration::from_millis(250);
 const HELD: &str = "lockfile";
 /// 窗口出来以后，最多等多久看到它占着
 const HOLD: Duration = Duration::from_secs(5);
-/// 隔多久看一次「直连Claude防护」还在不在
+/// 隔多久看一次「Claude防护」还在不在
 const LOOK: Duration = Duration::from_secs(1);
 /// Antigravity 的安装程序最多等多久
 const UPDATE: Duration = Duration::from_secs(5 * 60);
@@ -201,7 +201,7 @@ pub struct Launch {
     pub link: Linker,
     /// 它要直接在用户目录里干活，已经结束那次会话。只有 Claude 会读到用户原来的数据
     pub at_home: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// 用着的时候「直连Claude防护」没了，已经关掉它。只有 Claude 要靠它：Cowork 的虚拟机由
+    /// 用着的时候「Claude防护」没了，已经关掉它。只有 Claude 要靠它：Cowork 的虚拟机由
     /// Claude 的后台服务代为联网，断网标记管不到
     pub unguarded: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 拦下了它自带的 SSH 或 WSL 功能
@@ -264,7 +264,7 @@ impl Shared {
             Reserved::Busy => return Ok(()),
         };
         if launch.unguarded.is_some() && !self.settings.claude_guarded() {
-            return Err(problem("请先在设置里打开「直连Claude防护」"));
+            return Err(problem("请先在设置里打开「Claude防护」"));
         }
         self.check_fence()?;
         self.confirm_exit()?;
@@ -428,7 +428,7 @@ impl Shared {
         }
     }
 
-    /// 主进程退出后，把它留下的也结束掉。给了 `unguarded` 的，「直连Claude防护」没了也马上关
+    /// 主进程退出后，把它留下的也结束掉。给了 `unguarded` 的，「Claude防护」没了也马上关
     fn watch_desktop(
         self: &Arc<Self>,
         ticket: &Ticket<'_>,

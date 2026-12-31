@@ -1047,11 +1047,12 @@ fn udp_dropped(dir: &Path, port: u16) -> usize {
 }
 
 /// 没有标记的普通程序也连不上 Claude 的官方地址，TCP、UDP 和 IPv6 都一样，别的地址照常。
-/// Claude 自己的程序哪里都连不上，只能走本机代理，它启动的程序照常。关掉后更新 IOSwitch 不会又打开。只建立连接，不发送内容
+/// 外部启动的 Claude 程序连本机代理端口在内的所有连接都拦，受管启动的放行本机、拦截外网，
+/// Cowork 后台服务放行本机、拦截外网，它启动的程序照常；日常浏览器策略同步启停。关掉后更新 IOSwitch 不会又打开。只建立连接，不发送内容
 #[test]
 #[ignore = "会真的去连 Claude、改这台电脑的断网保护和路由，要管理员，只在用完就销毁的机器上跑"]
 fn fence_stops_every_program_from_reaching_claude_directly() {
-    use ioswitch_terminal::fence;
+    use ioswitch_terminal::{claude_policy, fence};
     use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
     const REFUSED: Option<i32> = Some(10013);
     let _alone = FENCE.lock().unwrap_or_else(|error| error.into_inner());
@@ -1178,6 +1179,7 @@ fn fence_stops_every_program_from_reaching_claude_directly() {
 
     run(&["install", "claude"]);
     assert_eq!(fence::claude_blocked(), Some(true));
+    assert!(claude_policy::ready().unwrap());
     assert!(fence::installed().unwrap());
     for ip in inside {
         assert_eq!(tcp(ip), REFUSED, "{ip}");
@@ -1191,15 +1193,37 @@ fn fence_stops_every_program_from_reaching_claude_directly() {
     for ip in others {
         assert!(udp(ip), "UDP 误伤了 {ip}");
     }
+    let local_pairs = [
+        ("127.0.0.1", local[0].port()),
+        ("::1", local[1].port()),
+        ("192.0.2.1", 443),
+    ];
     for (program, port) in programs.iter().zip(40002..) {
         let shown = program.display();
+        let is_cowork = program
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("cowork-svc.exe"));
         assert_eq!(tries(program, None, &away(port)), [10013; 4], "{shown}");
         let end = Instant::now() + Duration::from_secs(5);
         while udp_dropped(&dir, port) < outside.len() {
             assert!(Instant::now() < end, "{shown} 的 UDP 没有拦住");
             thread::sleep(Duration::from_millis(200));
         }
-        assert_eq!(tries(program, None, &local), [0; 2], "{shown} 连不上本机");
+        if is_cowork {
+            assert_eq!(tries(program, None, &local), [0; 2], "{shown} 连不上本机");
+        } else {
+            assert_eq!(
+                tries(program, None, &local),
+                [10013; 2],
+                "外部 {shown} 仍能连本机代理端口"
+            );
+            // 从 IOSwitch 启动（带标记）的可以连本机代理，但连不上外网
+            assert_eq!(
+                tries_marked(program, &dir, &local_pairs),
+                [0, 0, 10013],
+                "受管 {shown} 本机放行或外网拦截不对"
+            );
+        }
     }
     assert!(free(&alike, None, 40010), "误伤了名字像的");
     let parent = Some(&*programs[0]);
@@ -1208,16 +1232,19 @@ fn fence_stops_every_program_from_reaching_claude_directly() {
     run(&["claude", "off"]);
     run(&["install", "claude"]);
     assert_eq!(fence::claude_blocked(), Some(false), "用户关掉了又被打开");
+    assert!(!claude_policy::present(), "关掉后浏览器策略未清理");
     assert_ne!(tcp("160.79.104.0"), REFUSED);
     assert!(udp("160.79.104.10"));
     assert!(free(&programs[0], None, 40012), "关掉后还拦着");
+    assert_eq!(tries(&programs[0], None, &local), [0; 2], "关掉后还拦本机");
     assert!(fence::installed().unwrap(), "断网保护也被关掉了");
 
     run(&["claude", "on"]);
+    assert!(claude_policy::ready().unwrap());
     assert_eq!(tcp("160.79.104.0"), REFUSED);
     assert!(!udp("160.79.104.10"));
     fence::remove().unwrap();
-    assert!(!fence::present() && fence::claude_blocked().is_none());
+    assert!(!fence::present() && !claude_policy::present() && fence::claude_blocked().is_none());
     fence::install().unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1230,8 +1257,10 @@ fn tries_marked(program: &Path, dir: &Path, at: &[(&str, u16)]) -> Vec<i32> {
         .map(|(ip, port)| format!("@('{ip}', {port})"))
         .collect();
     let script = format!(
-        "$all = foreach ($at in @({})) {{ $tcp = New-Object Net.Sockets.TcpClient; \
-         try {{ if ($tcp.ConnectAsync($at[0], $at[1]).Wait(800)) {{ 0 }} else {{ -1 }} }} \
+        "$all = foreach ($at in @({})) {{ $ip = [Net.IPAddress]$at[0]; \
+         $tcp = New-Object Net.Sockets.Socket $ip.AddressFamily, Stream, Tcp; \
+         try {{ $wait = $tcp.BeginConnect($ip, $at[1], $null, $null); \
+         if ($wait.AsyncWaitHandle.WaitOne(800)) {{ $tcp.EndConnect($wait); 0 }} else {{ -1 }} }} \
          catch {{ $_.Exception.GetBaseException().NativeErrorCode }} }}; \
          [IO.File]::WriteAllLines('{}', [string[]]$all)",
         list.join(", "),

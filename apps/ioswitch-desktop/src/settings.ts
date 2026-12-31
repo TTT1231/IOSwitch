@@ -13,7 +13,7 @@ let pendingSeq = 0;
 /** 刚改下、后端还没保存完的开关，避免轮询快照把开关弹回去 */
 const pendingSwitches = new Map<string, { on: boolean; seq: number }>();
 let switchSeq = 0;
-/** 改了“直连Claude防护”，正在等管理员确认 */
+/** 改了“Claude防护”，正在等管理员确认 */
 let confirming = false;
 /** 正在保存或删除 ipapi.is 密钥 */
 let savingKey = false;
@@ -153,7 +153,7 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
         <section class="card group" data-key="network">
             <div class="row group-head" data-key="head">${icon("network")}<h2>网络</h2></div>
             <div class="row pref" data-key="timezone"><span>时区跟随出口${snapshot.timezone_failed ? '<span class="pref-bad" role="status">没能改 Windows 的时区</span>' : ""}</span><input type="checkbox" role="switch" class="switch" id="follow-timezone" aria-label="时区跟随出口" ${switchChecked("follow-timezone", snapshot.follow_timezone)} /></div>
-            <div class="row pref" data-key="claude"><span>直连Claude防护</span><span class="key-actions">${confirming ? `<span class="place" role="status">${icon("run", "spin")}等待管理员确认</span>` : ""}<input type="checkbox" role="switch" class="switch" id="block-claude" aria-label="直连Claude防护" ${switchChecked("block-claude", snapshot.block_claude)} ${confirming ? "disabled" : ""} /></span></div>
+            <div class="row pref" data-key="claude"><span>Claude防护</span><span class="key-actions">${confirming ? `<span class="place" role="status">${icon("run", "spin")}等待管理员确认</span>` : ""}<input type="checkbox" role="switch" class="switch" id="block-claude" aria-label="Claude防护" ${switchChecked("block-claude", snapshot.block_claude)} ${confirming ? "disabled" : ""} /></span></div>
             <div class="row pref" data-key="ipv6"><span>IPv6</span><span class="switch-lock" data-tip="为防止泄露，IPv6 已关闭"><input type="checkbox" role="switch" class="switch locked" aria-label="IPv6" aria-description="为防止泄露，IPv6 已关闭" disabled /></span></div>
             ${lanRow(snapshot)}
             ${ipapiRow(snapshot)}
@@ -430,7 +430,11 @@ export function bindSettings(next: Host) {
         if (input.id === "block-claude") {
             if (confirming) return;
             confirming = true;
-            return setSwitch(input, "set_block_claude", on ? "已打开直连Claude防护" : "已关闭直连Claude防护");
+            return setSwitch(
+                input,
+                "set_block_claude",
+                on ? "已打开Claude防护，重启日常浏览器后生效" : "已关闭Claude防护，重启日常浏览器后生效",
+            );
         }
         if (input.name !== "terminal-args") return;
         const shell = findShell(input.dataset.shell);

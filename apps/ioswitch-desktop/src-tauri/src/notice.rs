@@ -23,7 +23,7 @@ use crate::{
 const GLANCE: Duration = Duration::from_millis(30);
 /// 等全屏的程序退出时多久看一次
 const LOOK: Duration = Duration::from_millis(500);
-/// 多久看一次「直连Claude防护」还在不在
+/// 多久看一次「Claude防护」还在不在
 const GUARD: Duration = Duration::from_secs(1);
 
 /// 弹窗里的字在 `notice.ts`
@@ -352,7 +352,7 @@ impl Core {
         self.notices.send(Message::Close(id));
     }
 
-    /// 「直连Claude防护」没了，已经关掉 Claude 桌面应用
+    /// 「Claude防护」没了，已经关掉 Claude 桌面应用
     pub(crate) fn raise_app_closed(&self) {
         self.notices.guard_told.store(true, Ordering::SeqCst);
         self.notices.raise(Notice::App);
@@ -363,7 +363,7 @@ impl Core {
         self.notices.raise(Notice::Remote { platform, wsl });
     }
 
-    /// 没开 Claude 桌面应用时，只有这里看着「直连Claude防护」。用户自己关掉的不说
+    /// 没开 Claude 桌面应用时，只有这里看着「Claude防护」。用户自己关掉的不说
     fn watch_guard(self: &Arc<Self>) {
         let core = Arc::downgrade(self);
         thread::spawn(move || {

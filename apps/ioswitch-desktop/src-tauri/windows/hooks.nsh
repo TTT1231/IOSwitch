@@ -67,7 +67,7 @@
 !macro NSIS_HOOK_POSTINSTALL
   nsExec::ExecToLog '"$INSTDIR\cli\ioswitch.exe" __path add "$INSTDIR\cli"'
   Pop $0
-  ; 装断网保护，连直连 Claude 的也拦，要管理员确认。装过的、用户关掉的不再问；
+  ; 装断网保护，连「Claude防护」也一起装，要管理员确认。装过的、用户关掉的不再问；
   ; 没确认的，打开终端时 IOSwitch 会再问
   ${IfNot} ${Silent}
     nsExec::ExecToLog '"$INSTDIR\cli\ioswitch.exe" __fence install claude'
@@ -106,7 +106,7 @@
 !macroend
 
 ; 文件删除后用维护副本删掉安装时加的那一项。升级时新版安装完会重新加上。
-; 断网保护和给 Chrome 写过的策略也删掉，一起只要一次管理员确认；都没有就不弹，升级时保留。
+; 断网保护、Claude防护的浏览器策略和给 Chrome 写过的策略也删掉，一起只要一次管理员确认；都没有就不弹，升级时保留。
 ; 删规则前再查一次，还有带标记的程序开着就留着规则
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} ${FileExists} "${IOSWITCH_MAINT}"

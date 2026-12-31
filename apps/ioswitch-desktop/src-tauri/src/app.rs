@@ -103,7 +103,7 @@ pub struct Snapshot {
     pub confirm_quit: bool,
     /// 断网保护装好了、规则都在。查的是 Windows 里的规则，真拦不拦得住要打开应用时才试
     pub fence: bool,
-    /// 拦没拦本机程序直连 Claude 的，还没装过是 None，界面会请用户授权。
+    /// 「Claude防护」开着没有，还没装过是 None，界面会请用户授权。
     /// 查的是 Windows 里的规则，不另外保存
     pub block_claude: Option<bool>,
     /// 填过 ipapi.is 密钥时是它的后四位，供核对；短于 8 位时为空字符串。没填是 None
@@ -1051,7 +1051,7 @@ impl Core {
         })
     }
 
-    /// 请求管理员确认，打开或关掉对直连 Claude 的拦截。Claude 桌面应用要靠它，开着时不让关
+    /// 请求管理员确认，打开或关掉「Claude防护」。Claude 桌面应用要靠它，开着时不让关
     pub fn set_block_claude(&self, on: bool) -> Result<(), String> {
         if !on && self.claude_open() {
             return Err("请先关掉打开着的 Claude 桌面应用".into());
