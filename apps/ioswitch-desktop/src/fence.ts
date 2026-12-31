@@ -9,7 +9,7 @@ let next = () => {};
 function draw(waiting: boolean) {
     openDialog(
         "安装断网保护",
-        '<div class="dbody"><p>装好后才能打开终端和网页版，还会拦下直连 Claude 的程序</p></div>',
+        '<div class="dbody"><p>装好后才能打开终端和网页版，还会开启 Claude防护</p></div>',
         `<button type="button" class="btn" data-action="close-dialog">取消</button><button type="button" class="btn primary" autofocus data-action="fence-install" ${waiting ? "disabled" : ""}>${waiting ? "等待管理员确认" : "授权安装"}</button>`,
         "confirm",
     );
@@ -31,7 +31,7 @@ export function offerFence(problem: string, again: () => void): boolean {
 
 let offered = false;
 
-/** 第一次读到状态时，还没装过直连 Claude 防护就问一次。没点「是」的，下次打开再问 */
+/** 第一次读到状态时，还没装过 Claude防护 就问一次。没点「是」的，下次打开再问 */
 export function offerAtStart(missing: boolean, done: () => void) {
     if (offered) return;
     offered = true;

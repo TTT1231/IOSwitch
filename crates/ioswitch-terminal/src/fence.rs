@@ -3,8 +3,8 @@
 //!
 //! 标记是把令牌里的一个组设成「只用于拒绝」，子进程自动继承，自己去不掉。
 //!
-//! 另有一组不看标记的规则，拦下整台电脑直连 Claude 的，以及 Claude 自己的程序的全部直连，
-//! 防止忘了从 IOSwitch 打开。
+//! 另有一组不看标记的规则（Claude防护），拦下整台电脑直连 Claude 的、不经 IOSwitch 启动的
+//! Claude 程序（连本机代理端口也拦），并配合日常浏览器策略拦下不经 IOSwitch 打开的 Claude 网页。
 
 use std::{
     io,
@@ -67,6 +67,7 @@ use windows_sys::{
 };
 
 use crate::{
+    claude_policy,
     lan::Net,
     process::{self, Process, Refused},
 };
@@ -84,13 +85,13 @@ const FENCE: Group = Group {
     sublayer: GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a11),
 };
 const CLAUDE: Group = Group {
-    name: "IOSwitch 拦截直连 Claude",
+    name: "IOSwitch Claude 防护",
     provider: GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a20),
     sublayer: GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a21),
 };
 /// 空的一组，只表示用户关掉了 [`CLAUDE`]。更新时看到它就不再装上
 const CLAUDE_OFF: Group = Group {
-    name: "IOSwitch 不拦截直连 Claude",
+    name: "IOSwitch 关闭 Claude 防护",
     provider: GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a30),
     sublayer: GUID::from_u128(0x5b0c3f1e_8a57_4c1d_9f42_7d1be0c65a31),
 };
@@ -234,7 +235,7 @@ fn rules() -> Vec<Rule> {
             vec![ours(), When::Port(53), When::Port(853)],
         ),
         // 桌面应用自带的 SSH 会把 AI 放到对面跑，见 `remote`。SSH 只能经 `cli/ssh` 连，由它看是谁启动的。
-        // 应用的主程序也拦，以后换成自己连的也过不去。Claude 桌面应用的由下面的 `claude_programs` 拦
+        // 应用的主程序也拦，以后换成自己连的也过不去。Claude 桌面应用的由下面的 `claude_own_programs` 拦
         rule(
             "IOSwitch 桌面应用的 SSH",
             false,
@@ -264,45 +265,76 @@ fn trust(net: Net) -> Rule {
 /// Claude 的服务器地址，不管哪个程序、什么协议。来自官方公布的 Inbound IP addresses：
 /// <https://platform.claude.com/docs/en/api/ip-addresses>。
 /// 下载和静态文件用的是 Google 的公用地址，拦了会误伤别的网站
-fn claude_rules() -> [Rule; 4] {
-    let rule = |v6, when| Rule {
-        name: CLAUDE.name,
+fn claude_rules() -> Vec<Rule> {
+    let user = |aces: &str| When::User(format!("O:SYG:SYD:{aces}{CONTAINERS}"));
+    let ours = || user(&format!("(A;;CC;;;{LOCAL})"));
+    let rule = |name, v6, weight, block, when| Rule {
+        name,
         v6,
-        weight: 1,
-        block: true,
+        weight,
+        block,
         when,
     };
-    [
+    let mut all = vec![
         rule(
+            CLAUDE.name,
             false,
+            1,
+            true,
             vec![
                 When::V4(Ipv4Addr::new(160, 79, 104, 0), 23),
                 When::V4(Ipv4Addr::new(153, 61, 224, 0), 22),
             ],
         ),
         rule(
+            CLAUDE.name,
+            true,
+            1,
             true,
             vec![When::V6(
                 Ipv6Addr::new(0x2607, 0x6bc0, 0, 0, 0, 0, 0, 0),
                 48,
             )],
         ),
-        rule(false, claude_programs()),
-        rule(true, claude_programs()),
-    ]
+    ];
+    for v6 in [false, true] {
+        // 不是从 IOSwitch 启动的 claude.exe 和 update.exe，连本机回环代理端口也一起拦，
+        // 防止走 Clash 等其他本机代理绕过 IOSwitch
+        let mut unmarked = vec![user(&format!("(A;;CC;;;{MARK})"))];
+        unmarked.extend(claude_own_programs());
+        let mut system = vec![user(&format!("(D;;CC;;;{MARK})(A;;CC;;;WD)"))];
+        system.extend(claude_own_programs());
+        // 只有带 IOSwitch 标记的才放行本机回环（连档案代理、内部 IPC 和本地 MCP）
+        let mut managed_local = vec![When::Loopback, ours()];
+        managed_local.extend(claude_own_programs());
+        all.extend([
+            rule("IOSwitch 外部 Claude 程序", v6, 15, true, unmarked),
+            rule("IOSwitch 系统 Claude 程序", v6, 14, true, system),
+            rule("IOSwitch 受管 Claude 本机", v6, 12, false, managed_local),
+            // 兜底：受管 Claude 的非回环（含局域网）以及无组沙箱进程一律拦截
+            rule(CLAUDE.name, v6, 1, true, claude_own_programs()),
+            // Cowork 的后台服务是系统服务，不带 IOSwitch 标记，受管桌面端要靠它连本机档案代理，
+            // 所以只拦非回环
+            rule(
+                "IOSwitch Cowork 服务直连",
+                v6,
+                1,
+                true,
+                vec![When::Program(r"\cowork-svc.exe"), When::NotLoopback],
+            ),
+        ]);
+    }
+    all
 }
 
-/// Claude 自己的程序，连的不是本机。桌面应用、官方命令装的 Claude Code、npm 装的和 VS Code
+/// Claude 自己的程序。桌面应用、官方命令装的 Claude Code、npm 装的和 VS Code
 /// 扩展里带的都叫 claude.exe，更新后位置会变，名字不变。不看安装包身份：它启动的 git、npm
 /// 和点链接打开的浏览器都会继承
-fn claude_programs() -> Vec<When> {
+fn claude_own_programs() -> Vec<When> {
     vec![
         When::Program(r"\claude.exe"),
         // exe 安装的桌面应用由它下载更新
         When::Program(r"\anthropicclaude\update.exe"),
-        // Cowork 的后台服务。新任务都在云端跑，以前留在本机的任务由它代为联网
-        When::Program(r"\cowork-svc.exe"),
-        When::NotLoopback,
     ]
 }
 
@@ -628,7 +660,7 @@ pub fn trusted(net: Net) -> io::Result<bool> {
     all_in_place(&[trust(net)])
 }
 
-/// 拦不拦直连 Claude 的。长期有效，要管理员
+/// 开关「Claude防护」（WFP 规则 + 日常浏览器策略）。长期有效，要管理员
 pub fn block_claude(on: bool) -> io::Result<()> {
     let engine = Engine::open()?;
     engine.change(|| match on {
@@ -640,17 +672,23 @@ pub fn block_claude(on: bool) -> io::Result<()> {
             engine.clear(&CLAUDE)?;
             engine.put(&CLAUDE_OFF, &[])
         }
-    })
+    })?;
+    match on {
+        true => claude_policy::enable(),
+        false => claude_policy::disable(),
+    }
 }
 
 /// 全部删掉，要管理员
 pub fn remove() -> io::Result<()> {
     let engine = Engine::open()?;
-    engine.change(|| {
+    let wfp = engine.change(|| {
         [&FENCE, &CLAUDE, &CLAUDE_OFF]
             .into_iter()
             .try_for_each(|group| engine.clear(group).map(|_| ()))
-    })
+    });
+    let browser = claude_policy::disable();
+    wfp.and(browser)
 }
 
 fn has(group: &Group) -> bool {
@@ -663,9 +701,9 @@ fn has(group: &Group) -> bool {
     })
 }
 
-/// 装过任何一组，不管是哪个版本的
+/// 装过任何一组（含日常浏览器策略），不管是哪个版本的
 pub fn present() -> bool {
-    [&FENCE, &CLAUDE, &CLAUDE_OFF].into_iter().any(has)
+    [&FENCE, &CLAUDE, &CLAUDE_OFF].into_iter().any(has) || claude_policy::present()
 }
 
 /// 这一版的断网保护都在。普通权限就能查，不产生拦截记录
@@ -673,9 +711,9 @@ pub fn installed() -> io::Result<bool> {
     all_in_place(&rules())
 }
 
-/// 拦没拦直连 Claude 的，用户关掉的是假。还没装过，或者是别的版本装的，是空。普通权限就能查
+/// 「Claude防护」开着没有，用户关掉的是假。还没装过，或者是别的版本装的，是空。普通权限就能查
 pub fn claude_blocked() -> Option<bool> {
-    if all_in_place(&claude_rules()).unwrap_or(false) {
+    if all_in_place(&claude_rules()).unwrap_or(false) && claude_policy::ready().unwrap_or(false) {
         return Some(true);
     }
     has(&CLAUDE_OFF).then_some(false)
@@ -1029,7 +1067,7 @@ impl Watch {
     }
 }
 
-/// 请求管理员确认后装上断网保护，`claude` 是连直连 Claude 的也拦，`nets` 是信任的设备。
+/// 请求管理员确认后装上断网保护，`claude` 是连「Claude防护」也一起装上，`nets` 是信任的设备。
 /// 都装好了的不再确认。用户取消时返回 [`Refused::Cancelled`]
 pub fn request_install(cli: &Path, claude: bool, nets: &[Net]) -> Result<(), Refused> {
     let missing = || nets.iter().filter(|net| !trusted(**net).unwrap_or(false));
@@ -1074,7 +1112,7 @@ pub fn request_trust(cli: &Path, net: Net, on: bool) -> Result<(), Refused> {
     elevate(cli, &format!("{word} {net}"), || Ok(trusted(net)? == on))
 }
 
-/// 请求管理员确认后打开或关掉对直连 Claude 的拦截
+/// 请求管理员确认后打开或关掉「Claude防护」
 pub fn request_block_claude(cli: &Path, on: bool) -> Result<(), Refused> {
     if process::current_elevated() {
         return Ok(block_claude(on)?);
@@ -1112,7 +1150,7 @@ mod tests {
         let count = keys.len();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!((keys.len(), count), (17, 17));
+        assert_eq!((keys.len(), count), (25, 25));
     }
 
     /// 不要管理员就能打标记，子进程再启动的程序也带着

@@ -167,7 +167,7 @@ pub struct Settings {
     pub later: Option<PathBuf>,
     /// 测试用：替换断网保护的核对
     pub fence: Option<Fence>,
-    /// 「直连Claude防护」开着没有。用户关掉的是假，没有了是空
+    /// 「Claude防护」开着没有。用户关掉的是假，没有了是空
     pub claude_guard: Arc<dyn Fn() -> Option<bool> + Send + Sync>,
     /// 别的软件给 Claude 桌面应用设的策略里有哪些项
     pub claude_policy: Arc<dyn Fn() -> std::io::Result<Vec<String>> + Send + Sync>,

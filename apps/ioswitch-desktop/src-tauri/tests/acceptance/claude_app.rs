@@ -364,7 +364,7 @@ fn claude_app_cannot_work_in_the_user_folder() {
     assert_eq!(apps.open_ones(), [id]);
 }
 
-/// Cowork 的虚拟机只靠「直连Claude防护」拦直连：没开时不打开，开着时不让关，中途没了马上关掉
+/// Cowork 的虚拟机只靠「Claude防护」拦直连：没开时不打开，开着时不让关，中途没了马上关掉
 #[test]
 fn claude_app_needs_the_direct_guard() {
     let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -378,10 +378,7 @@ fn claude_app_needs_the_direct_guard() {
     let notices = Notices::watch(core);
     let id = apps.add(Platform::Claude, "一号");
     let error = core.open_desktop(&id).unwrap_err();
-    assert!(
-        error.contains("请先在设置里打开「直连Claude防护」"),
-        "{error}"
-    );
+    assert!(error.contains("请先在设置里打开「Claude防护」"), "{error}");
     assert!(apps.open_ones().is_empty() && !apps.dir(&id).join("env.txt").exists());
 
     on.store(true, Ordering::SeqCst);

@@ -78,7 +78,7 @@ pub enum Failed {
     Link,
     /// Claude 桌面应用直接打开了用户目录
     Home,
-    /// 用着的时候「直连Claude防护」没了，关掉了 Claude 桌面应用
+    /// 用着的时候「Claude防护」没了，关掉了 Claude 桌面应用
     Unguarded,
     /// 用着的时候登录成了另一个开着的账号，关掉了后登录的
     Same,

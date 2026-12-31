@@ -124,7 +124,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// 卸载时删掉断网保护和给 Chrome 写的 WebRTC 策略。两样合起来只请求一次管理员确认：
+/// 卸载时删掉断网保护、Claude防护的浏览器策略和给 Chrome 写的 WebRTC 策略。两样合起来只请求一次管理员确认：
 /// 提权的那个带着 `sid`，是策略所属的用户，没写过策略时是 `-`。
 /// 还有程序要靠断网保护时留着规则：规则一删，它们就能直连外网
 fn cleanup(sid: Option<&str>) -> Result<(), Refused> {
@@ -158,7 +158,7 @@ fn cleanup(sid: Option<&str>) -> Result<(), Refused> {
     }
 }
 
-/// 断网保护：`install` 自己请求管理员确认，已经装好的不再确认，加上 `claude` 连直连 Claude 的也拦；
+/// 断网保护：`install` 自己请求管理员确认，已经装好的不再确认，加上 `claude` 连「Claude防护」也一起装；
 /// 后面可以跟信任的设备；`claude on|off` 单独开关这一项；`trust`、`distrust` 改一台设备；`probe` 由带标记的本程序执行，结果看退出码
 fn fence_run(args: &[OsString]) -> ExitCode {
     let exe = std::env::current_exe().unwrap_or_default();

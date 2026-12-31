@@ -181,7 +181,7 @@ impl Core {
         let id = id.to_owned();
         Arc::new(move || {
             if let Some(core) = core.upgrade() {
-                let why = "「直连Claude防护」没有开着".into();
+                let why = "「Claude防护」没有开着".into();
                 core.report_failure(Failed::Unguarded, id.clone(), why);
                 core.raise_app_closed();
             }

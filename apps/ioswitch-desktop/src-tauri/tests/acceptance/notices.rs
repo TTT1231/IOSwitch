@@ -304,7 +304,7 @@ fn notice_stays_quiet_when_the_user_does_it() {
     line.notices.expect(&[]);
 }
 
-/// 「直连Claude防护」被别的程序删掉，没开应用也要说，一次就够。用户自己关掉的不说
+/// 「Claude防护」被别的程序删掉，没开应用也要说，一次就够。用户自己关掉的不说
 #[test]
 fn notice_tells_when_the_direct_guard_disappears() {
     let guard = Arc::new(Mutex::new(Some(true)));
