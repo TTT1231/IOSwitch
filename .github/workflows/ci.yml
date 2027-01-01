@@ -311,7 +311,7 @@ jobs:
     # main 的合并条件认这个名字。Rust 测试跳过时名字会变，不能直接设成条件
     rust-result:
         name: rust result
-        needs: [changes, crates, rust, sandbox]
+        needs: [changes, crates, rust, consent, sandbox]
         if: ${{ always() }}
         runs-on: ubuntu-latest
         steps:
@@ -319,7 +319,8 @@ jobs:
                   CHANGED: ${{ needs.changes.outputs.rust }}
                   CRATES: ${{ needs.crates.result }}
                   DESKTOP: ${{ needs.rust.result }}
+                  CONSENT: ${{ needs.consent.result }}
                   SANDBOX: ${{ needs.sandbox.result }}
               run: |
-                  echo "改了 Rust：$CHANGED，cli & shared rust：$CRATES，desktop rust：$DESKTOP，sandbox：$SANDBOX"
-                  [ "$CHANGED" = false ] || [ "$CRATES $DESKTOP $SANDBOX" = "success success success" ]
+                  echo "改了 Rust：$CHANGED，cli & shared rust：$CRATES，desktop rust：$DESKTOP，admin consent：$CONSENT，sandbox：$SANDBOX"
+                  [ "$CHANGED" = false ] || [ "$CRATES $DESKTOP $CONSENT $SANDBOX" = "success success success success" ]

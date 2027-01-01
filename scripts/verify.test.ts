@@ -71,8 +71,12 @@ test("发布前跑到每个标了 #[ignore] 的用例，只能在 CI 上跑的�
         );
     assert.ok(ignored.length > 10);
     const filters = release.flatMap(step => /(\w+) -- --ignored$/.exec(step)?.[1] ?? []);
-    // 会改注册表、系统时区，删掉断网保护、安装真实应用的只在 CI 跑；uac_child 由 elevation 的用例启动
-    const missed = ignored.filter(name => !/^(?:autorun|fence|real_install|sandbox|system_zone|uac_child)_/.test(name));
+    // 会改注册表、系统时区，删掉断网保护、安装真实应用的只在 CI 跑；elevation 和商店版 PowerShell 的也在 CI 跑，
+    // uac_child 由 elevation 的用例启动
+    const missed = ignored.filter(
+        name =>
+            !/^(?:autorun|elevation|fence|real_install|sandbox|system_zone|terminal_cli_store|uac_child)_/.test(name),
+    );
     assert.deepEqual(
         missed.filter(name => !filters.some(filter => name.includes(filter))),
         [],
@@ -80,14 +84,9 @@ test("发布前跑到每个标了 #[ignore] 的用例，只能在 CI 上跑的�
 });
 
 test("命令行和共享模块加上要真窗口、UAC 和本机服务的用例，以及打包", () => {
-    assert.deepEqual(plan(["apps/ioswitch-cli/src/helper.rs"]), [
-        "pnpm test:rust store_powershell -- --ignored",
-        "pnpm test:rust windows_terminal -- --ignored",
-    ]);
-    assert.deepEqual(plan(["crates/ioswitch-terminal/src/process.rs"]), [
-        "pnpm test:rust store_powershell -- --ignored",
-        "pnpm test:rust elevation -- --ignored",
-    ]);
+    assert.deepEqual(plan(["apps/ioswitch-cli/src/helper.rs"]), ["pnpm test:rust windows_terminal -- --ignored"]);
+    // 管理员确认和商店版 PowerShell 由 CI 测
+    assert.deepEqual(plan(["crates/ioswitch-terminal/src/process.rs"]), []);
     assert.deepEqual(plan([`${tauri}src/terminals.rs`]), ["pnpm test:rust windows_terminal -- --ignored"]);
     assert.deepEqual(plan(["crates/ioswitch-terminal/src/shell.rs"]), []);
     assert.deepEqual(plan(["crates/ioswitch-terminal/src/pipe.rs", "apps/ioswitch-cli/src/path.rs"]), [

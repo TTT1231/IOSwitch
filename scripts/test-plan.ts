@@ -16,7 +16,6 @@ const e2e = `${tauri}tests/e2e/`;
 /** 按这个顺序跑：快的在前，抢焦点、弹 UAC 和打包放最后。 */
 const steps = [
     "pnpm verify:claude-exes",
-    "pnpm test:rust store_powershell -- --ignored",
     "pnpm test:rust windows_terminal -- --ignored",
     "pnpm test:rust chatgpt_real -- --ignored",
     "pnpm test:rust antigravity_real -- --ignored",
@@ -29,7 +28,6 @@ const steps = [
     "pnpm test:e2e:rules",
     "pnpm test:e2e:smoke",
     "pnpm test:e2e:desktop",
-    "pnpm test:rust elevation -- --ignored",
     "pnpm -C apps/ioswitch-desktop bundle",
     browser,
     "pnpm test:e2e",
@@ -52,13 +50,6 @@ const rules: [RegExp, Step[]][] = [
             `^apps/ioswitch-cli/src/(?:helper|ctrl)\\.rs$|^${net}(?:terminal|window)\\.rs$|^${tauri}src/terminals\\.rs$|^${tauri}tests/acceptance/windows\\.rs$`,
         ),
         ["pnpm test:rust windows_terminal -- --ignored"],
-    ],
-    // 受管终端的作业和断网标记。商店版 PowerShell 和普通 Shell 不一样，CI 的机器没有装
-    [
-        new RegExp(
-            `^apps/ioswitch-cli/src/helper\\.rs$|^${net}(?:terminal|process)\\.rs$|^crates/ioswitch-terminal/src/(?:process|fence)\\.rs$`,
-        ),
-        ["pnpm test:rust store_powershell -- --ignored"],
     ],
     // 真的 ChatGPT 和 Antigravity：登录页、停止和外面打开的。CI 没有装，那里用 Edge 代替测流程
     [
@@ -90,11 +81,6 @@ const rules: [RegExp, Step[]][] = [
             `^${tauri}src/(?:claude|outside)\\.rs$|^${net}desktop\\.rs$|^${tauri}tests/acceptance/claude_app\\.rs$|^apps/ioswitch-cli/src/(?:claude|vscode)\\.rs$|^crates/ioswitch-terminal/src/(?:claude|vscode)\\.rs$`,
         ),
         ["pnpm test:rust claude_real -- --ignored"],
-    ],
-    // 核对对方权限
-    [
-        /^crates\/ioswitch-terminal\/src\/process\.rs$|^apps\/ioswitch-cli\/src\/client\.rs$/,
-        ["pnpm test:rust elevation -- --ignored"],
     ],
     // 管道的创建
     [
