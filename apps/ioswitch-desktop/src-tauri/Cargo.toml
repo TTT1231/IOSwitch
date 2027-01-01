@@ -22,6 +22,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 base64 = "0.23"
 getrandom = "0.3"
+ioswitch-log = { path = "../../../crates/ioswitch-log" }
 ioswitch-terminal = { path = "../../../crates/ioswitch-terminal" }
 regex = "1"
 ring = "0.17"

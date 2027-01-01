@@ -196,7 +196,9 @@ numbers!(u8 u16 u32 u64 u128 usize i32 i64);
 /// 写之前的一条日志。名字和说明用英文
 #[derive(Clone, Debug)]
 pub struct Event {
-    at: SystemTime,
+    pub(crate) at: SystemTime,
+    /// 合并了多次时，最后一次的时间
+    last: Option<SystemTime>,
     /// 事件不是现在发生的，要另外写明什么时候采集到的
     past: bool,
     offset: Option<UtcOffset>,
@@ -232,6 +234,7 @@ impl Event {
     ) -> Self {
         Self {
             at: SystemTime::now(),
+            last: None,
             past: false,
             // IOSwitch 会改 Windows 的时区，每条都现查
             offset: UtcOffset::current_local_offset().ok(),
@@ -327,6 +330,29 @@ impl Event {
         self
     }
 
+    /// 除了时间和次数都一样的，算同一件事
+    pub(crate) fn kind(&self) -> String {
+        format!(
+            "{:?}",
+            (
+                (self.category, self.level, self.component, self.name),
+                (&self.operation, &self.profile, &self.application),
+                (self.outcome, &self.error, self.safety, self.self_test),
+                &self.details,
+            )
+        )
+    }
+
+    /// 从这一次起一共发生了多少次，最后一次在什么时候
+    pub(crate) fn total(mut self, count: u64, last: SystemTime) -> Self {
+        self.last = Some(last);
+        self.count(count)
+    }
+
+    pub(crate) fn times(&self) -> u64 {
+        self.count.unwrap_or(1)
+    }
+
     /// 大约占多少内存
     pub(crate) fn weight(&self) -> usize {
         let details = self.details.values().map(|value| value.weight() + 32);
@@ -351,6 +377,7 @@ impl Event {
         let line = Line {
             schema_version: 1,
             timestamp: stamp(self.at),
+            last_seen: self.last.map(stamp),
             collected_at: self.past.then(|| stamp(SystemTime::now())),
             utc_offset: self.offset.map(|offset| {
                 let (hours, minutes, _) = offset.as_hms();
@@ -401,6 +428,8 @@ pub(crate) struct Origin<'a> {
 struct Line<'a> {
     schema_version: u8,
     timestamp: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_seen: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     collected_at: Option<String>,
     utc_offset: Option<String>,

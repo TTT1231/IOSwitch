@@ -24,11 +24,12 @@ use ioswitch_desktop_lib::{
     app::{Core, ShellId, ShellPatch},
     network::{
         App, ControllerProbe, Endpoint, Error, Host, Manager, Profile, Settings, Shell, Stall,
-        Status, clash::ClashConfig, ipcheck, render,
+        Status, clash::ClashConfig, ipcheck, observe, render,
     },
     proxies::ProxyInfo,
     terminals::{self, Finder, Window},
 };
+use ioswitch_log::{Log, Options};
 use ioswitch_terminal::{lan::Net, process::Refused};
 use serde_json::{Value as Json, json};
 use serde_yaml_ng::Value as Yaml;
@@ -147,6 +148,7 @@ impl World {
         let ports: Json = serde_json::from_str(&line).expect("模拟服务没有启动");
 
         let mut settings = Settings::new(core(), dir.join("run"), dir.join("core.log"));
+        settings.log = Log::start(Options::new(dir.join("logs")));
         settings.exit_url = "https://exit.test/ip".into();
         settings.exit_ca = Some(cert().1.clone());
         settings.hide_console = true;
@@ -202,6 +204,33 @@ impl World {
             let (took, running) = (start.elapsed(), alive(self.mock.id()));
             panic!("模拟服务没有响应：{error}，状态 {code}，用时 {took:?}，进程还在 {running}")
         })
+    }
+
+    /// 内核到目前为止的输出
+    fn core_log(&self) -> String {
+        fs::read_to_string(self.dir.join("core.log")).unwrap()
+    }
+
+    /// 写进网络日志的事件
+    fn logged(&self, name: &str) -> Vec<Json> {
+        assert!(self.settings.log.flush(Duration::from_secs(20)));
+        let text = self.log_files().concat();
+        let events = text.lines().map(|line| serde_json::from_str(line).unwrap());
+        events.filter(|line: &Json| line["event"] == name).collect()
+    }
+
+    /// 全部日志文件的内容
+    fn log_files(&self) -> Vec<String> {
+        let list = |dir: &Path| -> Vec<PathBuf> {
+            let entries = fs::read_dir(dir).into_iter().flatten();
+            entries.map(|entry| entry.unwrap().path()).collect()
+        };
+        let folders = list(&self.dir.join("logs"));
+        let files = folders.iter().filter(|dir| dir.is_dir());
+        files
+            .flat_map(|dir| list(dir))
+            .map(|file| fs::read_to_string(file).unwrap())
+            .collect()
     }
 
     fn saw(&self, kind: &str, text: &str) -> bool {
@@ -276,7 +305,7 @@ impl World {
 
     /// `host` 是入口的本机地址，终端和网页版各一个
     fn rejected_by(&self, host: &str, at: Endpoint, url: &str, target: &str) {
-        let read = || fs::read_to_string(&self.settings.log_file).unwrap();
+        let read = || self.core_log();
         let before = read().len();
         let (code, body) = via_host(host, at, url);
         assert!(
@@ -828,7 +857,7 @@ fn subscription_live_updates_keep_isp_and_doh_on_chain() {
             "更新后 DoH 未走新中转：{routes:?}"
         );
         assert!(!world.saw("subscription", "unexpected"));
-        let log = fs::read_to_string(&world.settings.log_file).unwrap();
+        let log = world.core_log();
         let direct: Vec<_> = log
             .lines()
             .filter(|line| line.contains("using DIRECT"))
@@ -899,11 +928,7 @@ fn subscription_failure_never_bypasses_relay_or_switches_to_similar_name() {
             &format!("recover-{state}.biz.test"),
         );
     }
-    assert!(
-        !fs::read_to_string(&world.settings.log_file)
-            .unwrap()
-            .contains("private-test-path")
-    );
+    assert!(!world.core_log().contains("private-test-path"));
     assert_eq!(manager.state().endpoint.unwrap().core_pid, at.core_pid);
 }
 
@@ -1003,13 +1028,13 @@ fn subscription_status_reports_failure_until_next_success() {
     manager.stop().unwrap();
     assert!(manager.state().subscriptions.is_empty());
     // 停止后仍能查到历史，且不含订阅地址
-    let log =
-        fs::read_to_string(world.settings.log_file.with_file_name("subscription.log")).unwrap();
+    let failed = world.logged("subscription_refresh_failed");
     assert!(
-        log.contains("更新失败 class=http_503") && log.contains("更新成功"),
-        "{log}"
+        failed.iter().any(|line| line["error_code"] == "http_503"),
+        "{failed:?}"
     );
-    assert!(!log.contains("private-test-path"));
+    assert!(!world.logged("subscription_refreshed").is_empty());
+    assert!(!world.log_files().concat().contains("private-test-path"));
 }
 
 /// 机场的节点名常带括号、横线等符号，内核和底稿都要准确选中它
@@ -1206,6 +1231,10 @@ impl World {
                 let text = fs::read_to_string(&path).unwrap();
                 assert_no_address(&text);
             }
+        }
+        assert!(self.settings.log.flush(Duration::from_secs(20)));
+        for text in self.log_files() {
+            assert_no_address(&text);
         }
     }
 
@@ -1462,8 +1491,9 @@ fn proxies_download_directly_and_keep_old_nodes_on_failure() {
     assert!(now.failure.is_none() && now.updated > first.updated);
     assert_eq!(now.nodes[0].name, "乙");
 
-    let log = fs::read_to_string(world.dir.join("subscription.log")).unwrap();
-    assert!(log.contains("class=timeout") && log.contains("更新成功"));
+    let tried = world.logged("subscription_downloaded");
+    assert!(tried.iter().any(|line| line["error_code"] == "timeout"));
+    assert!(tried.iter().any(|line| line["result"] == "success"));
     world.assert_logs_clean();
 }
 
@@ -1611,8 +1641,9 @@ fn proxies_address_failures_leave_nothing_and_keep_old_nodes() {
         assert_eq!(own["updated"].as_u64(), before.updated, "{case}");
         assert_snapshot_clean(&core);
     }
-    let log = fs::read_to_string(world.dir.join("subscription.log")).unwrap();
-    assert_eq!(log.matches("更新失败").count(), cases.len(), "{log}");
+    let tried = world.logged("subscription_downloaded");
+    let failed = tried.iter().filter(|line| line["result"] == "failed");
+    assert_eq!(failed.count(), cases.len(), "{tried:?}");
     world.assert_logs_clean();
 }
 
@@ -3673,9 +3704,7 @@ fn subscription_can_supply_the_exit_itself_and_refresh_expired_cache() {
         local_port,
         peer: (Ipv4Addr::LOCALHOST, at.proxy_port).into(),
     }];
-    assert!(
-        ioswitch_desktop_lib::network::observe::profile_request(&log, "exit.test", &rows).is_some()
-    );
+    assert!(observe::profile_request(&log, "exit.test", &rows).is_some());
     assert!(
         world.running_config()["proxies"]
             .as_sequence()
@@ -3788,7 +3817,7 @@ fn added(before: &Json, after: &Json, kind: &str) -> Vec<String> {
 #[test]
 fn generated_config_is_complete() {
     let world = World::new();
-    let settings = Settings::new(core(), world.dir.join("run"), world.dir.join("core.log"));
+    let settings = Settings::new(core(), world.dir.join("run"), None);
     let text = render(
         &settings,
         &world.profile("A"),
@@ -4201,6 +4230,49 @@ fn exit_mismatch_blocks_launch() {
     world.app_dumps("app");
 }
 
+/// 正式使用时访问了什么都不写盘，连不上时只写类别和次数。验收附着到桌面时从管理接口看线路
+#[test]
+fn logs_never_name_the_sites_visited() {
+    let mut world = World::new();
+    world.settings.core_output = None;
+    let manager = Manager::new(world.settings.clone());
+    let at = activate(&manager, &world.profile("A"), &[]);
+    let routes = world.dir.join("routes.txt");
+    observe::follow(at, &world.secret(), &routes).unwrap();
+    assert_eq!(via(at, "http://private-ok.biz.test/").1, "via-upstream");
+    world.control("socks=off");
+    for _ in 0..5 {
+        let _ = via(at, "http://private-down.biz.test/");
+    }
+    let seen = || fs::read_to_string(&routes).unwrap();
+    assert!(
+        wait(
+            || seen().contains("private-ok.biz.test:80 match Match using profile-proxy")
+                && seen().contains("private-down.biz.test:80")
+        ),
+        "{}",
+        seen()
+    );
+    assert!(wait(|| !world.logged("connection_failed").is_empty()));
+    manager.stop().unwrap();
+    assert!(world.settings.log.close(Duration::from_secs(20)));
+    let failed = world.logged("connection_failed");
+    assert!(
+        failed
+            .iter()
+            .all(|line| line["details"]["route"] == "profile"),
+        "{failed:?}"
+    );
+    let times = failed
+        .iter()
+        .map(|line| line["observed_count"].as_u64().unwrap_or(1));
+    assert!(times.sum::<u64>() >= 5, "{failed:?}");
+    assert!(failed.len() < 5, "没有合并：{failed:?}");
+    let all = world.log_files().concat();
+    assert!(!all.contains("private-") && !all.contains("biz.test"));
+    assert!(!world.dir.join("core.log").exists());
+}
+
 /// 首次出口探测失败但重试成功：激活成功，首次失败与重试结果都保留在诊断日志里
 #[test]
 fn exit_probe_first_failure_is_logged() {
@@ -4224,22 +4296,18 @@ fn exit_probe_first_failure_is_logged() {
         .filter(|target| target.as_str() == "exit.test:443")
         .count();
     assert!(exit_hits >= 2, "首次失败后没有真正重试：{events}");
-    let log = fs::read_to_string(&world.settings.probe_log_file).unwrap_or_default();
-    let lines: Vec<_> = log.lines().collect();
-    assert_eq!(lines.len(), 2, "出口探测日志不符合预期：{log}");
-    assert!(
-        lines[0].contains("stage=激活")
-            && lines[0].contains("attempt=首次")
-            && lines[0].contains("失败"),
-        "{log}"
-    );
-    assert!(
-        lines[1].contains("stage=激活")
-            && lines[1].contains("attempt=重试")
-            && lines[1].contains("成功"),
-        "{log}"
-    );
-    assert!(!log.contains(&world.secret()), "出口探测日志包含密钥");
+    let failed = world.logged("exit_check_attempt_failed");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["details"]["stage"], "activation");
+    assert_eq!(failed[0]["details"]["attempt"], 1);
+    let recovered = world.logged("exit_check_recovered");
+    assert_eq!(recovered.len(), 1, "{recovered:?}");
+    // 同一次激活的几步能连起来
+    let begun = &world.logged("profile_activation_started")[0];
+    let done = &world.logged("profile_activated")[0];
+    assert!(begun["operation_id"].is_string());
+    assert_eq!(begun["operation_id"], done["operation_id"]);
+    assert!(!world.log_files().concat().contains(&world.secret()));
     world.app_dumps("app");
 }
 
@@ -4265,19 +4333,23 @@ fn exit_probe_double_failure_reports_both_attempts() {
         2,
         "两次尝试没有都到达模拟服务"
     );
-    let log = fs::read_to_string(&world.settings.probe_log_file).unwrap_or_default();
-    assert_eq!(log.lines().count(), 2, "出口探测日志不符合预期：{log}");
+    let attempts: Vec<_> = world
+        .logged("exit_check_attempt_failed")
+        .iter()
+        .map(|line| line["details"]["attempt"].as_u64())
+        .collect();
+    assert_eq!(attempts, [Some(1), Some(2)]);
+    // 停在哪一步、之前走过哪几步都在，用故障编号连起来
+    let failed = &world.logged("profile_activation_failed")[0];
+    assert_eq!(failed["details"]["stage"], "exit_check");
+    assert_eq!(failed["error_code"], "exit_check_failed");
+    let stages = world.logged("profile_activation_stage");
     assert!(
-        log.lines().any(|line| {
-            line.contains("stage=激活") && line.contains("attempt=首次") && line.contains("失败")
-        }),
-        "{log}"
-    );
-    assert!(
-        log.lines().any(|line| {
-            line.contains("stage=激活") && line.contains("attempt=重试") && line.contains("失败")
-        }),
-        "{log}"
+        stages
+            .iter()
+            .any(|line| line["details"]["stage"] == "core_verify"
+                && line["incident_id"] == failed["incident_id"]),
+        "{stages:?}"
     );
     let state = manager.state();
     assert_eq!(state.status, Status::Failed);
@@ -4911,9 +4983,7 @@ fn secret_is_not_exposed() {
     }
     assert!(!format!("{dumps:?}").contains(&secret), "应用环境包含密钥");
     assert!(
-        !fs::read_to_string(&world.settings.log_file)
-            .unwrap()
-            .contains(&secret),
+        !world.core_log().contains(&secret) && !world.log_files().concat().contains(&secret),
         "日志包含密钥"
     );
     assert!(
@@ -4958,9 +5028,11 @@ fn opening_closes_the_data_directory_to_other_accounts() {
 
     let core = Core::open(data.clone(), None, None, world.settings.clone()).unwrap();
     core.set_ipapi_key("0123456789abcdef").unwrap();
-    for path in ["", "logs", "logs/mihomo.log", "profiles.json"] {
+    for path in ["", "logs", "profiles.json"] {
         assert_eq!(count(path), 2, "{path} 别的账户也能访问");
     }
+    // 已有的日志在后台收紧
+    assert!(wait(|| count("logs/mihomo.log") == 2));
 }
 
 // ---- 路由与 DNS ----
@@ -5401,7 +5473,7 @@ fn lan_devices_are_asked_about_once() {
     assert_eq!(asked(), None);
 
     assert_ne!(via(at, &url).1, "lan");
-    let log = || fs::read_to_string(&world.settings.log_file).unwrap();
+    let log = || world.core_log();
     assert!(
         wait(|| asked() == Some(ip.to_string())),
         "没有问：{}",
@@ -6181,10 +6253,11 @@ fn runtime_exit_change_stops_profile() {
 
     // 检测服务暂时不可用不算出口变化，应用继续运行
     world.control("exit=none");
-    assert!(wait(|| {
-        fs::read_to_string(&world.settings.probe_log_file)
-            .is_ok_and(|log| log.matches("stage=运行期 attempt=重试 失败").count() >= 2)
-    }));
+    let asked = exit_requests(&world);
+    assert!(wait(|| exit_requests(&world) >= asked + 4));
+    assert!(wait(|| !world
+        .logged("exit_check_attempt_failed")
+        .is_empty()));
     assert_eq!(manager.state().status, Status::Running);
     assert!(alive(at.core_pid) && pids.iter().all(|pid| alive(*pid)));
 
@@ -6198,6 +6271,22 @@ fn runtime_exit_change_stops_profile() {
     assert!(state.endpoint.is_none() && state.exit_ip.is_none());
     assert!(wait(|| !pids.iter().any(|pid| alive(*pid))));
     assert_eq!(cores(), NONE);
+    let changed = &world.logged("exit_changed")[0]["details"];
+    assert_eq!(changed["expected_ip"], EXIT);
+    assert_eq!(changed["actual_ip"], "198.51.100.7");
+    assert!(wait(|| !world
+        .logged("profile_stopped_by_failure")
+        .is_empty()));
+    let stopped = &world.logged("profile_stopped_by_failure")[0];
+    assert_eq!(stopped["error_code"], "exit_changed");
+    assert!(stopped["details"]["core_exit_code"].is_null());
+}
+
+/// 经节点发出的出口请求有多少次
+fn exit_requests(world: &World) -> usize {
+    let targets = event_names(&world.control(""), "socks");
+    let same = targets.iter().filter(|target| *target == "exit.test:443");
+    same.count()
 }
 
 /// 平时隔很久才查一次出口，查不到之后很快再查，才能及时提示节点连不上
@@ -6210,12 +6299,9 @@ fn runtime_exit_is_checked_again_soon_after_a_failure() {
     activate(&manager, &world.profile("A"), &[]);
     let started = Instant::now();
     world.control("exit=none");
-    let failed = |count: usize| {
-        wait(|| {
-            fs::read_to_string(&world.settings.probe_log_file)
-                .is_ok_and(|log| log.matches("stage=运行期 attempt=重试 失败").count() >= count)
-        })
-    };
+    // 每次查不到都会重试一次
+    let asked = exit_requests(&world);
+    let failed = |count: usize| wait(|| exit_requests(&world) >= asked + 2 * count);
     assert!(failed(1), "没有定时查出口");
     assert!(started.elapsed() >= Duration::from_secs(5), "查得太早");
     let first = Instant::now();

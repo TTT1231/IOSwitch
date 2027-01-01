@@ -17,6 +17,8 @@ use crate::{
 /// 写不进去时再试几次，隔多久。杀毒软件常会占住刚写过的文件一小会
 const TRIES: u32 = 3;
 const PAUSE: Duration = Duration::from_millis(200);
+/// 最多同时合并多少种重复的事件，再多的逐条记
+const KINDS: usize = 256;
 
 pub struct Options {
     dir: PathBuf,
@@ -32,6 +34,8 @@ pub struct Options {
     after: Duration,
     /// 同一种故障隔多久才再存一次细节
     quiet: Duration,
+    /// 反复出现的同一件事隔多久写一条合计
+    merge: Duration,
     /// 磁盘剩余空间低于这么多字节时先不写
     spare: u64,
     free: fn(&Path) -> io::Result<u64>,
@@ -48,6 +52,7 @@ impl Options {
             memory: 4 * 1024 * 1024,
             after: Duration::from_secs(30),
             quiet: Duration::from_secs(10 * 60),
+            merge: Duration::from_secs(5 * 60),
             spare: 512 * 1024 * 1024,
             free: file::free,
         }
@@ -82,6 +87,7 @@ struct State {
     ring: Ring,
     capture: Option<Capture>,
     recent: HashMap<(&'static str, &'static str), (Instant, Id)>,
+    repeats: HashMap<String, Repeat>,
     lost: Option<Lost>,
     busy: bool,
     phase: Phase,
@@ -103,6 +109,15 @@ struct Entry {
 struct Capture {
     incident: Id,
     began: Instant,
+}
+
+/// 已经写过一条的事件，之后又出现的先记数
+struct Repeat {
+    since: Instant,
+    /// 还没写的次数、其中第一次和最后一次
+    count: u64,
+    first: Event,
+    last: SystemTime,
 }
 
 /// 没能写进文件的
@@ -184,7 +199,7 @@ impl State {
         if self.queue.len() < limit {
             self.queue.push_back(entry);
         } else {
-            self.lose(1, "log_queue_overflow".into());
+            self.lose(entry.event.times(), "log_queue_overflow".into());
         }
     }
 
@@ -226,6 +241,22 @@ impl State {
         self.queue.push_back(entry);
     }
 
+    /// 到时间的重复事件写一条合计。这段时间没再出现的，下次出现时当作新的
+    fn settle(&mut self, merge: Duration, limit: usize) {
+        let closing = self.phase != Phase::Open;
+        let over = |_: &String, repeat: &mut Repeat| closing || repeat.since.elapsed() >= merge;
+        let over: Vec<_> = self.repeats.extract_if(over).collect();
+        for (kind, mut repeat) in over {
+            if repeat.count == 0 {
+                continue;
+            }
+            self.push(repeat.first.clone().total(repeat.count, repeat.last), limit);
+            repeat.count = 0;
+            repeat.since = Instant::now();
+            self.repeats.insert(kind, repeat);
+        }
+    }
+
     fn idle(&self) -> bool {
         self.queue.is_empty() && self.saved.is_empty() && !self.busy
     }
@@ -265,6 +296,7 @@ impl Log {
                 },
                 capture: None,
                 recent: HashMap::new(),
+                repeats: HashMap::new(),
                 lost: None,
                 busy: false,
                 phase,
@@ -294,6 +326,36 @@ impl Log {
                 return;
             };
             event.incident = Some(capture.incident.clone());
+        }
+        state.push(event, options.queue);
+        drop(state);
+        self.0.wake.notify_one();
+    }
+
+    /// 记一件可能反复出现的事。第一次马上写，之后一样的合起来，隔一阵写一条，带着次数
+    pub fn repeat(&self, event: Event) {
+        let options = &self.0.options;
+        let mut state = self.0.lock();
+        if state.phase != Phase::Open {
+            return;
+        }
+        let kind = event.kind();
+        if let Some(repeat) = state.repeats.get_mut(&kind) {
+            repeat.last = event.at;
+            if repeat.count == 0 {
+                repeat.first = event;
+            }
+            repeat.count += 1;
+            return;
+        }
+        if state.repeats.len() < KINDS {
+            let repeat = Repeat {
+                since: Instant::now(),
+                count: 0,
+                last: event.at,
+                first: event.clone(),
+            };
+            state.repeats.insert(kind, repeat);
         }
         state.push(event, options.queue);
         drop(state);
@@ -409,7 +471,8 @@ impl Shared {
                         state.lose(later.count, later.reason);
                     }
                 }
-                state.lose(batch.len() as u64, reason);
+                let left = batch.iter().map(|entry| entry.event.times()).sum();
+                state.lose(left, reason);
             }
             state.busy = false;
             if closing && state.idle() {
@@ -430,6 +493,7 @@ impl Shared {
         let mut state = self.lock();
         loop {
             state.finish(after);
+            state.settle(self.options.merge, self.options.queue);
             let closing = state.phase != Phase::Open;
             if closing || !state.queue.is_empty() || !state.saved.is_empty() {
                 let mut batch = VecDeque::from(mem::take(&mut state.saved));
@@ -437,10 +501,15 @@ impl Shared {
                 state.busy = true;
                 return (batch, state.lost.take(), closing);
             }
-            let left = state
+            let capture = state
                 .capture
                 .as_ref()
                 .map(|capture| after.saturating_sub(capture.began.elapsed()));
+            let repeats = state.repeats.values();
+            let left = repeats
+                .map(|repeat| self.options.merge.saturating_sub(repeat.since.elapsed()))
+                .chain(capture)
+                .min();
             state = match left {
                 Some(left) => match self.wake.wait_timeout(state, left) {
                     Ok((state, _)) => state,
@@ -603,6 +672,45 @@ mod tests {
         assert_eq!(sequences, [Some(1), Some(2), Some(3)]);
         lines.retain(|line| line["operation_id"] == operation.as_str());
         assert_eq!(names(&lines), ["begin", "end"]);
+    }
+
+    #[test]
+    fn repeats_are_merged_without_losing_count() {
+        let dir = Dir::new();
+        let log = Log::start(Options {
+            merge: Duration::from_millis(300),
+            ..dir.options()
+        });
+        let failed = |code| event(Level::Warn, "failed").code(code);
+        for _ in 0..100 {
+            log.repeat(failed("timeout"));
+        }
+        log.repeat(failed("refused"));
+        // 第一次马上就写，种类不同的各写各的
+        assert!(log.flush(LONG));
+        let lines = dir.read(Category::Network);
+        assert!(lines.len() >= 2, "{lines:?}");
+        assert!(lines[0].get("observed_count").is_none());
+        // 之后没有新的也会自己写合计
+        let total = |lines: &[Json]| {
+            let same = lines.iter().filter(|line| line["error_code"] == "timeout");
+            same.map(|line| line["observed_count"].as_u64().unwrap_or(1))
+                .sum::<u64>()
+        };
+        let end = Instant::now() + LONG;
+        while total(&dir.read(Category::Network)) < 100 {
+            assert!(Instant::now() < end, "没有写合计");
+            thread::sleep(Duration::from_millis(20));
+        }
+        // 停止时不丢还没写的
+        log.repeat(failed("timeout"));
+        log.repeat(failed("timeout"));
+        assert!(log.close(LONG));
+        let lines = dir.read(Category::Network);
+        assert_eq!(total(&lines), 102);
+        assert!(lines.len() < 10, "没有合并：{}", lines.len());
+        let mut merged = lines.iter().filter(|it| it["observed_count"].is_u64());
+        assert!(merged.all(|line| line["last_seen"].is_string()));
     }
 
     #[test]

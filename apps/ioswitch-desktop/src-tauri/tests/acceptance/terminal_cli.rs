@@ -1745,11 +1745,7 @@ fn uac_child_admin_desktop() {
     };
     let data = PathBuf::from(data);
     fs::create_dir_all(&data).unwrap();
-    let settings = Settings::new(
-        data.join("mihomo.exe"),
-        data.join("run"),
-        data.join("core.log"),
-    );
+    let settings = Settings::new(data.join("mihomo.exe"), data.join("run"), None);
     let core = Core::open(data.clone(), None, None, settings).unwrap();
     let server = ipc::start(
         core.clone(),
@@ -2171,8 +2167,8 @@ setTimeout(() => process.exit(), 60000);
             .count()
     };
     let refused = || {
-        fs::read_to_string(&world.settings.log_file)
-            .unwrap()
+        world
+            .core_log()
             .lines()
             .filter(|line| line.contains("early") && line.contains("using REJECT"))
             .count()

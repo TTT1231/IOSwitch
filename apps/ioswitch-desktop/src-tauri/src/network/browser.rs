@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ioswitch_log::{Event, Id, Level};
 use ioswitch_terminal::{
     links,
     process::{Suspended, spawn_detached},
@@ -29,9 +30,9 @@ use super::{
     Error, Kind, ManagedChild, RunningApp, Shared, Stage, Status, desktop,
     instance::Ticket,
     ipcheck::IpCheck,
-    lock, next_instance,
+    journal, lock, next_instance,
     process::{self, Job},
-    profile_env, record_probe,
+    profile_env,
 };
 use crate::accounts::Platform;
 use crate::browser::{
@@ -186,6 +187,17 @@ impl Environment {
     }
 }
 
+fn unopened(launch: &Launch) -> Error {
+    problem(&format!("{} 没能打开，请重试", launch.browser.name()))
+}
+
+/// 是哪个浏览器、哪个账号。只写账号的编号
+fn about(launch: &Launch, event: Event) -> Event {
+    event
+        .detail("browser", launch.browser.name())
+        .detail("account", Id::parse(&launch.account))
+}
+
 impl Shared {
     pub(super) fn open_browser(self: &Arc<Self>, launch: &Launch) -> Result<(), Error> {
         let end = Instant::now() + LINK_WAIT;
@@ -201,7 +213,9 @@ impl Shared {
                 }
                 // 正在打开的不重复启动。终端里来的网页等它打开，不能丢
                 Reserved::Busy if launch.link.is_none() => return Ok(()),
-                Reserved::Busy if Instant::now() >= end => return Err(self.broken(launch)),
+                Reserved::Busy if Instant::now() >= end => {
+                    return Err(self.broken(launch, "still_opening", None));
+                }
                 Reserved::Busy => thread::sleep(Duration::from_millis(100)),
             }
         };
@@ -244,7 +258,7 @@ impl Shared {
                 self.check_browser(&ticket, launch, &data, &args, language, timezone.as_deref())?;
             fresh |= first;
             let measured = report.exit().ok_or_else(|| {
-                self.record_check(launch, report.exit_problem());
+                self.record_check(launch, report.exit_problem(), |event| event);
                 problem(UNKNOWN_EXIT)
             })?;
             if measured != exit {
@@ -302,7 +316,7 @@ impl Shared {
         args.extend(launch.link.iter().map(OsString::from));
         let env = without_compat(std::env::vars_os().collect());
         job.start(|| spawn_detached(&launch.program, &args, &env))
-            .map_err(|_| self.broken(launch))?;
+            .map_err(|error| self.broken(launch, "add_page", Some(&error)))?;
         window::focus(&browser_pids(job, &launch.program));
         self.raise_browser(launch, job);
         Ok(())
@@ -374,7 +388,10 @@ impl Shared {
                 Reserved::Busy
             });
         }
-        let job = session.apps.reserve().map_err(|_| self.broken(launch))?;
+        let job = session
+            .apps
+            .reserve()
+            .map_err(|error| self.broken(launch, "reserve", Some(&error)))?;
         let id = next_instance();
         session.fenced = true;
         session.children.push(RunningApp {
@@ -400,19 +417,32 @@ impl Shared {
         Ok(Reserved::New(ticket, port))
     }
 
-    fn broken(&self, launch: &Launch) -> Error {
-        problem(&format!("{} 没能打开，请重试", launch.browser.name()))
+    /// 界面上都说没能打开，停在哪一步、系统报了什么错写在日志里
+    fn broken(&self, launch: &Launch, stage: &'static str, error: Option<&io::Error>) -> Error {
+        let failed = journal::event(
+            Level::Error,
+            "web",
+            "web_open_failed",
+            "A browser could not be opened",
+        );
+        let failed = error.into_iter().fold(failed, Event::error);
+        self.settings
+            .log
+            .record(about(launch, failed).detail("stage", stage));
+        unopened(launch)
     }
 
-    /// 核对没通过的原因写进出口日志，不写账号名称
-    fn record_check(&self, launch: &Launch, reason: &str) {
-        let name = launch.browser.name();
-        record_probe(
-            &self.settings,
-            "网页版核对",
-            name,
-            &format!("失败：{reason}"),
+    /// 核对没通过的原因写进日志。`more` 补上这种原因才有的细节
+    fn record_check(&self, launch: &Launch, code: &'static str, more: impl FnOnce(Event) -> Event) {
+        let failed = journal::event(
+            Level::Warn,
+            "web",
+            "web_check_failed",
+            "A browser was not opened because its check did not pass",
         );
+        self.settings
+            .log
+            .record(more(about(launch, failed).code(code)));
     }
 
     /// 档案现在确认的出口
@@ -510,7 +540,8 @@ impl Shared {
         let restored = data.after_check(before).map_err(unusable);
         let report = result?;
         restored?;
-        if !ticket.renew_job().map_err(|_| self.broken(launch))? {
+        let renewed = ticket.renew_job();
+        if !renewed.map_err(|error| self.broken(launch, "renew_job", Some(&error)))? {
             return Err(problem(CHANGED));
         }
         Ok((report, fresh, menu))
@@ -523,7 +554,8 @@ impl Shared {
         args: &[OsString],
         plan: &Plan<'_>,
     ) -> Result<Report, Error> {
-        let page = Page::open(plan).map_err(|_| self.broken(launch))?;
+        let page =
+            Page::open(plan).map_err(|error| self.broken(launch, "check_page", Some(&error)))?;
         let command = self
             .command(
                 ticket,
@@ -541,8 +573,9 @@ impl Shared {
         let child = ticket
             .with(|_| ticket.job().start(command))
             .ok_or_else(|| problem(CHANGED))?
-            .map_err(|_| self.broken(launch))?;
-        let end = Instant::now() + self.settings.browser.check;
+            .map_err(|error| self.broken(launch, "check_start", Some(&error)))?;
+        let began = Instant::now();
+        let end = began + self.settings.browser.check;
         let report = loop {
             if let Some(report) = page.wait(Duration::from_millis(50)) {
                 break report;
@@ -556,18 +589,18 @@ impl Shared {
                 if let Some(report) = page.wait(Duration::from_millis(200)) {
                     break report;
                 }
+                // 还在运行时没有退出码
+                let code = child.wait(Some(Duration::ZERO)).ok().flatten();
+                let details = |event| {
+                    let event = page.progress().describe(event);
+                    event.duration(began.elapsed()).detail("exit_code", code)
+                };
                 return Err(if running {
-                    self.record_check(
-                        launch,
-                        &format!("浏览器没有按时交回结果（{}）", page.progress()),
-                    );
+                    self.record_check(launch, "browser_too_slow", details);
                     problem(SLOW)
                 } else {
-                    self.record_check(
-                        launch,
-                        &format!("浏览器没交回结果就退出了（{}）", page.progress()),
-                    );
-                    self.broken(launch)
+                    self.record_check(launch, "browser_exited", details);
+                    unopened(launch)
                 });
             }
         };
@@ -627,7 +660,7 @@ impl Shared {
         let child = ticket
             .job()
             .start(command)
-            .map_err(|_| self.broken(launch))?;
+            .map_err(|error| self.broken(launch, "window_start", Some(&error)))?;
         app.child = Some(ManagedChild::Handle(child));
         app.stage = Stage::Running;
         if let Some(web) = &mut app.web {

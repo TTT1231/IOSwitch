@@ -40,6 +40,8 @@ use windows_sys::Win32::{
 /// 用户自己留的旧备份，权限也不动
 const BACKUPS: [&str; 2] = ["before-accept-", "before-move-"];
 
+const LOGS: &str = "logs";
+
 const ALLOW: u8 = 0;
 const DENY: u8 = 1;
 /// 应用容器的 SID（S-1-15-…）。浏览器的沙箱进程靠它读写缓存，它不是另一个账户，
@@ -51,7 +53,8 @@ const ACCOUNT: u32 = 21;
 /// 每个人、登录过的人和全部用户
 const EVERYONE: [&str; 3] = ["S-1-1-0", "S-1-5-11", "S-1-5-32-545"];
 
-/// 收紧数据目录和里面已有的文件，之后新建的自动继承。个别文件改不了不影响其余的，返回第一个错误
+/// 收紧数据目录和里面已有的文件，之后新建的自动继承。个别文件改不了不影响其余的，返回第一个错误。
+/// `logs` 只改文件夹自己，里面的交给 [`tighten_logs`]
 pub fn tighten(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let accounts = Accounts::new(Rule::Private)?;
@@ -63,8 +66,20 @@ pub fn tighten(dir: &Path) -> io::Result<()> {
         let name = entry.file_name().to_string_lossy().to_lowercase();
         let folder = entry.file_type()?.is_dir();
         if !(folder && BACKUPS.iter().any(|backup| name.starts_with(backup))) {
-            accounts.walk(&entry.path(), folder, &mut first);
+            match folder && name == LOGS {
+                true => first = first.and(accounts.fix(&entry.path(), true, false).map(|_| ())),
+                false => accounts.walk(&entry.path(), folder, &mut first),
+            }
         }
+    }
+    first
+}
+
+/// 收紧已有的日志文件
+pub fn tighten_logs(logs: &Path) -> io::Result<()> {
+    let mut first = Ok(());
+    if logs.is_dir() {
+        Accounts::new(Rule::Private)?.walk(logs, true, &mut first);
     }
     first
 }
@@ -619,6 +634,8 @@ mod tests {
         );
 
         tighten(&data).unwrap();
+        private(&data.join("logs"));
+        tighten_logs(&data.join("logs")).unwrap();
         for path in ["", "logs", "web", "web/cache", "secret"]
             .iter()
             .chain(&files)
@@ -653,6 +670,7 @@ mod tests {
         // 单独给数据目录开了权限的，下次打开时去掉
         icacls(&data, &["/grant", &format!("*{USERS}:(OI)(CI)M")]);
         tighten(&data).unwrap();
+        tighten_logs(&data.join("logs")).unwrap();
         for path in ["", "logs"].iter().chain(&files) {
             private(&data.join(path));
         }

@@ -4,15 +4,15 @@
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use ioswitch_log::{Level, Log, Outcome};
 use serde::{Deserialize, Serialize};
 
-use super::{Endpoint, Profile, config, controller, lock};
+use super::{Endpoint, Profile, config, controller, journal, lock};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failure {
@@ -37,18 +37,20 @@ pub struct SubscriptionStatus {
 #[derive(Clone)]
 pub(super) struct Recorder {
     failures: Arc<Mutex<HashMap<usize, Failure>>>,
-    log: PathBuf,
+    log: Log,
+    profile: String,
 }
 
 impl Recorder {
-    pub fn new(core_log: &Path) -> Self {
+    pub fn new(log: Log, profile: &str) -> Self {
         Self {
             failures: Arc::default(),
-            log: core_log.with_file_name("subscription.log"),
+            log,
+            profile: profile.into(),
         }
     }
 
-    pub fn fail(&self, index: usize, class: &str) {
+    pub fn fail(&self, index: usize, class: &'static str) {
         let at = now();
         lock(&self.failures).insert(
             index,
@@ -57,22 +59,31 @@ impl Recorder {
                 reason: reason(class).into(),
             },
         );
-        self.write(at, index, &format!("更新失败 class={class}"));
+        let failed = journal::event(
+            Level::Warn,
+            "subscription",
+            "subscription_refresh_failed",
+            "Mihomo could not refresh a subscription",
+        )
+        .outcome(Outcome::Failed)
+        .code(class)
+        .detail("hop", journal::hop(index));
+        self.log.repeat(journal::of(failed, &self.profile));
     }
 
-    fn success(&self, index: usize, at: u64) {
-        self.write(at, index, "更新成功");
-    }
-
-    /// 内核日志写满会被换掉，订阅记录单独追加保存
-    fn write(&self, at: u64, index: usize, message: &str) {
-        if let Ok(mut file) = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log)
-        {
-            let _ = writeln!(file, "{at} {} {message}", config::provider_id(index));
+    fn success(&self, index: usize, at: Option<SystemTime>) {
+        let mut done = journal::event(
+            Level::Info,
+            "subscription",
+            "subscription_refreshed",
+            "Mihomo refreshed a subscription",
+        )
+        .outcome(Outcome::Success)
+        .detail("hop", journal::hop(index));
+        if let Some(at) = at {
+            done = done.at(at);
         }
+        self.log.record(journal::of(done, &self.profile));
     }
 }
 
@@ -153,7 +164,7 @@ impl Tracked {
             self.seen = modified;
             self.recheck = 3;
             self.fresh = true;
-            recorder.success(self.index, modified.map_or(0, millis));
+            recorder.success(self.index, modified);
             // 节点不在了由核对固定节点处理，这里只看参数
             let print = config::provider_node_print(dir, self.index, &self.name);
             if print.is_some() && print != self.print {

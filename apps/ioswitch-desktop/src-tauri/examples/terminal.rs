@@ -12,7 +12,7 @@ mod workflow;
 
 use clean_env as _;
 use clients::{Report, Shell};
-use ioswitch_desktop_lib::network::{Endpoint, listeners};
+use ioswitch_desktop_lib::network::{Endpoint, listeners, observe};
 use std::{
     env, fs,
     io::Write,
@@ -125,6 +125,19 @@ struct Current {
     file: PathBuf,
 }
 
+impl Current {
+    /// 接收桌面上这个内核的转发记录，写进 `log`
+    fn follow(&self, at: Endpoint, log: &Path) -> Check {
+        let saved = self.file.with_file_name("mihomo-controller.json");
+        let secret = fs::read(saved)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|saved| Some(saved["secret"].as_str()?.to_owned()))
+            .ok_or((Unexecuted, "读不到内核的控制信息"))?;
+        observe::follow(at, &secret, log).map_err(|_| (Unexecuted, "收不到内核的转发记录"))
+    }
+}
+
 // 只读当前档案。独立验收使用自己的 Core 和目录，不打开或写回用户的运行目录。
 fn current(data: &Path) -> Option<Current> {
     saved_profile(data).ok().flatten()
@@ -186,11 +199,13 @@ fn attached(data: &Path, node: Option<&str>, report: &mut Report) -> Check {
         return Err((Unexecuted, "指定的节点与当前档案不同"));
     }
     println!("{}，内核 {}", guard.chain, guard.core_exe.display());
+    let log = report.work.join("mihomo.log");
+    profile.follow(guard.at, &log)?;
     let shell = Shell {
         pwsh: &guard.pwsh,
         at: guard.at,
         exit: profile.exit,
-        log: &data.join("logs/mihomo.log"),
+        log: &log,
         manager: None,
     };
     for case in clients::BASIC {

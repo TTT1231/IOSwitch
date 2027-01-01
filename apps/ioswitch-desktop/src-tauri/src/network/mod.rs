@@ -13,6 +13,7 @@ mod desktop;
 pub mod download;
 mod instance;
 pub mod ipcheck;
+pub(crate) mod journal;
 pub mod latency;
 pub mod observe;
 mod policy;
@@ -39,7 +40,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 pub use alert::{Alarm, Alert, Cause};
@@ -49,11 +50,13 @@ pub(crate) use config::WEB_HOST;
 pub use config::render;
 pub(crate) use desktop::scheme;
 pub use desktop::{DesktopState, Guard, Launch as DesktopLaunch, Options as DesktopOptions};
+use ioswitch_log::{Level, Log, Outcome};
 use ioswitch_terminal::fence::{Fence, Problem, Watch, claude_blocked, request_trust};
 use ioswitch_terminal::lan::{Net, is_lan};
 use ioswitch_terminal::process::Refused;
 pub use ioswitch_terminal::protocol::Shell;
 use ioswitch_terminal::zone::Keeper;
+use journal::{Steps, event};
 use process::{Apps, Job};
 pub use process::{Connection, UdpEndpoint, connections, listeners, stop_starting, udp_endpoints};
 use rules::Verdict;
@@ -123,8 +126,9 @@ pub struct Settings {
     pub runtime_dir: PathBuf,
     /// 只在运行中用到的临时文件，只允许当前用户访问，启动时整个清空
     pub temp_dir: PathBuf,
-    /// 内核日志，不含密钥，放在运行目录之外
-    pub log_file: PathBuf,
+    pub log: Log,
+    /// 测试和验收用：内核的输出写到哪。里面有访问过的网站，正式使用时为空
+    pub core_output: Option<PathBuf>,
     /// 本机其他代理的端口，禁止回连
     pub known_proxies: Vec<u16>,
     pub exit_url: String,
@@ -142,9 +146,7 @@ pub struct Settings {
     pub exit_interval: Duration,
     /// 上次没查到出口时隔多久再查，不会比上面的间隔长
     pub exit_retry: Duration,
-    /// 出口探测诊断日志：保留首次失败和重试结果，不含密钥
-    pub probe_log_file: PathBuf,
-    /// 内核日志级别。默认 info，排查内部解析线路时用 debug
+    /// 内核输出的级别。默认 info，排查内部解析线路时用 debug
     pub log_level: String,
     /// ioswitch 下载订阅的总超时
     pub download_timeout: Duration,
@@ -206,13 +208,18 @@ pub type LanRule = Arc<dyn Fn(&Path, Net, bool) -> Result<(), Refused> + Send + 
 pub type LanAsker = Arc<dyn Fn(Ipv4Addr) + Send + Sync>;
 
 impl Settings {
-    pub fn new(core: PathBuf, runtime_dir: PathBuf, log_file: PathBuf) -> Self {
-        let probe_log_file = log_file.with_file_name("exit-probe.log");
+    /// `core_output` 只有测试和验收才给
+    pub fn new(
+        core: PathBuf,
+        runtime_dir: PathBuf,
+        core_output: impl Into<Option<PathBuf>>,
+    ) -> Self {
         Self {
             core,
             temp_dir: runtime_dir.with_file_name("temp"),
             runtime_dir,
-            log_file,
+            log: Log::off(),
+            core_output: core_output.into(),
             known_proxies: vec![],
             exit_url: "https://api.ipify.org".into(),
             exit_ca: None,
@@ -226,7 +233,6 @@ impl Settings {
             timeout: Duration::from_secs(10),
             exit_interval: Duration::from_secs(5 * 60),
             exit_retry: Duration::from_secs(60),
-            probe_log_file,
             log_level: "info".into(),
             download_timeout: Duration::from_secs(60),
             minute: Duration::from_secs(60),
@@ -426,8 +432,6 @@ const START_ATTEMPTS: usize = 3;
 const FORWARD_WAIT: Duration = Duration::from_secs(10);
 /// 订阅下载请求的最长等待
 const DOWNLOAD_WAIT: Duration = Duration::from_secs(30);
-/// 内核日志写到这么大就换新文件
-const LOG_LIMIT: u64 = 10 * 1024 * 1024;
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 /// 管理接口连续失败这么多次才算失联，短暂卡顿不结束用户的应用
 const CONTROLLER_FAILURES: u32 = 3;
@@ -843,12 +847,14 @@ impl Manager {
         let shared = &self.0;
         let _flow = lock(&shared.flow);
         shared.not_quitting()?;
+        let steps = Steps::new(&shared.settings.log, &profile.id);
         let result = shared.clean(true).and_then(|()| {
             let mut state = State::empty(Status::Starting);
             state.profile = Some(profile.name.clone());
             lock(&shared.inner).state = state;
-            shared.start(profile)
+            shared.start(profile, &steps)
         });
+        steps.finish(result.as_ref().map(|_| ()));
         let endpoint = match result {
             Ok(endpoint) => endpoint,
             Err(error) => {
@@ -1131,6 +1137,29 @@ impl Manager {
     /// 线路上的节点换了参数或没了，就断开经过线路的连接，让程序立即重连；
     /// 线路上的节点都没变时什么也不动。`config` 是更新后的完整配置
     pub fn apply(&self, id: &str, config: &clash::ClashConfig) -> Result<Applied, Error> {
+        let result = self.swap_nodes(id, config);
+        let (level, outcome, code) = match &result {
+            Ok(Applied::Idle) => return result,
+            Ok(Applied::Updated) => (Level::Info, Outcome::Success, None),
+            Ok(Applied::Missing) => (Level::Warn, Outcome::Partial, Some("node_missing")),
+            Ok(Applied::Deferred) => (Level::Info, Outcome::Partial, Some("line_changed")),
+            Err(error) => (Level::Warn, Outcome::Failed, Some(journal::kind(error))),
+        };
+        let mut applied = event(
+            level,
+            "subscription",
+            "subscription_applied",
+            "Updated nodes were applied to the running line",
+        )
+        .outcome(outcome);
+        if let Some(code) = code {
+            applied = applied.code(code);
+        }
+        self.0.settings.log.record(journal::of(applied, id));
+        result
+    }
+
+    fn swap_nodes(&self, id: &str, config: &clash::ClashConfig) -> Result<Applied, Error> {
         let _flow = lock(&self.0.flow);
         let (at, secret, dir, old, before) = {
             let inner = lock(&self.0.inner);
@@ -1304,21 +1333,20 @@ impl Manager {
         run_observed(command, timeout, || self.state().status == Status::Running)
     }
 
+    /// 测试和验收用：内核已经输出了多少，见 [`Settings::core_output`]
     pub fn log_offset(&self) -> u64 {
-        fs::metadata(&self.0.settings.log_file)
-            .map(|meta| meta.len())
+        let file = self.0.settings.core_output.as_ref();
+        file.and_then(|file| Some(fs::metadata(file).ok()?.len()))
             .unwrap_or(0)
     }
 
     pub fn log_since(&self, offset: u64) -> String {
         let mut bytes = vec![];
-        if let Ok(mut file) = fs::File::open(&self.0.settings.log_file) {
-            // 日志换过新文件时从头读
-            let start = file
-                .metadata()
-                .map_or(0, |meta| if meta.len() < offset { 0 } else { offset });
+        if let Some(file) = &self.0.settings.core_output
+            && let Ok(mut file) = fs::File::open(file)
+        {
             let _ = file
-                .seek(SeekFrom::Start(start))
+                .seek(SeekFrom::Start(offset))
                 .and_then(|_| file.read_to_end(&mut bytes));
         }
         String::from_utf8_lossy(&bytes).into_owned()
@@ -1590,6 +1618,29 @@ impl Shared {
         let Some(session) = lock(&self.inner).session.take() else {
             return Ok(());
         };
+        let (profile, began) = (session.profile.clone(), Instant::now());
+        let result = self.close(session, gentle);
+        let (level, outcome) = match &result {
+            Ok(()) => (Level::Info, Outcome::Success),
+            Err(_) => (Level::Error, Outcome::Failed),
+        };
+        let mut stopped = event(
+            level,
+            "core",
+            "core_stopped",
+            "Managed apps and Mihomo were stopped",
+        )
+        .outcome(outcome)
+        .duration(began.elapsed())
+        .detail("gentle", gentle);
+        if let Err(error) = &result {
+            stopped = stopped.code(journal::kind(error));
+        }
+        self.settings.log.record(journal::of(stopped, &profile));
+        result
+    }
+
+    fn close(&self, session: Session, gentle: bool) -> Result<(), Error> {
         if gentle {
             let (own, other): (Vec<_>, Vec<_>) = session.children.iter().partition(|app| {
                 matches!(app.kind, Kind::Browser | Kind::Desktop) && app.stage == Stage::Running
@@ -1705,6 +1756,21 @@ impl Shared {
                 updater.is_some_and(|update| update(&profile))
             };
             let after = config::provider_node_print(&dir, index, &name);
+            let tried = event(
+                Level::Info,
+                "subscription",
+                "subscription_early_update",
+                "Subscription was updated early because a node is unreachable",
+            )
+            .outcome(if downloaded {
+                Outcome::Success
+            } else {
+                Outcome::Failed
+            })
+            .detail("hop", journal::hop(index))
+            .detail("node_present", after.is_some())
+            .detail("node_changed", after != before);
+            shared.settings.log.record(journal::of(tried, &profile));
             // 节点没了由“网络已断开”提示，参数变了会自动恢复
             let stall =
                 (!downloaded || (after.is_some() && after == before)).then_some(Stall::Node);
@@ -1741,7 +1807,7 @@ impl Shared {
                 .as_ref()
                 .is_some_and(|session| session.fenced && session.apps.active());
             if running {
-                record_probe(&self.settings, "断网保护", "失效", &problem.message());
+                self.settings.log.record(journal::fence_lost(&problem));
                 self.stop_apps(Cause::Fence, "断网保护失效");
             }
         }
@@ -1770,11 +1836,23 @@ impl Shared {
         };
         let mut settings = self.settings.clone();
         settings.timeout = settings.timeout.min(OPEN_TIMEOUT);
-        let measured = probe_exit(&settings, port, "打开前");
+        let measured = probe_exit(&settings, port, "before_open");
+        let refused = |code: &'static str| {
+            let refused = event(
+                Level::Warn,
+                "exit",
+                "open_refused",
+                "An app was not opened because the exit could not be confirmed",
+            );
+            self.settings
+                .log
+                .record(refused.outcome(Outcome::Cancelled).code(code));
+        };
         let Some(expected) = known() else {
             return refuse("档案已停止或切换，没有打开，请重试");
         };
         let Ok(measured) = measured else {
+            refused("exit_unreachable");
             return refuse("连不上这个节点，没有打开。请稍后重试，或换一个节点");
         };
         // 订阅刚换了出口节点的参数时会接受新的出口，否则运行监视会关掉全部应用
@@ -1783,6 +1861,7 @@ impl Shared {
         {
             return Ok(());
         }
+        refused("exit_changed");
         refuse("节点的 IP 变了，没有打开")
     }
 
@@ -1846,9 +1925,34 @@ impl Shared {
     /// 运行中发现线路不可靠，立即停掉应用和内核。调用时要拿着流程锁
     fn stop_apps(&self, cause: Cause, problem: &str) {
         // 停掉以后就不知道原来开着什么了
-        let used = lock(&self.inner).in_use();
+        let (used, profile, exited) = {
+            let mut inner = lock(&self.inner);
+            let used = inner.in_use();
+            let session = inner.session.as_mut();
+            let (profile, exited) = session.map_or_else(Default::default, |session| {
+                let exited = session.core.try_wait().ok().flatten();
+                (session.profile.clone(), exited.and_then(|exit| exit.code()))
+            });
+            (used, profile, exited)
+        };
         let result = self.clean(false);
         let left = result.is_err();
+        let stopped = event(
+            Level::Critical,
+            "profile",
+            "profile_stopped_by_failure",
+            "All managed apps were closed because the line is no longer reliable",
+        )
+        .code(cause.code())
+        .outcome(if left {
+            Outcome::Partial
+        } else {
+            Outcome::Success
+        })
+        .detail("apps_open", used)
+        // 空着说明内核当时还在运行
+        .detail("core_exit_code", exited);
+        self.settings.log.incident(journal::of(stopped, &profile));
         self.fail(match result {
             Ok(()) => format!("{problem}，已停止受管应用"),
             Err(error) => format!("{problem}，{error}"),
@@ -2050,10 +2154,12 @@ impl Shared {
         });
     }
 
-    fn start(&self, profile: &Profile) -> Result<Endpoint, Error> {
-        let mut session = self.start_core(profile)?;
+    fn start(&self, profile: &Profile, steps: &Steps<'_>) -> Result<Endpoint, Error> {
+        let mut session = self.start_core(profile, steps)?;
         session.run_id = new_run_id();
+        steps.enter("core_verify");
         let mut checks = verify_core(&session, profile, self.settings.timeout)?;
+        steps.enter("core_forwarding");
         wait_forwarding(&mut session)?;
         let Session {
             subscriptions, dir, ..
@@ -2061,7 +2167,8 @@ impl Shared {
         for sub in subscriptions {
             sub.settle(dir);
         }
-        let exit = probe_exit(&self.settings, session.endpoint.proxy_port, "激活")?;
+        steps.enter("exit_check");
+        let exit = probe_exit(&self.settings, session.endpoint.proxy_port, "activation")?;
         let planned = session.exit_print.clone();
         if let Some(print) = session.live_print() {
             session.exit_print = print;
@@ -2070,8 +2177,11 @@ impl Shared {
         if let Some(expected) = profile.exit_ip.filter(|expected| *expected != exit)
             && session.exit_print == planned
         {
+            steps.because("exit_changed");
+            steps.record(exit_changed(expected, exit));
             return Err(Error::Exit(format!("期望 {expected}，实际 {exit}")));
         }
+        steps.enter("open_gate");
         session.healthy().map_err(Error::Core)?;
         checks.push(Check {
             name: EXIT_CHECK,
@@ -2102,10 +2212,18 @@ impl Shared {
         inner.state.endpoint = Some(endpoint);
         inner.state.exit_ip = Some(exit);
         inner.state.checks = checks;
+        drop(inner);
+        let confirmed = event(
+            Level::Info,
+            "exit",
+            "exit_confirmed",
+            "Exit address was confirmed",
+        );
+        steps.record(confirmed.detail("exit_ip", ioswitch_log::Value::ip(exit.into())));
         Ok(endpoint)
     }
 
-    fn start_core(&self, profile: &Profile) -> Result<Session, Error> {
+    fn start_core(&self, profile: &Profile, steps: &Steps<'_>) -> Result<Session, Error> {
         let mut last = String::new();
         let dir = self.settings.runtime_dir.join(&profile.id);
         // 重启同一条线路时沿用原来的端口和密钥，被占用才换新的
@@ -2126,9 +2244,14 @@ impl Shared {
             settings.known_proxies = lock(&self.known_proxies).clone();
             let text = render(&settings, profile, controller_port, proxy_port, &secret)?;
             lock(&self.inner).last_ports = vec![controller_port, proxy_port];
-            match self.spawn_core(profile, &text, controller_port, proxy_port, secret) {
+            steps.enter("core_start");
+            let ports = (controller_port, proxy_port);
+            match self.spawn_core(profile, &text, ports, secret, steps) {
                 Ok(session) => return Ok(session),
-                Err(Error::Core(message)) => last = message,
+                Err(Error::Core(message)) => {
+                    steps.core_failed(attempt);
+                    last = message;
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -2164,14 +2287,16 @@ impl Shared {
         &self,
         profile: &Profile,
         text: &str,
-        controller_port: u16,
-        proxy_port: u16,
+        (controller_port, proxy_port): (u16, u16),
         secret: String,
+        steps: &Steps<'_>,
     ) -> Result<Session, Error> {
-        let mut session = self.run_core(profile, text, controller_port, proxy_port, secret)?;
+        let mut session =
+            self.run_core(profile, text, (controller_port, proxy_port), secret, steps)?;
         let end = Instant::now() + Duration::from_secs(5);
         loop {
             if !matches!(session.core.try_wait(), Ok(None)) {
+                steps.because("core_exited");
                 return Err(Error::Core("内核启动后立即退出".into()));
             }
             if owns_ports(session.endpoint).map_err(core_error)? {
@@ -2183,9 +2308,11 @@ impl Shared {
                 .iter()
                 .find(|x| [controller_port, proxy_port].contains(&x.port) && x.pid != core_pid);
             if let Some(taken) = taken {
+                steps.because("port_taken");
                 return Err(Error::Core(format!("端口 {} 已被其他程序占用", taken.port)));
             }
             if Instant::now() > end {
+                steps.because("listen_timeout");
                 return Err(Error::Core("内核没有按时监听端口".into()));
             }
             thread::sleep(Duration::from_millis(50));
@@ -2197,9 +2324,9 @@ impl Shared {
         &self,
         profile: &Profile,
         text: &str,
-        controller_port: u16,
-        proxy_port: u16,
+        (controller_port, proxy_port): (u16, u16),
         secret: String,
+        steps: &Steps<'_>,
     ) -> Result<Session, Error> {
         let dir = &self.settings.runtime_dir.join(&profile.id);
         store::save_base(dir, &profile.chain)?;
@@ -2221,41 +2348,37 @@ impl Shared {
             .creation_flags(CREATE_NO_WINDOW);
         let check = check.output().map_err(core_error)?;
         if !check.status.success() {
-            // 内核的错误可能引用节点内容，不转给界面
+            // 内核的错误可能引用节点内容，不转给界面，也不写日志
+            steps.because("config_rejected");
             return Err(Error::Config("内核不接受这个档案的节点配置".into()));
         }
 
-        let log = store::Log::open(&self.settings.log_file, LOG_LIMIT).map_err(core_error)?;
+        let output = self.settings.core_output.as_ref().map(|path| {
+            let file = fs::File::options().create(true).append(true).open(path);
+            file.map_err(core_error)
+        });
+        let output = output.transpose()?;
         let mut command = core_command(&self.settings.core);
         command.arg("-d").arg(dir).arg("-f").arg(&file);
         command.stdin(Stdio::null());
-        let recorder = subscription::Recorder::new(&self.settings.log_file);
-        // 合并两条输出流，由这里写日志，才能限制大小
+        let log = self.settings.log.clone();
+        let recorder = subscription::Recorder::new(log.clone(), &profile.id);
+        // 合并两条输出流，逐行看完就丢掉
         let (reader, writer) = std::io::pipe().map_err(core_error)?;
         command
             .stderr(writer.try_clone().map_err(core_error)?)
             .stdout(writer);
-        let filtered = profile
-            .chain
-            .iter()
-            .any(|hop| hop.subscription.is_some())
-            .then(|| recorder.clone());
-        let asker = self.lan_asker.clone();
+        let (subscribed, asker) = (recorder.clone(), self.lan_asker.clone());
         let log_thread = Some(
             thread::Builder::new()
                 .spawn(move || {
-                    let see = |line: &str| {
+                    read_output(reader, output, &subscribed, &log, |line| {
                         if let Some(ip) = config::refused_lan(line)
                             && let Some(ask) = &*lock(&asker)
                         {
                             ask(ip);
                         }
-                    };
-                    match filtered {
-                        // 网络错误可能带完整的订阅 URL，先脱敏再落盘
-                        Some(recorder) => write_provider_log(reader, log, Some(&recorder), see),
-                        None => write_log(reader, log, see),
-                    }
+                    });
                 })
                 .map_err(core_error)?,
         );
@@ -2409,51 +2532,39 @@ fn exit_name(profile: &Profile) -> String {
         .into()
 }
 
-fn write_log(reader: impl Read, mut log: impl Write, see: impl Fn(&str)) {
-    for mut line in BufReader::new(reader).split(b'\n').map_while(Result::ok) {
-        see(&String::from_utf8_lossy(&line));
-        line.push(b'\n');
-        let _ = log.write_all(&line);
-    }
-}
-
-fn write_provider_log(
+/// 逐行看内核的输出：局域网授权、订阅更新和出了什么问题都从这里认。看完就丢掉，
+/// `output` 只在测试和验收时有
+fn read_output(
     reader: impl Read,
-    mut log: impl Write,
-    recorder: Option<&subscription::Recorder>,
+    mut output: Option<impl Write>,
+    recorder: &subscription::Recorder,
+    log: &Log,
     see: impl Fn(&str),
 ) {
     for bytes in BufReader::new(reader).split(b'\n').map_while(Result::ok) {
         let line = String::from_utf8_lossy(&bytes);
         see(&line);
-        // 订阅解析失败还可能回显原文。保留转发和 DoH 诊断，不保存下载器的详细报错。
-        let safe = if line.contains("[Provider]")
-            || line.contains("profile-provider-")
-            || (line.contains("://") && !line.contains("[DNS]"))
+        // 缓存过期等提示不是下载失败，不计入
+        if line.contains(" pull error: ")
+            && let Some(index) = provider_index(&line)
         {
-            if line.contains("level=error") || line.contains("level=warning") {
-                let ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis();
-                let class = provider_error_class(&line);
-                let _ = writeln!(log, "[Provider] 订阅更新异常 class={class} ms={ms}");
-                // 缓存过期等提示不是下载失败，不计入
-                if let Some(recorder) = recorder
-                    && line.contains(" pull error: ")
-                    && let Some(index) = provider_index(&line)
-                {
-                    recorder.fail(index, class);
-                }
-                continue;
-            } else {
-                "[Provider] 已隐藏订阅详细信息"
-            }
-        } else {
-            &line
-        };
-        let _ = writeln!(log, "{safe}");
+            recorder.fail(index, provider_error_class(&line));
+        } else if let Some(trouble) = journal::trouble(&line) {
+            log.repeat(trouble);
+        }
+        if let Some(output) = &mut output
+            && !about_subscription(&line)
+        {
+            let _ = writeln!(output, "{line}");
+        }
     }
+}
+
+/// 可能带着订阅地址，或者解析失败时回显的原文
+fn about_subscription(line: &str) -> bool {
+    line.contains("[Provider]")
+        || line.contains("profile-provider-")
+        || (line.contains("://") && !line.contains("[DNS]"))
 }
 
 fn provider_index(line: &str) -> Option<usize> {
@@ -2635,8 +2746,7 @@ fn watch_fence(shared: Weak<Shared>, run: String) {
                 .as_ref()
                 .is_some_and(|session| session.run_id == run);
             if current {
-                let message = problem.message();
-                record_probe(&shared.settings, "断网保护", "失效", &message);
+                shared.settings.log.record(journal::fence_lost(&problem));
                 shared.stop_apps(Cause::Fence, "断网保护失效");
             }
             return;
@@ -2695,7 +2805,7 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                 let probe = known.map(|known| {
                     (
                         known,
-                        probe_exit(&shared.settings, endpoint.proxy_port, "运行期"),
+                        probe_exit(&shared.settings, endpoint.proxy_port, "running"),
                     )
                 });
                 answer = Some(matches!(probe, Some((_, Ok(_)))));
@@ -2713,6 +2823,7 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                                 settled = Some(live);
                             }
                             _ if known != exit => {
+                                shared.settings.log.record(exit_changed(known, exit));
                                 changed =
                                     Some((Cause::Exit, format!("出口从 {known} 变成 {exit}")));
                             }
@@ -2732,7 +2843,9 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                             });
                             if let Some((false, last)) = state {
                                 diagnosed = true;
-                                diagnosis = Some(diagnose(&shared.settings, at, &secret, last));
+                                let found = diagnose(&shared.settings, at, &secret, last);
+                                shared.settings.log.record(line_unreachable(&found));
+                                diagnosis = Some(found);
                             }
                         }
                     }
@@ -2748,6 +2861,12 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                 }
                 Err(error) => {
                     failures += 1;
+                    shared.settings.log.repeat(event(
+                        Level::Warn,
+                        "core",
+                        "controller_unreachable",
+                        "Mihomo control interface did not answer",
+                    ));
                     (failures >= CONTROLLER_FAILURES).then_some(error)
                 }
             };
@@ -2771,8 +2890,22 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                     let mut close = false;
                     let mut updated = false;
                     for sub in subscriptions {
-                        if sub.poll(dir, recorder) && controller_error.is_none() {
-                            close |= sub.check(at, &secret);
+                        if sub.poll(dir, recorder)
+                            && controller_error.is_none()
+                            && sub.check(at, &secret)
+                        {
+                            close = true;
+                            let missing = event(
+                                Level::Warn,
+                                "subscription",
+                                "node_missing",
+                                "A node of the running line is no longer in its subscription",
+                            );
+                            let missing = missing.detail("hop", journal::hop(sub.index));
+                            shared
+                                .settings
+                                .log
+                                .record(journal::of(missing, &session.profile));
                         }
                         close |= sub.take_moved();
                         updated |= sub.take_fresh();
@@ -2826,6 +2959,12 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                 }
             }
             if recovered {
+                shared.settings.log.record(event(
+                    Level::Info,
+                    "line",
+                    "line_recovered",
+                    "The line is reachable again",
+                ));
                 inner.state.stalled = None;
                 inner.outage += 1;
             }
@@ -2846,6 +2985,16 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
             }
             let mut moved = None;
             if let Some((exit, _)) = accepted {
+                if inner.state.exit_ip != Some(exit) {
+                    let accepted = event(
+                        Level::Info,
+                        "exit",
+                        "exit_accepted",
+                        "A new exit address was accepted after a node update",
+                    );
+                    let ip = ioswitch_log::Value::ip(exit.into());
+                    shared.settings.log.record(accepted.detail("exit_ip", ip));
+                }
                 inner.state.exit_ip = Some(exit);
                 for check in &mut inner.state.checks {
                     if check.name == EXIT_CHECK {
@@ -3172,23 +3321,33 @@ fn forwards(proxy_port: u16) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// 记出口探测日志，写不进去不影响激活
-fn record_probe(settings: &Settings, stage: &str, attempt: &str, message: &str) {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis())
-        .unwrap_or(0);
-    let message = message.replace(['\r', '\n'], " ");
-    if let Ok(mut file) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&settings.probe_log_file)
-    {
-        let _ = writeln!(
-            file,
-            "{timestamp} stage={stage} attempt={attempt} {message}"
-        );
-    }
+#[track_caller]
+fn exit_changed(expected: Ipv4Addr, actual: Ipv4Addr) -> ioswitch_log::Event {
+    let ip = |ip: Ipv4Addr| ioswitch_log::Value::ip(ip.into());
+    event(
+        Level::Error,
+        "exit",
+        "exit_changed",
+        "Exit address is different from the recorded one",
+    )
+    .detail("expected_ip", ip(expected))
+    .detail("actual_ip", ip(actual))
+}
+
+fn line_unreachable(found: &Diagnosis) -> ioswitch_log::Event {
+    let (code, hop) = match found {
+        Diagnosis::Fine => ("check_service_unreachable", None),
+        Diagnosis::Node(index) => ("node_unreachable", Some(*index)),
+        Diagnosis::Exit => ("exit_node_unreachable", Some(0)),
+    };
+    event(
+        Level::Warn,
+        "line",
+        "line_unreachable",
+        "The exit check kept failing and the line was tested",
+    )
+    .code(code)
+    .detail("hop", hop)
 }
 
 /// 经档案入口发请求的客户端，不跟随跳转。`any_status` 为 true 时非 2xx 也照常返回响应
@@ -3258,8 +3417,12 @@ fn check_reply(agent: &ureq::Agent, url: &str) -> ipcheck::Reply {
     }
 }
 
-/// 经档案入口查出口的 IPv4 地址，失败重试一次。首次失败也记日志，便于排查偶发的激活失败
-fn probe_exit(settings: &Settings, proxy_port: u16, stage: &str) -> Result<Ipv4Addr, Error> {
+/// 经档案入口查出口的 IPv4 地址，失败重试一次。每次失败都记日志，便于排查偶发的激活失败
+fn probe_exit(
+    settings: &Settings,
+    proxy_port: u16,
+    stage: &'static str,
+) -> Result<Ipv4Addr, Error> {
     let fail = |e: ureq::Error| Error::Exit(format!("无法通过档案线路访问检测服务：{e}"));
     let agent = agent(settings, proxy_port, false).map_err(fail)?;
     let request = || {
@@ -3269,32 +3432,68 @@ fn probe_exit(settings: &Settings, proxy_port: u16, stage: &str) -> Result<Ipv4A
             .body_mut()
             .read_to_string()
     };
-    let first = request();
-    let first_error = first.as_ref().err().map(ToString::to_string);
-    if let Some(error) = &first_error {
-        record_probe(settings, stage, "首次", &format!("失败：{error}"));
-    }
-    let text = match first {
+    let failed = |attempt: u8, error: &ureq::Error| {
+        let failed = event(
+            Level::Warn,
+            "exit",
+            "exit_check_attempt_failed",
+            "A request for the exit address failed",
+        );
+        let mut failed = failed
+            .code(journal::fetch_class(error))
+            .detail("stage", stage)
+            .detail("attempt", attempt);
+        if let ureq::Error::StatusCode(code) = error {
+            failed = failed.detail("http_status", *code);
+        }
+        // 断网时隔一分钟就有一次
+        settings.log.repeat(failed);
+    };
+    let text = match request() {
         Ok(text) => text,
-        Err(_) => match request() {
-            Ok(text) => {
-                record_probe(settings, stage, "重试", "成功");
-                text
+        Err(first) => {
+            failed(1, &first);
+            match request() {
+                Ok(text) => {
+                    let recovered = event(
+                        Level::Info,
+                        "exit",
+                        "exit_check_recovered",
+                        "The exit address was read on the second attempt",
+                    );
+                    settings.log.record(recovered.detail("stage", stage));
+                    text
+                }
+                Err(second) => {
+                    failed(2, &second);
+                    return Err(Error::Exit(format!(
+                        "无法通过档案线路访问检测服务：首次尝试：{first}；重试：{second}"
+                    )));
+                }
             }
-            Err(error) => {
-                let second = error.to_string();
-                record_probe(settings, stage, "重试", &format!("失败：{second}"));
-                return Err(Error::Exit(format!(
-                    "无法通过档案线路访问检测服务：首次尝试：{}；重试：{second}",
-                    first_error.unwrap_or_default()
-                )));
-            }
-        },
+        }
+    };
+    let invalid = |code: &'static str| {
+        let invalid = event(
+            Level::Warn,
+            "exit",
+            "exit_check_invalid",
+            "The check service did not return an IPv4 address",
+        );
+        settings
+            .log
+            .repeat(invalid.code(code).detail("stage", stage));
     };
     match text.trim().parse() {
         Ok(IpAddr::V4(ip)) => Ok(ip),
-        Ok(IpAddr::V6(ip)) => Err(Error::Exit(format!("出口不是 IPv4 地址：{ip}"))),
-        Err(_) => Err(Error::Exit("检测服务没有返回 IP 地址".into())),
+        Ok(IpAddr::V6(ip)) => {
+            invalid("ipv6");
+            Err(Error::Exit(format!("出口不是 IPv4 地址：{ip}")))
+        }
+        Err(_) => {
+            invalid("not_an_ip");
+            Err(Error::Exit("检测服务没有返回 IP 地址".into()))
+        }
     }
 }
 
@@ -3361,7 +3560,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Host, canonical_proxy_type, percent_encode, write_provider_log};
+    use ioswitch_log::Log;
+
+    use super::{
+        Host, canonical_proxy_type, percent_encode, provider_error_class, read_output,
+        subscription::Recorder,
+    };
 
     #[test]
     fn host_puts_command_where_asked() {
@@ -3402,35 +3606,28 @@ mod tests {
             ("yaml: line 2: secret", "parse"),
             ("token=secret", "unknown"),
         ] {
-            let line = format!(
-                "level=error msg=\"[Provider] profile-provider-1 pull error: {message}\"\n"
-            );
-            let mut out = vec![];
-            write_provider_log(line.as_bytes(), &mut out, None, |_| {});
-            let safe = String::from_utf8(out).unwrap();
-            assert!(safe.contains(&format!("class={class}")));
-            assert!(
-                !safe.contains("token")
-                    && !safe.contains("example.invalid")
-                    && !safe.contains("secret")
-            );
+            let line =
+                format!("level=error msg=\"[Provider] profile-provider-1 pull error: {message}\"");
+            assert_eq!(provider_error_class(&line), class);
         }
     }
 
+    /// 验收时写出来的内核输出里也没有订阅地址
     #[test]
-    fn provider_log_filters_download_errors_and_keeps_dns_and_routes() {
+    fn core_output_for_tests_hides_subscriptions_and_keeps_dns_and_routes() {
         let lines = concat!(
             "level=error msg=\"Get https://example.invalid/private-path?token=secret: EOF\"\n",
             "level=warning msg=\"[Provider] parse error with private-contents\"\n",
             "[TCP] --> 1.1.1.1:443 using profile-proxy\n",
             "[DNS] resolve example.test A from https://1.1.1.1/dns-query\n"
         );
-        let mut log = vec![];
-        write_provider_log(lines.as_bytes(), &mut log, None, |_| {});
-        let log = String::from_utf8(log).unwrap();
-        assert!(!log.contains("private") && !log.contains("secret"));
-        assert!(log.contains("订阅更新异常"));
-        assert!(log.contains("using profile-proxy") && log.contains("https://1.1.1.1/dns-query"));
+        let mut kept = vec![];
+        let log = Log::off();
+        let recorder = Recorder::new(log.clone(), "a");
+        read_output(lines.as_bytes(), Some(&mut kept), &recorder, &log, |_| {});
+        let kept = String::from_utf8(kept).unwrap();
+        assert!(!kept.contains("private") && !kept.contains("secret"));
+        assert!(kept.contains("using profile-proxy") && kept.contains("https://1.1.1.1/dns-query"));
     }
 
     #[test]

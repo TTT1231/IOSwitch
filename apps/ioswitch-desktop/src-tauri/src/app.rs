@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use ioswitch_log::{Log, Options};
 use ioswitch_terminal::{erase, fence, process::Refused};
 use serde::{Deserialize, Serialize};
 #[cfg(not(feature = "desktop-e2e"))]
@@ -179,7 +180,6 @@ pub struct Core {
     pub(crate) data_dir: PathBuf,
     pub(crate) clash_dir: Option<PathBuf>,
     pub(crate) download_timeout: Duration,
-    pub(crate) log_file: PathBuf,
     pub(crate) profiles_file: PathBuf,
     core_file: PathBuf,
     apps: Vec<AppTarget>,
@@ -590,16 +590,12 @@ impl Core {
         );
         #[cfg(feature = "desktop-e2e")]
         let (data_dir, default, clash_dir) = (crate::fixture::directory(app)?, None, None);
-        fs::create_dir_all(data_dir.join("logs")).map_err(|error| error.to_string())?;
-        let log_file = data_dir.join("logs").join("mihomo.log");
         let runtime_dir = data_dir.join("mihomo");
-        // 旧版本的运行目录和日志。目录里可能留有密钥
+        // 旧版本的运行目录，里面可能留有密钥
         let _ = fs::remove_dir_all(data_dir.join("runtime"));
-        if !log_file.exists() {
-            let _ = fs::rename(log_file.with_file_name("core.log"), &log_file);
-        }
         let core_file = find_core();
-        let mut settings = Settings::new(core_file, runtime_dir, log_file);
+        let mut settings = Settings::new(core_file, runtime_dir, None);
+        settings.log = Log::start(Options::new(data_dir.join("logs")));
         settings.cli = find_cli();
         settings.timeout = Duration::from_secs(15);
         settings.hide_console = cfg!(feature = "desktop-e2e");
@@ -706,8 +702,10 @@ impl Core {
         // 每次打开都查一遍：旧版本留下的和别的程序后来开的权限也要去掉。
         // 改不了时照常打开，这时文件和以前一样能用
         let _ = crate::private::tighten(&data_dir);
+        // 日志一直留着，文件会越来越多，不让打开等它
+        let logs = data_dir.join("logs");
+        std::thread::spawn(move || crate::private::tighten_logs(&logs));
         settings.later = Some(data_dir.join("commands"));
-        let log_file = settings.log_file.clone();
         let profiles_file = data_dir.join("profiles.json");
         let saved = Saved::load(&profiles_file);
         let resuming = saved.resumable().is_some();
@@ -727,7 +725,6 @@ impl Core {
             download_timeout: settings.download_timeout,
             profiles_file,
             core_file: settings.core.clone(),
-            log_file,
             data_dir,
             apps: app_targets(&powershells),
             finder: Mutex::new(Finder::new()),
@@ -1406,6 +1403,8 @@ impl Core {
         self.stop_measuring();
         self.record_exit();
         self.manager.shutdown();
+        // 写不进去时不让退出一直等
+        self.manager.settings().log.close(Duration::from_secs(2));
     }
 
     pub fn launch(&self, id: &str) -> Result<u32, String> {
