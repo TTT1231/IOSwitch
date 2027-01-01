@@ -233,6 +233,7 @@ async function ipCheck(url, res) {
     res.end(JSON.stringify({ ip: name, country_code: country(name) }));
 }
 
+/** 恢复时间写得很远：桌面端会丢掉已经过去的，写近了到那天用例就失败。 */
 function claudeApi(req, url, res) {
     events.claude_requests.push({
         path: url.pathname,
@@ -272,8 +273,8 @@ function claudeApi(req, url, res) {
         if (mode.claude_oauth === "free") return res.end(JSON.stringify({}));
         return res.end(
             JSON.stringify({
-                five_hour: { utilization: 28.4, resets_at: "2027-01-01T05:00:00.000000+00:00" },
-                seven_day: { utilization: 61.0, resets_at: "2027-01-07T00:00:00.000000+00:00" },
+                five_hour: { utilization: 28.4, resets_at: "2099-01-01T05:00:00.000000+00:00" },
+                seven_day: { utilization: 61.0, resets_at: "2099-01-07T00:00:00.000000+00:00" },
             }),
         );
     }
@@ -305,8 +306,8 @@ function claudeApi(req, url, res) {
         }
         return res.end(
             JSON.stringify({
-                five_hour: { utilization: 42.0, resets_at: "2027-01-01T06:00:00+00:00" },
-                seven_day: { utilization: 70.0, resets_at: "2027-01-07T00:00:00+00:00" },
+                five_hour: { utilization: 42.0, resets_at: "2099-01-01T06:00:00+00:00" },
+                seven_day: { utilization: 70.0, resets_at: "2099-01-07T00:00:00+00:00" },
             }),
         );
     }

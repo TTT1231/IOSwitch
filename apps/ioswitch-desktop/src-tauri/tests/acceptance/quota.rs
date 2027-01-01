@@ -602,7 +602,7 @@ fn claude_desktop_quota_comes_from_direct_api_without_claude_code() {
     assert_eq!(full.email.as_deref(), Some("desktop@b.test"));
     assert_eq!(full.plan.as_deref(), Some("max"));
     assert_eq!(used(&full), [(300, 28), (10080, 61)]);
-    assert_eq!(full.windows[0].reset, Some(1_798_779_600_000));
+    assert_eq!(full.windows[0].reset, Some(4_070_926_800_000));
     assert!(full.problem.is_none());
     assert!(
         apps.world.saw("socks", "check.test:443"),
@@ -630,7 +630,7 @@ fn claude_desktop_quota_comes_from_direct_api_without_claude_code() {
     assert_eq!(newer.reset_source, full.at.map(ResetSource::Online));
     assert_eq!(
         (newer.windows[0].used, newer.windows[0].reset),
-        (35, Some(1_798_779_600_000))
+        (35, Some(4_070_926_800_000))
     );
 
     // OAuth 401/过期时自动切到桌面端 Cookies 查 /api/organizations/org-a/usage
@@ -638,7 +638,7 @@ fn claude_desktop_quota_comes_from_direct_api_without_claude_code() {
     core.check_quota(&id, true).unwrap();
     let via_web = shown();
     assert_eq!(used(&via_web), [(300, 42), (10080, 70)]);
-    assert_eq!(via_web.windows[0].reset, Some(1_798_783_200_000));
+    assert_eq!(via_web.windows[0].reset, Some(4_070_930_400_000));
     let reqs = apps.world.control("")["claude_requests"]
         .as_array()
         .unwrap()
