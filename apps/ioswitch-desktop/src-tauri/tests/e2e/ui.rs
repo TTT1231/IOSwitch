@@ -146,7 +146,7 @@ impl Ui {
         let main = wait(25, "未出现 IOSwitch 主窗口", || {
             window(pid, "IOSwitch")
         })?;
-        let tray = wait(60, "未创建托盘图标", || window(pid, "tray_icon_app"))?;
+        let tray = wait(20, "未创建托盘图标", || window(pid, "tray_icon_app"))?;
         let ui = Self {
             pid,
             main,
