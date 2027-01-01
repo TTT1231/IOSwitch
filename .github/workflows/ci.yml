@@ -274,7 +274,13 @@ jobs:
                   $env:IOSWITCH_E2E_CONFIG = "$env:RUNNER_TEMP\ci-node.yaml"
                   # 带着 CI 变量时不新建桌面，界面验收要在单独的桌面里代替任务栏
                   Remove-Item env:CI
+                  $watch = Start-ThreadJob { while ($true) { Start-Sleep 5; if (Get-Process ioswitch-desktop -ErrorAction SilentlyContinue) { "$(Get-Date -Format T) " + ((Get-Process ioswitch-desktop, msedgewebview2, mihomo, ioswitch -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name):$($_.Id):cpu$([int]$_.CPU)" }) -join ' ') } } }
                   pnpm test:e2e:desktop
+                  $code = $LASTEXITCODE
+                  Receive-Job $watch
+                  Get-ChildItem "$env:LOCALAPPDATA\com.ioswitch.desktop\logs" | Get-Content -Encoding utf8
+                  Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 2; StartTime = (Get-Date).AddMinutes(-5) } -ErrorAction SilentlyContinue | Format-List TimeCreated, Message
+                  exit $code
 
     # 沙箱 MXC 只有 Windows 11 才有。GitHub 的 Windows 11 只有 ARM 的
     sandbox:
