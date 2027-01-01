@@ -7,10 +7,9 @@
 //! 目录只允许当前用户访问。
 
 use std::{
-    fs,
-    io::{self, Write},
+    fs, io,
     net::Ipv4Addr,
-    path::{Path, PathBuf},
+    path::Path,
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -113,73 +112,4 @@ pub(crate) fn replace(file: &Path, text: &str) -> Result<(), Error> {
         }
     }
     result.map_err(core_error)
-}
-
-/// 内核长期运行，日志写满后换新文件，只保留最近两份
-pub(super) struct Log {
-    path: PathBuf,
-    file: fs::File,
-    size: u64,
-    limit: u64,
-}
-
-impl Log {
-    pub fn open(path: &Path, limit: u64) -> io::Result<Self> {
-        let file = fs::File::options().create(true).append(true).open(path)?;
-        Ok(Self {
-            path: path.into(),
-            size: file.metadata()?.len(),
-            file,
-            limit,
-        })
-    }
-
-    fn rotate(&mut self) -> io::Result<()> {
-        fs::rename(&self.path, self.path.with_extension("log.old"))?;
-        *self = Self::open(&self.path, self.limit)?;
-        Ok(())
-    }
-}
-
-impl Write for Log {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let count = self.file.write(data)?;
-        self.size += count as u64;
-        // 只在行尾切换，不把一行拆到两个文件。换不了就继续写原文件
-        if self.size >= self.limit && data[..count].ends_with(b"\n") {
-            let _ = self.rotate();
-        }
-        Ok(count)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Log;
-    use std::{fs, io::Write};
-
-    #[test]
-    fn log_appends_across_restarts_and_rotates_when_full() {
-        let dir = std::env::temp_dir().join(format!("ioswitch-log-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("mihomo.log");
-        writeln!(Log::open(&path, 20).unwrap(), "first").unwrap();
-        let mut log = Log::open(&path, 20).unwrap();
-        writeln!(log, "second").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "first\nsecond\n");
-        writeln!(log, "third line").unwrap();
-        writeln!(log, "new").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "new\n");
-        assert!(
-            fs::read_to_string(dir.join("mihomo.log.old"))
-                .unwrap()
-                .ends_with("third line\n")
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
 }

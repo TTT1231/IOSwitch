@@ -90,7 +90,12 @@ fn shell(core: &Core) -> Check<Shell<'_>> {
     Ok(Shell {
         at: state.endpoint.ok_or((Failed, "缺少代理入口"))?,
         exit: state.exit_ip.ok_or((Failed, "缺少已核对出口"))?,
-        log: &core.network().settings().log_file,
+        log: core
+            .network()
+            .settings()
+            .core_output
+            .as_deref()
+            .ok_or((Failed, "没有保存内核的转发记录"))?,
         pwsh: powershell().ok_or((Unexecuted, "需要 PowerShell 7"))?,
         manager: Some(core.network()),
     })

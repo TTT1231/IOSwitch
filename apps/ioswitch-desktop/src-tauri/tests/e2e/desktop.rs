@@ -66,7 +66,10 @@ pub fn client() -> ExitCode {
     let Some(profile) = current(&data) else {
         return give_up("读不到当前档案");
     };
-    let log = data.join("logs/mihomo.log");
+    let log = work.join("mihomo.log");
+    if let Err((_, why)) = profile.follow(session.at, &log) {
+        return give_up(why);
+    }
     // 没装 PowerShell 7 时受管终端是 Windows PowerShell，业务命令脚本要 PowerShell 7，在终端里另起
     let pwsh = ioswitch_desktop_lib::app::powershell()
         .map(Path::to_owned)

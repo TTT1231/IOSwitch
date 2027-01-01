@@ -1,6 +1,6 @@
 // 运行 Rust 测试。参数是桌面端测试名的一部分，例如 pnpm test:rust subscription
 // 先构建 ioswitch.exe：桌面端的受管终端和 terminal_cli_ 用例都要用它。
-// 不带测试名时完整运行，另外分别测共享模块和命令行两个工程；带测试名时只筛选桌面端
+// 不带测试名时完整运行，另外分别测日志、共享模块和命令行三个工程；带测试名时只筛选桌面端
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { delimiter, join } from "node:path";
@@ -14,6 +14,7 @@ const root = join(import.meta.dirname, "..");
 const crate = join(root, "apps/ioswitch-desktop/src-tauri");
 const cliCrate = join(root, "apps/ioswitch-cli");
 const shared = join(root, "crates/ioswitch-terminal");
+const log = join(root, "crates/ioswitch-log");
 const core = process.env.IOSWITCH_MIHOMO ?? join(crate, "binaries/mihomo-x86_64-pc-windows-msvc.exe");
 
 /** 在单独的桌面里跑，不影响用户用电脑。 */
@@ -90,7 +91,7 @@ export async function testRust(args: string[]): Promise<boolean> {
             return false;
         }
     }
-    const projects = filters(args).length || process.env.IOSWITCH_SKIP_CRATES ? [] : [shared, cliCrate];
+    const projects = filters(args).length || process.env.IOSWITCH_SKIP_CRATES ? [] : [log, shared, cliCrate];
     const crates = projects.map(project => ["test", "--manifest-path", join(project, "Cargo.toml")]);
     console.log("\n== 编译");
     const [cli, ...built] = await Promise.all([
