@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use clean_env as _;
 use ioswitch_log::{Category, Event, Level, Log, Options};
 use serde_json::Value as Json;
 

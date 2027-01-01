@@ -5,6 +5,9 @@
 //! - 平时的细节（trace 和 debug）只留在内存里，出了故障才连同之后的 30 秒一起写进 `diagnostic`。
 //! - 没核对过的文字放不进来，见 [`Value`]。
 
+#[cfg(test)]
+use clean_env as _;
+
 mod event;
 mod file;
 mod log;
