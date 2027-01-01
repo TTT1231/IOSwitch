@@ -121,14 +121,20 @@ impl Web {
         self.core.snapshot().manager.endpoint.unwrap().core_pid
     }
 
+    /// 打开已有的账号。没打开时写明停在哪一步
+    fn show(&self, id: &str) {
+        self.core.open_web(id).unwrap_or_else(|error| {
+            let checks = self.world.logged("web_check_failed");
+            let opens = self.world.logged("web_open_failed");
+            panic!("打开失败：{error}\n{checks:#?}\n{opens:#?}");
+        });
+    }
+
     /// 新建账号并打开，等到窗口出来。Chrome 的 WebRTC 策略要管理员才能写，先关掉防护
     fn open(&self, browser: Browser) -> String {
         self.core.set_webrtc_guard(false).unwrap();
         let id = self.add(Platform::Gpt, browser.name(), browser);
-        self.core.open_web(&id).unwrap_or_else(|error| {
-            let log = self.world.logged("web_check_failed");
-            panic!("{browser:?} 打开失败：{error}\n{log:?}");
-        });
+        self.show(&id);
         // 机器忙时，刚打开的进程不一定马上查得到
         assert!(
             wait_long(|| self
@@ -286,7 +292,7 @@ fn web_opens_each_account_in_its_own_browser() {
     }
     let root = web.roots(&gpt);
     assert_eq!(root.len(), 1);
-    web.core.open_web(&gpt).unwrap();
+    web.show(&gpt);
     assert_eq!(web.roots(&gpt), root, "重复点又开了一个");
 
     // 等窗口出来再关，和用户的操作一样
@@ -357,7 +363,7 @@ fn web_stays_closed_unless_the_exit_matches() {
         before + 2
     );
     web.world.control("web_hang=1");
-    web.core.open_web(&id).unwrap();
+    web.show(&id);
     assert!(web.is_open(&id));
     // Edge 会提示关闭自带的扩展，IOSwitch 替用户关掉，窗口还在
     let root = web.roots(&id)[0];
@@ -563,7 +569,7 @@ fn web_clears_only_a_new_directory_signed_in_by_itself() {
     assert!(!web.dir(&new).join("edge").exists(), "没有清掉新目录");
     assert!(!web.dir(&new).join("edge.json").exists());
 
-    web.core.open_web(&old).unwrap();
+    web.show(&old);
     assert!(web.is_open(&old));
     let used = web.dir(&old).join("edge/Elsewhere");
     assert!(used.is_dir(), "Edge 没有用别的用户文件夹");
@@ -613,7 +619,7 @@ fn web_can_be_retried_after_the_browser_exits_during_the_check() {
     let failed = &web.world.logged("web_check_failed")[0];
     assert_eq!(failed["error_code"], "browser_exited");
     web.world.control("web_hang=");
-    web.core.open_web(&id).unwrap();
+    web.show(&id);
     assert!(web.is_open(&id));
 }
 
@@ -626,7 +632,7 @@ fn web_opens_when_started_with_a_compat_layer() {
     web.core.set_webrtc_guard(false).unwrap();
     for browser in Browser::ALL {
         let id = web.add(Platform::Gpt, browser.name(), browser);
-        web.core.open_web(&id).unwrap();
+        web.show(&id);
         assert!(web.is_open(&id), "{browser:?}");
     }
 }
@@ -652,7 +658,7 @@ fn web_brings_back_a_disabled_extension() {
             })
             .collect()
     };
-    web.core.open_web(&id).unwrap();
+    web.show(&id);
     web.core.network().close_browser(&id);
     assert_eq!(extensions(), [("webrtc-extension-0".to_owned(), false)]);
 
@@ -671,7 +677,7 @@ fn web_brings_back_a_disabled_extension() {
         }
     }
     fs::write(&file, prefs.to_string()).unwrap();
-    web.core.open_web(&id).unwrap();
+    web.show(&id);
     assert!(web.is_open(&id));
     web.core.network().close_browser(&id);
     assert!(extensions().contains(&("webrtc-extension-1".to_owned(), false)));
@@ -692,7 +698,7 @@ fn web_recovers_from_a_dropped_request_and_broken_settings() {
     assert_eq!(failed["details"]["browser"], "Edge");
     assert!(!web.world.log_files().concat().contains("主账号"));
     web.world.control("web_drop=1");
-    web.core.open_web(&id).unwrap();
+    web.show(&id);
     assert!(web.is_open(&id));
     web.core.network().close_browser(&id);
 
@@ -701,7 +707,7 @@ fn web_recovers_from_a_dropped_request_and_broken_settings() {
     for file in [&user.join("Preferences"), &state] {
         fs::write(file, "").unwrap();
     }
-    web.core.open_web(&id).unwrap();
+    web.show(&id);
     assert!(web.is_open(&id));
     for file in [&user.join("Preferences.bad"), &state.with_extension("bad")] {
         assert!(file.exists(), "{}", file.display());
@@ -743,7 +749,7 @@ fn web_restores_tabs_only_after_the_check() {
         assert_eq!(visits(), before, "{browser:?} 核对没通过就访问了网站");
 
         web.world.control("web_exit=");
-        web.core.open_web(&id).unwrap();
+        web.show(&id);
         assert!(
             wait_long(|| visits() > before),
             "{browser:?} 上次的标签页没有恢复"
@@ -763,7 +769,7 @@ fn web_opening_is_cancelled_when_the_profile_stops() {
         assert!(wait_long(|| web.world.control("")["web_exit"] != 0));
         assert!(web.states().iter().all(|state| !state.open));
         // 正在打开时再点不会多开，也不报错
-        web.core.open_web(&id).unwrap();
+        web.show(&id);
         assert_eq!(web.states().len(), 1);
         web.core.stop().unwrap();
         let error = opening.join().unwrap().unwrap_err();
@@ -979,12 +985,12 @@ fn web_asks_the_profile_to_recheck_a_new_exit() {
     web.core.set_line(&web.profile, &proxy, "出口").unwrap();
     let first = web.add(Platform::Gpt, "主账号", Browser::Edge);
     let second = web.add(Platform::Gpt, "备用", Browser::Edge);
-    web.core.open_web(&first).unwrap();
+    web.show(&first);
 
     web.world.airport(&exit("http", "http"));
     web.core.update_proxy(&proxy).unwrap();
     web.world.control("exit=198.51.100.7");
-    web.core.open_web(&second).unwrap();
+    web.show(&second);
     let state = web.core.snapshot().manager;
     assert_eq!(state.exit_ip, Some("198.51.100.7".parse().unwrap()));
     assert!(web.is_open(&first), "订阅更新不关已经打开的网页版");
@@ -1009,7 +1015,7 @@ fn web_reopens_after_changing_the_line() {
     let web = Web::new();
     let open = web.add(Platform::Gpt, "主账号", Browser::Edge);
     let closed = web.add(Platform::Gpt, "备用", Browser::Edge);
-    web.core.open_web(&open).unwrap();
+    web.show(&open);
     let old = web.roots(&open);
     web.world.control("exit=none");
     assert!(web.core.set_line(&web.profile, &web.proxy, "备用").is_err());
@@ -1029,7 +1035,7 @@ fn web_reopens_after_changing_the_line() {
     assert_eq!(failure.account, open);
     web.world.control("web_exit=");
 
-    web.core.open_web(&open).unwrap();
+    web.show(&open);
     let other = web
         .core
         .create_profile("另一个", &web.proxy, "出口")
@@ -1124,7 +1130,7 @@ fn web_stays_closed_when_another_policy_controls_webrtc() {
     );
     assert_eq!(left.unwrap().as_deref(), Some("default"));
     let edge = web.add(Platform::Gpt, "备用", Browser::Edge);
-    web.core.open_web(&edge).unwrap();
+    web.show(&edge);
     assert!(web.is_open(&edge));
 }
 
@@ -1202,11 +1208,11 @@ fn web_opens_only_when_the_node_suits_the_platform() {
     check("check_loc=JP&check_score=70");
     web.assert_blocked(&claude, "节点有很大风险");
     check("check_score=69&check_delay=1500");
-    web.core.open_web(&claude).unwrap();
+    web.show(&claude);
     assert!(web.is_open(&claude));
 
     web.core.clear_ipapi_key().unwrap();
-    web.core.open_web(&gpt).unwrap();
+    web.show(&gpt);
     assert!(web.is_open(&gpt) && web.is_open(&claude), "已经开着的不关");
 }
 
