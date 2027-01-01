@@ -146,6 +146,29 @@ jobs:
               run: cargo test --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --lib --no-run
             - name: Install previous versions, upgrade, verify and check cleanup
               run: cargo test --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --lib real_install_updates -- --ignored --nocapture
+            # 普通身份装带系统服务的应用，要弹管理员确认。这台机器用完就销毁，确认设成自动同意
+            - name: Install as a standard user with admin consent
+              working-directory: apps/ioswitch-desktop/src-tauri
+              run: |
+                  cargo build --bin ioswitch-desktop
+                  if ($LASTEXITCODE) { exit 1 }
+                  $test = (cargo test --lib --no-run --message-format=json | ConvertFrom-Json | Where-Object executable).executable
+                  powershell.exe -NoProfile -Command "Get-AppxPackage -Name OpenAI.Codex | Remove-AppxPackage; Get-AppxPackage -Name Claude | Remove-AppxPackage"
+                  $policy = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+                  Get-ItemProperty $policy | Select-Object EnableLUA, ConsentPromptBehaviorAdmin | Format-List
+                  Set-ItemProperty $policy ConsentPromptBehaviorAdmin 0
+                  $log = "$env:RUNNER_TEMP\standard.log"
+                  $run = "$env:RUNNER_TEMP\standard.cmd"
+                  Set-Content $run "@echo off", "set RUNNER_ENVIRONMENT=github-hosted", "`"$test`" real_install_asks_for_admin --ignored --nocapture > `"$log`" 2>&1", "echo EXIT %ERRORLEVEL%>> `"$log`""
+                  $action = New-ScheduledTaskAction -Execute cmd.exe -Argument "/c `"$run`""
+                  $user = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+                  Register-ScheduledTask -TaskName ioswitch-standard -Action $action -Principal $user | Out-Null
+                  Start-ScheduledTask -TaskName ioswitch-standard
+                  $end = (Get-Date).AddMinutes(10)
+                  while ((Get-Date) -lt $end -and !((Test-Path $log) -and (Select-String $log -Pattern '^EXIT ' -Quiet))) { Start-Sleep 2 }
+                  Get-ScheduledTaskInfo -TaskName ioswitch-standard | Format-List LastTaskResult
+                  if (Test-Path $log) { Get-Content $log }
+                  if (!(Test-Path $log) -or !(Select-String $log -Pattern '^EXIT 0' -Quiet)) { throw '普通身份安装没有通过' }
 
     # 沙箱 MXC 只有 Windows 11 才有。GitHub 的 Windows 11 只有 ARM 的
     sandbox:

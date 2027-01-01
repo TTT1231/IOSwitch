@@ -1,9 +1,7 @@
 use std::{
     fs::{self, File},
     io::{ErrorKind, Read, Write},
-    os::windows::{fs::OpenOptionsExt, process::CommandExt},
-    path::Path,
-    process::Command,
+    os::windows::fs::OpenOptionsExt,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -14,9 +12,12 @@ use std::{
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tauri::{Emitter, Manager, State};
+use tauri::{Emitter, State};
 
-use crate::app::Core;
+use crate::{
+    app::Core,
+    installs::{INSTALLING, Places},
+};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -59,7 +60,7 @@ const PACKAGES: [Package; 6] = [
     },
 ];
 
-fn version(s: &str) -> Option<[u32; 4]> {
+pub fn version(s: &str) -> Option<[u32; 4]> {
     let mut parts = [0; 4];
     if !s.contains('.') {
         return None;
@@ -240,35 +241,6 @@ fn select(p: &Package, v: &str, data: &[u8]) -> Result<Installer> {
 static BUSY: [Mutex<()>; 6] = [const { Mutex::new(()) }; 6];
 static CANCEL: [AtomicBool; 6] = [const { AtomicBool::new(false) }; 6];
 
-fn script(action: &str, index: usize, package: &Path, ver: &str) -> Result<String> {
-    let command = Path::new(&std::env::var_os("SystemRoot").ok_or("找不到 Windows 目录")?)
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let out = Command::new(command)
-        .creation_flags(0x08000000)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            include_str!("downloads.ps1"),
-        ])
-        .env("IOSW_ACTION", action)
-        .env("IOSW_INDEX", index.to_string())
-        .env("IOSW_PACKAGE", package)
-        .env("IOSW_VERSION", ver)
-        .output()
-        .map_err(|e| format!("无法启动 Windows PowerShell：{e}"))?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if out.status.success() {
-        Ok(text)
-    } else {
-        Err(if text.is_empty() {
-            "安装或读取版本失败，请检查 Windows PowerShell".into()
-        } else {
-            text
-        })
-    }
-}
-
 async fn worker<T: Send + 'static>(job: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tauri::async_runtime::spawn_blocking(job)
         .await
@@ -277,11 +249,7 @@ async fn worker<T: Send + 'static>(job: impl FnOnce() -> Result<T> + Send + 'sta
 
 #[tauri::command]
 pub async fn installed_apps() -> Result<Vec<String>> {
-    worker(|| {
-        let data = script("list", 0, Path::new(""), "")?;
-        serde_json::from_str(&data).map_err(|_| "读取已安装版本失败".into())
-    })
-    .await
+    worker(|| Places::current()?.list()).await
 }
 
 #[tauri::command]
@@ -341,8 +309,8 @@ pub async fn install_app(
 ) -> Result<String> {
     let port = proxy_port(&core)?;
     worker(move || {
-        let home = app.path().home_dir().map_err(|e| e.to_string())?;
-        install(&home, index, &ver, confirmed, Some(port), |status| {
+        let places = Places::current()?;
+        install(&places, index, &ver, confirmed, Some(port), |status| {
             let _ = app.emit_to("main", "app-download", (index, status));
         })
     })
@@ -350,7 +318,7 @@ pub async fn install_app(
 }
 
 fn install(
-    home: &Path,
+    places: &Places,
     index: usize,
     ver: &str,
     confirmed: bool,
@@ -361,7 +329,7 @@ fn install(
     let _lock = BUSY[index].try_lock().map_err(|_| "正在安装")?;
     let flag = &CANCEL[index];
     flag.store(false, Ordering::Release);
-    let dir = home.join(".ioswitch/download").join(p.id);
+    let dir = places.home.join(".ioswitch/download").join(p.id);
     let info = installer(p, ver, proxy)?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("installer.{}", p.extension));
@@ -426,26 +394,27 @@ fn install(
         file
     };
     canceled()?;
-    progress("安装中".into());
-    let result = script(
-        if confirmed { "close" } else { "install" },
+    progress(INSTALLING.into());
+    let done = places.install(
         index,
         &path,
         ver,
+        confirmed,
+        ioswitch_terminal::process::snapshot,
+        |status| progress(status.into()),
     )?;
     drop(checked);
-    if result == "running" {
-        return Ok(result);
-    }
-    if result != "ok" {
-        return Err("无法确认安装结果".into());
+    if !done {
+        return Ok("running".into());
     }
     fs::remove_file(&path).map_err(|_| "安装完成，但安装包清理失败")?;
     let _ = fs::remove_dir(dir);
-    Ok(result)
+    Ok("ok".into())
 }
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
 
     #[test]
@@ -455,15 +424,17 @@ mod tests {
             std::env::var("RUNNER_ENVIRONMENT").as_deref(),
             Ok("github-hosted")
         );
-        let home = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        let places = Places::current().unwrap();
+        let home = &places.home;
         let mut failed = vec![];
         for (index, p) in PACKAGES.iter().enumerate() {
             let run = || -> Result<()> {
                 let versions = releases(p, None)?;
                 for v in [versions.get(1).ok_or("没有旧版")?, &versions[0]] {
                     println!("{} {v}", p.id);
-                    let result = install(&home, index, v, false, None, |_| {})?;
-                    if result == "running" && install(&home, index, v, true, None, |_| {})? != "ok"
+                    let result = install(&places, index, v, false, None, |_| {})?;
+                    if result == "running"
+                        && install(&places, index, v, true, None, |_| {})? != "ok"
                     {
                         return Err("关闭失败".into());
                     }
@@ -505,54 +476,36 @@ mod tests {
         assert!(failed.is_empty(), "{failed:?}");
     }
 
+    /// 由 CI 以普通身份启动，那里的管理员确认设成了自动同意
     #[test]
-    fn cli_update_waits_for_exit_and_replaces_old_files() {
-        use std::process::Stdio;
-        let root =
-            std::env::temp_dir().join(format!("ioswitch-download-test-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let dir = root.join(".ioswitch/tools/agy");
-        fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("agy.exe");
-        let cmd = std::env::var_os("SystemRoot").unwrap();
-        let system = Path::new(&cmd).join("System32");
-        fs::copy(system.join("cmd.exe"), &exe).unwrap();
-        fs::write(dir.join("version"), "1.0").unwrap();
-        let source = root.join("test-package");
-        fs::write(&source, b"replacement").unwrap();
-        let mut child = Command::new(&exe)
-            .args(["/d", "/q"])
-            .creation_flags(0x08000000)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        // 只允许测试自己启动的进程进入候选列表。
-        let ps = include_str!("downloads.ps1").replace(
-            "Get-Process -Name $processNames",
-            &format!("Get-Process -Id {}", child.id()),
+    #[ignore = "仅在一次性 Windows CI 机器上安装应用"]
+    fn real_install_asks_for_admin() {
+        use std::cell::RefCell;
+
+        use crate::installs::WAITING;
+        assert_eq!(
+            std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+            Ok("github-hosted")
         );
-        let run = |action: &str| {
-            let out = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
-                .creation_flags(0x08000000)
-                .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-                .env("USERPROFILE", &root)
-                .env("IOSW_ACTION", action)
-                .env("IOSW_INDEX", "5")
-                .env("IOSW_PACKAGE", &source)
-                .env("IOSW_VERSION", "999.1")
-                .output()
-                .unwrap();
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-        assert_eq!(run("install"), "running");
-        assert!(child.try_wait().unwrap().is_none());
-        assert_eq!(run("close"), "ok");
-        assert!(child.try_wait().unwrap().is_some());
-        assert_eq!(fs::read(exe).unwrap(), b"replacement");
-        assert!(!dir.with_extension("old").exists());
-        assert!(!dir.with_extension("new").exists());
-        fs::remove_dir_all(root).unwrap();
+        assert!(!ioswitch_terminal::process::current_elevated());
+        let mut places = Places::current().unwrap();
+        let test = std::env::current_exe().unwrap();
+        let built = test.parent().unwrap().parent().unwrap();
+        places.program = built.join("ioswitch-desktop.exe");
+        for (index, p) in PACKAGES.iter().enumerate().take(2) {
+            let ver = latest(p, None).unwrap();
+            let steps = RefCell::new(vec![]);
+            let result = install(&places, index, &ver, true, None, |step| {
+                steps.borrow_mut().push(step)
+            });
+            println!("{} {ver} {result:?}", p.id);
+            assert_eq!(result.as_deref(), Ok("ok"));
+            let steps = steps.into_inner();
+            assert!(
+                steps.ends_with(&[INSTALLING, WAITING, INSTALLING].map(String::from)),
+                "{steps:?}"
+            );
+        }
     }
 
     #[test]
@@ -737,62 +690,5 @@ mod tests {
             "获取安装信息失败",
         );
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn cli_version_falls_back_to_stdout_when_pe_version_missing() {
-        // -Command 传入带 UTF-8 BOM 的脚本会让首行 $ErrorActionPreference = 'Stop' 失效
-        assert!(!include_str!("downloads.ps1").starts_with('\u{feff}'));
-        let root =
-            std::env::temp_dir().join(format!("ioswitch-cli-version-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let agy_dir = root.join(r"local\agy\bin");
-        fs::create_dir_all(&agy_dir).unwrap();
-        let exe = agy_dir.join("agy.exe");
-        let cmd = std::env::var_os("SystemRoot").unwrap();
-        let ps = Path::new(&cmd).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-        // 编译一个不带 PE FileVersionInfo、但 --version 输出 1.6.5 的真 .exe
-        let compile = Command::new(&ps)
-            .creation_flags(0x08000000)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Add-Type -OutputType ConsoleApplication -OutputAssembly $env:IOSW_OUT -TypeDefinition 'public class P { public static void Main() { System.Console.WriteLine(\"1.6.5\"); } }'",
-            ])
-            .env("IOSW_OUT", &exe)
-            .output()
-            .unwrap();
-        assert!(
-            compile.status.success(),
-            "编译测试 exe 失败：{}",
-            String::from_utf8_lossy(&compile.stderr)
-        );
-        let out = Command::new(&ps)
-            .creation_flags(0x08000000)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                include_str!("downloads.ps1"),
-            ])
-            .env("USERPROFILE", &root)
-            .env("LOCALAPPDATA", root.join("local"))
-            .env("PATH", "")
-            .env("IOSW_ACTION", "list")
-            .env("IOSW_INDEX", "0")
-            .env("IOSW_PACKAGE", "")
-            .env("IOSW_VERSION", "")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "读取版本失败：{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let versions: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(versions[5], "1.6.5");
-        let _ = fs::remove_dir_all(&root);
     }
 }

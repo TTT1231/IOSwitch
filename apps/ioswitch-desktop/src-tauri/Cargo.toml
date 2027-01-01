@@ -10,7 +10,8 @@ name = "ioswitch_desktop_lib"
 [features]
 desktop-e2e = [
     "tauri/custom-protocol",
-    "dep:windows",
+    "windows/Win32_System_Com",
+    "windows/Win32_UI_Accessibility",
     "windows-sys/Win32_System_DataExchange",
     "windows-sys/Win32_System_Memory",
     "windows-sys/Win32_System_StationsAndDesktops",
@@ -35,12 +36,14 @@ tauri-plugin-dialog = "2"
 time = { version = "0.3", features = ["parsing"] }
 toml_edit = "0.25"
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(windows)'.dependencies]
 # 和 Tauri 用同一版，不然要多编译一份
-windows = { version = "0.62", optional = true, features = [
-    "Win32_System_Com",
-    "Win32_UI_Accessibility",
+windows = { version = "0.62", features = [
+    "ApplicationModel",
+    "Foundation",
+    "Management_Deployment",
 ] }
 windows-sys = { version = "0.61", features = [
     "Wdk_System_SystemInformation",
