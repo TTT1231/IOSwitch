@@ -562,6 +562,10 @@ fn terminal_cli_failed_startup_leaves_nothing_behind() {
             .contains("启动脚本执行完之前退出了（退出码 7）"),
         "{error}"
     );
+    let failed = &world.logged("app_open_failed")[0];
+    assert_eq!(failed["error_code"], "terminal_shell_exited");
+    assert_eq!(failed["details"]["exit_code"], 7);
+    assert!(failed["incident_id"].is_string(), "没有存下前后的细节");
     assert!(core.network().state().apps.is_empty());
     assert!(!marker.exists());
     let launched: Vec<_> = processes()
@@ -1238,6 +1242,16 @@ fn terminal_cli_plain_connection_survives_switch_and_reports_staleness() {
     assert!(s2.contains("连接状态    与当前档案不匹配"), "{s2}");
     let c2 = read_when_ready(&file("c2.txt"), |shown| !shown.is_empty());
     assert!(c2.contains("请先输入 exit"), "{c2}");
+    let asked = world.logged("cli_request");
+    let connect = |line: &&Json| line["details"]["request"] == "connect";
+    let codes: Vec<_> = asked.iter().filter(connect).collect();
+    assert!(
+        codes.iter().any(|line| line["result"] == "success")
+            && codes
+                .iter()
+                .any(|line| line["error_code"] == "connection_stale"),
+        "{codes:?}"
+    );
 
     core.activate(&a).unwrap();
     input.write_all(status("s3.txt").as_bytes()).unwrap();
@@ -1476,6 +1490,10 @@ fn terminal_cli_closing_one_of_two_same_name_terminals_keeps_the_other() {
         "exit 后终端没有关"
     );
     assert!(wait(|| core.network().state().apps == ["Cmd"]));
+    assert_eq!(world.logged("app_opened").len(), 2);
+    let closed = world.logged("app_closed");
+    assert_eq!(closed.len(), 1, "{closed:?}");
+    assert_eq!(closed[0]["details"]["kind"], "terminal");
     assert!(
         alive(second) && alive(second_helper),
         "另一个同名终端被关了"

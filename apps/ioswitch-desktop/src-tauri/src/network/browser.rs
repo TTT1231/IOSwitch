@@ -725,7 +725,8 @@ impl Shared {
             .as_mut()
             .filter(|session| session.run_id == run)
         {
-            if let Some(app) = session.children.iter().find(|app| app.id == id) {
+            if let Some(app) = session.children.iter_mut().find(|app| app.id == id) {
+                self.settings.log.record(app.closed());
                 let job = app.job.clone();
                 session.apps.forget(&job);
             }

@@ -137,6 +137,25 @@ impl Value {
         Self::checked(text, 32, |c| c.is_ascii_alphanumeric() || "-+.".contains(c))
     }
 
+    /// 代码里的名字，例如函数和线程。太长的只留前面
+    pub fn symbol(text: &str) -> Self {
+        let text: String = text.chars().take(160).collect();
+        Self::checked(&text, 160, |c| {
+            c.is_ascii_alphanumeric() || "_-:<>{}#$&*,;=()[]. '+".contains(c)
+        })
+    }
+
+    /// Windows 的时区，例如 `China Standard Time`
+    pub fn zone(key: &str) -> Self {
+        Self::checked(key, 64, |c| {
+            c.is_ascii_alphanumeric() || " -+.()".contains(c)
+        })
+    }
+
+    pub fn hex(number: u64) -> Self {
+        Self(Inner::Text(format!("0x{number:08X}")))
+    }
+
     pub fn list(items: impl IntoIterator<Item = Self>) -> Self {
         Self(Inner::List(items.into_iter().take(ITEMS).collect()))
     }
@@ -398,7 +417,7 @@ impl Event {
             details,
             truncated: cut.map(|_| true),
             original_size_bytes: cut,
-            source: place(self.source.file(), self.source.line()),
+            source: place(self.source.file(), self.source.line()).0,
             operation_id: self.operation.as_ref(),
             incident_id: self.incident.as_ref(),
             profile_id: self.profile.as_ref(),
@@ -472,10 +491,19 @@ struct Line<'a> {
 }
 
 /// 只留最后两级。编译时的完整路径里有打包的人的用户名
-fn place(file: &str, line: u32) -> String {
+pub(crate) fn place(file: &str, line: u32) -> Place {
     let mut parts: Vec<_> = file.rsplit(['/', '\\']).take(2).collect();
     parts.reverse();
-    format!("{}:{line}", parts.join("/"))
+    Place(format!("{}:{line}", parts.join("/")))
+}
+
+/// 代码位置
+pub(crate) struct Place(String);
+
+impl From<Place> for Value {
+    fn from(place: Place) -> Self {
+        Self(Inner::Text(place.0))
+    }
 }
 
 fn stamp(at: SystemTime) -> String {

@@ -7,7 +7,28 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Manager, Shared, browser::Environment, ipcheck, lock};
+use ioswitch_log::{Event, Level, Outcome, Value};
+use ioswitch_terminal::zone::{Clock as _, System, windows_key};
+
+use super::{Manager, Shared, browser::Environment, ipcheck, journal, lock};
+
+/// 改了 Windows 的时区。`now` 是改完以后真正的时区，用户自己改过的会保留，不一定是想要的那个
+#[track_caller]
+pub(crate) fn changed(name: &'static str, why: &'static str, result: &io::Result<()>) -> Event {
+    let level = if result.is_ok() {
+        Level::Info
+    } else {
+        Level::Error
+    };
+    let now = System.get().map(|now| now.key).unwrap_or_default();
+    let event = journal::runtime(level, "timezone", name, "Windows time zone was changed")
+        .detail("reason", why)
+        .detail("now", Value::zone(&now));
+    match result {
+        Ok(()) => event.outcome(Outcome::Success),
+        Err(error) => event.outcome(Outcome::Failed).error(error),
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Zone {
@@ -44,8 +65,14 @@ impl Shared {
                 let next = Some((exit, name));
                 if zone.found != next {
                     let applied = self.settings.zone.as_ref().zip(next.as_ref());
-                    zone.failed =
-                        applied.is_some_and(|(keeper, (_, name))| keeper.apply(name).is_err());
+                    zone.failed = applied.is_some_and(|(keeper, (_, name))| {
+                        let result = keeper.apply(name);
+                        let changed = changed("timezone_applied", "follow_exit", &result);
+                        let key = windows_key(name);
+                        let wanted = Value::zone(key.as_deref().unwrap_or_default());
+                        self.settings.log.record(changed.detail("wanted", wanted));
+                        result.is_err()
+                    });
                     zone.found = next;
                 }
             }
@@ -67,7 +94,12 @@ impl Shared {
             return Ok(());
         }
         let restored = match &self.settings.zone {
-            Some(keeper) => keeper.restore(),
+            Some(keeper) => {
+                let result = keeper.restore();
+                let changed = changed("timezone_restored", "no_longer_followed", &result);
+                self.settings.log.record(changed);
+                result
+            }
             None => Ok(()),
         };
         zone.failed = restored.is_err();
