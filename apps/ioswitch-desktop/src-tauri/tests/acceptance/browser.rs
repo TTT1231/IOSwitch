@@ -126,8 +126,8 @@ impl Web {
         self.core.set_webrtc_guard(false).unwrap();
         let id = self.add(Platform::Gpt, browser.name(), browser);
         self.core.open_web(&id).unwrap_or_else(|error| {
-            let log = fs::read_to_string(self.world.dir.join("exit-probe.log")).unwrap_or_default();
-            panic!("{browser:?} 打开失败：{error}\n{log}");
+            let log = self.world.logged("web_check_failed");
+            panic!("{browser:?} 打开失败：{error}\n{log:?}");
         });
         // 机器忙时，刚打开的进程不一定马上查得到
         assert!(
@@ -341,7 +341,7 @@ fn web_opens_each_account_in_its_own_browser() {
 #[test]
 fn web_stays_closed_unless_the_exit_matches() {
     let web = Web::with(|settings| {
-        let log = settings.log_file.with_file_name("net.json");
+        let log = settings.runtime_dir.with_file_name("net.json");
         let mut arg = OsString::from("--log-net-log=");
         arg.push(log);
         settings.browser.args.push(arg);
@@ -419,7 +419,7 @@ fn web_never_leaks_over_ipv6() {
     direct.set_nonblocking(true).unwrap();
     let port = direct.local_addr().unwrap().port();
     let web = Web::with(|settings| {
-        let log = settings.log_file.with_file_name("net.json");
+        let log = settings.runtime_dir.with_file_name("net.json");
         let args = [
             format!("--log-net-log={}", log.display()),
             format!("--host-resolver-rules=MAP v6.test [::1]:{port}"),
@@ -584,16 +584,16 @@ fn web_stays_closed_when_the_check_times_out() {
     let id = web.add(Platform::Gpt, "主账号", Browser::Edge);
     web.world.control("web_hang=99");
     web.assert_blocked(&id, "核对超时");
-    let log = fs::read_to_string(web.world.dir.join("exit-probe.log")).unwrap();
-    assert!(log.contains("失败：浏览器没有按时交回结果（"), "{log}");
+    let failed = &web.world.logged("web_check_failed")[0];
+    assert_eq!(failed["error_code"], "browser_too_slow");
     // 机器忙时浏览器 5 秒内可能还没来得及打开核对页，或刚打开还没跑到脚本
+    let steps = &failed["details"];
     assert!(
-        log.contains("未连上核对页")
-            || log.contains("已打开核对页，脚本未运行")
-            || (log.contains("已打开核对页") && log.contains("未完成：出口")),
-        "{log}"
+        steps["script_ran"] == false || steps["exit_step"] != "done",
+        "{failed}"
     );
-    assert!(!log.contains("主账号"), "{log}");
+    assert_eq!(steps["account"], id.as_str());
+    assert!(!web.world.log_files().concat().contains("主账号"));
 }
 
 /// 核对到一半浏览器自己退出时马上报错，不等到超时。再点一次能打开
@@ -610,8 +610,8 @@ fn web_can_be_retried_after_the_browser_exits_during_the_check() {
         });
         web.assert_blocked(&id, "Edge 没能打开，请重试");
     });
-    let log = fs::read_to_string(web.world.dir.join("exit-probe.log")).unwrap();
-    assert!(log.contains("失败：浏览器没交回结果就退出了"), "{log}");
+    let failed = &web.world.logged("web_check_failed")[0];
+    assert_eq!(failed["error_code"], "browser_exited");
     web.world.control("web_hang=");
     web.core.open_web(&id).unwrap();
     assert!(web.is_open(&id));
@@ -683,13 +683,14 @@ fn web_recovers_from_a_dropped_request_and_broken_settings() {
     let web = Web::new();
     let id = web.add(Platform::Gpt, "主账号", Browser::Edge);
     let asked = || web.world.control("")["web_exit"].as_u64().unwrap();
-    let probes = || fs::read_to_string(web.world.dir.join("exit-probe.log")).unwrap_or_default();
     // 浏览器自己可能先重连一次，断开的次数给多一点
     web.world.control("web_drop=99");
     web.assert_blocked(&id, "查不到出口 IP");
     assert!(asked() >= 2, "断开后没有重试");
-    assert!(probes().contains("stage=网页版核对 attempt=Edge 失败：重试后仍连不上"));
-    assert!(!probes().contains("主账号"));
+    let failed = &web.world.logged("web_check_failed")[0];
+    assert_eq!(failed["error_code"], "exit_unreachable");
+    assert_eq!(failed["details"]["browser"], "Edge");
+    assert!(!web.world.log_files().concat().contains("主账号"));
     web.world.control("web_drop=1");
     web.core.open_web(&id).unwrap();
     assert!(web.is_open(&id));

@@ -21,6 +21,18 @@ pub enum Cause {
     Config,
 }
 
+impl Cause {
+    /// 写在日志里的
+    pub(super) fn code(self) -> &'static str {
+        match self {
+            Self::Exit => "exit_changed",
+            Self::Core => "core_lost",
+            Self::Fence => "fence_lost",
+            Self::Config => "node_files_changed",
+        }
+    }
+}
+
 /// 除了恢复，都只在有应用开着时才说
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Alert {

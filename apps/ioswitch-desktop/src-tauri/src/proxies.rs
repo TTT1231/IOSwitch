@@ -4,13 +4,13 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Weak},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use ioswitch_log::{Id, Level, Outcome};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
@@ -19,7 +19,7 @@ use crate::{
     network::{
         Error, Failure,
         clash::{self, ClashConfig, Hop, Index, Node},
-        download, latency, protect, store, subscription,
+        download, journal, latency, protect, store, subscription,
     },
 };
 
@@ -870,7 +870,7 @@ impl Core {
                 proxy.updated = Some(now_ms());
                 proxy.failure = None;
                 proxy.usage = usage.or(proxy.usage.take());
-                self.log_update(id, "更新成功");
+                self.log_update(id, None);
                 Ok(())
             }
             Err(class) => {
@@ -879,7 +879,7 @@ impl Core {
                     at: now_ms(),
                     reason: reason.clone(),
                 });
-                self.log_update(id, &format!("更新失败 class={class}"));
+                self.log_update(id, Some(class));
                 Err(Error::Command(reason))
             }
         };
@@ -919,11 +919,23 @@ impl Core {
     }
 
     /// 只写编号和结果，不含地址
-    fn log_update(&self, id: &str, message: &str) {
-        let file = self.log_file.with_file_name("subscription.log");
-        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(file) {
-            let _ = writeln!(file, "{} {id} {message}", now_ms());
+    fn log_update(&self, id: &str, failure: Option<&'static str>) {
+        let (level, outcome) = match failure {
+            None => (Level::Info, Outcome::Success),
+            Some(_) => (Level::Warn, Outcome::Failed),
+        };
+        let mut done = journal::event(
+            level,
+            "subscription",
+            "subscription_downloaded",
+            "IOSwitch tried to download a subscription",
+        )
+        .outcome(outcome)
+        .detail("proxy", Id::parse(id));
+        if let Some(class) = failure {
+            done = done.code(class);
         }
+        self.network().settings().log.record(done);
     }
 
     /// 更新所有到期的代理，全部结束后返回
@@ -1074,7 +1086,7 @@ fn host_of(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::{
-        io::Read,
+        io::{Read, Write},
         net::TcpListener,
         sync::mpsc::{Receiver, Sender, channel},
     };
@@ -1166,7 +1178,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ioswitch-proxies-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let settings = Settings::new("没有内核".into(), dir.join("run"), dir.join("core.log"));
+        let settings = Settings::new("没有内核".into(), dir.join("run"), None);
         let core = Core::open(dir.clone(), None, None, settings).unwrap();
         let (url, requests, replies) = airport();
         let body = |name: &str| {

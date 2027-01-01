@@ -14,6 +14,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use ioswitch_log::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -129,12 +130,12 @@ impl Report {
         self.exit.ip.as_deref()?.trim().parse().ok()
     }
 
-    /// 没查到出口的原因，写日志用
+    /// 没查到出口的原因，写在日志里
     pub fn exit_problem(&self) -> &'static str {
         match self.exit.problem.as_deref() {
-            Some("timeout") => "两次请求都超时",
-            Some(_) => "重试后仍连不上，或返回的内容不对",
-            None => "返回的不是 IPv4 地址",
+            Some("timeout") => "exit_timeout",
+            Some(_) => "exit_unreachable",
+            None => "exit_not_ipv4",
         }
     }
 
@@ -216,6 +217,38 @@ fn step_bit(name: &str) -> Option<u32> {
 }
 
 /// 几个线程共用的内容
+/// 核对进行到哪一步，写在日志里。不含账号信息和一次性编号
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Progress {
+    connections: u64,
+    empty_connections: u64,
+    page_opened: bool,
+    script_ran: bool,
+    exit: &'static str,
+    language: &'static str,
+    /// 没开 WebRTC 防护时为空
+    webrtc: Option<&'static str>,
+    report: &'static str,
+    rejected: u64,
+    io_errors: u64,
+}
+
+impl Progress {
+    pub fn describe(&self, event: Event) -> Event {
+        event
+            .detail("connections", self.connections)
+            .detail("empty_connections", self.empty_connections)
+            .detail("page_opened", self.page_opened)
+            .detail("script_ran", self.script_ran)
+            .detail("exit_step", self.exit)
+            .detail("language_step", self.language)
+            .detail("webrtc_step", self.webrtc)
+            .detail("report_step", self.report)
+            .detail("rejected_requests", self.rejected)
+            .detail("io_errors", self.io_errors)
+    }
+}
+
 struct Site {
     /// `/<一次性编号>/`
     base: String,
@@ -334,75 +367,40 @@ impl Page {
         &self.url
     }
 
-    /// 核对进行到哪一步，不含账号信息和一次性编号，写进诊断日志
-    pub fn progress(&self) -> String {
-        let accepted = self.site.accepted.load(Ordering::SeqCst);
-        let empty = self.site.empty_conns.load(Ordering::SeqCst);
-        let page = self.site.page_gets.load(Ordering::SeqCst);
-        let lang_reqs = self.site.language_gets.load(Ordering::SeqCst);
-        let packet_reqs = self.site.packets_gets.load(Ordering::SeqCst);
-        let report_bad = self.site.report_bad.load(Ordering::SeqCst);
-        let rejected = self.site.not_found.load(Ordering::SeqCst);
-        let io_errors = self.site.io_errors.load(Ordering::SeqCst);
-        let steps = self.site.steps.load(Ordering::SeqCst);
+    /// 核对进行到哪一步
+    pub fn progress(&self) -> Progress {
+        let count = |number: &AtomicU64| number.load(Ordering::SeqCst);
+        let site = &self.site;
+        let steps = site.steps.load(Ordering::SeqCst);
         let has = |bit| steps & bit != 0;
-
-        let mut parts = vec![];
-        if page == 0 {
-            parts.push(format!("未连上核对页，连接={accepted}"));
-            if empty > 0 {
-                parts.push(format!("空连接={empty}"));
-            }
-        } else if !has(STEP_SCRIPT) {
-            parts.push("已打开核对页，脚本未运行".into());
-        } else {
-            let mut done = vec![];
-            let mut pending = vec![];
-            if has(STEP_EXIT) {
-                done.push("出口".to_string());
-            } else if has(STEP_EXIT_RETRY) {
-                pending.push("出口（重试中）".to_string());
-            } else {
-                pending.push("出口".to_string());
-            }
-            if has(STEP_LANGUAGE) {
-                done.push("语言".to_string());
-            } else if lang_reqs > 0 {
-                pending.push("语言（已请求）".to_string());
-            } else {
-                pending.push("语言".to_string());
-            }
-            if self.site.webrtc_enabled {
-                if has(STEP_WEBRTC) {
-                    done.push("WebRTC".to_string());
-                } else if packet_reqs > 0 {
-                    pending.push(format!("WebRTC（查包={packet_reqs}）"));
-                } else {
-                    pending.push("WebRTC".to_string());
-                }
-            }
-            parts.push("已打开核对页".into());
-            if !done.is_empty() {
-                parts.push(format!("已完成：{}", done.join("、")));
-            }
-            if !pending.is_empty() {
-                parts.push(format!("未完成：{}", pending.join("、")));
-            }
-            if report_bad > 0 {
-                parts.push("交回结果格式不对".into());
+        let step = |done: bool, begun: bool| match (done, begun) {
+            (true, _) => "done",
+            (false, true) => "begun",
+            (false, false) => "waiting",
+        };
+        Progress {
+            connections: count(&site.accepted),
+            empty_connections: count(&site.empty_conns),
+            page_opened: count(&site.page_gets) > 0,
+            script_ran: has(STEP_SCRIPT),
+            exit: match has(STEP_EXIT_RETRY) && !has(STEP_EXIT) {
+                true => "retrying",
+                false => step(has(STEP_EXIT), false),
+            },
+            language: step(has(STEP_LANGUAGE), count(&site.language_gets) > 0),
+            webrtc: site
+                .webrtc_enabled
+                .then(|| step(has(STEP_WEBRTC), count(&site.packets_gets) > 0)),
+            report: if count(&site.report_bad) > 0 {
+                "invalid"
             } else if has(STEP_REPORT_ERROR) {
-                parts.push("交回结果失败".into());
-            } else if has(STEP_REPORT) {
-                parts.push("正在交回结果".into());
-            }
+                "failed"
+            } else {
+                step(false, has(STEP_REPORT))
+            },
+            rejected: count(&site.not_found),
+            io_errors: count(&site.io_errors),
         }
-        if rejected > 0 {
-            parts.push(format!("拒绝={rejected}"));
-        }
-        if io_errors > 0 {
-            parts.push(format!("读写出错={io_errors}"));
-        }
-        parts.join("，")
     }
 
     /// 等到结果返回 `Some`。没等到时返回空，可以接着等
@@ -628,7 +626,6 @@ mod tests {
         .unwrap();
         let host = page.url().split('/').nth(2).unwrap().to_owned();
         let base = page.url().split_once(&host).unwrap().1.to_owned();
-        let token = base.trim_matches('/');
         let send = |req_host: &str, method: &str, path: &str| {
             let mut stream = TcpStream::connect(&host).unwrap();
             write!(
@@ -641,18 +638,16 @@ mod tests {
             text
         };
 
-        assert_eq!(page.progress(), "未连上核对页，连接=0");
+        let begin = page.progress();
+        assert_eq!((begin.connections, begin.page_opened), (0, false));
         // 空连接不算打开了核对页
         drop(TcpStream::connect(&host).unwrap());
         thread::sleep(Duration::from_millis(30));
-        assert!(
-            page.progress().contains("未连上核对页"),
-            "{}",
-            page.progress()
-        );
+        assert!(!page.progress().page_opened);
 
         assert!(send(&host, "GET", &base).starts_with("HTTP/1.1 200"));
-        assert_eq!(page.progress(), "已打开核对页，脚本未运行");
+        let opened = page.progress();
+        assert_eq!((opened.page_opened, opened.script_ran), (true, false));
 
         // 非法阶段名和错误来源都被拒绝
         assert!(send(&host, "POST", &format!("{base}step/unknown")).starts_with("HTTP/1.1 404"));
@@ -665,27 +660,26 @@ mod tests {
         assert!(send(&host, "POST", &format!("{base}step/language")).starts_with("HTTP/1.1 204"));
         assert!(send(&host, "GET", &format!("{base}packets")).starts_with("HTTP/1.1 200"));
         let mid = page.progress();
-        assert!(mid.contains("已完成：语言"), "{mid}");
-        assert!(
-            mid.contains("未完成：出口（重试中）、WebRTC（查包=1）"),
-            "{mid}"
+        assert_eq!(
+            (mid.exit, mid.language, mid.webrtc, mid.report),
+            ("retrying", "done", Some("begun"), "waiting")
         );
-        assert!(mid.contains("拒绝=2"), "{mid}");
-        assert!(!mid.contains(token), "泄露了一次性编号：{mid}");
+        assert_eq!(mid.rejected, 2);
 
         assert!(send(&host, "POST", &format!("{base}step/exit")).starts_with("HTTP/1.1 204"));
         assert!(send(&host, "POST", &format!("{base}step/webrtc")).starts_with("HTTP/1.1 204"));
         assert!(send(&host, "POST", &format!("{base}step/report")).starts_with("HTTP/1.1 204"));
-        assert!(
-            page.progress().contains("正在交回结果"),
-            "{}",
-            page.progress()
+        let sent = page.progress();
+        assert_eq!(
+            (sent.exit, sent.webrtc, sent.report),
+            ("done", Some("done"), "begun")
         );
         assert!(
             send(&host, "POST", &format!("{base}step/report_error")).starts_with("HTTP/1.1 204")
         );
         let end = page.progress();
-        assert!(end.contains("交回结果失败"), "{end}");
-        assert!(!end.contains(token), "泄露了一次性编号：{end}");
+        assert_eq!(end.report, "failed");
+        let token = base.trim_matches('/');
+        assert!(!format!("{end:?}").contains(token), "泄露了一次性编号");
     }
 }

@@ -1,6 +1,43 @@
-//! 验收用：从内核日志里找请求走的线路。
+//! 验收用：从内核的输出里找请求走的线路。
 
-use super::Connection;
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Write},
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+use super::{Connection, Endpoint, Error, controller, core_error, forwards};
+
+/// 从管理接口实时接收转发记录，写进 `file`，内核停了就结束。
+/// 正式使用时内核的输出不写盘，附着到桌面上验收时用它
+pub fn follow(at: Endpoint, secret: &str, file: &Path) -> Result<(), Error> {
+    let stream = controller::open(at, Some(secret), "GET", "/logs?level=info", None)?;
+    let mut output = File::create(file).map_err(core_error)?;
+    thread::spawn(move || {
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            // 前面几行是响应头
+            let Ok(line) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            let text = line["payload"].as_str().unwrap_or_default();
+            if text.contains(" --> ") && writeln!(output, "{text}").is_err() {
+                return;
+            }
+        }
+    });
+    // 内核收到请求后才开始发，之前的收不到。发一个本机请求，看到它的记录才算接上
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        let _ = forwards(at.proxy_port);
+        if file.metadata().is_ok_and(|meta| meta.len() > 0) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err(Error::Core("没有收到内核的转发记录".into()))
+}
 
 /// 绑定订阅节点时，Mihomo 在线路名后面加方括号写出当前节点
 pub fn is_profile_proxy(route: &str) -> bool {

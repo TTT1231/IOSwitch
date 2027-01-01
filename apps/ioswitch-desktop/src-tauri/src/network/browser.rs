@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ioswitch_log::{Id, Level};
 use ioswitch_terminal::{
     links,
     process::{Suspended, spawn_detached},
@@ -29,14 +30,14 @@ use super::{
     Error, Kind, ManagedChild, RunningApp, Shared, Stage, Status, desktop,
     instance::Ticket,
     ipcheck::IpCheck,
-    lock, next_instance,
+    journal, lock, next_instance,
     process::{self, Job},
-    profile_env, record_probe,
+    profile_env,
 };
 use crate::accounts::Platform;
 use crate::browser::{
     self, Browser,
-    check::{Checked, Page, Plan, Report},
+    check::{Checked, Page, Plan, Progress, Report},
     files::{Language, UserData},
     locale, window,
 };
@@ -244,7 +245,7 @@ impl Shared {
                 self.check_browser(&ticket, launch, &data, &args, language, timezone.as_deref())?;
             fresh |= first;
             let measured = report.exit().ok_or_else(|| {
-                self.record_check(launch, report.exit_problem());
+                self.record_check(launch, report.exit_problem(), None);
                 problem(UNKNOWN_EXIT)
             })?;
             if measured != exit {
@@ -404,15 +405,21 @@ impl Shared {
         problem(&format!("{} 没能打开，请重试", launch.browser.name()))
     }
 
-    /// 核对没通过的原因写进出口日志，不写账号名称
-    fn record_check(&self, launch: &Launch, reason: &str) {
-        let name = launch.browser.name();
-        record_probe(
-            &self.settings,
-            "网页版核对",
-            name,
-            &format!("失败：{reason}"),
-        );
+    /// 核对没通过的原因写进日志，不写账号名称
+    fn record_check(&self, launch: &Launch, code: &'static str, progress: Option<Progress>) {
+        let mut failed = journal::event(
+            Level::Warn,
+            "web",
+            "web_check_failed",
+            "A browser was not opened because its check did not pass",
+        )
+        .code(code)
+        .detail("browser", launch.browser.name())
+        .detail("account", Id::parse(&launch.account));
+        if let Some(progress) = progress {
+            failed = progress.describe(failed);
+        }
+        self.settings.log.record(failed);
     }
 
     /// 档案现在确认的出口
@@ -557,16 +564,10 @@ impl Shared {
                     break report;
                 }
                 return Err(if running {
-                    self.record_check(
-                        launch,
-                        &format!("浏览器没有按时交回结果（{}）", page.progress()),
-                    );
+                    self.record_check(launch, "browser_too_slow", Some(page.progress()));
                     problem(SLOW)
                 } else {
-                    self.record_check(
-                        launch,
-                        &format!("浏览器没交回结果就退出了（{}）", page.progress()),
-                    );
+                    self.record_check(launch, "browser_exited", Some(page.progress()));
                     self.broken(launch)
                 });
             }
