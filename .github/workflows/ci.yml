@@ -216,6 +216,56 @@ jobs:
                   & $env:ACCEPTANCE store_powershell --ignored --nocapture --test-threads=1
                   exit $LASTEXITCODE
 
+    # 用专门给测试的节点走一遍真实界面。从别人的仓库提的 PR 拿不到订阅地址，跳过
+    desktop-ui:
+        name: desktop ui (real node)
+        needs: changes
+        if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        runs-on: windows-latest
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@v7
+              with: { persist-credentials: false }
+            - uses: actions/setup-node@v7
+              with: { node-version: 24, package-manager-cache: false }
+            - name: Install pnpm and dependencies
+              run: |
+                  npm install --global (node -p "require('./package.json').packageManager")
+                  pnpm install --frozen-lockfile
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  workspaces: |
+                      apps/ioswitch-desktop/src-tauri
+                      apps/ioswitch-cli
+                  save-if: ${{ github.ref == 'refs/heads/main' }}
+            - name: Download Mihomo
+              working-directory: apps/ioswitch-desktop/src-tauri/binaries
+              env:
+                  URL: https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-windows-amd64-v1-v1.19.36.zip
+                  SHA256: a8d1ed596cf647bcc6075a4b277c75b5a11335e4c8d894efc3d663c412f99da1
+              run: |
+                  curl.exe -fsSL --retry 3 -o mihomo.zip $env:URL
+                  if ((Get-FileHash mihomo.zip).Hash -ne $env:SHA256) { throw 'Mihomo 校验失败' }
+                  Expand-Archive mihomo.zip .
+                  Move-Item mihomo-windows-amd64-v1.exe mihomo-x86_64-pc-windows-msvc.exe
+                  node ../../../../scripts/check-core.ts
+                  if ($LASTEXITCODE) { exit 1 }
+            - name: Install the network fence
+              run: cargo run --manifest-path apps/ioswitch-cli/Cargo.toml -- __fence install claude
+            - name: Download the test subscription
+              env:
+                  SUBSCRIPTION: ${{ secrets.IOSWITCH_E2E_SUBSCRIPTION }}
+              run: |
+                  if (!$env:SUBSCRIPTION) { throw '仓库没有设置 IOSWITCH_E2E_SUBSCRIPTION' }
+                  curl.exe -fsSL --retry 3 -A clash.meta -o "$env:RUNNER_TEMP\ci-node.yaml" $env:SUBSCRIPTION
+                  if ($LASTEXITCODE) { throw '测试订阅下载失败' }
+            - name: Desktop UI test
+              env:
+                  IOSWITCH_E2E_NODE: 🇺🇸 1x 美国 01
+              run: |
+                  $env:IOSWITCH_E2E_CONFIG = "$env:RUNNER_TEMP\ci-node.yaml"
+                  pnpm test:e2e:desktop
+
     # 沙箱 MXC 只有 Windows 11 才有。GitHub 的 Windows 11 只有 ARM 的
     sandbox:
         name: sandbox (windows 11)
