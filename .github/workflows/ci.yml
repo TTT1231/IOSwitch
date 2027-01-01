@@ -213,8 +213,16 @@ jobs:
               if: ${{ !cancelled() }}
               working-directory: apps/ioswitch-desktop/src-tauri
               run: |
-                  & $env:ACCEPTANCE store_powershell --ignored --nocapture --test-threads=1
-                  exit $LASTEXITCODE
+                  $tests = & $env:ACCEPTANCE store_powershell --ignored --list | Where-Object { $_ -match ': test$' } | ForEach-Object { $_ -replace ': test$' }
+                  if (!$tests) { throw '没有找到用例' }
+                  # 和 nextest 一样一个用例一个进程。测试程序可能中途退出而退出码是 0，要看到结果才算通过
+                  $failed = foreach ($test in $tests) {
+                      $output = & $env:ACCEPTANCE --exact $test --ignored --nocapture 2>&1 | ForEach-Object { "$_" }
+                      $code = $LASTEXITCODE
+                      $output | Out-Host
+                      if ($code -or !($output -match '^test result: ok\. 1 passed')) { "$test（退出码 $code）" }
+                  }
+                  if ($failed) { throw "没有通过：$($failed -join '、')" }
 
     # 用专门给测试的节点走一遍真实界面。从别人的仓库提的 PR 拿不到订阅地址，跳过
     desktop-ui:

@@ -35,4 +35,6 @@ $process = Start-Process cmd.exe "/d /c `"$run`"" -Credential $login -WorkingDir
 $done = $process.WaitForExit($Minutes * 60000)
 if (Test-Path $log) { Get-Content $log -Encoding utf8 }
 if (!$done) { Stop-Process -Id $process.Id -Force; throw '超时' }
-if (!(Test-Path $code) -or (Get-Content $code).Trim() -ne '0') { throw '没有通过' }
+# 测试程序可能中途退出而退出码是 0，要看到结果才算通过
+$passed = Select-String $log -Pattern '^test result: ok\. [1-9]\d* passed' -Encoding utf8 -Quiet
+if (!$passed -or !(Test-Path $code) -or (Get-Content $code).Trim() -ne '0') { throw '没有通过' }
