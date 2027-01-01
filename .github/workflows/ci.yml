@@ -264,6 +264,8 @@ jobs:
                   IOSWITCH_E2E_NODE: 🇺🇸 1x 美国 01
               run: |
                   $env:IOSWITCH_E2E_CONFIG = "$env:RUNNER_TEMP\ci-node.yaml"
+                  # 带着 CI 变量时不新建桌面，界面验收要在单独的桌面里代替任务栏
+                  Remove-Item env:CI
                   pnpm test:e2e:desktop
 
     # 沙箱 MXC 只有 Windows 11 才有。GitHub 的 Windows 11 只有 ARM 的
