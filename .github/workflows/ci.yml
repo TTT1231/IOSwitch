@@ -217,11 +217,13 @@ jobs:
                   if (!$tests) { throw '没有找到用例' }
                   # 和 nextest 一样一个用例一个进程。测试程序可能中途退出而退出码是 0，要看到结果才算通过
                   $failed = foreach ($test in $tests) {
-                      # 写进文件再读：用例留下的模拟服务占着输出，用管道会一直等它
-                      $log = "$env:RUNNER_TEMP\$($test -replace '\W+', '-').log"
-                      cmd.exe /d /c "`"$env:ACCEPTANCE`" --exact $test --ignored --nocapture > `"$log`" 2>&1"
-                      $code = $LASTEXITCODE
-                      $output = Get-Content $log -Encoding utf8
+                      # 用例会切换控制台，cmd 的重定向会丢掉后面的输出；留下的模拟服务占着输出，用管道会一直等
+                      $log = "$env:RUNNER_TEMP\$($test -replace '\W+', '-')"
+                      $run = Start-Process $env:ACCEPTANCE "--exact $test --ignored --nocapture" -NoNewWindow -PassThru -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
+                      $null = $run.Handle
+                      if (!$run.WaitForExit(180000)) { $run.Kill() }
+                      $code = $run.ExitCode
+                      $output = Get-Content "$log.out", "$log.err" -Encoding utf8
                       $output | Out-Host
                       if ($code -or !($output -match '^test result: ok\. 1 passed')) { "$test（退出码 $code）" }
                   }
