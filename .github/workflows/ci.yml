@@ -52,9 +52,12 @@ jobs:
               with:
                   workspaces: |
                       apps/ioswitch-cli
+                      crates/ioswitch-log
                       crates/ioswitch-terminal
                   # PR 用 main 存的缓存，自己不存，省下打包上传的时间
                   save-if: ${{ github.ref == 'refs/heads/main' }}
+            - name: Log tests
+              run: cargo test --manifest-path crates/ioswitch-log/Cargo.toml
             - name: Install the network fence
               run: cargo run --manifest-path apps/ioswitch-cli/Cargo.toml -- __fence install
             - name: Shared terminal tests
