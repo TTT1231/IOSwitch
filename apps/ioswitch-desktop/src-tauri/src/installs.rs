@@ -259,7 +259,7 @@ impl Places {
         let Err((mut code, mut text)) = deploy(source, close) else {
             return Ok(true);
         };
-        if needs_admin(code) && !process::current_elevated() {
+        if needs_admin(code, &text) && !process::current_elevated() {
             let sid = process::user_sid().map_err(|error| error.to_string())?;
             let word = if close { "close" } else { "install" };
             // 路径里不会有引号，也不以反斜杠结尾
@@ -466,9 +466,12 @@ const fn hresult(code: u32) -> u32 {
     0x8007_0000 | code
 }
 
-fn needs_admin(code: u32) -> bool {
-    code == hresult(ERROR_PACKAGED_SERVICE_REQUIRES_ADMIN_PRIVILEGES)
+/// 要管理员才能装。外层的错误码可能是别的，真正的原因写在说明里
+fn needs_admin(code: u32, text: &str) -> bool {
+    const SERVICE: u32 = hresult(ERROR_PACKAGED_SERVICE_REQUIRES_ADMIN_PRIVILEGES);
+    code == SERVICE
         || code == hresult(ERROR_ACCESS_DENIED)
+        || text.to_uppercase().contains(&format!("{SERVICE:X}"))
 }
 
 fn package_uri(path: &Path) -> String {
@@ -698,8 +701,17 @@ mod tests {
         fs::write(&broken, b"not a package").unwrap();
         let (code, text) = deploy(&broken, false).unwrap_err();
         assert!(text.contains("8007000D"), "{code:08X} {text}");
-        assert!(!needs_admin(code), "{code:08X} {text}");
+        assert!(!needs_admin(code, &text), "{code:08X} {text}");
         fs::remove_dir_all(&places.home).unwrap();
+    }
+
+    /// 说明是 CI 上以普通身份安装时 Windows 给的原文
+    #[test]
+    fn admin_requirement_may_be_only_in_the_text() {
+        let text = "error 0x80073D28: Cannot register the OpenAI.Codex package. Administrator privileges required to install packaged service";
+        assert!(needs_admin(0x8007_3D19, text));
+        assert!(needs_admin(0x8007_3D28, ""));
+        assert!(!needs_admin(0x8007_3D02, "error 0x80073D02"));
     }
 
     #[test]

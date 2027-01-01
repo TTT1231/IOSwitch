@@ -190,10 +190,10 @@ jobs:
               run: |
                   node scripts/build-cli.ts
                   if ($LASTEXITCODE) { exit 1 }
-                  $src = "$PWD/apps/ioswitch-desktop/src-tauri"
+                  $src = "$PWD\apps\ioswitch-desktop\src-tauri"
                   & "$src/target/debug/cli/ioswitch.exe" __fence install
                   if ($LASTEXITCODE) { exit 1 }
-                  $test = (cargo test --manifest-path "$src/Cargo.toml" --test acceptance --no-run --message-format=json | ConvertFrom-Json | Where-Object executable).executable
+                  $test = (cargo test --manifest-path "$src/Cargo.toml" --test acceptance --no-run --message-format=json | ConvertFrom-Json | Where-Object { $_.executable -and $_.target.name -eq 'acceptance' }).executable
                   if (!$test) { exit 1 }
                   "ACCEPTANCE=$test" >> $env:GITHUB_ENV
                   "IOSWITCH_CLI=$src\target\debug\cli\ioswitch.exe" >> $env:GITHUB_ENV
