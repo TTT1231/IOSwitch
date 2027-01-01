@@ -496,6 +496,7 @@ mod tests {
             let ver = latest(p, None).unwrap();
             let steps = RefCell::new(vec![]);
             let result = install(&places, index, &ver, true, None, |step| {
+                println!("{step}");
                 steps.borrow_mut().push(step)
             });
             println!("{} {ver} {result:?}", p.id);

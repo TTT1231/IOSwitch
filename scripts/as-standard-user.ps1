@@ -1,6 +1,6 @@
 # 只在用完就销毁的 CI 机器上跑：新建一个管理员账号，以它的普通身份运行测试程序，管理员确认设成自动同意。
 # CI 自己的账号是 Windows 内置的管理员，一直是管理员身份，测不了普通身份。
-param([Parameter(Mandatory)][string]$Program, [Parameter(Mandatory)][string]$Arguments, [int]$Minutes = 10)
+param([Parameter(Mandatory)][string]$Program, [Parameter(Mandatory)][string]$Arguments, [int]$Minutes = 5)
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw '会新建 Windows 账号，只在 CI 跑' }
 $name = 'ioswitch-test'
@@ -34,7 +34,15 @@ $login = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
 $process = Start-Process cmd.exe "/d /c `"$run`"" -Credential $login -WorkingDirectory $dir -PassThru
 $done = $process.WaitForExit($Minutes * 60000)
 if (Test-Path $log) { Get-Content $log -Encoding utf8 }
-if (!$done) { Stop-Process -Id $process.Id -Force; throw '超时' }
+if (!$done) {
+    # 卡在哪一步，只能看当时的进程和 Windows 的安装记录
+    Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(ioswitch|consent|cmd|powershell|WerFault)' } |
+        Format-Table ProcessId, ParentProcessId, SessionId, Name, CommandLine -AutoSize | Out-String -Width 400
+    Get-WinEvent -LogName Microsoft-Windows-AppXDeploymentServer/Operational -MaxEvents 40 -ErrorAction SilentlyContinue |
+        ForEach-Object { "$($_.TimeCreated.ToString('T')) $($_.Id) $($_.Message)" }
+    Stop-Process -Id $process.Id -Force
+    throw '超时'
+}
 # 测试程序可能中途退出而退出码是 0，要看到结果才算通过
 $passed = Select-String $log -Pattern '^test result: ok\. [1-9]\d* passed' -Encoding utf8 -Quiet
 if (!$passed -or !(Test-Path $code) -or (Get-Content $code).Trim() -ne '0') { throw '没有通过' }
