@@ -16,6 +16,8 @@
 
 线路先用环境变量指定的，其次是当前已激活的档案。两者都没有就报未执行。选定后跑失败就报失败，不换别的。
 
+`pnpm test:e2e:desktop` 在 CI 上也跑，用仓库加密变量 `IOSWITCH_E2E_SUBSCRIPTION` 里专门给测试的订阅。PR 里跑过的，本机不用再跑，测试表里写明是 CI 跑的。
+
 ```powershell
 $env:IOSWITCH_E2E_CONFIG = 'Clash YAML 的完整路径'
 $env:IOSWITCH_E2E_NODE = '主节点名，和 YAML 里一字不差，包括国旗'
