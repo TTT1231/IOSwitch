@@ -490,7 +490,11 @@ mod tests {
         assert!(!ioswitch_terminal::process::current_elevated());
         let mut places = Places::current().unwrap();
         let test = std::env::current_exe().unwrap();
-        let built = test.parent().unwrap().parent().unwrap();
+        // 测试程序放在 target/debug 下面几层，不同版本的 Cargo 不一样
+        let built = test
+            .ancestors()
+            .find(|dir| dir.join("ioswitch-desktop.exe").is_file())
+            .unwrap();
         places.program = built.join("ioswitch-desktop.exe");
         for (index, p) in PACKAGES.iter().enumerate().take(2) {
             let ver = latest(p, None).unwrap();
