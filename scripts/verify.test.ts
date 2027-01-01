@@ -72,9 +72,7 @@ test("发布前跑到每个标了 #[ignore] 的用例，只能在 CI 上跑的�
     assert.ok(ignored.length > 10);
     const filters = release.flatMap(step => /(\w+) -- --ignored$/.exec(step)?.[1] ?? []);
     // 会改注册表、系统时区，删掉断网保护、安装真实应用的只在 CI 跑；uac_child 由 elevation 的用例启动
-    const missed = ignored.filter(
-        name => name !== "real_install_updates" && !/^(?:autorun|fence|sandbox|system_zone|uac_child)_/.test(name),
-    );
+    const missed = ignored.filter(name => !/^(?:autorun|fence|real_install|sandbox|system_zone|uac_child)_/.test(name));
     assert.deepEqual(
         missed.filter(name => !filters.some(filter => name.includes(filter))),
         [],
