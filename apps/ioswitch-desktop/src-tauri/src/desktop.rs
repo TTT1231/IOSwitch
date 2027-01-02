@@ -140,12 +140,7 @@ impl Core {
         if again && kind == Platform::Claude {
             return;
         }
-        let own = {
-            let inner = lock(&self.inner);
-            let mut accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
-            accounts.any(|account| account.id == id && account.kind == kind)
-        };
-        if !own {
+        if !self.holds(id, kind) {
             return self.tell_outside(kind);
         }
         let (core, id, url) = (self.clone(), id.to_owned(), url.to_owned());

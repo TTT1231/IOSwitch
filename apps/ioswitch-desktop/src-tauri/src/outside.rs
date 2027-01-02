@@ -3,8 +3,9 @@
 //!
 //! 刚启动就停住，窗口还没出来。看着它之前就开着的可能在跑任务，不动。
 
-use std::{collections::HashSet, sync::Arc, thread, time::Duration};
+use std::{collections::HashSet, path::Path, sync::Arc, thread, time::Duration};
 
+use ioswitch_log::{Level, Outcome, Value};
 use ioswitch_terminal::{
     fence, links,
     process::{self, Process},
@@ -15,10 +16,12 @@ use tauri::State;
 use crate::{
     accounts::Platform,
     app::{Core, lock},
-    network::{self, Choosers, Guard},
+    network::{self, Choosers, Guard, journal},
 };
 
 const LOOK: Duration = Duration::from_millis(50);
+/// 关掉后等这么久还在，就是没关成
+const CLOSED: Duration = Duration::from_secs(5);
 
 /// 是从外面打开的主进程。从 IOSwitch 打开的都有断网标记，创建时就带着
 fn outside(pid: u32, guard: &Guard) -> Option<Process> {
@@ -56,6 +59,44 @@ fn astray(
     let parent = process::parent_of(pid).ok().flatten();
     let parent = parent.and_then(|pid| Process::open_query(pid).ok());
     Some((process, parent, link))
+}
+
+/// 关掉刚打开的应用，等它退出后写进日志。`why` 是为什么关。命令行和链接里可能有登录信息，都不写
+fn stop(core: &Core, kind: Platform, process: Process, why: &'static str) {
+    let log = core.network().settings().log.clone();
+    let own = process.try_clone();
+    links::stop_new(process);
+    thread::spawn(move || {
+        let name = |process: &Process| {
+            let image = process.image().ok();
+            image.map(|path| Value::program(Path::new(&path)))
+        };
+        let (mut program, mut opener, mut gone) = (None, None, Ok(None));
+        if let Ok(own) = &own {
+            program = name(own);
+            opener = own.parent().as_ref().and_then(name);
+            gone = own.wait(Some(CLOSED));
+        }
+        let closed = own.is_ok() && matches!(gone, Ok(Some(_)));
+        let (level, outcome) = match closed {
+            true => (Level::Info, Outcome::Success),
+            false => (Level::Warn, Outcome::Failed),
+        };
+        let event = journal::security(
+            level,
+            "outside",
+            "outside_app_closed",
+            "An app opened outside IOSwitch was closed",
+        );
+        log.record(
+            event
+                .outcome(outcome)
+                .code(why)
+                .detail("app", kind.app())
+                .detail("program", program.unwrap_or(Value::UNKNOWN))
+                .detail("opened_by", opener.unwrap_or(Value::UNKNOWN)),
+        );
+    });
 }
 
 /// 看着一个应用
@@ -116,7 +157,9 @@ impl Look {
         if !self.kept.is_empty() || found.is_empty() || !core.guards(self.kind) {
             return stopped;
         }
-        found.into_iter().for_each(links::stop_new);
+        for process in found {
+            stop(core, self.kind, process, "opened_outside");
+        }
         true
     }
 
@@ -129,12 +172,17 @@ impl Look {
         let account = parent.and_then(|parent| core.network().web_of(&parent));
         match (account, link) {
             (Some(account), Some(link)) => {
-                links::stop_new(process);
+                // 别的平台的账号接不了，由 `take_app_link` 说一声
+                let why = match core.holds(&account, self.kind) {
+                    true => "link_given_to_account",
+                    false => "opened_from_managed_app",
+                };
+                stop(core, self.kind, process, why);
                 core.take_app_link(&account, self.kind, &link);
                 false
             }
             _ if on => {
-                links::stop_new(process);
+                stop(core, self.kind, process, "opened_from_managed_app");
                 true
             }
             _ => false,
@@ -155,6 +203,13 @@ impl Core {
         let inner = lock(&self.inner);
         let mut accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
         inner.saved.guards(kind) && accounts.any(|account| account.kind == kind)
+    }
+
+    /// 这个账号是这个平台的
+    pub(crate) fn holds(&self, id: &str, kind: Platform) -> bool {
+        let inner = lock(&self.inner);
+        let mut accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
+        accounts.any(|account| account.id == id && account.kind == kind)
     }
 
     pub fn set_guard_app(&self, kind: Platform, on: bool) -> Result<(), String> {
