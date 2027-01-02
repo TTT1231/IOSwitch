@@ -360,7 +360,7 @@ fn antigravity_real_service_answers_alone() {
     assert!(!started.exists(), "启动了用户配的 MCP 程序");
 }
 
-/// 真的 Antigravity，没登录：同时开两个，都带断网标记，登录页用账号自己的浏览器经档案打开，后台服务的数据各在各的账号目录；
+/// 真的 Antigravity，没登录：同时开两个，都带断网标记，不在本机查它的域名，登录页用账号自己的浏览器经档案打开，后台服务的数据各在各的账号目录；
 /// 再点回到原窗口，外面打开的拦下，停止时正常退出
 #[test]
 #[ignore = "要装 Antigravity，会弹出两个窗口"]
@@ -375,6 +375,8 @@ fn antigravity_real_runs_side_by_side() {
         apps.add(Platform::Gemini, "一号"),
         apps.add(Platform::Gemini, "二号"),
     );
+    // 谷歌的其他域名日常程序也在用，分不出是谁查的
+    let lookups = super::dns::Watch::new(&["antigravity.google", "cloudcode-pa.googleapis.com"]);
     core.open_desktop(&a).unwrap();
     core.open_desktop(&b).unwrap();
     let roots = [&a, &b].map(|id| {
@@ -429,6 +431,7 @@ fn antigravity_real_runs_side_by_side() {
     );
     let web = core.snapshot().manager.web;
     assert!(web.len() == 1 && web[0].account == a && web[0].open);
+    lookups.assert_none();
 
     // 像从开始菜单打开一样，用全新的目录，也不联网
     let dir = apps.world.dir.join("outside");

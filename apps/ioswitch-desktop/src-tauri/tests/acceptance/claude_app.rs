@@ -516,7 +516,7 @@ while((Get-Date) -lt $end){
 exit 0
 "#;
 
-/// 真的 Claude，没登录：同时开两个，都带断网标记，点 × 不退出；网页版里点的链接交给同一个账号，不留下
+/// 真的 Claude，没登录：同时开两个，都带断网标记，不在本机查域名，点 × 不退出；网页版里点的链接交给同一个账号，不留下
 /// 用平时那份数据的窗口；外面打开的拦下
 #[test]
 #[ignore = "要装 Claude，会弹出两个窗口"]
@@ -528,6 +528,7 @@ fn claude_real_app_runs_side_by_side() {
     });
     let core = &apps.core;
     let ids = ["一号", "二号"].map(|name| apps.add(Platform::Claude, name));
+    let lookups = super::dns::Watch::new(&["anthropic.com", "claude.ai", "claude.com"]);
     let roots = ids.each_ref().map(|id| {
         core.open_desktop(id).unwrap();
         let found = apps.using(&window(&apps, id));
@@ -559,6 +560,13 @@ fn claude_real_app_runs_side_by_side() {
     assert!(String::from_utf8_lossy(&closed.stdout).contains("True"));
     thread::sleep(Duration::from_secs(4));
     assert!(alive(roots[0]), "点 × 退出了");
+    assert!(
+        wait_long(|| ["claude.ai", "claude.com", "anthropic.com"]
+            .iter()
+            .any(|host| apps.world.saw("socks", host))),
+        "没有经档案联网"
+    );
+    lookups.assert_none();
     core.open_desktop(&ids[0]).unwrap();
     assert_eq!(apps.using(&window(&apps, &ids[0])), [roots[0]]);
 

@@ -380,15 +380,12 @@ fn web_stays_closed_unless_the_exit_matches() {
         titles.iter().any(|title| title.contains("GPT · 主账号")),
         "{titles:?}"
     );
-    // 浏览器自己的网络日志里没有直接发往 DNS 服务器的 UDP，也没有 QUIC
+    // 浏览器自己的网络日志里没有在本机查域名，不管是直接问 DNS 服务器还是请 Windows 代查，也没有 QUIC
     web.core.network().close_browser(&id);
     let log = fs::read_to_string(web.world.dir.join("net.json")).unwrap();
     assert!(log.contains(NEW_TAB), "没有记下网络日志");
-    // 日志里还会列出系统的 DNS 设置，只看真正发出去的
-    let sent = log
-        .lines()
-        .filter(|line| line.contains("\"address\":") && line.contains(":53\""));
-    assert_eq!(sent.count(), 0, "浏览器直接查了本机 DNS");
+    let lookups = super::dns::browser_lookups(&log);
+    assert!(lookups.is_empty(), "浏览器在本机查了域名：{lookups:?}");
     let events = log.split("\"events\":").nth(1).unwrap();
     assert!(!events.contains("connection_id"), "浏览器用了 QUIC");
 }

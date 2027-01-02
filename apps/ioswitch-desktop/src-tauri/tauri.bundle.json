@@ -11,6 +11,7 @@
             "target/release/cli/codex/": "cli/codex/",
             "target/release/cli/agy/": "cli/agy/",
             "target/release/cli/code/": "cli/code/",
+            "target/release/cli/powershell/": "cli/powershell/",
             "windows/licenses/": "licenses/"
         },
         "windows": { "nsis": { "installerHooks": "windows/hooks.nsh", "languages": ["SimpChinese"] } }

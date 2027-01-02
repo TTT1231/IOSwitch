@@ -302,7 +302,7 @@ foreach($window in $A::RootElement.FindAll($T::Children,$mine)){
 exit 1
 "#;
 
-/// 真的 ChatGPT，没登录：同时开两个，登录页用账号自己的浏览器经档案打开，再点回到原窗口，停止时正常退出
+/// 真的 ChatGPT，没登录：同时开两个，登录页用账号自己的浏览器经档案打开，都不在本机查域名，再点回到原窗口，停止时正常退出
 #[test]
 #[ignore = "要装 ChatGPT，会弹出两个窗口"]
 fn chatgpt_real_signs_in_through_the_account_browser() {
@@ -310,6 +310,7 @@ fn chatgpt_real_signs_in_through_the_account_browser() {
     let core = &apps.core;
     core.set_webrtc_guard(false).unwrap();
     let (a, b) = (apps.add("一号"), apps.add("二号"));
+    let lookups = super::dns::Watch::new(&["openai.com", "chatgpt.com", "oaistatic.com"]);
     core.open_desktop(&a).unwrap();
     core.open_desktop(&b).unwrap();
     let roots = [&a, &b].map(|id| apps.roots(id));
@@ -340,6 +341,7 @@ fn chatgpt_real_signs_in_through_the_account_browser() {
     );
     let web = core.snapshot().manager.web;
     assert!(web.len() == 1 && web[0].account == a && web[0].open);
+    lookups.assert_none();
 
     // 连着点几次回到窗口，不能当成从外面打开的
     for _ in 0..5 {
