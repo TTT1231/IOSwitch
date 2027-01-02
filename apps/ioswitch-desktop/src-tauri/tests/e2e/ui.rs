@@ -146,7 +146,8 @@ impl Ui {
         let main = wait(25, "未出现 IOSwitch 主窗口", || {
             window(pid, "IOSwitch")
         })?;
-        let tray = wait(20, "未创建托盘图标", || window(pid, "tray_icon_app"))?;
+        // 新的 Windows 账号第一次打开 WebView2 要很久，CI 上都是第一次
+        let tray = wait(90, "未创建托盘图标", || window(pid, "tray_icon_app"))?;
         let ui = Self {
             pid,
             main,

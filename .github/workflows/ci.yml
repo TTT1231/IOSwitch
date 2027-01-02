@@ -34,7 +34,7 @@ jobs:
               with: { fetch-depth: 2, persist-credentials: false }
             - id: diff
               run: |
-                  files=$(git diff --name-only HEAD^1 HEAD -- apps/ioswitch-desktop/src-tauri apps/ioswitch-cli crates scripts/test-rust.ts scripts/run-tests.ts scripts/aside.ts scripts/turn.ts scripts/build-cli.ts scripts/check-core.ts apps/ioswitch-desktop/package.json package.json pnpm-lock.yaml .github/workflows/ci.yml)
+                  files=$(git diff --name-only HEAD^1 HEAD -- apps/ioswitch-desktop/src-tauri apps/ioswitch-cli crates scripts/test-rust.ts scripts/run-tests.ts scripts/aside.ts scripts/as-standard-user.ps1 scripts/turn.ts scripts/build-cli.ts scripts/check-core.ts apps/ioswitch-desktop/package.json package.json pnpm-lock.yaml .github/workflows/ci.yml)
                   echo "$files"
                   echo "rust=$([ -n "$files" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
@@ -149,6 +149,152 @@ jobs:
               run: cargo test --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --lib --no-run
             - name: Install previous versions, upgrade, verify and check cleanup
               run: cargo test --manifest-path apps/ioswitch-desktop/src-tauri/Cargo.toml --lib real_install_updates -- --ignored --nocapture
+            # 普通身份装带系统服务的应用，要弹管理员确认
+            - name: Install as a standard user with admin consent
+              working-directory: apps/ioswitch-desktop/src-tauri
+              run: |
+                  cargo build --bin ioswitch-desktop
+                  if ($LASTEXITCODE) { exit 1 }
+                  $test = (cargo test --lib --no-run --message-format=json | ConvertFrom-Json | Where-Object executable).executable
+                  powershell.exe -NoProfile -Command "Get-AppxPackage -Name OpenAI.Codex | Remove-AppxPackage; Get-AppxPackage -Name Claude | Remove-AppxPackage"
+                  ../../../scripts/as-standard-user.ps1 $test 'real_install_asks_for_admin --ignored --nocapture'
+
+    # 要点管理员确认的，和要装商店版 PowerShell 的
+    consent:
+        name: admin consent & store powershell
+        needs: changes
+        if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+        runs-on: windows-latest
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@v7
+              with: { persist-credentials: false }
+            - uses: actions/setup-node@v7
+              with: { node-version: 24, package-manager-cache: false }
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  workspaces: |
+                      apps/ioswitch-desktop/src-tauri
+                      apps/ioswitch-cli
+                  save-if: ${{ github.ref == 'refs/heads/main' }}
+            - name: Download Mihomo
+              working-directory: apps/ioswitch-desktop/src-tauri/binaries
+              env:
+                  URL: https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-windows-amd64-v1-v1.19.36.zip
+                  SHA256: a8d1ed596cf647bcc6075a4b277c75b5a11335e4c8d894efc3d663c412f99da1
+              run: |
+                  curl.exe -fsSL --retry 3 -o mihomo.zip $env:URL
+                  if ((Get-FileHash mihomo.zip).Hash -ne $env:SHA256) { throw 'Mihomo 校验失败' }
+                  Expand-Archive mihomo.zip .
+                  Move-Item mihomo-windows-amd64-v1.exe mihomo-x86_64-pc-windows-msvc.exe
+                  node ../../../../scripts/check-core.ts
+                  if ($LASTEXITCODE) { exit 1 }
+            - name: Build tests and install the network fence
+              run: |
+                  node scripts/build-cli.ts
+                  if ($LASTEXITCODE) { exit 1 }
+                  $src = "$PWD\apps\ioswitch-desktop\src-tauri"
+                  & "$src/target/debug/cli/ioswitch.exe" __fence install
+                  if ($LASTEXITCODE) { exit 1 }
+                  $test = (cargo test --manifest-path "$src/Cargo.toml" --test acceptance --no-run --message-format=json | ConvertFrom-Json | Where-Object { $_.executable -and $_.target.name -eq 'acceptance' }).executable
+                  if (!$test) { exit 1 }
+                  "ACCEPTANCE=$test" >> $env:GITHUB_ENV
+                  "IOSWITCH_CLI=$src\target\debug\cli\ioswitch.exe" >> $env:GITHUB_ENV
+                  "IOSWITCH_MIHOMO=$src\binaries\mihomo-x86_64-pc-windows-msvc.exe" >> $env:GITHUB_ENV
+            - name: Admin consent tests
+              run: ./scripts/as-standard-user.ps1 $env:ACCEPTANCE 'elevation_ --ignored --nocapture --test-threads=1'
+            - name: Install PowerShell from its store package
+              if: ${{ !cancelled() }}
+              env:
+                  URL: https://github.com/PowerShell/PowerShell/releases/download/v7.7.1/PowerShell-7.7.1.msixbundle
+                  SHA256: 5e53f222e28bd08af2bd8c9f604cbe626f2452c275a53a6925ea069d5cf2c637
+              run: |
+                  curl.exe -fsSL --retry 3 -o "$env:RUNNER_TEMP\pwsh.msixbundle" $env:URL
+                  if ((Get-FileHash "$env:RUNNER_TEMP\pwsh.msixbundle").Hash -ne $env:SHA256) { throw 'PowerShell 校验失败' }
+                  powershell.exe -NoProfile -Command "Add-AppxPackage '$env:RUNNER_TEMP\pwsh.msixbundle'"
+            - name: Store PowerShell tests
+              if: ${{ !cancelled() }}
+              working-directory: apps/ioswitch-desktop/src-tauri
+              run: |
+                  $tests = & $env:ACCEPTANCE store_powershell --ignored --list | Where-Object { $_ -match ': test$' } | ForEach-Object { $_ -replace ': test$' }
+                  if (!$tests) { throw '没有找到用例' }
+                  # 和 nextest 一样一个用例一个进程。测试程序可能中途退出而退出码是 0，要看到结果才算通过
+                  $failed = foreach ($test in $tests) {
+                      # 用例会切换控制台，cmd 的重定向会丢掉后面的输出；留下的模拟服务占着输出，用管道会一直等
+                      $log = "$env:RUNNER_TEMP\$($test -replace '\W+', '-')"
+                      $run = Start-Process $env:ACCEPTANCE "--exact $test --ignored --nocapture" -NoNewWindow -PassThru -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
+                      $null = $run.Handle
+                      if (!$run.WaitForExit(180000)) { $run.Kill() }
+                      $code = $run.ExitCode
+                      $output = Get-Content "$log.out", "$log.err" -Encoding utf8
+                      $output | Out-Host
+                      if ($code -or !($output -match '^test result: ok\. 1 passed')) { "$test（退出码 $code）" }
+                  }
+                  if ($failed) { throw "没有通过：$($failed -join '、')" }
+
+    # 用专门给测试的节点走一遍真实界面。从别人的仓库提的 PR 拿不到订阅地址，跳过
+    desktop-ui:
+        name: desktop ui (real node)
+        needs: changes
+        if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        runs-on: windows-latest
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@v7
+              with: { persist-credentials: false }
+            - uses: actions/setup-node@v7
+              with: { node-version: 24, package-manager-cache: false }
+            - name: Install pnpm and dependencies
+              run: |
+                  npm install --global (node -p "require('./package.json').packageManager")
+                  pnpm install --frozen-lockfile
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  workspaces: |
+                      apps/ioswitch-desktop/src-tauri
+                      apps/ioswitch-cli
+                  save-if: ${{ github.ref == 'refs/heads/main' }}
+            - name: Download Mihomo
+              working-directory: apps/ioswitch-desktop/src-tauri/binaries
+              env:
+                  URL: https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-windows-amd64-v1-v1.19.36.zip
+                  SHA256: a8d1ed596cf647bcc6075a4b277c75b5a11335e4c8d894efc3d663c412f99da1
+              run: |
+                  curl.exe -fsSL --retry 3 -o mihomo.zip $env:URL
+                  if ((Get-FileHash mihomo.zip).Hash -ne $env:SHA256) { throw 'Mihomo 校验失败' }
+                  Expand-Archive mihomo.zip .
+                  Move-Item mihomo-windows-amd64-v1.exe mihomo-x86_64-pc-windows-msvc.exe
+                  node ../../../../scripts/check-core.ts
+                  if ($LASTEXITCODE) { exit 1 }
+            - name: Install the network fence
+              run: cargo run --manifest-path apps/ioswitch-cli/Cargo.toml -- __fence install claude
+            - name: Download the test subscription
+              env:
+                  SUBSCRIPTION: ${{ secrets.IOSWITCH_E2E_SUBSCRIPTION }}
+              run: |
+                  if (!$env:SUBSCRIPTION) { throw '仓库没有设置 IOSWITCH_E2E_SUBSCRIPTION' }
+                  curl.exe -fsSL --retry 3 -A clash.meta -o "$env:RUNNER_TEMP\ci-node.yaml" $env:SUBSCRIPTION
+                  if ($LASTEXITCODE) { throw '测试订阅下载失败' }
+            - name: Build the desktop app and its UI test
+              working-directory: apps/ioswitch-desktop
+              env:
+                  TAURI_CONFIG: '{"build":{"frontendDist":"target/e2e/dist"}}'
+              run: |
+                  pnpm exec vite build --outDir src-tauri/target/e2e/dist --emptyOutDir
+                  if ($LASTEXITCODE) { exit 1 }
+                  node ../../scripts/build-cli.ts e2e
+                  if ($LASTEXITCODE) { exit 1 }
+                  cargo build --manifest-path src-tauri/Cargo.toml --profile e2e --features desktop-e2e --bin ioswitch-desktop --example terminal
+                  if ($LASTEXITCODE) { exit 1 }
+                  cargo build --manifest-path ../../crates/aside/Cargo.toml
+            # 和平时一样以普通身份、在单独的桌面里跑。管理员身份时 WebView2 打不开
+            - name: Desktop UI test
+              env:
+                  IOSWITCH_E2E_NODE: 🇺🇸 1x 美国 01
+              run: |
+                  $env:IOSWITCH_E2E_CONFIG = "$env:RUNNER_TEMP\ci-node.yaml"
+                  $test = "$PWD\apps\ioswitch-desktop\src-tauri\target\e2e\examples\terminal.exe"
+                  ./scripts/as-standard-user.ps1 "$PWD\crates\aside\target\debug\aside.exe" "`"$test --desktop`"" -Minutes 10 -Expect '^通过 [1-9]\d*，失败 0，未执行 0'
 
     # 沙箱 MXC 只有 Windows 11 才有。GitHub 的 Windows 11 只有 ARM 的
     sandbox:
@@ -176,7 +322,7 @@ jobs:
     # main 的合并条件认这个名字。Rust 测试跳过时名字会变，不能直接设成条件
     rust-result:
         name: rust result
-        needs: [changes, crates, rust, sandbox]
+        needs: [changes, crates, rust, consent, sandbox]
         if: ${{ always() }}
         runs-on: ubuntu-latest
         steps:
@@ -184,7 +330,8 @@ jobs:
                   CHANGED: ${{ needs.changes.outputs.rust }}
                   CRATES: ${{ needs.crates.result }}
                   DESKTOP: ${{ needs.rust.result }}
+                  CONSENT: ${{ needs.consent.result }}
                   SANDBOX: ${{ needs.sandbox.result }}
               run: |
-                  echo "改了 Rust：$CHANGED，cli & shared rust：$CRATES，desktop rust：$DESKTOP，sandbox：$SANDBOX"
-                  [ "$CHANGED" = false ] || [ "$CRATES $DESKTOP $SANDBOX" = "success success success" ]
+                  echo "改了 Rust：$CHANGED，cli & shared rust：$CRATES，desktop rust：$DESKTOP，admin consent：$CONSENT，sandbox：$SANDBOX"
+                  [ "$CHANGED" = false ] || [ "$CRATES $DESKTOP $CONSENT $SANDBOX" = "success success success success" ]

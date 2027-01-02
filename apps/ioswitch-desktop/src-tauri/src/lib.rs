@@ -10,6 +10,7 @@ mod desktop;
 mod downloads;
 mod gemini;
 mod gemini_usage;
+mod installs;
 pub mod ipc;
 pub mod lan;
 pub mod links;
@@ -51,6 +52,10 @@ pub fn run() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if ioswitch_terminal::zone::invoked(&args) {
         return;
+    }
+    // 管理员确认后另起的这个只管安装，不打开窗口，也不碰正在运行的
+    if let Some(code) = installs::invoked(&args) {
+        std::process::exit(code as i32);
     }
     if !tray::single_instance() {
         return;

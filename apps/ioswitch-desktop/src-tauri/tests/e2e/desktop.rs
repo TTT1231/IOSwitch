@@ -142,7 +142,8 @@ impl Desktop {
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            // 桌面程序中途退出时，原因只写在这里
+            .stderr(Stdio::inherit())
             .spawn()
             .map_err(|_| (Failed, "无法启动桌面程序"))?;
         Ok(Self(child))

@@ -100,7 +100,8 @@ function product(a: App, running: boolean, logo = "") {
     const action = a.installed ? "更新" : "安装";
     let op = "";
     if (a.progress) {
-        if (a.progress !== "安装中") op = btn("cancel", "取消", "取消下载", a.progress === "取消中");
+        if (a.progress !== "安装中" && a.progress !== "等待管理员确认")
+            op = btn("cancel", "取消", "取消下载", a.progress === "取消中");
     } else if (a.waiting) op = btn("resume", "继续", "关闭程序后继续");
     else if (!running) op = "";
     else if (!local || (!a.latest && !a.error)) op = checking ? icon("run", "spin") : btn("check", "重试", "重新检查");

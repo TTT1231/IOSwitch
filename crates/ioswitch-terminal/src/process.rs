@@ -73,7 +73,7 @@ unsafe extern "system" {
 }
 
 /// 提权运行的程序都是几下就做完的
-const ELEVATED_LIMIT_MS: u32 = 15_000;
+const ELEVATED_LIMIT: Duration = Duration::from_secs(15);
 
 /// 没能以管理员身份运行
 #[derive(Debug)]
@@ -560,6 +560,16 @@ impl Drop for Suspended {
 
 /// 请求管理员确认后运行，返回退出码
 pub fn run_elevated(program: &Path, args: &str) -> Result<u32, Refused> {
+    run_elevated_within(program, args, ELEVATED_LIMIT, || {})
+}
+
+/// 和 [`run_elevated`] 一样，自己定最多等多久。用户点了「是」、程序开始运行时调用 `started`
+pub fn run_elevated_within(
+    program: &Path,
+    args: &str,
+    limit: Duration,
+    started: impl FnOnce(),
+) -> Result<u32, Refused> {
     let (verb, file, args) = (
         wide(OsStr::new("runas")),
         wide(program.as_os_str()),
@@ -577,12 +587,12 @@ pub fn run_elevated(program: &Path, args: &str) -> Result<u32, Refused> {
     // SAFETY: 字符串都以 0 结尾并活到调用结束；进程句柄只关闭一次
     unsafe {
         let com = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
-        let started = ShellExecuteExW(&mut info);
+        let accepted = ShellExecuteExW(&mut info);
         let error = io::Error::last_os_error();
         if com >= 0 {
             CoUninitialize();
         }
-        if started == 0 {
+        if accepted == 0 {
             return Err(if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
                 Refused::Cancelled
             } else {
@@ -592,8 +602,10 @@ pub fn run_elevated(program: &Path, args: &str) -> Result<u32, Refused> {
         if info.hProcess.is_null() {
             return Err(io::Error::other("没有启动").into());
         }
+        started();
         let mut code = 1;
-        let done = WaitForSingleObject(info.hProcess, ELEVATED_LIMIT_MS) == WAIT_OBJECT_0;
+        let limit = limit.as_millis().min(u32::MAX as u128 - 1) as u32;
+        let done = WaitForSingleObject(info.hProcess, limit) == WAIT_OBJECT_0;
         if done {
             GetExitCodeProcess(info.hProcess, &mut code);
         }
