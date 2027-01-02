@@ -14,9 +14,12 @@ const connected = ({ manager }: Snapshot) =>
 /** `idle` 是档案没在运行，没什么可防的，不算出问题 */
 type State = "on" | "off" | "idle";
 
-/** 语言和时区都跟着出口。查不到出口时区的不算没开，用户没什么可做的 */
+/** 语言和时区都跟着出口。查不到出口时区的不算没开，用户没什么可做的；Windows 的语言由用户选，只看有没有改失败 */
 const matched = (snapshot: Snapshot) =>
-    snapshot.follow_language && snapshot.follow_timezone && !snapshot.timezone_failed;
+    snapshot.follow_language &&
+    snapshot.follow_timezone &&
+    !snapshot.timezone_failed &&
+    !snapshot.system_language_failed;
 
 const MARK: Record<State, [icon: string, label: string]> = {
     on: ["good", "已开启"],
@@ -210,6 +213,7 @@ function switches(key: string, snapshot: Snapshot): string[] {
     return [
         ...(snapshot.follow_language ? [] : ["set_follow_language"]),
         ...(snapshot.follow_timezone && !snapshot.timezone_failed ? [] : ["set_follow_timezone"]),
+        ...(snapshot.system_language_failed ? ["set_follow_system_language"] : []),
     ];
 }
 

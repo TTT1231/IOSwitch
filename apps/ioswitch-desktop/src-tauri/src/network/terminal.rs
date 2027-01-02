@@ -95,6 +95,7 @@ impl Shared {
         // 受管终端是给 Claude Code 用的，和 Claude 网页版条件相同
         let run = self.run_id();
         self.check_node(Platform::Claude, &|| self.run_id() == run)?;
+        let language = self.language();
         let zone = self.timezone();
         let token = protocol::ticket();
         if token.is_empty() {
@@ -234,6 +235,7 @@ impl Shared {
                 extra: zone
                     .map(|zone| ("TZ".into(), zone))
                     .into_iter()
+                    .chain(language.map(|language| ("LANG".into(), shell::lang(language))))
                     .chain(homes.iter().flat_map(|homes| {
                         [
                             (env::CODEX_HOME, &homes.codex),
@@ -262,6 +264,7 @@ impl Shared {
                     badge: badge.unwrap_or_default(),
                     cwd: app.cwd.as_deref(),
                     zone: zone.as_deref(),
+                    language,
                     codex: homes.as_ref().map(|homes| &*homes.codex),
                     claude: homes.as_ref().map(|homes| &*homes.claude),
                     later: self.settings.later.as_deref(),

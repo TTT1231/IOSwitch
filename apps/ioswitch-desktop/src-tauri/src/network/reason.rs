@@ -88,6 +88,7 @@ const TABLE: &[(&str, &str, bool)] = &[
     ("进程没有退出", "processes_left", true),
     ("配置无效", "config_invalid", false),
     ("没能改 Windows 的时区", "timezone_failed", true),
+    ("没能改 Windows 的语言", "language_failed", true),
     ("无法保存", "save_failed", true),
     ("没有改成", "change_failed", true),
     ("没能切换", "change_failed", true),

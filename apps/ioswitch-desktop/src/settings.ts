@@ -153,6 +153,7 @@ export function settingsPage(snapshot: Snapshot, menuShell: string | null): stri
         <section class="card group" data-key="network">
             <div class="row group-head" data-key="head">${icon("network")}<h2>网络</h2></div>
             <div class="row pref" data-key="timezone"><span>时区跟随出口${snapshot.timezone_failed ? '<span class="pref-bad" role="status">没能改 Windows 的时区</span>' : ""}</span><input type="checkbox" role="switch" class="switch" id="follow-timezone" aria-label="时区跟随出口" ${switchChecked("follow-timezone", snapshot.follow_timezone)} /></div>
+            <div class="row pref" data-key="system-language"><span>系统语言跟随出口${snapshot.system_language_failed ? '<span class="pref-bad" role="status">没能改 Windows 的语言</span>' : ""}</span><input type="checkbox" role="switch" class="switch" id="follow-system-language" aria-label="系统语言跟随出口" ${switchChecked("follow-system-language", snapshot.follow_system_language)} /></div>
             <div class="row pref" data-key="claude"><span>Claude防护</span><span class="key-actions">${confirming ? `<span class="place" role="status">${icon("run", "spin")}等待管理员确认</span>` : ""}<input type="checkbox" role="switch" class="switch" id="block-claude" aria-label="Claude防护" ${switchChecked("block-claude", snapshot.block_claude)} ${confirming ? "disabled" : ""} /></span></div>
             <div class="row pref" data-key="ipv6"><span>IPv6</span><span class="switch-lock" data-tip="为防止泄露，IPv6 已关闭"><input type="checkbox" role="switch" class="switch locked" aria-label="IPv6" aria-description="为防止泄露，IPv6 已关闭" disabled /></span></div>
             ${lanRow(snapshot)}
@@ -412,11 +413,17 @@ export function bindSettings(next: Host) {
                 "set_follow_timezone",
                 on ? "电脑和终端的时区会跟随出口" : "已换回原来的时区，开着的终端重新打开后生效",
             );
+        if (input.id === "follow-system-language")
+            return setSwitch(
+                input,
+                "set_follow_system_language",
+                on ? "Windows 的语言会跟随出口，新打开的程序生效" : "已换回原来的语言，新打开的程序生效",
+            );
         if (input.id === "follow-language")
             return setSwitch(
                 input,
                 "set_follow_language",
-                on ? "语言会跟随出口，下次打开网页版时生效" : "语言不再跟随出口，下次打开网页版时生效",
+                on ? "语言会跟随出口，下次打开网页版和终端时生效" : "语言不再跟随出口，下次打开网页版和终端时生效",
             );
         if (input.id === "block-trackers")
             return setSwitch(

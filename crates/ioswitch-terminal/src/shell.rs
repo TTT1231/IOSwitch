@@ -62,6 +62,7 @@ pub fn powershell_script(port: u16, profiles: &[&str]) -> String {
     fix.push_str(&format!(
         "    if ($env:IOSWITCH_TZ -eq '{NO_TZ}') {{ Remove-Item Env:\\TZ -ErrorAction Ignore }} elseif ($env:IOSWITCH_TZ) {{ $env:TZ = $env:IOSWITCH_TZ }}\n"
     ));
+    fix.push_str("    if ($env:IOSWITCH_LANG) { $env:LANG = $env:IOSWITCH_LANG }\n");
     fix.push_str(&format!(
         "    if ($env:IOSWITCH_CODEX) {{ $env:{CODEX_HOME} = $env:IOSWITCH_CODEX; Remove-Item Env:\\{CODEX_SQLITE} -ErrorAction Ignore }}\n"
     ));
@@ -135,6 +136,7 @@ pub fn cmd_line(port: u16, badge: bool) -> String {
     );
     parts.push(r#"(if defined IOSWITCH_TZ set "TZ=%IOSWITCH_TZ%")"#.into());
     parts.push(format!(r#"(if "%IOSWITCH_TZ%"=="{NO_TZ}" set "TZ=")"#));
+    parts.push(r#"(if defined IOSWITCH_LANG set "LANG=%IOSWITCH_LANG%")"#.into());
     parts.push(format!(
         r#"(if defined IOSWITCH_CODEX set "{CODEX_HOME}=%IOSWITCH_CODEX%" & set "{CODEX_SQLITE}=")"#
     ));
@@ -181,6 +183,7 @@ unset {names}
 export {exports}
 [ -n "$IOSWITCH_TZ" ] && export TZ="$IOSWITCH_TZ"
 [ "$IOSWITCH_TZ" = "{NO_TZ}" ] && unset TZ
+[ -n "$IOSWITCH_LANG" ] && export LANG="$IOSWITCH_LANG"
 [ -n "$IOSWITCH_CODEX" ] && export {CODEX_HOME}="$IOSWITCH_CODEX" && unset {CODEX_SQLITE}
 [ -n "$IOSWITCH_CLAUDE" ] && export {CLAUDE_HOME}="$IOSWITCH_CLAUDE" && unset {logins}
 __ioswitch_path
@@ -261,6 +264,11 @@ pub struct Launch {
     pub rc: Option<(std::path::PathBuf, String)>,
 }
 
+/// `LANG` 的写法，`en-US` 是 `en_US.UTF-8`
+pub fn lang(language: &str) -> String {
+    format!("{}.UTF-8", language.replace('-', "_"))
+}
+
 /// 本次启动的上下文
 pub struct Context<'a> {
     pub port: u16,
@@ -272,6 +280,8 @@ pub struct Context<'a> {
     pub cwd: Option<&'a Path>,
     /// `TZ` 设成什么，例如 `Asia/Tokyo`，空的是清掉。没有时不改用户的
     pub zone: Option<&'a str>,
+    /// 节点所在国家的语言，例如 `en-US`。不知道时不改用户的 `LANG`
+    pub language: Option<&'a str>,
     /// 默认 CLI 账号的 Codex 数据目录
     pub codex: Option<&'a Path>,
     /// 默认 CLI 账号的 Claude Code 数据目录
@@ -303,6 +313,11 @@ pub fn launch(shell: Shell, context: &Context) -> Launch {
         extra.push(("TZ".into(), zone.into()));
         let script = if zone.is_empty() { NO_TZ } else { zone };
         extra.push(("IOSWITCH_TZ".into(), script.into()));
+    }
+    if let Some(language) = context.language {
+        let language = lang(language);
+        extra.push(("LANG".into(), language.clone()));
+        extra.push(("IOSWITCH_LANG".into(), language));
     }
     if let Some(codex) = context.codex {
         // 同上。codex 是 Windows 程序，Git Bash 里也用 Windows 的写法
@@ -450,7 +465,7 @@ mod tests {
         assert!(bash.contains("export http_proxy='http://127.0.0.1:7890'"));
         assert!(bash.contains(" ALL_PROXY "));
         for script in [cmd, ps, bash] {
-            assert!(script.contains("IOSWITCH_TZ"));
+            assert!(script.contains("IOSWITCH_TZ") && script.contains("IOSWITCH_LANG"));
             assert!(script.contains("IOSWITCH_CODEX") && script.contains("IOSWITCH_CLAUDE"));
             assert!(script.contains("ANTHROPIC_API_KEY"));
         }
