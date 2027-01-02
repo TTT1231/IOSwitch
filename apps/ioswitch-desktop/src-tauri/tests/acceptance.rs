@@ -579,6 +579,7 @@ fn check_plan() -> ipcheck::Plan {
         asn: "https://check.test/asn/{asn}".into(),
         map: "https://check.test/map/{query}".into(),
         gap: Duration::ZERO,
+        hosts: PathBuf::new(),
     }
 }
 

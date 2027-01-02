@@ -373,6 +373,7 @@ h3 {
 /* 文字可以选中复制的地方 */
 .error,
 .check-item .value,
+.check-item .path,
 .hosts .ip,
 .hosts .text {
     user-select: text;

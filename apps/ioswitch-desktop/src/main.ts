@@ -20,6 +20,7 @@ import { bindDownloads, checkApps } from "./downloads";
 import { needsNode, plainError } from "./errors";
 import { offerAtStart, offerFence } from "./fence";
 import { googleChip, googleDownChip, googleSection } from "./google";
+import { hostsSection, rewrittenDomains } from "./hosts";
 import { askLan, bindLan } from "./lan";
 import {
     bindProxies,
@@ -531,6 +532,10 @@ function checkChip(check: IpCheck | null): string {
         return `<button class="chip enter bad" data-key="checks" data-action="checks">${icon("bad")}${esc(spaced(failed.name))}地区不支持</button>`;
     if (check.status === "checking")
         return `<button class="chip enter" data-key="checks" data-action="checks">${icon("run", "spin")}正在检查</button>`;
+    // 联网查不到可能就是它引起的，先说它
+    const rewritten = rewrittenDomains(check);
+    if (rewritten)
+        return `<button class="chip enter warn" data-key="checks" data-action="checks">${icon("unsure")}hosts 改写了 ${rewritten} 个域名</button>`;
     if (check.status === "passed")
         return `<button class="chip enter" data-key="checks" data-action="checks"><span class="s-pass">${icon("good")}</span>检查通过</button>`;
     const problem = check.items.find(item => item.problem)?.problem ?? "";
@@ -765,9 +770,13 @@ function openChecks(snapshot: Snapshot) {
     const checking = check.status === "checking";
     // DNS 服务器多，放最后
     const [exit, claude, ...rest] = check.items.map(item => checkSection(check, item));
+    const sections = [exit, claude, googleSection(check), ...rest];
+    // 改写了要用户去处理，放在最前面
+    if (rewrittenDomains(check)) sections.unshift(hostsSection(check));
+    else sections.push(hostsSection(check));
     openDialog(
         CHECKS_TITLE,
-        `<div class="dbody check-list">${[exit, claude, googleSection(check), ...rest].join("")}${environmentSection(snapshot, ip => showIp(ip, check), isMasked())}</div>`,
+        `<div class="dbody check-list">${sections.join("")}${environmentSection(snapshot, ip => showIp(ip, check), isMasked())}</div>`,
         `<button type="button" class="btn" data-action="recheck" ${checking ? "disabled" : ""}>${icon("sync", checking ? "spin" : "")}${checking ? "正在检查" : "重新检查"}</button>`,
         "check-dialog",
     );
