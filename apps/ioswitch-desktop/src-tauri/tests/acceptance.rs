@@ -5479,9 +5479,11 @@ fn only_trusted_devices_are_reachable() {
     manager.stop().unwrap();
     assert!(world.settings.log.close(Duration::from_secs(20)));
     let blocked = world.logged("request_blocked");
+    // 上面自己发的那个连接，内核先回 200 再看规则，碰巧也会被新规则拒绝，所以只数 curl 的
     let times = |reason: &str, target: &str| -> u64 {
         let same = blocked.iter().filter(|line| {
-            line["details"]["reason"] == reason && line["details"]["target"] == target
+            let about = &line["details"];
+            about["reason"] == reason && about["target"] == target && about["program"] == "curl.exe"
         });
         same.map(|line| line["observed_count"].as_u64().unwrap_or(1))
             .sum()
@@ -5495,12 +5497,6 @@ fn only_trusted_devices_are_reachable() {
         ),
         (3, 1, 2),
         "{blocked:?}"
-    );
-    assert!(
-        blocked
-            .iter()
-            .all(|line| line["details"]["program"] == "curl.exe"),
-        "没写对是哪个程序：{blocked:?}"
     );
     assert!(blocked.iter().all(|line| line["category"] == "security"
         && line["security_status"] == "blocked"
