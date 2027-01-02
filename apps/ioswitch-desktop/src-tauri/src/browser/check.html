@@ -106,7 +106,8 @@
         if (!C.stun) return null;
         try {
             for (;;) {
-                if (await quiet()) return true;
+                // 机器忙时本机请求也会超时，只说明这次没测成，接着测
+                if (await quiet().catch(() => false)) return true;
                 if (Date.now() >= C.webrtc) return false;
                 await sleep(150);
             }
