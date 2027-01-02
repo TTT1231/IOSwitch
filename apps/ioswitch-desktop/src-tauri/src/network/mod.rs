@@ -2438,12 +2438,11 @@ impl Shared {
             .stderr(writer.try_clone().map_err(core_error)?)
             .stdout(writer);
         let (subscribed, asker) = (recorder.clone(), self.lan_asker.clone());
-        let mut refusals = refused::Refusals::new(&profile.id, proxy_port);
+        let mut refusals = refused::Refusals::new(&profile.id);
         let log_thread = Some(
             thread::Builder::new()
                 .spawn(move || {
                     read_output(reader, output, &subscribed, &log, |line| {
-                        // 先查是哪个程序，晚了它就断开了
                         if let Some(refused) = refusals.see(line) {
                             log.repeat(refused);
                         }
@@ -2629,7 +2628,7 @@ fn read_output(
         if let Some(output) = &mut output
             && !about_subscription(&line)
         {
-            let _ = writeln!(output, "{line}");
+            let _ = writeln!(output, "{}", observe::without_program(&line));
         }
     }
 }

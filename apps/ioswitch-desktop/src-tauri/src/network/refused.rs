@@ -10,14 +10,12 @@ use std::{
 use ioswitch_log::{Category, Event, Level, Safety, Value};
 use ioswitch_terminal::lan;
 
-use super::{config, journal, process, trackers};
+use super::{config, journal, trackers};
 
-/// 隔这么久重新计下面两个数
+/// 隔这么久重新计下面的数
 const WINDOW: Duration = Duration::from_secs(5 * 60);
 /// 写出来的目标最多这么多个，扫描局域网的程序会一次连几万个
 const TARGETS: usize = 100;
-/// 最多查这么多次是哪个程序。每次要读一遍系统的连接表，不能拖住内核的输出
-const LOOKUPS: usize = 500;
 
 /// 被哪一类规则拒绝的
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,8 +40,8 @@ enum Reason {
 struct Refused<'a> {
     reason: Reason,
     protocol: &'static str,
-    /// 程序用的本机端口
-    source: Option<u16>,
+    /// 内核查到的程序名，没查到就没有
+    program: Option<&'a str>,
     host: &'a str,
     port: Option<u16>,
     /// 规则括号里的内容
@@ -51,7 +49,7 @@ struct Refused<'a> {
 }
 
 /// 认出内核输出里被规则拒绝的一行，例如
-/// `[TCP] 127.0.0.1:51716 --> 192.168.1.2:22 match AND(((Network,tcp) && (IPCIDR,192.168.0.0/16))) using REJECT`
+/// `[TCP] 127.0.0.1:51716(ssh.exe) --> 192.168.1.2:22 match AND(((Network,tcp) && (IPCIDR,192.168.0.0/16))) using REJECT`
 fn read(line: &str) -> Option<Refused<'_>> {
     let (head, rest) = line.split_once(" --> ")?;
     let (protocol, source) = match head.rsplit_once("[TCP] ") {
@@ -74,9 +72,9 @@ fn read(line: &str) -> Option<Refused<'_>> {
     Some(Refused {
         reason,
         protocol,
-        source: source
-            .rsplit_once(':')
-            .and_then(|(_, port)| port.parse().ok()),
+        program: source
+            .split_once('(')
+            .and_then(|(_, name)| name.strip_suffix(')')),
         host: host.trim_matches(['[', ']']),
         port: port.parse().ok(),
         rule: inside,
@@ -117,20 +115,16 @@ fn collector(refused: &Refused<'_>) -> Value {
 /// 一个内核的
 pub(super) struct Refusals {
     profile: String,
-    proxy_port: u16,
     since: Instant,
     targets: HashSet<String>,
-    lookups: usize,
 }
 
 impl Refusals {
-    pub fn new(profile: &str, proxy_port: u16) -> Self {
+    pub fn new(profile: &str) -> Self {
         Self {
             profile: profile.into(),
-            proxy_port,
             since: Instant::now(),
             targets: HashSet::new(),
-            lookups: 0,
         }
     }
 
@@ -140,7 +134,6 @@ impl Refusals {
         if self.since.elapsed() >= WINDOW {
             self.since = Instant::now();
             self.targets.clear();
-            self.lookups = 0;
         }
         Some(journal::of(self.event(&refused), &self.profile))
     }
@@ -178,9 +171,10 @@ impl Refusals {
         if matches!(refused.reason, Reason::Tracker | Reason::Telemetry) {
             return blocked.detail("target", collector(refused));
         }
+        let program = refused.program.map(|name| Value::program(Path::new(name)));
         let blocked = blocked
             .detail("protocol", refused.protocol)
-            .detail("program", self.program(refused));
+            .detail("program", program.unwrap_or(Value::UNKNOWN));
         if !self.targets.contains(refused.host) {
             if self.targets.len() >= TARGETS {
                 return blocked.detail("target_omitted", true);
@@ -195,19 +189,6 @@ impl Refusals {
             .detail("target", target)
             .detail("port", refused.port)
     }
-
-    /// 内核刚拒绝，程序那头多半还没关，能从系统的连接表里查到。来不及的就不知道
-    fn program(&mut self, refused: &Refused<'_>) -> Value {
-        if self.lookups >= LOOKUPS {
-            return Value::UNKNOWN;
-        }
-        self.lookups += 1;
-        refused
-            .source
-            .and_then(|port| process::client_of(port, self.proxy_port))
-            .and_then(process::process_name)
-            .map_or(Value::UNKNOWN, |name| Value::program(Path::new(&name)))
-    }
 }
 
 #[cfg(test)]
@@ -216,7 +197,7 @@ mod tests {
 
     fn line(target: &str, rule: &str, route: &str) -> String {
         format!(
-            r#"time="2027-01-02T12:10:48+08:00" level=info msg="[TCP] 127.0.0.1:9 --> {target} match {rule} using {route}""#
+            r#"time="2027-01-02T12:10:48+08:00" level=info msg="[TCP] 127.0.0.1:9(some app.exe) --> {target} match {rule} using {route}""#
         )
     }
 
@@ -283,7 +264,7 @@ mod tests {
                 "sentry.io",
             ),
         ];
-        let mut refusals = Refusals::new("p1", 1);
+        let mut refusals = Refusals::new("p1");
         for (target, rule, reason, named) in blocked {
             let event = refusals.see(&line(target, rule, "REJECT")).unwrap();
             let shown = format!("{event:?}");
@@ -291,6 +272,8 @@ mod tests {
                 assert!(shown.contains(&format!("{part:?}")), "{part}：{shown}");
             }
             assert!(!shown.contains("private"), "{shown}");
+            let listed = ["tracker", "telemetry"].contains(&reason);
+            assert_eq!(shown.contains("some app.exe"), !listed, "{shown}");
         }
         let refused = [
             (gate, "REJECT", "forwarding_paused"),
@@ -350,7 +333,7 @@ mod tests {
     /// 扫描局域网的程序不会把日志撑大
     #[test]
     fn a_scan_does_not_fill_the_log() {
-        let mut refusals = Refusals::new("p1", 1);
+        let mut refusals = Refusals::new("p1");
         let kinds: HashSet<_> = (0..1000)
             .map(|at| {
                 let target = format!("10.0.{}.{}:22", at / 256, at % 256);

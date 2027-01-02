@@ -5499,8 +5499,8 @@ fn only_trusted_devices_are_reachable() {
     assert!(
         blocked
             .iter()
-            .any(|line| line["details"]["program"] == "curl.exe"),
-        "一次都没查到是哪个程序：{blocked:?}"
+            .all(|line| line["details"]["program"] == "curl.exe"),
+        "没写对是哪个程序：{blocked:?}"
     );
     assert!(blocked.iter().all(|line| line["category"] == "security"
         && line["security_status"] == "blocked"
@@ -5583,7 +5583,8 @@ fn lan_devices_are_asked_about_once() {
             count("lan_access_declined"),
             count("lan_access_unanswered")
         ),
-        (3, 2, 0)
+        // 重新打开后，之前说过的不要不算数，又问了一次
+        (4, 2, 0)
     );
     let changes: Vec<_> = world
         .logged("lan_trust_changed")
