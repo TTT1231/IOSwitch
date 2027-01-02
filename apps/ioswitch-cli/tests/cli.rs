@@ -1320,8 +1320,9 @@ fn fence_collector_reports_what_windows_blocked() {
     run(&["__fence", "install", "collector"]);
     assert!(fence::installed().unwrap() && collector::installed());
     assert!(task().success());
+    // 从 PowerShell 7 里启动时加载不了 Get-Acl
     let script = format!(
-        r#"Get-ChildItem -Recurse "$env:ProgramFiles\IOSwitch Collector\{user}" -File | ForEach-Object {{ $_.Name; (Get-Acl $_.FullName).Sddl }}"#
+        r#"Get-ChildItem -Recurse "$env:ProgramFiles\IOSwitch Collector\{user}" -File | ForEach-Object {{ $_.Name; [IO.File]::GetAccessControl($_.FullName).GetSecurityDescriptorSddlForm('Owner, Group, Access') }}"#
     );
     let shown = quiet(windows_powershell())
         .args(["-NoProfile", "-Command", &script])
