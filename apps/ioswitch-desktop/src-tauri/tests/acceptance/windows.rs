@@ -10,6 +10,10 @@ use std::{
 };
 
 use ioswitch_desktop_lib::network::{App, Host, Manager, Shell};
+use ioswitch_terminal::{
+    pipe::{Listener, Wait},
+    process::Process,
+};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT},
     UI::{
@@ -358,6 +362,12 @@ fn windows_terminal_copies_and_restarts_are_not_managed() {
         .and_then(|p| p.parent())
         .map(|p| p.as_u32())
         .unwrap();
+    // 助手的参数是 `__helper <管道> <请求编号>`
+    let report = processes()
+        .process(Pid::from_u32(helper))
+        .and_then(|p| p.cmd().get(2))
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .expect("查不到助手的管道");
     let window = Window::find(
         "CASCADIA_HOSTING_WINDOW_CLASS",
         &title,
@@ -419,49 +429,33 @@ fn windows_terminal_copies_and_restarts_are_not_managed() {
         thread::sleep(Duration::from_secs(2));
         window.capture(&Path::new(&dir).join("after-exit.png"));
     }
-    // 重放的助手一闪而过：按 Enter 之前就开始勤拍快照
+    // 重放的助手一闪而过，查进程列表会漏掉。在它要连的管道上等着，连上就拿到它的进程，再断开
     let before = snapshot();
-    let watching = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let watcher = {
-        let watching = watching.clone();
-        let before = before.clone();
-        thread::spawn(move || {
-            let (mut helpers, mut shells) = (HashSet::new(), HashSet::new());
-            while watching.load(std::sync::atomic::Ordering::SeqCst) {
-                for entry in ioswitch_terminal::process::snapshot().unwrap() {
-                    if before.contains(&entry.pid) {
-                        continue;
-                    }
-                    match entry.name.to_lowercase().as_str() {
-                        "ioswitch.exe" => {
-                            helpers.insert(entry.pid);
-                        }
-                        "cmd.exe" => {
-                            shells.insert(entry.pid);
-                        }
-                        _ => {}
-                    }
-                }
-                thread::sleep(Duration::from_millis(2));
-            }
-            (helpers, shells)
-        })
-    };
+    let replayed = Listener::bind(&report).expect("助手的管道还占着");
     window.enter();
+    let pipe = replayed.accept(Wait::up_to(Duration::from_secs(10)));
+    let helper = pipe
+        .as_ref()
+        .ok()
+        .map(|pipe| Process::open_query(pipe.client_pid().unwrap()).expect("打不开重新启动的助手"));
+    drop((pipe, replayed));
+    let code = helper
+        .as_ref()
+        .map(|helper| helper.wait(Some(Duration::from_secs(10))).unwrap());
     if let Ok(dir) = std::env::var("IOSWITCH_TEST_SHOTS") {
         thread::sleep(Duration::from_secs(1));
         window.capture(&Path::new(&dir).join("after-enter.png"));
     }
-    thread::sleep(Duration::from_secs(3));
-    watching.store(false, std::sync::atomic::Ordering::SeqCst);
-    let (helpers, shells) = watcher.join().unwrap();
-    println!("重启后出现的助手 {helpers:?}，Cmd {shells:?}");
-    assert!(!helpers.is_empty(), "按 Enter 没有重新启动");
-    assert!(helpers.iter().all(|pid| !alive(*pid)), "重放的助手没有退出");
-    assert!(
-        shells.iter().all(|pid| !alive(*pid)),
-        "重启出了 Cmd：{shells:?}"
-    );
+    println!("重启后助手的退出码 {code:?}");
+    let code = code.expect("按 Enter 没有重新启动");
+    assert_eq!(code, Some(1), "重放的助手没有报告失效后退出");
+    thread::sleep(Duration::from_secs(1));
+    let shells: Vec<u32> = spawned_since(&before)
+        .into_iter()
+        .filter(|p| p.name == "cmd.exe" && alive(p.pid))
+        .map(|p| p.pid)
+        .collect();
+    assert!(shells.is_empty(), "重启出了 Cmd：{shells:?}");
     assert!(manager.state().apps.is_empty(), "重启出了受管终端");
 
     manager.stop().unwrap();
