@@ -717,7 +717,8 @@ mod tests {
     fn details_are_saved_only_around_a_failure() {
         let dir = Dir::new();
         let log = Log::start(Options {
-            after: Duration::from_millis(300),
+            // 下面要在这段时间内读到还没结束的样子，CI 的机器慢，不能太短
+            after: Duration::from_secs(3),
             ..dir.options()
         });
         log.record(event(Level::Trace, "before"));
