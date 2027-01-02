@@ -1,21 +1,33 @@
-//! 改 Windows 的语言，离开时复原，见 [`crate::keep`]。一共改三处，程序各读各的：
+//! 改 Windows 的语言，离开时复原，见 [`crate::keep`]。一共改五处，程序各读各的：
 //!
 //! - 首选语言列表：把出口的语言排到最前，原来的都留着。
 //! - 显示语言：程序菜单用的。只用电脑上装了的。
-//! - 区域格式的名字：Node.js 这类程序按它判断语言。日期和数字的写法不动。
+//! - 区域格式的名字：Node.js 这类程序按它判断语言。
+//! - 日期、时间、数字和货币的写法：Windows 每一项单独存，只换名字它们不会跟着变。用户自己设过的不动。
+//! - 国家或地区：微软商店这类应用读。
 //!
 //! 输入法存在另外的地方，不碰。不能改用 `Set-WinUserLanguageList`，它会按列表重排输入法。
 //!
 //! 中途用户自己改过的，不再动它。
 
-use std::{ffi::OsString, io, path::PathBuf};
+use std::{collections::BTreeMap, ffi::OsString, io, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use windows_sys::{
     Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
         Globalization::{
-            EnumUILanguagesW, GetUserPreferredUILanguages, IsValidLocaleName, MUI_LANGUAGE_NAME,
+            EnumUILanguagesW, GEO_ID, GetGeoInfoEx, GetLocaleInfoEx, GetUserPreferredUILanguages,
+            IsValidLocaleName, LOCALE_ICALENDARTYPE, LOCALE_ICURRDIGITS, LOCALE_ICURRENCY,
+            LOCALE_IDATE, LOCALE_IDIALINGCODE, LOCALE_IDIGITS, LOCALE_IDIGITSUBSTITUTION,
+            LOCALE_IFIRSTDAYOFWEEK, LOCALE_IFIRSTWEEKOFYEAR, LOCALE_ILZERO, LOCALE_IMEASURE,
+            LOCALE_INEGCURR, LOCALE_INEGNUMBER, LOCALE_ITIME, LOCALE_ITIMEMARKPOSN, LOCALE_ITLZERO,
+            LOCALE_NOUSEROVERRIDE, LOCALE_SABBREVLANGNAME, LOCALE_SAM, LOCALE_SCURRENCY,
+            LOCALE_SDATE, LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SLIST, LOCALE_SLONGDATE,
+            LOCALE_SMONDECIMALSEP, LOCALE_SMONGROUPING, LOCALE_SMONTHOUSANDSEP,
+            LOCALE_SNATIVEDIGITS, LOCALE_SNEGATIVESIGN, LOCALE_SPM, LOCALE_SPOSITIVESIGN,
+            LOCALE_SSHORTDATE, LOCALE_SSHORTTIME, LOCALE_STHOUSAND, LOCALE_STIME,
+            LOCALE_STIMEFORMAT, LOCALE_SYEARMONTH, LocaleNameToLCID, MUI_LANGUAGE_NAME,
         },
         System::Registry::{
             HKEY_CURRENT_USER, REG_MULTI_SZ, REG_SZ, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ,
@@ -32,10 +44,68 @@ pub const COMMAND: &str = "__language";
 
 const PREFERRED: (&str, &str) = (r"Control Panel\International\User Profile", "Languages");
 const DISPLAY: (&str, &str) = (r"Control Panel\Desktop", "PreferredUILanguages");
-const FORMAT: (&str, &str) = (r"Control Panel\International", "LocaleName");
+const INTERNATIONAL: &str = r"Control Panel\International";
+const FORMAT: (&str, &str) = (INTERNATIONAL, "LocaleName");
+const NATION: (&str, &str) = (r"Control Panel\International\Geo", "Nation");
+const COUNTRY: (&str, &str) = (r"Control Panel\International\Geo", "Name");
+/// 区域格式的编号，老程序读它
+const LCID: &str = "Locale";
 
-/// Windows 的语言设置。没有设过的为空，复原时删掉
+/// 各种写法在注册表里的名字，和向 Windows 问默认值用的编号。
+/// 纸张大小（`iPaperSize`）不在里面：它跟着打印机走，不跟着出口
+const FORMATS: &[(&str, u32)] = &[
+    ("NumShape", LOCALE_IDIGITSUBSTITUTION),
+    ("iCalendarType", LOCALE_ICALENDARTYPE),
+    ("iCountry", LOCALE_IDIALINGCODE),
+    ("iCurrDigits", LOCALE_ICURRDIGITS),
+    ("iCurrency", LOCALE_ICURRENCY),
+    ("iDate", LOCALE_IDATE),
+    ("iDigits", LOCALE_IDIGITS),
+    ("iFirstDayOfWeek", LOCALE_IFIRSTDAYOFWEEK),
+    ("iFirstWeekOfYear", LOCALE_IFIRSTWEEKOFYEAR),
+    ("iLZero", LOCALE_ILZERO),
+    ("iMeasure", LOCALE_IMEASURE),
+    ("iNegCurr", LOCALE_INEGCURR),
+    ("iNegNumber", LOCALE_INEGNUMBER),
+    ("iTLZero", LOCALE_ITLZERO),
+    ("iTime", LOCALE_ITIME),
+    ("iTimePrefix", LOCALE_ITIMEMARKPOSN),
+    ("s1159", LOCALE_SAM),
+    ("s2359", LOCALE_SPM),
+    ("sCurrency", LOCALE_SCURRENCY),
+    ("sDate", LOCALE_SDATE),
+    ("sDecimal", LOCALE_SDECIMAL),
+    ("sGrouping", LOCALE_SGROUPING),
+    ("sLanguage", LOCALE_SABBREVLANGNAME),
+    ("sList", LOCALE_SLIST),
+    ("sLongDate", LOCALE_SLONGDATE),
+    ("sMonDecimalSep", LOCALE_SMONDECIMALSEP),
+    ("sMonGrouping", LOCALE_SMONGROUPING),
+    ("sMonThousandSep", LOCALE_SMONTHOUSANDSEP),
+    ("sNativeDigits", LOCALE_SNATIVEDIGITS),
+    ("sNegativeSign", LOCALE_SNEGATIVESIGN),
+    ("sPositiveSign", LOCALE_SPOSITIVESIGN),
+    ("sShortDate", LOCALE_SSHORTDATE),
+    ("sShortTime", LOCALE_SSHORTTIME),
+    ("sThousand", LOCALE_STHOUSAND),
+    ("sTime", LOCALE_STIME),
+    ("sTimeFormat", LOCALE_STIMEFORMAT),
+    ("sYearMonth", LOCALE_SYEARMONTH),
+];
+
+/// Windows 的国家或地区。两个值说的是同一个地方，一起改一起复原
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Region {
+    /// 编号，例如美国是 `244`
+    pub nation: Option<String>,
+    /// 代码，例如 `US`
+    pub name: Option<String>,
+}
+
+/// Windows 的语言设置。没有设过的为空，复原时删掉。
+/// 早先存下的文件里没有写法和地区，读出来是空的，复原时不动它们
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Setting {
     /// 首选语言，例如 `zh-Hans-CN`、`en-US`
     pub preferred: Option<Vec<String>>,
@@ -43,6 +113,9 @@ pub struct Setting {
     pub display: Option<Vec<String>>,
     /// 区域格式的名字
     pub format: Option<String>,
+    /// 日期、时间、数字和货币的写法，按注册表里的名字。没有的不添加
+    pub formats: BTreeMap<String, String>,
+    pub region: Region,
 }
 
 /// 读写语言。测试换成假的，不动电脑的设置
@@ -59,10 +132,22 @@ pub struct System;
 
 impl Locale for System {
     fn get(&self) -> io::Result<Setting> {
+        let text = |place| Ok::<_, io::Error>(read(place, false)?.map(|text| until_zero(&text)));
+        let mut formats = BTreeMap::new();
+        for name in names() {
+            if let Some(value) = text((INTERNATIONAL, name))? {
+                formats.insert(name.to_owned(), value);
+            }
+        }
         Ok(Setting {
             preferred: read(PREFERRED, true)?.map(|text| split(&text)),
             display: read(DISPLAY, true)?.map(|text| split(&text)),
-            format: read(FORMAT, false)?.and_then(|text| split(&text).into_iter().next()),
+            format: text(FORMAT)?.filter(|name| !name.is_empty()),
+            formats,
+            region: Region {
+                nation: text(NATION)?,
+                name: text(COUNTRY)?,
+            },
         })
     }
 
@@ -80,6 +165,15 @@ impl Locale for System {
         }
         if now.format != setting.format {
             write(FORMAT, REG_SZ, setting.format.as_ref().map(wide))?;
+        }
+        for (name, value) in &setting.formats {
+            if now.formats.get(name) != Some(value) {
+                write((INTERNATIONAL, name), REG_SZ, Some(wide(value)))?;
+            }
+        }
+        if now.region != setting.region {
+            write(NATION, REG_SZ, setting.region.nation.as_ref().map(wide))?;
+            write(COUNTRY, REG_SZ, setting.region.name.as_ref().map(wide))?;
         }
         announce();
         Ok(())
@@ -117,6 +211,60 @@ impl Locale for System {
             }
         }
     }
+}
+
+fn names() -> impl Iterator<Item = &'static str> {
+    FORMATS.iter().map(|(name, _)| *name).chain([LCID])
+}
+
+/// 第一个 0 之前的。空的也是一种写法，例如正号
+fn until_zero(text: &[u16]) -> String {
+    String::from_utf16_lossy(text.split(|c| *c == 0).next().unwrap_or_default())
+}
+
+/// Windows 给 `locale` 定的默认写法，不含用户自己设过的
+fn default_format(locale: &str, name: &str) -> Option<String> {
+    let locale = wide(locale);
+    if name == LCID {
+        // SAFETY: 字符串以 0 结尾
+        let id = unsafe { LocaleNameToLCID(locale.as_ptr(), 0) };
+        return (id != 0).then(|| format!("{id:08X}"));
+    }
+    let (_, kind) = FORMATS.iter().find(|(own, _)| *own == name)?;
+    let mut text = [0u16; 256];
+    // SAFETY: 名字以 0 结尾，长度就是缓冲区的长度
+    let len = unsafe {
+        GetLocaleInfoEx(
+            locale.as_ptr(),
+            kind | LOCALE_NOUSEROVERRIDE,
+            text.as_mut_ptr(),
+            text.len() as i32,
+        )
+    };
+    (len > 0).then(|| until_zero(&text))
+}
+
+/// 语言里写的国家或地区，例如 `en-US` 是美国。Windows 不认识的为空
+fn region(language: &str) -> Option<Region> {
+    let (_, name) = language.rsplit_once('-')?;
+    let code = wide(name);
+    let mut text = [0u16; 16];
+    // SAFETY: 名字以 0 结尾，长度就是缓冲区的长度
+    let len = unsafe { GetGeoInfoEx(code.as_ptr(), GEO_ID, text.as_mut_ptr(), text.len() as i32) };
+    (len > 0).then(|| Region {
+        nation: Some(until_zero(&text)),
+        name: Some(name.into()),
+    })
+}
+
+/// 把 `from` 默认的写法换成 `to` 的。和 `from` 默认的不一样，就是用户自己设的，不动
+fn formats(own: &BTreeMap<String, String>, from: &str, to: &str) -> BTreeMap<String, String> {
+    let change = |(name, value): (&String, &String)| {
+        let plain = default_format(from, name).is_some_and(|plain| plain == *value);
+        let wanted = plain.then(|| default_format(to, name)).flatten();
+        (name.clone(), wanted.unwrap_or_else(|| value.clone()))
+    };
+    own.iter().map(change).collect()
 }
 
 /// 每一项以 0 结尾
@@ -245,17 +393,33 @@ struct Record {
 }
 
 impl Record {
-    /// 去掉 IOSwitch 改的部分。三处分开看，用户自己改过的留着
+    /// 去掉 IOSwitch 改的部分。每一处分开看，用户自己改过的留着
     fn undo(&self, now: &Setting) -> Setting {
-        let format = match self.applied.iter().any(|own| own.format == now.format) {
-            true => &self.original.format,
-            false => &now.format,
+        let (format, formats) = match self.applied.iter().any(|own| own.format == now.format) {
+            true => (&self.original.format, self.undo_formats(now)),
+            // 用户换了区域格式，Windows 已经把各种写法一起换了，碰巧和出口一样的也是他的
+            false => (&now.format, now.formats.clone()),
+        };
+        let region = match self.applied.iter().any(|own| own.region == now.region) {
+            true => &self.original.region,
+            false => &now.region,
         };
         Setting {
             preferred: self.undo_list(now, |setting| &setting.preferred),
             display: self.undo_list(now, |setting| &setting.display),
             format: format.clone(),
+            formats,
+            region: region.clone(),
         }
+    }
+
+    fn undo_formats(&self, now: &Setting) -> BTreeMap<String, String> {
+        let undo = |(name, value): (&String, &String)| {
+            let ours = (self.applied.iter()).any(|own| own.formats.get(name) == Some(value));
+            let original = self.original.formats.get(name).filter(|_| ours);
+            (name.clone(), original.unwrap_or(value).clone())
+        };
+        now.formats.iter().map(undo).collect()
     }
 
     fn undo_list(
@@ -328,6 +492,14 @@ impl Keeper {
             format: match keep {
                 true => home.format.clone(),
                 false => Some(format.into()),
+            },
+            formats: match &home.format {
+                Some(own) if !keep => formats(&home.formats, own, format),
+                _ => home.formats.clone(),
+            },
+            region: match region(language) {
+                Some(found) if found.name != home.region.name => found,
+                _ => home.region.clone(),
             },
         }
     }
@@ -421,6 +593,19 @@ mod tests {
             preferred: Some(tags(preferred)),
             display: Some(tags(display)),
             format: Some(format.into()),
+            ..Setting::default()
+        }
+        .localized(format)
+    }
+
+    impl Setting {
+        /// 各种写法和国家或地区都用 `locale` 默认的
+        fn localized(mut self, locale: &str) -> Self {
+            self.formats = names()
+                .map(|name| (name.into(), default_format(locale, name).unwrap()))
+                .collect();
+            self.region = region(locale).unwrap();
+            self
         }
     }
 
@@ -554,7 +739,11 @@ mod tests {
         let fake = Fake::new(Setting::default());
         let keeper = fake.keeper(&dir);
         keeper.apply("en-US").unwrap();
-        let english = setting(&["en-US", "zh-CN"], &["en-US", "zh-CN"], "en-US");
+        // 没有存过的写法，程序本来就用区域格式默认的，不用添加
+        let english = Setting {
+            formats: BTreeMap::new(),
+            ..setting(&["en-US", "zh-CN"], &["en-US", "zh-CN"], "en-US")
+        };
         assert_eq!(fake.now(), english);
         keeper.restore().unwrap();
         assert_eq!(fake.now(), Setting::default());
@@ -571,6 +760,7 @@ mod tests {
             let mut now = fake.0.lock().unwrap();
             now.preferred = Some(tags(&["en-US", "zh-Hans-CN", "fr-FR"]));
             now.format = Some("fr-FR".into());
+            *now = now.clone().localized("fr-FR");
         }
         keeper.restore().unwrap();
         let kept = setting(&["zh-Hans-CN", "en-US", "fr-FR"], &["zh-CN"], "fr-FR");
@@ -582,6 +772,54 @@ mod tests {
         keeper.restore().unwrap();
         let chosen = Some(tags(&["ko-KR", "zh-Hans-CN"]));
         assert_eq!(fake.now().preferred, chosen);
+    }
+
+    /// 日期、时间和货币换成出口的。用户自己设过的，不管是之前还是中途设的，都留着
+    #[test]
+    fn formats_and_region_follow_but_custom_ones_stay() {
+        let dir = Dir::new("formats");
+        let mut home = home();
+        home.formats.insert("sLongDate".into(), "yyyy-MM-dd".into());
+        let fake = Fake::new(home.clone());
+        let keeper = fake.keeper(&dir);
+        keeper.apply("ja-JP").unwrap();
+        keeper.apply("en-US").unwrap();
+        let now = fake.now();
+        for (name, wanted) in [
+            ("sShortDate", "M/d/yyyy"),
+            ("sShortTime", "h:mm tt"),
+            ("sCurrency", "$"),
+            (LCID, "00000409"),
+            ("sLongDate", "yyyy-MM-dd"),
+        ] {
+            assert_eq!(now.formats[name], wanted, "{name}");
+        }
+        assert_eq!(now.region.nation.as_deref(), Some("244"));
+        assert_eq!(now.region.name.as_deref(), Some("US"));
+        let change = |setting: &mut Setting| {
+            let formats = &mut setting.formats;
+            formats.insert("sShortTime".into(), "HH:mm".into());
+            setting.region = region("fr-FR").unwrap();
+        };
+        change(&mut fake.0.lock().unwrap());
+        keeper.restore().unwrap();
+        change(&mut home);
+        assert_eq!(fake.now(), home);
+    }
+
+    /// 早先的版本没来得及复原，它存的文件里没有写法和地区，不能把现在的清掉
+    #[test]
+    fn a_record_without_formats_leaves_them_alone() {
+        let dir = Dir::new("older");
+        let fake = Fake::new(Setting {
+            format: Some("en-US".into()),
+            ..home()
+        });
+        let record = r#"{"original":{"preferred":["zh-Hans-CN","en-US"],"display":["zh-CN"],"format":"zh-CN"},
+            "applied":[{"preferred":["en-US","zh-Hans-CN"],"display":["en-US","zh-CN"],"format":"en-US"}]}"#;
+        fs::write(dir.file(), record).unwrap();
+        fake.keeper(&dir).restore().unwrap();
+        assert_eq!(fake.now(), home());
     }
 
     #[test]
@@ -626,7 +864,7 @@ mod tests {
         assert!(!System.installed().is_empty());
     }
 
-    /// 新开的程序真的读到出口的语言，输入法不变
+    /// 新开的程序真的读到出口的语言、格式和地区，输入法不变
     #[test]
     #[ignore = "会改整台电脑的语言，只在 CI 上跑"]
     fn system_language_is_changed_and_restored() {
@@ -643,11 +881,27 @@ mod tests {
         let dir = Dir::new("system");
         let (before, typed) = (System.get().unwrap(), keyboards());
         let keeper = Keeper::new(dir.file(), Box::new(System), None);
-        for language in ["ja-JP", "zh-TW"] {
+        for language in ["ja-JP", "zh-TW", "en-US"] {
             keeper.apply(language).unwrap();
             let preferred = ask("@([Windows.System.UserProfile.GlobalizationPreferences, \
                  Windows, ContentType = WindowsRuntime]::Languages | % { $_ }) -join ','");
             let format = ask("[Globalization.CultureInfo]::CurrentCulture.Name");
+            // 货币写成编号，控制台不一定显示得出来
+            let shown = ask("$c = [Globalization.CultureInfo]::CurrentCulture; \
+                 @($c.DateTimeFormat.ShortDatePattern, $c.DateTimeFormat.ShortTimePattern, \
+                 (([int[]][char[]]$c.NumberFormat.CurrencySymbol) -join ' '), \
+                 (Get-WinHomeLocation).GeoId) -join '|'");
+            let usual = |name| default_format(language, name).unwrap();
+            let currency: Vec<_> = (usual("sCurrency").encode_utf16())
+                .map(|c| c.to_string())
+                .collect();
+            let wanted = [
+                usual("sShortDate"),
+                usual("sShortTime"),
+                currency.join(" "),
+                region(language).unwrap().nation.unwrap(),
+            ];
+            assert_eq!(shown, wanted.join("|"), "{language}");
             let first = preferred.split(',').next().unwrap();
             assert!(
                 same(first, language) && format == language && keyboards() == typed,
