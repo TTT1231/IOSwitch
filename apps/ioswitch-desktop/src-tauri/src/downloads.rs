@@ -1,10 +1,10 @@
 use std::{
     fs::{self, File},
-    io::{ErrorKind, Read, Write},
+    io::{Cursor, ErrorKind, Read, Write},
     os::windows::fs::OpenOptionsExt,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
@@ -17,6 +17,7 @@ use tauri::{Emitter, State};
 use crate::{
     app::Core,
     installs::{INSTALLING, Places},
+    sqlite::Reader,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -118,6 +119,7 @@ fn fetch(
     prefix: &str,
 ) -> Result<Vec<u8>> {
     const MAX_ATTEMPTS: u32 = 4;
+    const LIMIT: u64 = 64 << 20;
     let agent = agent(proxy, timeout, false)?;
     let mut last = String::new();
     for attempt in 0..MAX_ATTEMPTS {
@@ -125,7 +127,7 @@ fn fetch(
             Ok(mut response) => {
                 let status = response.status().as_u16();
                 if status == 200 {
-                    match response.body_mut().read_to_vec() {
+                    match response.body_mut().with_config().limit(LIMIT).read_to_vec() {
                         Ok(data) => return Ok(data),
                         Err(error) => {
                             last = error.to_string();
@@ -166,32 +168,49 @@ fn manifest_dir(p: &Package) -> String {
     format!("{}/{}", p.id[..1].to_lowercase(), p.id.replace('.', "/"))
 }
 
-#[derive(Deserialize)]
-struct Entry {
-    name: String,
-}
+/// winget 自己用的索引，一份里有全部应用的最新版本。
+/// 不要用 GitHub 的接口查：它每个 IP 每小时只给 60 次，机场节点的 IP 很多人共用，常常一次都查不了（403）
+const INDEX: &str = "https://cdn.winget.microsoft.com/cache/source2.msix";
 
-fn releases(p: &Package, proxy: Option<u16>) -> Result<Vec<String>> {
-    let url = format!(
-        "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/{}",
-        manifest_dir(p)
-    );
-    let data = fetch(&url, proxy, 20, Duration::from_secs(2), "检查更新失败")?;
-    let entries: Vec<Entry> = serde_json::from_slice(&data).map_err(|_| "版本列表无效")?;
-    let mut versions: Vec<_> = entries
-        .into_iter()
-        .filter_map(|e| Some((version(&e.name)?, e.name)))
-        .collect();
-    versions.sort_unstable_by(|a, b| b.cmp(a));
-    versions.dedup_by_key(|e| e.0);
-    Ok(versions.into_iter().map(|e| e.1).collect())
-}
-
-fn latest(p: &Package, proxy: Option<u16>) -> Result<String> {
-    releases(p, proxy)?
-        .into_iter()
-        .next()
-        .ok_or("没有找到可安装的版本".into())
+/// 从索引里取六个应用的最新版本，没有的是空的
+fn index_versions(package: Vec<u8>) -> Result<Vec<String>> {
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let broken = |_| "版本列表无效".to_string();
+    let file = std::env::temp_dir().join(format!(
+        "ioswitch-index-{}-{}.db",
+        std::process::id(),
+        COUNT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let read = || -> Result<Vec<String>> {
+        let mut archive =
+            zip::ZipArchive::new(Cursor::new(package)).map_err(|_| "版本列表无效".to_string())?;
+        let mut index = archive
+            .by_name("Public/index.db")
+            .map_err(|_| "版本列表无效".to_string())?;
+        let mut db = File::create(&file).map_err(|e| format!("保存版本列表失败：{e}"))?;
+        std::io::copy(&mut index, &mut db).map_err(|e| format!("保存版本列表失败：{e}"))?;
+        drop(db);
+        let mut versions = vec![String::new(); PACKAGES.len()];
+        let reader = Reader::open(&file).map_err(broken)?;
+        for (i, p) in PACKAGES.iter().enumerate() {
+            let sql = format!(
+                "SELECT 0, latest_version FROM packages WHERE id = '{}'",
+                p.id
+            );
+            reader
+                .rows(&sql, 0, |_, text| {
+                    let text = String::from_utf8_lossy(text).into_owned();
+                    if version(&text).is_some() {
+                        versions[i] = text;
+                    }
+                })
+                .map_err(broken)?;
+        }
+        Ok(versions)
+    };
+    let versions = read();
+    let _ = fs::remove_file(&file);
+    versions
 }
 
 #[derive(Deserialize)]
@@ -253,9 +272,19 @@ pub async fn installed_apps() -> Result<Vec<String>> {
 }
 
 #[tauri::command]
-pub async fn latest_app(core: State<'_, Arc<Core>>, index: usize) -> Result<String> {
+pub async fn latest_apps(core: State<'_, Arc<Core>>) -> Result<Vec<String>> {
     let port = proxy_port(&core)?;
-    worker(move || latest(PACKAGES.get(index).ok_or("未知应用")?, Some(port))).await
+    worker(move || {
+        let data = fetch(
+            INDEX,
+            Some(port),
+            60,
+            Duration::from_secs(2),
+            "检查更新失败",
+        )?;
+        index_versions(data)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -423,6 +452,28 @@ mod tests {
     use super::*;
     use crate::installs::WAITING;
 
+    /// 装旧版要知道有哪些版本，索引里只有最新的
+    #[derive(Deserialize)]
+    struct Entry {
+        name: String,
+    }
+
+    fn releases(p: &Package, proxy: Option<u16>) -> Result<Vec<String>> {
+        let url = format!(
+            "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/{}",
+            manifest_dir(p)
+        );
+        let data = fetch(&url, proxy, 20, Duration::from_secs(2), "检查更新失败")?;
+        let entries: Vec<Entry> = serde_json::from_slice(&data).map_err(|_| "版本列表无效")?;
+        let mut versions: Vec<_> = entries
+            .into_iter()
+            .filter_map(|e| Some((version(&e.name)?, e.name)))
+            .collect();
+        versions.sort_unstable_by(|a, b| b.cmp(a));
+        versions.dedup_by_key(|e| e.0);
+        Ok(versions.into_iter().map(|e| e.1).collect())
+    }
+
     /// 卸掉装过的，才能从旧版装起
     fn uninstall(places: &Places, index: usize) -> Result<()> {
         let installed = || Places::list(places).map(|all| !all[index].is_empty());
@@ -558,6 +609,31 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    #[test]
+    fn latest_versions_come_from_the_winget_index() {
+        let root = std::env::temp_dir().join(format!("ioswitch-index-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        let db = root.join("index.db");
+        crate::sqlite::run(
+            &db,
+            "CREATE TABLE packages(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL, latest_version TEXT NOT NULL);
+             INSERT INTO packages(id, latest_version) VALUES
+                ('Anthropic.ClaudeCode', '2.1.356'), ('OpenAI.CodexOther', '9.9.9'),
+                ('OpenAI.ChatGPT', '26.1218.14179.0'), ('OpenAI.Codex', 'Unknown');",
+        )
+        .unwrap();
+        let mut zip = zip::ZipWriter::new(Cursor::new(vec![]));
+        zip.start_file("Public/index.db", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&fs::read(&db).unwrap()).unwrap();
+        let package = zip.finish().unwrap().into_inner();
+        let versions = index_versions(package).unwrap();
+        assert_eq!(versions, ["26.1218.14179.0", "", "", "", "2.1.356", ""]);
+        assert!(index_versions(b"not a package".to_vec()).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
