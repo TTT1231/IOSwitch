@@ -16,7 +16,6 @@ type App = (typeof apps)[number];
 let draw: () => void;
 let isRunning: () => boolean = () => false;
 let checking = false;
-let checked = 0;
 let local = false;
 const busy = () => apps.some(a => a.progress || a.waiting);
 function newer(a: App) {
@@ -29,6 +28,28 @@ function newer(a: App) {
 }
 const pending = () =>
     apps.filter(a => a.installed && a.installed !== "已安装" && a.latest && newer(a) && !a.progress && !a.waiting);
+
+/** 最新版本一天只联网查一次，重启后也算。点刷新和重试马上查 */
+const KEPT = "latest-apps";
+const DAY = 24 * 60 * 60_000;
+function kept(): string[] | undefined {
+    try {
+        const { at, versions } = JSON.parse(localStorage.getItem(KEPT) ?? "") as { at: number; versions: string[] };
+        const age = Date.now() - at;
+        if (age >= 0 && age < DAY && versions.length === apps.length && versions.every(Boolean)) return versions;
+    } catch {
+        // 还没存过，或者存的坏了，重新查
+    }
+    return undefined;
+}
+
+async function latestApps(force: boolean): Promise<string[]> {
+    const old = force ? undefined : kept();
+    if (old) return old;
+    const versions = await invoke<string[]>("latest_apps");
+    localStorage.setItem(KEPT, JSON.stringify({ at: Date.now(), versions }));
+    return versions;
+}
 
 export async function checkApps(running: boolean, force = false) {
     if (checking || busy()) return;
@@ -53,8 +74,6 @@ export async function checkApps(running: boolean, force = false) {
         }
         return;
     }
-    const fresh = checked > 0 && Date.now() - checked < 15 * 60_000 && apps.every(a => a.latest && !a.error);
-    if (!force && fresh) return;
     checking = true;
     draw();
     try {
@@ -66,18 +85,19 @@ export async function checkApps(running: boolean, force = false) {
             a.error = "";
         }
         draw();
-        await Promise.all(
-            apps.map(async a => {
-                try {
-                    a.latest = await invoke<string>("latest_app", { index: a.index });
-                } catch (e) {
-                    a.latest = "";
-                    a.error = String(e);
-                }
-                draw();
-            }),
-        );
-        checked = Date.now();
+        try {
+            // 一次查全部，不一个一个查
+            const latest = await latestApps(force);
+            for (const a of apps) {
+                a.latest = latest[a.index] ?? "";
+                if (!a.latest) a.error = "没有找到可安装的版本";
+            }
+        } catch (e) {
+            for (const a of apps) {
+                a.latest = "";
+                a.error = String(e);
+            }
+        }
         const failed = apps.filter(a => a.error);
         if (force) {
             const count = pending().length;

@@ -92,7 +92,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             downloads::installed_apps,
-            downloads::latest_app,
+            downloads::latest_apps,
             downloads::install_app,
             downloads::cancel_download,
             app::snapshot,
