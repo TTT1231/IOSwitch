@@ -1,6 +1,7 @@
 //! 验收用：从内核的输出里找请求走的线路。
 
 use std::{
+    borrow::Cow,
     fs::File,
     io::{BufRead, BufReader, Write},
     path::Path,
@@ -22,7 +23,7 @@ pub fn follow(at: Endpoint, secret: &str, file: &Path) -> Result<(), Error> {
                 continue;
             };
             let text = line["payload"].as_str().unwrap_or_default();
-            if text.contains(" --> ") && writeln!(output, "{text}").is_err() {
+            if text.contains(" --> ") && writeln!(output, "{}", without_program(text)).is_err() {
                 return;
             }
         }
@@ -37,6 +38,20 @@ pub fn follow(at: Endpoint, secret: &str, file: &Path) -> Result<(), Error> {
         thread::sleep(Duration::from_millis(50));
     }
     Err(Error::Core("没有收到内核的转发记录".into()))
+}
+
+/// 内核在来源后面写了是哪个程序，例如 `127.0.0.1:51111(curl.exe) --> `。验收只认端口，去掉它
+pub(super) fn without_program(line: &str) -> Cow<'_, str> {
+    let found = || {
+        let (head, rest) = line.split_once(" --> ")?;
+        let (at, _) = head
+            .strip_suffix(')')?
+            .rmatch_indices("127.0.0.1:")
+            .next()?;
+        let end = at + head[at..].find('(')?;
+        Some(format!("{} --> {rest}", &head[..end]))
+    };
+    found().map_or(Cow::Borrowed(line), Cow::Owned)
 }
 
 /// 绑定订阅节点时，Mihomo 在线路名后面加方括号写出当前节点
@@ -84,6 +99,27 @@ mod tests {
             pid: 42,
             local_port: 51111,
             peer: peer.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn program_names_are_left_out() {
+        for (line, expected) in [
+            (
+                "[TCP] 127.0.0.1:5(app (1).exe) --> a.test:443 match Match using x",
+                "[TCP] 127.0.0.1:5 --> a.test:443 match Match using x",
+            ),
+            (
+                "[TCP] dial x (match Match/) 127.0.0.1:5(curl.exe) --> a.test:443 error: y",
+                "[TCP] dial x (match Match/) 127.0.0.1:5 --> a.test:443 error: y",
+            ),
+            (
+                "[TCP] dial x (match Match/) 127.0.0.1:5 --> a.test:443 error: (y)",
+                "[TCP] dial x (match Match/) 127.0.0.1:5 --> a.test:443 error: (y)",
+            ),
+            ("[DNS] x", "[DNS] x"),
+        ] {
+            assert_eq!(without_program(line), expected);
         }
     }
 

@@ -19,6 +19,7 @@ pub mod observe;
 mod policy;
 mod process;
 pub(crate) mod reason;
+mod refused;
 pub mod rules;
 pub(crate) mod store;
 pub mod subscription;
@@ -459,6 +460,7 @@ struct Shared {
     /// 局域网里信任的设备。加锁的顺序同上
     trusted: Mutex<Vec<Net>>,
     lan_asker: Arc<Mutex<Option<LanAsker>>>,
+    checkups: Arc<Mutex<journal::Checkups>>,
     /// 激活、停止和故障清理互斥，同一时间只运行一个流程
     flow: Mutex<()>,
     inner: Mutex<Inner>,
@@ -728,6 +730,7 @@ impl Manager {
             block_trackers: Mutex::new(true),
             trusted: Mutex::default(),
             lan_asker: Arc::default(),
+            checkups: Arc::default(),
             flow: Mutex::new(()),
             inner: Mutex::new(inner),
             quitting: AtomicBool::new(false),
@@ -1841,16 +1844,22 @@ impl Shared {
         });
     }
 
-    fn fence(&self) -> Option<Fence> {
+    /// 每次核对都写进日志，`stage` 是什么时候核对的
+    fn fence(&self, stage: &'static str) -> Option<Fence> {
         let own = || self.settings.cli.as_deref().map(Fence::new);
-        self.settings.fence.clone().or_else(own)
+        let fence = self.settings.fence.clone().or_else(own)?;
+        let (log, checkups) = (self.settings.log.clone(), self.checkups.clone());
+        Some(fence.telling(move |checked| {
+            let event = lock(&checkups).event(stage, checked);
+            log.record(event);
+        }))
     }
 
     /// 断网保护没装或拦不住，就不打开受管终端和网页版。拦不住时已经开着的也关掉，
     /// 不等 [`watch_fence`] 下次试连
     fn check_fence(&self) -> Result<(), Error> {
         let fence = self
-            .fence()
+            .fence(journal::BEFORE_OPEN)
             .ok_or_else(|| Error::Command("缺少 ioswitch.exe，请重新安装 IOSwitch".into()))?;
         let mut result = fence.verify();
         // 关掉应用会丢没保存的内容，再试一次才算数
@@ -2429,10 +2438,14 @@ impl Shared {
             .stderr(writer.try_clone().map_err(core_error)?)
             .stdout(writer);
         let (subscribed, asker) = (recorder.clone(), self.lan_asker.clone());
+        let mut refusals = refused::Refusals::new(&profile.id);
         let log_thread = Some(
             thread::Builder::new()
                 .spawn(move || {
                     read_output(reader, output, &subscribed, &log, |line| {
+                        if let Some(refused) = refusals.see(line) {
+                            log.repeat(refused);
+                        }
                         if let Some(ip) = config::refused_lan(line)
                             && let Some(ask) = &*lock(&asker)
                         {
@@ -2599,7 +2612,7 @@ fn read_output(
     mut output: Option<impl Write>,
     recorder: &subscription::Recorder,
     log: &Log,
-    see: impl Fn(&str),
+    mut see: impl FnMut(&str),
 ) {
     for bytes in BufReader::new(reader).split(b'\n').map_while(Result::ok) {
         let line = String::from_utf8_lossy(&bytes);
@@ -2615,7 +2628,7 @@ fn read_output(
         if let Some(output) = &mut output
             && !about_subscription(&line)
         {
-            let _ = writeln!(output, "{line}");
+            let _ = writeln!(output, "{}", observe::without_program(&line));
         }
     }
 }
@@ -2792,7 +2805,7 @@ fn watch_fence(shared: Weak<Shared>, run: String) {
                     _ => return,
                 }
             };
-            let Some(fence) = shared.fence().filter(|_| fenced) else {
+            let Some(fence) = shared.fence(journal::WHILE_OPEN).filter(|_| fenced) else {
                 watch = None;
                 continue;
             };

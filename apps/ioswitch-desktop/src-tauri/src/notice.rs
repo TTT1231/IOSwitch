@@ -10,13 +10,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ioswitch_terminal::remote::Way;
+use ioswitch_log::{Event, Level, Safety};
+use ioswitch_terminal::{fence, remote::Way};
 use serde::Serialize;
 
 use crate::{
     accounts::Platform,
     app::{Core, lock},
-    network::{Alert, Cause},
+    network::{Alert, Cause, journal},
 };
 
 /// 弹着的时候多久看一次鼠标
@@ -354,6 +355,14 @@ impl Core {
 
     /// 「Claude防护」没了，已经关掉 Claude 桌面应用
     pub(crate) fn raise_app_closed(&self) {
+        let closed = journal::security(
+            Level::Error,
+            "claude_guard",
+            "claude_closed_unprotected",
+            "Claude was closed because the Claude guard was lost",
+        );
+        let log = &self.manager.settings().log;
+        log.record(closed.safety(Safety::ProtectionError));
         self.notices.guard_told.store(true, Ordering::SeqCst);
         self.notices.raise(Notice::App);
     }
@@ -368,13 +377,19 @@ impl Core {
         let core = Arc::downgrade(self);
         thread::spawn(move || {
             let (mut on, mut gone) = (false, 0);
+            let mut known = None;
             loop {
                 thread::sleep(GUARD);
                 let Some(core) = core.upgrade() else {
                     return;
                 };
                 let told = &core.notices.guard_told;
-                match (core.manager.settings().claude_guard)() {
+                let guard = (core.manager.settings().claude_guard)();
+                let now = (fence::installed().ok(), guard);
+                if known.replace(now) != Some(now) {
+                    core.manager.settings().log.record(protection(now));
+                }
+                match guard {
                     Some(now) => {
                         (on, gone) = (now, 0);
                         told.store(false, Ordering::SeqCst);
@@ -396,6 +411,25 @@ impl Core {
             }
         });
     }
+}
+
+/// 装着哪些防护。刚打开时和变了时各写一条
+fn protection((fence, claude): (Option<bool>, Option<bool>)) -> Event {
+    let fine = fence == Some(true) && claude.is_some();
+    let level = if fine { Level::Info } else { Level::Warn };
+    let state = |on| match on {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "not_installed",
+    };
+    journal::security(
+        level,
+        "protection",
+        "protection_state",
+        "The state of the installed protections",
+    )
+    .detail("fence_installed", fence)
+    .detail("claude_guard", state(claude))
 }
 
 #[cfg(test)]

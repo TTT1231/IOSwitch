@@ -234,6 +234,7 @@ pub struct Core {
 }
 
 pub(crate) struct Inner {
+    log: Log,
     pub saved: Saved,
     pub loaded: HashMap<String, Loaded>,
     /// 上次查到的终端设置。快照每秒都取，不能每次都去看硬盘
@@ -476,6 +477,17 @@ impl Saved {
             Platform::Gemini => !self.antigravity_free,
             Platform::Claude => !self.claude_free,
         }
+    }
+
+    /// 设置页里防护的开关，写日志用
+    fn protections(&self) -> [(&'static str, bool); 5] {
+        [
+            ("webrtc", !self.webrtc_off),
+            ("trackers", !self.trackers_off),
+            ("outside_chatgpt", self.guards(Platform::Gpt)),
+            ("outside_claude", self.guards(Platform::Claude)),
+            ("outside_antigravity", self.guards(Platform::Gemini)),
+        ]
     }
 
     /// 没有这个文件是第一次用。坏了的另存一份，换回上次打开时的：从空白开始的话，
@@ -774,6 +786,7 @@ impl Core {
             quotas: Mutex::default(),
             usage: Mutex::default(),
             inner: Mutex::new(Inner {
+                log: settings.log.clone(),
                 saved,
                 loaded: HashMap::new(),
                 shells: vec![],
@@ -1081,7 +1094,16 @@ impl Core {
     pub fn install_fence(&self) -> Result<(), String> {
         let trusted = lock(&self.inner).saved.trusted.clone();
         let nets: Vec<_> = trusted.iter().map(|own| own.net).collect();
-        fence::request_install(self.cli()?, true, &nets).map_err(|refused| match refused {
+        let result = fence::request_install(self.cli()?, true, &nets);
+        let installed = journal::security(
+            Level::Info,
+            "fence",
+            "fence_install",
+            "The user was asked to install the network fence",
+        );
+        let log = &self.manager.settings().log;
+        log.record(journal::confirmed(installed, &result));
+        result.map_err(|refused| match refused {
             Refused::Cancelled => "没有管理员确认，断网保护没有安装".into(),
             Refused::Failed(_) => "断网保护没有装上，请重试".into(),
         })
@@ -1092,7 +1114,16 @@ impl Core {
         if !on && self.claude_open() {
             return Err("请先关掉打开着的 Claude 桌面应用".into());
         }
-        fence::request_block_claude(self.cli()?, on).map_err(|refused| match refused {
+        let result = fence::request_block_claude(self.cli()?, on);
+        let changed = journal::security(
+            Level::Info,
+            "claude_guard",
+            "claude_guard_change",
+            "The user was asked to change the Claude guard",
+        );
+        let log = &self.manager.settings().log;
+        log.record(journal::confirmed(changed.detail("on", on), &result));
+        result.map_err(|refused| match refused {
             Refused::Cancelled => "没有管理员确认，没有更改".into(),
             Refused::Failed(_) => "没有改成，请重试".into(),
         })
@@ -1547,6 +1578,19 @@ impl Inner {
         let mut saved = self.saved.clone();
         let result = change(&mut saved)?;
         saved.save(file)?;
+        let before = self.saved.protections();
+        for (new, old) in saved.protections().into_iter().zip(before) {
+            if new != old {
+                let changed = journal::security(
+                    Level::Info,
+                    "settings",
+                    "protection_switched",
+                    "A protection was switched on or off",
+                );
+                let changed = changed.detail("protection", new.0).detail("on", new.1);
+                self.log.record(changed);
+            }
+        }
         self.saved = saved;
         Ok(result)
     }

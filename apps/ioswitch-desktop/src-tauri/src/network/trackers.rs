@@ -73,8 +73,13 @@ pub(super) const DOMAINS: [&str; 58] = [
 ];
 
 pub(super) fn matches(host: &str) -> bool {
+    listed(host).is_some()
+}
+
+/// 名单里的哪一个
+pub(super) fn listed(host: &str) -> Option<&'static str> {
     let host = host.to_ascii_lowercase();
-    DOMAINS.iter().any(|domain| {
+    DOMAINS.into_iter().find(|domain| {
         host.strip_suffix(domain)
             .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
     })

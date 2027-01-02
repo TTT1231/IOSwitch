@@ -28,18 +28,24 @@ impl Desktop {
         let listener = Listener::bind(&name).unwrap();
         let seen = Arc::new(Mutex::new(vec![]));
         let record = seen.clone();
+        let answer = Arc::new(Mutex::new(answer));
+        // 和真的桌面端一样，前一个没断开时也接新的
         let thread = thread::spawn(move || {
             while let Ok(pipe) = listener.accept(Wait::up_to(Duration::from_secs(60))) {
-                while let Ok(request) =
-                    pipe.receive::<Request>(Wait::up_to(Duration::from_secs(60)))
-                {
-                    record.lock().unwrap().push(request.clone());
-                    if let Some(reply) = answer(&request)
-                        && pipe.send(&reply).is_err()
+                let (record, answer) = (record.clone(), answer.clone());
+                thread::spawn(move || {
+                    while let Ok(request) =
+                        pipe.receive::<Request>(Wait::up_to(Duration::from_secs(60)))
                     {
-                        break;
+                        record.lock().unwrap().push(request.clone());
+                        let reply = answer.lock().unwrap()(&request);
+                        if let Some(reply) = reply
+                            && pipe.send(&reply).is_err()
+                        {
+                            break;
+                        }
                     }
-                }
+                });
             }
         });
         Self {

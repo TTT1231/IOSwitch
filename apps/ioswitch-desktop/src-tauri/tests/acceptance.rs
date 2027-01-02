@@ -5397,6 +5397,25 @@ fn trackers_switch_applies_without_restarting() {
     core.set_block_trackers(true).unwrap();
     core.activate(&profile).unwrap();
     rejected(running(&core));
+
+    // 只写名单里的名字
+    let blocked = world.logged("request_blocked");
+    assert!(
+        blocked.iter().any(|line| {
+            line["details"]["reason"] == "tracker" && line["details"]["target"] == "clarity.ms"
+        }),
+        "{blocked:?}"
+    );
+    assert!(!world.log_files().concat().contains("www.clarity.ms"));
+    let switched = world.logged("protection_switched");
+    let switched: Vec<_> = switched
+        .iter()
+        .map(|line| {
+            assert_eq!(line["details"]["protection"], "trackers");
+            line["details"]["on"].as_bool().unwrap()
+        })
+        .collect();
+    assert_eq!(switched, [false, true, false, true]);
 }
 
 #[test]
@@ -5414,6 +5433,16 @@ fn ipv6_target_is_rejected() {
         "https://[2606:4700:4700::1111]/",
         "2606:4700:4700::1111",
     );
+    let blocked = world.logged("request_blocked");
+    for target in ["::1", "2606:4700:4700::1111"] {
+        assert!(
+            blocked.iter().any(|line| {
+                let about = &line["details"];
+                about["reason"] == "ipv6" && about["target"] == target && about["port"].is_u64()
+            }),
+            "{target}：{blocked:?}"
+        );
+    }
 }
 
 /// 局域网默认连不上，信任了的只给终端用，不经过节点。DNS 端口除外；网页版的入口一律拒绝。
@@ -5445,6 +5474,33 @@ fn only_trusted_devices_are_reachable() {
     manager.set_trusted(vec![]).unwrap();
     assert_eq!(open.read(&mut [0; 256]).unwrap_or(0), 0, "旧连接还在用");
     world.rejected(at, &url, &target);
+
+    // 合计每几分钟才写一条，停止记录时全部写出来
+    manager.stop().unwrap();
+    assert!(world.settings.log.close(Duration::from_secs(20)));
+    let blocked = world.logged("request_blocked");
+    // 上面自己发的那个连接，内核先回 200 再看规则，碰巧也会被新规则拒绝，所以只数 curl 的
+    let times = |reason: &str, target: &str| -> u64 {
+        let same = blocked.iter().filter(|line| {
+            let about = &line["details"];
+            about["reason"] == reason && about["target"] == target && about["program"] == "curl.exe"
+        });
+        same.map(|line| line["observed_count"].as_u64().unwrap_or(1))
+            .sum()
+    };
+    let ip = ip.to_string();
+    assert_eq!(
+        (
+            times("lan", &ip),
+            times("lan", other),
+            times("lan_dns", &ip)
+        ),
+        (3, 1, 2),
+        "{blocked:?}"
+    );
+    assert!(blocked.iter().all(|line| line["category"] == "security"
+        && line["security_status"] == "blocked"
+        && line["profile_id"] == "A"));
 }
 
 /// 第一次连局域网里的设备时问用户：SSH 等着，别的程序先失败。答应了马上能连，下次打开还记得；
@@ -5515,6 +5571,31 @@ fn lan_devices_are_asked_about_once() {
     assert_ne!(via(at, &url).1, "lan");
     assert_eq!(core.snapshot().trusted.len(), 1);
     core.stop().unwrap();
+
+    let count = |name: &str| world.logged(name).len();
+    assert_eq!(
+        (
+            count("lan_access_asked"),
+            count("lan_access_declined"),
+            count("lan_access_unanswered")
+        ),
+        // 重新打开后，之前说过的不要不算数，又问了一次
+        (4, 2, 0)
+    );
+    let changes: Vec<_> = world
+        .logged("lan_trust_changed")
+        .iter()
+        .map(|line| {
+            let about = &line["details"];
+            assert_eq!(line["result"], "success");
+            (
+                about["device"].as_str().unwrap().to_string(),
+                about["trusted"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    let (ip, other) = (ip.to_string(), other.to_string());
+    assert_eq!(changes, [(other, true), (ip.clone(), true), (ip, false)]);
 }
 
 /// 没有管理员确认就保持原样
@@ -5526,6 +5607,8 @@ fn a_cancelled_confirmation_trusts_nothing() {
     let error = core.trust_device("192.168.1.20").unwrap_err();
     assert!(error.contains("没有管理员确认"), "{error}");
     assert!(core.snapshot().trusted.is_empty());
+    let changed = &world.logged("lan_trust_changed")[0];
+    assert_eq!(changed["result"], "cancelled");
 }
 
 #[test]

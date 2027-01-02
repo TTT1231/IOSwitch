@@ -18,7 +18,7 @@ use ioswitch_terminal::{
     pipe::{self, Listener, Wait},
     protocol::{
         self, Code, Connected, ConnectionStatus, CoreState, Failure, LineState, Mode, Prepared,
-        ProfileStatus, Reply, Request, Shell, Status, Validity,
+        ProfileStatus, Reply, Request, Shell, Status, Unfenced, Validity,
     },
 };
 
@@ -393,6 +393,12 @@ fn fence_removed_midway_closes_the_plain_connection() {
     let err = text(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{err}");
     assert!(err.contains("没有连接：还没有安装断网保护"), "{err}");
+    // 两次都告诉桌面端，由它写进日志
+    for opened in [true, false] {
+        let why = Unfenced::Missing;
+        let told = Request::Unfenced { why, opened };
+        assert!(desktop.seen().contains(&told), "{:?}", desktop.seen());
+    }
     fence::install().unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -443,6 +449,11 @@ fn fence_that_lets_through_closes_the_plain_connection() {
         err.contains("断网保护失效，已关闭代理环境：断网保护没有生效"),
         "{err}"
     );
+    let told = Request::Unfenced {
+        why: Unfenced::Open,
+        opened: true,
+    };
+    assert!(desktop.seen().contains(&told), "{:?}", desktop.seen());
     assert!(fence::installed().unwrap());
     let _ = std::fs::remove_dir_all(dir);
 }

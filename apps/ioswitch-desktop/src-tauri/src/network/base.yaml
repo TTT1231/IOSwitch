@@ -11,6 +11,9 @@ tun:
 profile:
     store-selected: false
 
+# 转发记录里写明是哪个程序，安全日志要用。被拒绝的程序马上就断开，事后查不到
+find-process-mode: always
+
 # 激活时填入控制端口，并在顶层加上随机生成的 secret
 external-controller: ""
 
