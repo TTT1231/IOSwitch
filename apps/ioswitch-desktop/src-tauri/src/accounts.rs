@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ioswitch_log::{Id, Level, Operation};
 use ioswitch_terminal::{cowork, erase};
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -16,7 +17,7 @@ use crate::{
     app::{Core, Saved, SavedProfile, blocking, lock, noted},
     browser::{Browser, Version, files},
     claude, codex,
-    network::{self, BrowserLaunch},
+    network::{self, BrowserLaunch, journal, reason::Reason},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +83,20 @@ pub enum Failed {
     Unguarded,
     /// 用着的时候登录成了另一个开着的账号，关掉了后登录的
     Same,
+}
+
+impl Failed {
+    /// 写在日志里的
+    fn code(self) -> &'static str {
+        match self {
+            Self::Web => "web",
+            Self::Desktop => "desktop",
+            Self::Link => "link",
+            Self::Home => "claude_opened_user_folder",
+            Self::Unguarded => "claude_guard_lost",
+            Self::Same => "same_account_signed_in",
+        }
+    }
 }
 
 /// 自动打开时没通过的账号。没有点按钮的操作可以接住报错，放在快照里
@@ -628,24 +643,38 @@ impl Core {
         };
         for account in accounts {
             let core = self.clone();
-            thread::spawn(move || {
+            thread::spawn(Operation::carry(move || {
                 if let Err(message) = core.open_web(&account) {
                     core.report_failure(Failed::Web, account, message);
                 }
-            });
+            }));
         }
         for account in desktop {
             let core = self.clone();
-            thread::spawn(move || {
+            thread::spawn(Operation::carry(move || {
                 if let Err(message) = core.open_desktop(&account) {
                     core.report_failure(Failed::Desktop, account, message);
                 }
-            });
+            }));
         }
     }
 
     /// 不是用户点按钮打开的，出了问题由界面提示一次
     pub(crate) fn report_failure(&self, what: Failed, account: String, message: String) {
+        let shown = journal::runtime(
+            Level::Warn,
+            "app",
+            "problem_shown",
+            "The user was told about a problem that did not follow a click",
+        )
+        .detail("what", what.code())
+        .detail("account", Id::parse(&account));
+        let log = &self.manager.settings().log;
+        // 这几种本身就是原因，报错里说的是怎么办
+        log.record(match what {
+            Failed::Web | Failed::Desktop | Failed::Link => Reason::of(&message).describe(shown),
+            Failed::Home | Failed::Unguarded | Failed::Same => shown.code(what.code()),
+        });
         let mut inner = lock(&self.inner);
         inner.web_seq += 1;
         let seq = inner.web_seq;

@@ -39,16 +39,16 @@ pub(super) struct Recorder {
     failures: Arc<Mutex<HashMap<usize, Failure>>>,
     streaks: journal::Streaks,
     log: Log,
-    profile: String,
+    route: journal::Route,
 }
 
 impl Recorder {
-    pub fn new(log: Log, profile: &str) -> Self {
+    pub fn new(log: Log, route: journal::Route) -> Self {
         Self {
             failures: Arc::default(),
             streaks: journal::Streaks::default(),
             log,
-            profile: profile.into(),
+            route,
         }
     }
 
@@ -68,28 +68,26 @@ impl Recorder {
             "Mihomo could not refresh a subscription",
         )
         .outcome(Outcome::Failed)
-        .code(class)
-        .detail("hop", journal::hop(index));
-        let failed = journal::of(failed, &self.profile);
+        .code(class);
+        let failed = self.route.at(failed, index);
         if !self.streaks.failed(&self.log, &index.to_string(), &failed) {
             self.log.repeat(failed);
         }
     }
 
     fn success(&self, index: usize, at: Option<SystemTime>) {
-        self.streaks.success(&index.to_string());
         let mut done = journal::event(
             Level::Info,
             "subscription",
             "subscription_refreshed",
             "Mihomo refreshed a subscription",
         )
-        .outcome(Outcome::Success)
-        .detail("hop", journal::hop(index));
+        .outcome(Outcome::Success);
         if let Some(at) = at {
             done = done.at(at);
         }
-        self.log.record(journal::of(done, &self.profile));
+        let done = self.streaks.success(&index.to_string(), done);
+        self.log.record(self.route.at(done, index));
     }
 }
 

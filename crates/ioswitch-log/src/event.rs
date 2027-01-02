@@ -12,6 +12,8 @@ use std::{
 use serde::Serialize;
 use time::{OffsetDateTime, UtcOffset};
 
+use crate::Operation;
+
 /// 附加信息最多几项，一项里的列表最多几个
 const DETAILS: usize = 32;
 const ITEMS: usize = 64;
@@ -89,6 +91,17 @@ impl Id {
         ((1..=40).contains(&text.len()) && text.bytes().all(fine)).then(|| Self(text.into()))
     }
 
+    /// 没有编号、只有名字的，按名字算出一个，例如节点。同样的名字总是同一个编号。
+    /// 旧日志里的要一直对得上，算法不能改
+    pub fn of(parts: &[&str]) -> Self {
+        // FNV-1a。标准库的哈希不保证以后不变
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for byte in parts.iter().flat_map(|part| part.bytes().chain([0])) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        Self(format!("{hash:016x}"))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -109,6 +122,7 @@ enum Inner {
     Code(&'static str),
     Text(String),
     List(Vec<Value>),
+    Object(BTreeMap<&'static str, Value>),
 }
 
 impl Value {
@@ -152,12 +166,22 @@ impl Value {
         })
     }
 
+    /// 国家或地区代码，例如 `JP`
+    pub fn region(code: &str) -> Self {
+        Self::checked(code, 2, |c| c.is_ascii_uppercase())
+    }
+
     pub fn hex(number: u64) -> Self {
         Self(Inner::Text(format!("0x{number:08X}")))
     }
 
     pub fn list(items: impl IntoIterator<Item = Self>) -> Self {
         Self(Inner::List(items.into_iter().take(ITEMS).collect()))
+    }
+
+    /// 一样东西的几项内容，例如受影响的一个应用
+    pub fn object(items: impl IntoIterator<Item = (&'static str, Self)>) -> Self {
+        Self(Inner::Object(items.into_iter().take(ITEMS).collect()))
     }
 
     fn checked(text: &str, limit: usize, fine: impl Fn(char) -> bool) -> Self {
@@ -172,6 +196,7 @@ impl Value {
             + match &self.0 {
                 Inner::Text(text) => text.len(),
                 Inner::List(items) => items.iter().map(Self::weight).sum(),
+                Inner::Object(items) => items.values().map(|item| item.weight() + 32).sum(),
                 _ => 0,
             }
     }
@@ -228,7 +253,8 @@ pub struct Event {
     pub(crate) component: &'static str,
     message: &'static str,
     pub(crate) incident: Option<Id>,
-    operation: Option<Id>,
+    /// 这个线程正在做的那一次
+    operation: Option<Operation>,
     profile: Option<Id>,
     application: Option<Id>,
     outcome: Option<Outcome>,
@@ -264,7 +290,7 @@ impl Event {
             component,
             message,
             incident: None,
-            operation: None,
+            operation: Operation::current(),
             profile: None,
             application: None,
             outcome: None,
@@ -284,9 +310,14 @@ impl Event {
         self
     }
 
-    /// 同一次操作的每一步都带同一个编号
-    pub fn operation(mut self, id: &Id) -> Self {
-        self.operation = Some(id.clone());
+    /// 说的是以前那次故障，例如它恢复了
+    pub fn incident(mut self, id: &Id) -> Self {
+        self.incident = Some(id.clone());
+        self
+    }
+
+    pub fn level(mut self, level: Level) -> Self {
+        self.level = level;
         self
     }
 
@@ -349,17 +380,24 @@ impl Event {
         self
     }
 
-    /// 除了时间和次数都一样的，算同一件事
+    /// 除了时间、次数和在哪次操作里，都一样的算同一件事
     pub(crate) fn kind(&self) -> String {
         format!(
             "{:?}",
             (
                 (self.category, self.level, self.component, self.name),
-                (&self.operation, &self.profile, &self.application),
+                (&self.profile, &self.application),
                 (self.outcome, &self.error, self.safety, self.self_test),
                 &self.details,
             )
         )
+    }
+
+    /// 和另一次合在一起写。不是同一次操作的，就不说是哪一次
+    pub(crate) fn merge(&mut self, other: &Self) {
+        if self.operation != other.operation {
+            self.operation = None;
+        }
     }
 
     /// 从这一次起一共发生了多少次，最后一次在什么时候
@@ -418,7 +456,8 @@ impl Event {
             truncated: cut.map(|_| true),
             original_size_bytes: cut,
             source: place(self.source.file(), self.source.line()).0,
-            operation_id: self.operation.as_ref(),
+            operation_id: self.operation.as_ref().map(|it| &it.id),
+            trigger: self.operation.as_ref().map(|it| it.trigger),
             incident_id: self.incident.as_ref(),
             profile_id: self.profile.as_ref(),
             application_id: self.application.as_ref(),
@@ -479,6 +518,8 @@ struct Line<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     operation_id: Option<&'a Id>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    trigger: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     incident_id: Option<&'a Id>,
     #[serde(skip_serializing_if = "Option::is_none")]
     profile_id: Option<&'a Id>,
@@ -506,7 +547,8 @@ impl From<Place> for Value {
     }
 }
 
-fn stamp(at: SystemTime) -> String {
+/// 定长，按文字比就是按时间比
+pub(crate) fn stamp(at: SystemTime) -> String {
     let at = OffsetDateTime::from(at);
     let (hour, minute, second, milli) = at.to_hms_milli();
     format!("{}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z", day(at))
@@ -562,6 +604,10 @@ mod tests {
             assert_eq!(Value::domain(url), Value::UNKNOWN, "{url}");
         }
         assert_eq!(Value::domain("A.Test"), text("a.test"));
+        assert_eq!(Value::region("JP"), text("JP"));
+        for other in ["Japan", "jp", ""] {
+            assert_eq!(Value::region(other), Value::UNKNOWN, "{other}");
+        }
         assert!(Id::parse("3f2a-b_1").is_some());
         for text in ["", "a b", "a@b.test", r"C:\x", &"x".repeat(41)] {
             assert!(Id::parse(text).is_none(), "{text}");
@@ -586,6 +632,13 @@ mod tests {
         let shown = json(&event, 4096);
         assert!(shown.get("self_test").unwrap().is_null());
         assert!(shown["details"].get("pid").unwrap().is_null());
+    }
+
+    /// 旧日志里的编号要一直对得上
+    #[test]
+    fn a_name_always_gets_the_same_number() {
+        assert_eq!(Id::of(&["p1", "US01"]).as_str(), "2bd70e1ed1c3547b");
+        assert_ne!(Id::of(&["p1", "US01"]), Id::of(&["p1U", "S01"]));
     }
 
     #[test]

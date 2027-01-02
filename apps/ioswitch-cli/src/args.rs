@@ -12,6 +12,8 @@ pub enum Command {
     Connect {
         managed: bool,
     },
+    /// 后面的参数由 [`crate::log`] 认
+    Log,
 }
 
 /// 后续版本才开放的子命令
@@ -24,17 +26,21 @@ pub const HELP: &str = "IOSwitch 命令行
   ioswitch -c             在当前窗口进入使用档案代理的子 Shell，输入 exit 返回
   ioswitch -c --managed   另开一个由 IOSwitch 管理的终端
   ioswitch -s             查看桌面端、档案和当前终端的状态
+  ioswitch log            查出过什么问题：原因、影响了谁、恢复没有
+  ioswitch log -h         查日志的更多用法，可以按时间、档案、账号和应用查
   ioswitch -v             查看版本
   ioswitch -h             查看帮助
 
 长参数：--connect、--status、--version、--help";
 
-pub const BRIEF: &str =
-    "IOSwitch 命令行：ioswitch -c 连接档案代理，ioswitch -s 查看状态，ioswitch -h 查看帮助";
+pub const BRIEF: &str = "IOSwitch 命令行：ioswitch -c 连接档案代理，ioswitch -s 查看状态，ioswitch log 查出过什么问题，ioswitch -h 查看帮助";
 
 pub fn parse(args: &[OsString]) -> Result<Command, String> {
     if args.is_empty() {
         return Ok(Command::Brief);
+    }
+    if args[0] == "log" {
+        return Ok(Command::Log);
     }
     let mut operations: Vec<(&str, Command)> = vec![];
     let mut managed = false;
@@ -96,6 +102,8 @@ mod tests {
                 Command::Connect { managed: true },
             ),
             (&["-s", "--status"], Command::Status),
+            (&["log"], Command::Log),
+            (&["log", "show", "1", "--json"], Command::Log),
         ] {
             assert_eq!(parse_text(args), Ok(expected), "{args:?}");
         }

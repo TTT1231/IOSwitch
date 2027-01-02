@@ -19,6 +19,7 @@ pub(crate) mod journal;
 pub(crate) mod language;
 pub mod latency;
 mod leak;
+mod lifecycle;
 pub mod observe;
 mod policy;
 mod process;
@@ -57,13 +58,14 @@ pub(crate) use config::WEB_HOST;
 pub use config::render;
 pub(crate) use desktop::scheme;
 pub use desktop::{DesktopState, Guard, Launch as DesktopLaunch, Options as DesktopOptions};
-use ioswitch_log::{Level, Log, Outcome};
+use ioswitch_log::{Level, Log, Operation, Outcome};
 use ioswitch_terminal::fence::{Fence, Problem, Watch, claude_blocked, request_trust};
 use ioswitch_terminal::lan::{Net, is_lan};
 use ioswitch_terminal::process::Refused;
 pub use ioswitch_terminal::protocol::Shell;
 use ioswitch_terminal::zone::Keeper;
-use journal::{Steps, event};
+use journal::{Fault, Route, Steps, event};
+use lifecycle::Tag;
 use process::{Apps, Job};
 pub use process::{Connection, UdpEndpoint, connections, listeners, stop_starting, udp_endpoints};
 use rules::Verdict;
@@ -83,6 +85,8 @@ pub struct Profile {
     pub chain: Vec<clash::Hop>,
     /// 已记录的出口。首次激活时为空，核对成功后由调用方保存。
     pub exit_ip: Option<Ipv4Addr>,
+    /// 节点来自哪个代理。只用来写日志
+    pub proxy: Option<String>,
 }
 
 #[derive(Clone)]
@@ -493,6 +497,8 @@ struct Shared {
     language: Mutex<language::Language>,
     /// 终端的语言跟随出口
     language_shells: AtomicBool,
+    /// 哪个档案因为故障停着，再激活成功时写明恢复了
+    fault: Mutex<Option<(String, Fault)>>,
 }
 
 struct Inner {
@@ -557,6 +563,7 @@ struct Session {
     subscriptions: Vec<subscription::Tracked>,
     recorder: subscription::Recorder,
     profile: String,
+    route: Route,
     /// 内核正在使用的线路
     chain: Vec<clash::Hop>,
     /// 核对出口 IP 时的节点参数指纹
@@ -566,6 +573,7 @@ struct Session {
 /// 登记的受管实例：直接启动的应用、受管终端或账号网页版，各有自己的作业
 struct RunningApp {
     id: u64,
+    tag: Tag,
     name: String,
     kind: Kind,
     stage: Stage,
@@ -578,16 +586,6 @@ struct RunningApp {
     web: Option<browser::Web>,
     /// 桌面应用才有
     desktop: Option<desktop::Desktop>,
-}
-
-impl RunningApp {
-    /// 自己退出了，或者用户关掉了
-    fn closed(&mut self) -> ioswitch_log::Event {
-        let code = self.child.as_mut().and_then(ManagedChild::exit_code);
-        journal::runtime(Level::Info, "app", "app_closed", "A managed app was closed")
-            .detail("kind", self.kind.code())
-            .detail("exit_code", code)
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -627,7 +625,10 @@ impl ManagedChild {
     /// 已经退出时的退出码，还在运行或查不到时为空
     fn exit_code(&mut self) -> Option<i64> {
         match self {
-            Self::Standard(child) => child.try_wait().ok()??.code().map(i64::from),
+            // 崩溃的代码在这里是负数，和别处写成一样的
+            Self::Standard(child) => {
+                (child.try_wait().ok()??.code()).map(|code| (code as u32).into())
+            }
             Self::Console(child) => child.try_wait().ok()?.map(i64::from),
             Self::Handle(process) => process.wait(Some(Duration::ZERO)).ok()?.map(i64::from),
         }
@@ -760,6 +761,7 @@ impl Manager {
             zone: Mutex::new(zone::Zone::default()),
             language: Mutex::default(),
             language_shells: AtomicBool::new(true),
+            fault: Mutex::new(None),
         }))
     }
 
@@ -902,14 +904,20 @@ impl Manager {
         let shared = &self.0;
         let _flow = lock(&shared.flow);
         shared.not_quitting()?;
-        let steps = Steps::new(&shared.settings.log, &profile.id);
-        let result = shared.clean(true).and_then(|()| {
+        let running = |inner: &Inner| Some(inner.session.as_ref()?.profile.clone());
+        let previous = running(&lock(&shared.inner));
+        let steps = Steps::new(&shared.settings.log, profile, previous.as_deref());
+        let why = match previous.is_some_and(|previous| previous == profile.id) {
+            true => "line_restarted",
+            false => "profile_switched",
+        };
+        let result = shared.clean(true, why).and_then(|()| {
             let mut state = State::empty(Status::Starting);
             state.profile = Some(profile.name.clone());
             lock(&shared.inner).state = state;
             shared.start(profile, &steps)
         });
-        steps.finish(result.as_ref().map(|_| ()));
+        shared.settle(&steps, &profile.id, result.as_ref().map(|_| ()));
         let endpoint = match result {
             Ok(endpoint) => endpoint,
             Err(error) => {
@@ -987,19 +995,6 @@ impl Manager {
         self.0.fail(message);
     }
 
-    fn opening<T>(
-        &self,
-        kind: Kind,
-        account: Option<&str>,
-        open: impl FnOnce() -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        let began = Instant::now();
-        let result = open();
-        let log = &self.0.settings.log;
-        journal::opened(log, kind.code(), account, began, result.as_ref().err());
-        result
-    }
-
     /// 在当前档案中启动一个应用
     pub fn launch(&self, app: &App) -> Result<u32, Error> {
         self.confirm_exit()?;
@@ -1023,17 +1018,15 @@ impl Manager {
         badge: Option<&str>,
     ) -> Result<u32, Error> {
         let host = host.filter(|_| !self.0.settings.hide_console);
-        self.opening(Kind::Terminal, None, || {
-            self.0.launch_terminal(app, shell, host, badge)
+        self.opening(Tag::terminal(shell), |tag| {
+            self.0.launch_terminal(app, shell, host, badge, tag)
         })
     }
 
     /// 打开账号的网页版。先在后台核对出口，一致才打开窗口。已经打开时只唤起原窗口。
     /// 返回真是第一次给 Chrome 写了 WebRTC 策略，要告诉用户
     pub fn open_browser(&self, launch: &BrowserLaunch) -> Result<bool, Error> {
-        self.opening(Kind::Browser, Some(&launch.account), || {
-            self.0.open_browser(launch)
-        })?;
+        self.opening(Tag::browser(launch), |tag| self.0.open_browser(launch, tag))?;
         Ok(self.0.chrome_policy.swap(false, Ordering::Relaxed))
     }
 
@@ -1044,9 +1037,7 @@ impl Manager {
 
     /// 打开账号的桌面应用。已经打开时回到原来的窗口
     pub fn open_desktop(&self, launch: &DesktopLaunch) -> Result<(), Error> {
-        self.opening(Kind::Desktop, Some(&launch.account), || {
-            self.0.open_desktop(launch)
-        })
+        self.opening(Tag::desktop(launch), |tag| self.0.open_desktop(launch, tag))
     }
 
     /// 让官方的 `codex` 查账号和额度，`home` 是账号的数据目录
@@ -1150,8 +1141,9 @@ impl Manager {
     }
 
     pub fn stop(&self) -> Result<(), Error> {
+        let _operation = Operation::join("background").enter();
         let _flow = lock(&self.0.flow);
-        match self.0.clean(true) {
+        match self.0.clean(true, "profile_stopped") {
             Ok(()) => {
                 lock(&self.0.inner).state = State::empty(Status::Stopped);
                 self.0.release_zone();
@@ -1173,7 +1165,7 @@ impl Manager {
         }
         loop {
             if let Ok(_flow) = self.0.flow.try_lock() {
-                let _ = self.0.clean(true);
+                let _ = self.0.clean(true, "ioswitch_quit");
                 break;
             }
             if lock(&self.0.inner).state.status == Status::Starting {
@@ -1231,13 +1223,17 @@ impl Manager {
         if let Some(code) = code {
             applied = applied.code(code);
         }
-        self.0.settings.log.record(journal::of(applied, id));
+        let route = self.0.route();
+        self.0
+            .settings
+            .log
+            .record(route.about(journal::of(applied, id)));
         result
     }
 
     fn swap_nodes(&self, id: &str, config: &clash::ClashConfig) -> Result<Applied, Error> {
         let _flow = lock(&self.0.flow);
-        let (at, secret, dir, old, before) = {
+        let (at, secret, dir, old, route, before) = {
             let inner = lock(&self.0.inner);
             let Some(session) = inner
                 .session
@@ -1256,6 +1252,7 @@ impl Manager {
                 session.secret.clone(),
                 session.dir.clone(),
                 session.chain.clone(),
+                session.route.clone(),
                 before,
             )
         };
@@ -1316,6 +1313,8 @@ impl Manager {
                     self.0.wrote(index, print);
                     return Err(Error::Command("内核不接受更新后的节点".into()));
                 }
+                let updated = node_updated(&route, index, node.is_some());
+                self.0.settings.log.record(updated);
                 let path = format!("/proxies/{}", config::hop_name(index));
                 let group = controller::request(at, Some(&secret), "GET", &path)?;
                 let lost = group.body["now"] != name;
@@ -1631,7 +1630,9 @@ impl Inner {
                     || matches!(app.kind, Kind::Browser | Kind::Desktop)
                     || app.child.as_mut().is_some_and(ManagedChild::is_running);
                 if !open {
-                    log.record(app.closed());
+                    // 只是这时候才发现，和正在做的事没有关系
+                    let _own = Operation::new("background").enter();
+                    app.close(log, "exited");
                 }
                 open
             });
@@ -1694,14 +1695,22 @@ impl Shared {
     /// 清理当前会话：先拿走会话（未完成的终端启动随即取消），结束受管应用和后台服务，最后停内核。
     /// 全程不请求管理接口：它可能正卡着，端口也可能已被别的程序占用，会把密钥发给对方。
     /// 即使有应用没退出也照样停内核，让残留进程断网
-    /// 用户主动停档、切档、换线路时（`gentle`），先让网页版的浏览器和 ChatGPT 保存好数据自己退出
-    fn clean(&self, gentle: bool) -> Result<(), Error> {
+    /// 用户主动停档、切档、换线路时（`gentle`），先让网页版的浏览器和 ChatGPT 保存好数据自己退出。
+    /// `why` 是为什么清理，每个关掉的应用都写上
+    fn clean(&self, gentle: bool, why: &'static str) -> Result<(), Error> {
         let Some(session) = lock(&self.inner).session.take() else {
             return Ok(());
         };
-        let (profile, began) = (session.profile.clone(), Instant::now());
-        let apps = session.children.len();
+        let (route, began) = (session.route.clone(), Instant::now());
+        let open = session.children.iter();
+        let open = open.filter(|app| app.stage == Stage::Running);
+        let open: Vec<_> = open.map(|app| (app.tag.clone(), app.job.clone())).collect();
         let result = self.close(session, gentle);
+        let apps = open.len();
+        for (tag, job) in open {
+            let left = !job.pids().is_empty();
+            self.settings.log.record(tag.closed(why, left));
+        }
         let (level, outcome) = match &result {
             Ok(()) => (Level::Info, Outcome::Success),
             Err(_) => (Level::Error, Outcome::Failed),
@@ -1714,13 +1723,53 @@ impl Shared {
         )
         .outcome(outcome)
         .duration(began.elapsed())
+        .detail("reason", why)
         .detail("gentle", gentle)
         .detail("apps", apps);
         if let Err(error) = &result {
             stopped = stopped.code(journal::kind(error));
         }
-        self.settings.log.record(journal::of(stopped, &profile));
+        self.settings.log.record(route.about(stopped));
         result
+    }
+
+    /// 激活有了结果。因为故障停着的档案激活成功就是恢复了，没成功就是新的故障
+    fn settle(&self, steps: &Steps<'_>, profile: &str, result: Result<(), &Error>) {
+        let mut fault = lock(&self.fault);
+        let known = fault.as_ref().filter(|(id, _)| id == profile);
+        let incident = steps.finish(result, known.map(|(_, fault)| fault));
+        match incident {
+            None if result.is_ok() && known.is_some() => *fault = None,
+            Some(incident) if known.is_none() => {
+                *fault = Some((profile.into(), Fault::new(incident)));
+            }
+            _ => {}
+        }
+    }
+
+    /// 正在用的线路，写日志用
+    fn route(&self) -> Route {
+        let inner = lock(&self.inner);
+        let session = inner.session.as_ref();
+        session.map_or_else(Route::default, |session| session.route.clone())
+    }
+
+    /// 说到一个进程的事件，补上它属于哪个应用
+    fn about_pid(&self, pid: u32, event: ioswitch_log::Event) -> ioswitch_log::Event {
+        let process = ioswitch_terminal::process::Process::open_query(pid).ok();
+        match process.and_then(|process| self.tag_of(&process)) {
+            Some(tag) => tag.about(event),
+            None => event,
+        }
+    }
+
+    /// 断网保护失效，马上要关掉全部应用。先看有没有已经直接连上外网的
+    fn note_unfenced(&self, problem: &Problem) {
+        let affected = lock(&self.inner).affected();
+        let log = &self.settings.log;
+        let about = |pid, event| self.about_pid(pid, event);
+        lock(&self.leaks).lost(log, problem, affected, &about);
+        log.record(self.route().about(journal::fence_lost(problem)));
     }
 
     fn close(&self, session: Session, gentle: bool) -> Result<(), Error> {
@@ -1789,7 +1838,7 @@ impl Shared {
     /// 订阅里这个节点换了参数就会自动恢复，不提示；下载失败或节点没变才提示连不上
     fn update_early(self: &Arc<Self>, endpoint: Endpoint, run: String, index: usize, outage: u64) {
         let shared = Arc::downgrade(self);
-        thread::spawn(move || {
+        thread::spawn(Operation::carry(move || {
             let Some(shared) = shared.upgrade() else {
                 return;
             };
@@ -1850,10 +1899,10 @@ impl Shared {
             } else {
                 Outcome::Failed
             })
-            .detail("hop", journal::hop(index))
             .detail("node_present", after.is_some())
             .detail("node_changed", after != before);
-            shared.settings.log.record(journal::of(tried, &profile));
+            let tried = shared.route().at(journal::of(tried, &profile), index);
+            shared.settings.log.record(tried);
             // 节点没了由“网络已断开”提示，参数变了会自动恢复
             let stall =
                 (!downloaded || (after.is_some() && after == before)).then_some(Stall::Node);
@@ -1861,7 +1910,7 @@ impl Shared {
             if inner.outage == outage && current(&inner).is_some() {
                 inner.state.stalled = stall;
             }
-        });
+        }));
     }
 
     /// 每次核对都写进日志，`stage` 是什么时候核对的
@@ -1902,8 +1951,7 @@ impl Shared {
                 .as_ref()
                 .is_some_and(|session| session.fenced && session.apps.active());
             if running {
-                lock(&self.leaks).lost(&self.settings.log, &problem);
-                self.settings.log.record(journal::fence_lost(&problem));
+                self.note_unfenced(&problem);
                 self.stop_apps(Cause::Fence, "断网保护失效");
             }
         }
@@ -1933,22 +1981,26 @@ impl Shared {
         let mut settings = self.settings.clone();
         settings.timeout = settings.timeout.min(OPEN_TIMEOUT);
         let measured = probe_exit(&settings, port, "before_open");
-        let refused = |code: &'static str| {
+        let refused = |code: &'static str, expected: Ipv4Addr, actual: Option<Ipv4Addr>| {
+            let ip = |ip: Ipv4Addr| ioswitch_log::Value::ip(ip.into());
             let refused = event(
                 Level::Warn,
                 "exit",
                 "open_refused",
                 "An app was not opened because the exit could not be confirmed",
             );
-            self.settings
-                .log
-                .record(refused.outcome(Outcome::Cancelled).code(code));
+            let refused = refused
+                .outcome(Outcome::Cancelled)
+                .code(code)
+                .detail("expected_ip", ip(expected))
+                .detail("actual_ip", actual.map(ip));
+            self.settings.log.record(self.route().about(refused));
         };
         let Some(expected) = known() else {
             return refuse("档案已停止或切换，没有打开，请重试");
         };
         let Ok(measured) = measured else {
-            refused("exit_unreachable");
+            refused("exit_unreachable", expected, None);
             return refuse("连不上这个节点，没有打开。请稍后重试，或换一个节点");
         };
         // 订阅刚换了出口节点的参数时会接受新的出口，否则运行监视会关掉全部应用
@@ -1957,7 +2009,7 @@ impl Shared {
         {
             return Ok(());
         }
-        refused("exit_changed");
+        refused("exit_changed", expected, Some(measured));
         refuse("节点的 IP 变了，没有打开")
     }
 
@@ -1981,9 +2033,16 @@ impl Shared {
                 let inner = lock(&self.inner);
                 let check = inner.state.ip_check.as_ref();
                 // 刚接受新出口时，结果还是旧出口的
-                check
-                    .filter(|check| Some(check.exit) == inner.state.exit_ip)
-                    .map_or(Verdict::Checking, |check| rules::judge(platform, check))
+                let check = check.filter(|check| Some(check.exit) == inner.state.exit_ip);
+                let verdict =
+                    check.map_or(Verdict::Checking, |check| rules::judge(platform, check));
+                if let (Verdict::Refused(_), Some(check), Some(session)) =
+                    (&verdict, check, &inner.session)
+                {
+                    let refused = journal::node_refused(platform, check);
+                    self.settings.log.record(session.route.about(refused));
+                }
+                verdict
             };
             match verdict {
                 Verdict::Passed => return Ok(()),
@@ -2020,18 +2079,21 @@ impl Shared {
 
     /// 运行中发现线路不可靠，立即停掉应用和内核。调用时要拿着流程锁
     fn stop_apps(&self, cause: Cause, problem: &str) {
+        let _operation = Operation::join("background").enter();
         // 停掉以后就不知道原来开着什么了
-        let (used, profile, exited) = {
+        let (used, affected, route, profile, exited) = {
             let mut inner = lock(&self.inner);
             let used = inner.in_use();
+            let affected = inner.affected();
             let session = inner.session.as_mut();
-            let (profile, exited) = session.map_or_else(Default::default, |session| {
+            let (route, profile, exited) = session.map_or_else(Default::default, |session| {
                 let exited = session.core.try_wait().ok().flatten();
-                (session.profile.clone(), exited.and_then(|exit| exit.code()))
+                let exited = exited.and_then(|exit| exit.code());
+                (session.route.clone(), session.profile.clone(), exited)
             });
-            (used, profile, exited)
+            (used, affected, route, profile, exited)
         };
-        let result = self.clean(false);
+        let result = self.clean(false, cause.code());
         let left = result.is_err();
         let stopped = event(
             Level::Critical,
@@ -2046,9 +2108,11 @@ impl Shared {
             Outcome::Success
         })
         .detail("apps_open", used)
+        .detail("affected", affected)
         // 空着说明内核当时还在运行
         .detail("core_exit_code", exited);
-        self.settings.log.incident(journal::of(stopped, &profile));
+        let incident = self.settings.log.incident(route.about(stopped));
+        *lock(&self.fault) = Some((profile, Fault::new(incident)));
         self.fail(match result {
             Ok(()) => format!("{problem}，已停止受管应用"),
             Err(error) => format!("{problem}，{error}"),
@@ -2097,7 +2161,7 @@ impl Shared {
             inner.check_run
         };
         let shared = Arc::downgrade(self);
-        thread::spawn(move || {
+        thread::spawn(Operation::carry(move || {
             let current = |inner: &Inner| inner.checking(endpoint, run);
             let agent = match shared.upgrade() {
                 Some(shared) => agent(&shared.settings, endpoint.proxy_port, true).ok(),
@@ -2135,7 +2199,7 @@ impl Shared {
                 drop(inner);
                 shared.judge();
             }
-        });
+        }));
     }
 
     fn next_check(&self, found: &ipcheck::IpCheck) -> Instant {
@@ -2166,7 +2230,7 @@ impl Shared {
             (exit, run, inner.security_run)
         };
         let shared = Arc::downgrade(self);
-        thread::spawn(move || {
+        thread::spawn(Operation::carry(move || {
             let agent = match shared.upgrade() {
                 Some(shared) => agent(&shared.settings, endpoint.proxy_port, true).ok(),
                 None => return,
@@ -2200,7 +2264,7 @@ impl Shared {
             shared.judge();
             shared.follow_zone();
             shared.follow_language();
-        });
+        }));
     }
 
     fn check_security(self: &Arc<Self>) {
@@ -2229,7 +2293,7 @@ impl Shared {
             return;
         }
         let shared = Arc::downgrade(self);
-        thread::spawn(move || {
+        thread::spawn(Operation::carry(move || {
             let agent = match shared.upgrade() {
                 Some(shared) => agent(&shared.settings, endpoint.proxy_port, true).ok(),
                 None => return,
@@ -2250,7 +2314,7 @@ impl Shared {
                 drop(inner);
                 shared.judge();
             }
-        });
+        }));
     }
 
     fn start(&self, profile: &Profile, steps: &Steps<'_>) -> Result<Endpoint, Error> {
@@ -2461,7 +2525,7 @@ impl Shared {
         command.arg("-d").arg(dir).arg("-f").arg(&file);
         command.stdin(Stdio::null());
         let log = self.settings.log.clone();
-        let recorder = subscription::Recorder::new(log.clone(), &profile.id);
+        let recorder = subscription::Recorder::new(log.clone(), Route::of(profile));
         // 合并两条输出流，逐行看完就丢掉
         let (reader, writer) = std::io::pipe().map_err(core_error)?;
         command
@@ -2508,6 +2572,7 @@ impl Shared {
             subscriptions: subscription::track(profile)?,
             recorder,
             profile: profile.id.clone(),
+            route: Route::of(profile),
             chain: profile.chain.clone(),
             exit_print: profile
                 .chain
@@ -2554,17 +2619,20 @@ impl Shared {
                 .map_err(|e| Error::App(format!("{}：{e}", app.name)))?;
             (child.id(), ManagedChild::Standard(child), job)
         };
-        session.children.push(RunningApp {
+        let mut opened = RunningApp {
             id: next_instance(),
+            tag: Tag::new(Kind::App).within(&session.profile),
             name: app.name.clone(),
             kind: Kind::App,
-            stage: Stage::Running,
+            stage: Stage::Starting,
             child: Some(child),
             job,
             window: None,
             web: None,
             desktop: None,
-        });
+        };
+        opened.open(&self.settings.log);
+        session.children.push(opened);
         inner.refresh_apps();
         Ok(pid)
     }
@@ -2838,7 +2906,8 @@ fn watch_fence(shared: Weak<Shared>, run: String) {
                 }
             };
             if Instant::now() >= leaks {
-                lock(&shared.leaks).look(&shared.settings.log);
+                let about = |pid, event| shared.about_pid(pid, event);
+                lock(&shared.leaks).look(&shared.settings.log, &about);
                 leaks = Instant::now() + LEAK_INTERVAL;
             }
             let Some(fence) = shared.fence(journal::WHILE_OPEN).filter(|_| fenced) else {
@@ -2849,14 +2918,14 @@ fn watch_fence(shared: Weak<Shared>, run: String) {
             let Some(problem) = watch.poll() else {
                 continue;
             };
+            let _operation = Operation::new("background").enter();
             let _flow = lock(&shared.flow);
             let current = lock(&shared.inner)
                 .session
                 .as_ref()
                 .is_some_and(|session| session.run_id == run);
             if current {
-                lock(&shared.leaks).lost(&shared.settings.log, &problem);
-                shared.settings.log.record(journal::fence_lost(&problem));
+                shared.note_unfenced(&problem);
                 shared.stop_apps(Cause::Fence, "断网保护失效");
             }
             return;
@@ -2882,11 +2951,15 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
         let mut diagnosed = false;
         // 说过断了，恢复时才说恢复
         let (mut cut, mut told) = (false, false);
+        // 线路连不上的故障，和节点从什么时候起没了。恢复时写明断了多久
+        let (mut outage, mut lost): (Option<Fault>, Option<Instant>) = (None, None);
         loop {
             thread::sleep(WATCH_INTERVAL);
             let Some(shared) = shared.upgrade() else {
                 return;
             };
+            // 这一轮看到的和接着做的，算同一次操作
+            let _operation = Operation::new("background").enter();
             // 管理接口请求不持 flow 锁，卡住时不挡停止和切档
             let current = {
                 let inner = lock(&shared.inner);
@@ -2933,7 +3006,8 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                                 settled = Some(live);
                             }
                             _ if known != exit => {
-                                shared.settings.log.record(exit_changed(known, exit));
+                                let found = shared.route().about(exit_changed(known, exit));
+                                shared.settings.log.record(found);
                                 changed =
                                     Some((Cause::Exit, format!("出口从 {known} 变成 {exit}")));
                             }
@@ -2954,7 +3028,11 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                             if let Some((false, last)) = state {
                                 diagnosed = true;
                                 let found = diagnose(&shared.settings, at, &secret, last);
-                                shared.settings.log.incident(line_unreachable(&found));
+                                let affected = lock(&shared.inner).affected();
+                                let unreachable = line_unreachable(&found, &shared.route());
+                                let unreachable = unreachable.detail("affected", affected);
+                                let incident = shared.settings.log.incident(unreachable);
+                                outage = Some(Fault::new(incident));
                                 diagnosis = Some(found);
                             }
                         }
@@ -2994,6 +3072,7 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                         subscriptions,
                         dir,
                         recorder,
+                        route,
                         ..
                     } = session;
                     // 内核下载的线路节点没了或换了参数，旧连接多半已经不通
@@ -3011,13 +3090,13 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                                 "node_missing",
                                 "A node of the running line is no longer in its subscription",
                             );
-                            let missing = missing.detail("hop", journal::hop(sub.index));
-                            shared
-                                .settings
-                                .log
-                                .record(journal::of(missing, &session.profile));
+                            shared.settings.log.record(route.at(missing, sub.index));
                         }
-                        close |= sub.take_moved();
+                        if sub.take_moved() {
+                            close = true;
+                            let updated = node_updated(route, sub.index, true);
+                            shared.settings.log.record(updated);
+                        }
                         updated |= sub.take_fresh();
                     }
                     if close && controller_error.is_none() {
@@ -3047,6 +3126,23 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
             let node_missing = inner.session.as_ref().is_some_and(missing);
             if node_missing {
                 diagnosed = false;
+                lost.get_or_insert_with(Instant::now);
+            } else if let Some(since) = lost.take()
+                && let Some(session) = &inner.session
+            {
+                let back = event(
+                    Level::Info,
+                    "subscription",
+                    "node_back",
+                    "The missing node of the running line is available again",
+                );
+                let back = match outage.take() {
+                    Some(fault) => fault.recovered(back),
+                    None => back
+                        .detail("recovered", true)
+                        .detail("down_ms", since.elapsed().as_millis()),
+                };
+                shared.settings.log.record(session.route.about(back));
             }
             // 机场节点连不上时，能提前更新订阅的先更新，结果出来再决定提示什么
             let mut early = None;
@@ -3069,12 +3165,21 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                 }
             }
             if recovered {
-                shared.settings.log.record(event(
+                let recovered = event(
                     Level::Info,
                     "line",
                     "line_recovered",
                     "The line is reachable again",
-                ));
+                );
+                let recovered = match outage.take() {
+                    Some(fault) => fault.recovered(recovered),
+                    None => recovered,
+                };
+                let route = inner.session.as_ref().map(|session| &session.route);
+                let recovered = route
+                    .into_iter()
+                    .fold(recovered, |it, route| route.about(it));
+                shared.settings.log.record(recovered);
                 inner.state.stalled = None;
                 inner.outage += 1;
             }
@@ -3102,8 +3207,15 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                         "exit_accepted",
                         "A new exit address was accepted after a node update",
                     );
-                    let ip = ioswitch_log::Value::ip(exit.into());
-                    shared.settings.log.record(accepted.detail("exit_ip", ip));
+                    let ip = |ip: Ipv4Addr| ioswitch_log::Value::ip(ip.into());
+                    let accepted = accepted
+                        .detail("exit_ip", ip(exit))
+                        .detail("previous_ip", inner.state.exit_ip.map(ip));
+                    let route = inner.session.as_ref().map(|session| &session.route);
+                    let accepted = route
+                        .into_iter()
+                        .fold(accepted, |it, route| route.about(it));
+                    shared.settings.log.record(accepted);
                 }
                 inner.state.exit_ip = Some(exit);
                 for check in &mut inner.state.checks {
@@ -3444,20 +3556,35 @@ fn exit_changed(expected: Ipv4Addr, actual: Ipv4Addr) -> ioswitch_log::Event {
     .detail("actual_ip", ip(actual))
 }
 
-fn line_unreachable(found: &Diagnosis) -> ioswitch_log::Event {
+/// 订阅更新换了这一跳的参数。`present` 是它还在不在订阅里
+#[track_caller]
+fn node_updated(route: &Route, index: usize, present: bool) -> ioswitch_log::Event {
+    let updated = event(
+        Level::Info,
+        "subscription",
+        "node_updated",
+        "The parameters of a node in the running line were changed by its subscription",
+    );
+    route.at(updated, index).detail("node_present", present)
+}
+
+fn line_unreachable(found: &Diagnosis, route: &Route) -> ioswitch_log::Event {
     let (code, hop) = match found {
         Diagnosis::Fine => ("check_service_unreachable", None),
         Diagnosis::Node(index) => ("node_unreachable", Some(*index)),
         Diagnosis::Exit => ("exit_node_unreachable", Some(0)),
     };
-    event(
+    let unreachable = event(
         Level::Warn,
         "line",
         "line_unreachable",
         "The exit check kept failing and the line was tested",
     )
-    .code(code)
-    .detail("hop", hop)
+    .code(code);
+    match hop {
+        Some(index) => route.at(unreachable, index),
+        None => route.about(unreachable),
+    }
 }
 
 /// 经档案入口发请求的客户端，不跟随跳转。`any_status` 为 true 时非 2xx 也照常返回响应
@@ -3733,7 +3860,7 @@ mod tests {
         );
         let mut kept = vec![];
         let log = Log::off();
-        let recorder = Recorder::new(log.clone(), "a");
+        let recorder = Recorder::new(log.clone(), super::Route::default());
         read_output(lines.as_bytes(), Some(&mut kept), &recorder, &log, |_| {});
         let kept = String::from_utf8(kept).unwrap();
         assert!(!kept.contains("private") && !kept.contains("secret"));

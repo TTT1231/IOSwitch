@@ -20,8 +20,8 @@ use std::{
 };
 
 use super::{
-    App, Error, Host, Kind, RunningApp, Shared, Stage as AppStage, instance::Ticket, lock,
-    next_instance, protect, window,
+    App, Error, Host, Kind, RunningApp, Shared, Stage as AppStage, instance::Ticket,
+    lifecycle::Tag, lock, next_instance, protect, window,
 };
 use crate::accounts::Platform;
 use ioswitch_terminal::{
@@ -81,6 +81,7 @@ impl Shared {
         shell: Shell,
         host: Option<&Host>,
         badge: Option<&str>,
+        tag: &Tag,
     ) -> Result<u32, Error> {
         let failed = |message: &str| Error::App(format!("{}：{message}", app.name));
         let cli = self
@@ -118,6 +119,7 @@ impl Shared {
             session.fenced = true;
             session.children.push(RunningApp {
                 id,
+                tag: tag.within(&session.profile),
                 name: app.name.clone(),
                 kind: Kind::Terminal,
                 stage: AppStage::Starting,

@@ -1107,6 +1107,13 @@ fn terminal_cli_managed_terminal_needs_a_node_that_suits_claude() {
     world.control("check_risk=vpn,proxy");
     core.recheck().unwrap();
     refused("节点有很大风险");
+    // 提示里不说是哪一项，日志里写明，和没打开的是同一次操作
+    let why = world.logged("node_refused").pop().unwrap();
+    assert_eq!(why["details"]["unmet"][0], "ipapi_vpn", "{why}");
+    assert_eq!(why["details"]["unmet"][1], "ipapi_proxy", "{why}");
+    let failed = world.logged("app_open_failed").pop().unwrap();
+    assert_eq!(failed["error_code"], "node_risky");
+    assert_eq!(failed["operation_id"], why["operation_id"]);
 
     let plain = without_proxies(Command::new(&desktop.cli).arg("-c").current_dir(&world.dir))
         .env("ComSpec", cmd())
@@ -1490,10 +1497,16 @@ fn terminal_cli_closing_one_of_two_same_name_terminals_keeps_the_other() {
         "exit 后终端没有关"
     );
     assert!(wait(|| core.network().state().apps == ["Cmd"]));
-    assert_eq!(world.logged("app_opened").len(), 2);
+    let opened = world.logged("app_opened");
+    assert_eq!(opened.len(), 2);
     let closed = world.logged("app_closed");
     assert_eq!(closed.len(), 1, "{closed:?}");
     assert_eq!(closed[0]["details"]["kind"], "terminal");
+    assert_eq!(closed[0]["details"]["app"], "Cmd");
+    assert_eq!(closed[0]["details"]["reason"], "exited");
+    // 两个同名的也分得清关的是先打开的那个
+    assert_eq!(closed[0]["application_id"], opened[0]["application_id"]);
+    assert_ne!(closed[0]["application_id"], opened[1]["application_id"]);
     assert!(
         alive(second) && alive(second_helper),
         "另一个同名终端被关了"

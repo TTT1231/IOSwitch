@@ -115,7 +115,7 @@ const TERRITORIES: &[(&str, &str)] = &[
 ];
 
 /// IPPure 系数到这个数就不能用于 Claude，刚好等于也不行
-const SCORE_LIMIT: u8 = 70;
+pub(super) const SCORE_LIMIT: u8 = 70;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -182,6 +182,32 @@ struct Findings {
     risky: bool,
     pending: bool,
     missing: bool,
+    /// 是哪几项不符合或没查到，写日志用
+    why: Vec<&'static str>,
+}
+
+impl Findings {
+    fn outside(&mut self, why: &'static str) {
+        self.outside = true;
+        self.why.push(why);
+    }
+
+    fn risky(&mut self, why: &'static str) {
+        self.risky = true;
+        self.why.push(why);
+    }
+
+    fn missing(&mut self, why: &'static str) {
+        self.missing = true;
+        self.why.push(why);
+    }
+}
+
+/// 不符合或没查到的是哪几项。都符合时是空的
+pub(super) fn reasons(platform: Platform, check: &IpCheck) -> Vec<&'static str> {
+    let mut why = look(platform, check).why;
+    why.dedup();
+    why
 }
 
 /// 查到了不符合的。没查到的和密钥的问题不算，那不是节点的错
@@ -197,13 +223,13 @@ fn look(platform: Platform, check: &IpCheck) -> Findings {
             for code in &exit.regions {
                 match supported(platform, code) {
                     Some(true) => {}
-                    Some(false) => found.outside = true,
-                    None => found.missing = true,
+                    Some(false) => found.outside("exit_region"),
+                    None => found.missing("exit_region_unknown"),
                 }
             }
         }
         Some(exit) if exit.status == Status::Checking => found.pending = true,
-        _ => found.missing = true,
+        _ => found.missing("exit_region_unknown"),
     }
     if platform == Platform::Claude {
         // Claude 看到的出口和 DNS，检查时就按 Claude 的支持地区判过
@@ -211,15 +237,17 @@ fn look(platform: Platform, check: &IpCheck) -> Findings {
             match check.items.get(index).map(|item| item.status) {
                 Some(Status::Passed) => {}
                 Some(Status::Checking) => found.pending = true,
-                Some(Status::Failed) if dns => found.risky = true,
-                Some(Status::Failed) => found.outside = true,
-                Some(Status::Unexecuted) | None => found.missing = true,
+                Some(Status::Failed) if dns => found.risky("dns_region"),
+                Some(Status::Failed) => found.outside("claude_sees_region"),
+                Some(Status::Unexecuted) | None if dns => found.missing("dns_unchecked"),
+                Some(Status::Unexecuted) | None => found.missing("claude_sees_unchecked"),
             }
         }
         // IPPure 看到的可能是节点的另一个地址，例如 IPv6。那也是这个节点在用的，照样算，和界面显示的一致
         match (&check.quality, &check.quality_problem) {
-            (Some(quality), _) => found.risky |= quality.score >= SCORE_LIMIT,
-            (None, Some(_)) => found.missing = true,
+            (Some(quality), _) if quality.score >= SCORE_LIMIT => found.risky("ippure_score"),
+            (Some(_), _) => {}
+            (None, Some(_)) => found.missing("ippure_unchecked"),
             (None, None) => found.pending = true,
         }
     }
@@ -228,21 +256,30 @@ fn look(platform: Platform, check: &IpCheck) -> Findings {
         match (&asn.value, &asn.problem) {
             (Some(code), _) => match supported(platform, code) {
                 Some(true) => {}
-                Some(false) => found.risky = true,
-                None => found.missing = true,
+                Some(false) => found.risky("asn_region"),
+                None => found.missing("asn_region_unknown"),
             },
-            (None, Some(_)) => found.missing = true,
+            (None, Some(_)) => found.missing("asn_region_unknown"),
             (None, None) => found.pending = true,
         }
         if let Some(marks) = &check.security {
             // 用户定的：Gemini 不看 VPN 和代理
             let strict = platform == Platform::Claude;
-            found.risky |= marks.tor || marks.crawler || marks.abuser;
-            found.risky |= strict && (marks.vpn || marks.proxy);
+            let marks = [
+                ("ipapi_tor", marks.tor),
+                ("ipapi_crawler", marks.crawler),
+                ("ipapi_abuser", marks.abuser),
+                ("ipapi_vpn", strict && marks.vpn),
+                ("ipapi_proxy", strict && marks.proxy),
+            ];
+            for (why, _) in marks.into_iter().filter(|(_, on)| *on) {
+                found.risky(why);
+            }
         } else if check.security_key.is_some() {
             found.key = check.security_key;
+            found.why.push("ipapi_key");
         } else if check.security_problem.is_some() {
-            found.missing = true;
+            found.missing("ipapi_unchecked");
         } else {
             found.pending = true;
         }
@@ -323,6 +360,13 @@ mod tests {
             let node = matches!(&verdict, Verdict::Refused(why)
                 if why.contains("地区不支持") || why.contains(RISKY));
             assert_eq!(unfit(platform, &check), node, "{verdict:?}");
+            // 没通过的都说得出是哪一项，通过的一项也没有
+            let named = !reasons(platform, &check).is_empty();
+            match verdict {
+                Verdict::Passed => assert!(!named),
+                Verdict::Refused(_) => assert!(named, "{verdict:?}"),
+                Verdict::Checking => {}
+            }
             verdict
         })
     }
@@ -423,6 +467,19 @@ mod tests {
             let set = |c: &mut IpCheck| *mark(c.security.as_mut().unwrap()) = true;
             assert_eq!(refused(set, RISKY), [false, true, gemini]);
         }
+    }
+
+    /// 日志里写明是哪几项，不只是「有风险」
+    #[test]
+    fn every_unmet_condition_is_named() {
+        let mut check = good();
+        check.items[0].regions = vec!["CN".into(), "RU".into()];
+        check.items[2].status = Status::Failed;
+        check.quality.as_mut().unwrap().score = 90;
+        check.security.as_mut().unwrap().vpn = true;
+        let all = ["exit_region", "dns_region", "ippure_score", "ipapi_vpn"];
+        assert_eq!(reasons(Claude, &check), all);
+        assert_eq!(reasons(Gemini, &check), ["exit_region"]);
     }
 
     /// 查不到就不能打开，没有密钥也一样

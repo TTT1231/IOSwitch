@@ -192,6 +192,7 @@ impl World {
             name: name.into(),
             chain: vec![serde_yaml_ng::from_str::<Yaml>(&node).unwrap().into()],
             exit_ip: Some(EXIT.parse().unwrap()),
+            proxy: None,
         }
     }
 
@@ -651,6 +652,7 @@ fn node_profile(name: &str, kind: &str, port: u16) -> Profile {
         name: name.into(),
         chain: vec![serde_yaml_ng::from_str::<Yaml>(&node).unwrap().into()],
         exit_ip: None,
+        proxy: None,
     }
 }
 
@@ -694,6 +696,7 @@ rules: ['MATCH,DIRECT']
         name: name.into(),
         chain: config.chain(name).unwrap(),
         exit_ip: Some(EXIT.parse().unwrap()),
+        proxy: None,
     }
 }
 
@@ -4306,7 +4309,13 @@ fn exit_probe_first_failure_is_logged() {
     let begun = &world.logged("profile_activation_started")[0];
     let done = &world.logged("profile_activated")[0];
     assert!(begun["operation_id"].is_string());
-    assert_eq!(begun["operation_id"], done["operation_id"]);
+    for step in [done, &failed[0], &recovered[0]] {
+        assert_eq!(begun["operation_id"], step["operation_id"], "{step}");
+    }
+    // 激活完接着打开的应用也算这一次的
+    let opened = &world.logged("app_opened")[0];
+    assert_eq!(begun["operation_id"], opened["operation_id"]);
+    assert_eq!(opened["profile_id"], "A");
     assert!(!world.log_files().concat().contains(&world.secret()));
     world.app_dumps("app");
 }
@@ -6363,6 +6372,35 @@ fn runtime_exit_change_stops_profile() {
     let stopped = &world.logged("profile_stopped_by_failure")[0];
     assert_eq!(stopped["error_code"], "exit_changed");
     assert!(stopped["details"]["core_exit_code"].is_null());
+
+    // 从发现出口变了到关掉应用是一次操作，说得出影响了哪一个、为什么关、关没关成
+    let opened = &world.logged("app_opened")[0];
+    let closed = &world.logged("app_closed")[0];
+    let app = &opened["application_id"];
+    assert!(app.is_string());
+    assert_eq!(&closed["application_id"], app);
+    assert_eq!(closed["details"]["reason"], "exit_changed");
+    assert_eq!(closed["result"], "success");
+    assert!(closed["duration_ms"].is_u64());
+    assert_eq!(stopped["details"]["affected"][0]["application_id"], *app);
+    let found = &world.logged("exit_changed")[0];
+    for step in [found, closed] {
+        assert_eq!(step["operation_id"], stopped["operation_id"], "{step}");
+        assert_eq!(step["profile_id"], "A");
+        assert_eq!(step["trigger"], "background");
+    }
+    // 用的是哪个节点写编号，不写名字
+    assert_eq!(found["details"]["node"], stopped["details"]["node"]);
+    assert!(found["details"]["node"].is_string());
+    assert!(!world.log_files().concat().contains("出口"));
+
+    // 再激活成功就是恢复了，用故障的编号连起来
+    world.control(&format!("exit={EXIT}"));
+    activate(&manager, &world.profile("A"), &[]);
+    let activated = world.logged("profile_activated");
+    assert!(activated[0]["details"].get("recovered").is_none());
+    assert_eq!(activated[1]["details"]["recovered"], true);
+    assert_eq!(activated[1]["incident_id"], stopped["incident_id"]);
 }
 
 /// 经节点发出的出口请求有多少次
