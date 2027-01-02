@@ -1329,13 +1329,16 @@ fn fence_collector_reports_what_windows_blocked() {
         .output()
         .unwrap();
     let shown = text(&shown.stdout);
-    let lines: Vec<_> = shown.lines().collect();
+    let (name, access) = shown.trim().split_once("\r\n").expect(&shown);
+    let (owner, aces) = access.split_once('(').expect(&shown);
+    let mut aces: Vec<_> = aces.split('(').collect();
+    aces.sort_unstable();
+    assert_eq!(name, "ioswitch-collector.exe", "{shown}");
+    // 属主随时能改权限，所以也要是管理员。P 是不继承上一级的
+    assert!(owner.starts_with("O:BAG:BAD:P"), "{shown}");
     assert_eq!(
-        lines,
-        [
-            "ioswitch-collector.exe",
-            "O:BAG:BAD:PAI(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;AU)"
-        ],
+        aces,
+        ["A;;0x1200a9;;;AU)", "A;;FA;;;BA)", "A;;FA;;;SY)"],
         "只有管理员能改"
     );
 
@@ -1363,7 +1366,9 @@ fn fence_collector_reports_what_windows_blocked() {
     curl(8082);
     let all = until_port(&feed, 8082);
     assert_eq!((count(&all, 8080), count(&all, 8081)), (0, 3), "{all:?}");
-    assert!(all.iter().all(|it| it.port != Some(443)), "{all:?}");
+    let tested = ["192.0.2.1", "2001:db8::1"];
+    let own = |it: &Blocked| tested.contains(&&*it.address.to_string());
+    assert!(!all.iter().any(own), "自检也报了：{all:?}");
     let own = all.iter().find(|it| it.port == Some(8081)).unwrap();
     assert_eq!(own.program.as_deref(), Some("curl.exe"));
     assert_eq!(own.address.to_string(), "192.0.2.9");
