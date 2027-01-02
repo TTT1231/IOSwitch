@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ioswitch_log::{Event, Level, Log, Outcome, Value};
+use ioswitch_log::{Event, Level, Operation, Outcome, Value};
 use ioswitch_terminal::{
     commands,
     pipe::{Listener, Pipe, Wait},
@@ -132,8 +132,8 @@ fn refused(code: &'static str) -> Event {
     .code(code)
 }
 
-/// 命令行要做什么，做成没有。网址、目录和终端里的命令都不写
-fn told(log: &Log, kind: &'static str, began: Instant, reply: &Reply) {
+/// 命令行要做什么，做成没有，在哪个终端里。网址、目录和终端里的命令都不写
+fn told(core: &Core, caller: &Process, kind: &'static str, began: Instant, reply: &Reply) {
     let code = match reply {
         Reply::Failed(failure) => Some(match failure.code {
             Code::NoProfile => "no_profile",
@@ -160,7 +160,12 @@ fn told(log: &Log, kind: &'static str, began: Instant, reply: &Reply) {
     let event = journal::runtime(level, "ipc", "cli_request", "ioswitch sent a request")
         .duration(began.elapsed())
         .detail("request", kind);
-    log.record(match code {
+    let network = core.network();
+    let event = match level {
+        Level::Debug => event,
+        _ => network.about_process(caller, event),
+    };
+    network.settings().log.record(match code {
         Some(code) => event.outcome(Outcome::Failed).code(code),
         None => event.outcome(Outcome::Success),
     });
@@ -240,6 +245,7 @@ fn handle(core: &Arc<Core>, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
             Err(None) => return,
         };
         let (kind, began) = (name_of(&request), Instant::now());
+        let _operation = Operation::new("command_line").enter();
         let reply = match request {
             Request::Status { connection } => {
                 Reply::Status(status(core, Some(&caller), connection.as_deref()))
@@ -314,7 +320,7 @@ fn handle(core: &Arc<Core>, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
             }
             Request::Commit | Request::Cancel => failed(Code::Invalid, "请求无效"),
         };
-        told(log, kind, began, &reply);
+        told(core, &caller, kind, began, &reply);
         if pipe.send(&reply).is_err() {
             return;
         }

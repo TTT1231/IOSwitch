@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ioswitch_log::Operation;
 use ioswitch_terminal::{
     account::{self, Tool},
     cowork,
@@ -146,6 +147,7 @@ impl Core {
         let (core, id, url) = (self.clone(), id.to_owned(), url.to_owned());
         // 可能要先打开它，不能挡着后面的
         thread::spawn(move || {
+            let _operation = Operation::new("managed_app").enter();
             if let Err(message) = core.open_desktop_at(&id, Some(url)) {
                 core.report_failure(Failed::Desktop, id, message);
             }
@@ -215,6 +217,7 @@ impl Core {
             let (id, url) = (id.clone(), url.to_owned());
             // 打开浏览器要核对几秒，不能挡着后面的
             thread::spawn(move || {
+                let _operation = Operation::new("managed_app").enter();
                 if let Err(message) = core.open_account(&id, Some(&url)) {
                     core.report_failure(Failed::Link, id, message);
                 }

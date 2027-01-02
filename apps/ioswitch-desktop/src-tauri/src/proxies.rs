@@ -10,7 +10,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use ioswitch_log::{Id, Level, Outcome};
+use ioswitch_log::{Id, Level, Operation, Outcome};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
@@ -833,6 +833,7 @@ impl Core {
 
     /// 立即下载。正在运行的档案用到它时原地换上新节点，失败继续用旧的
     pub fn update_proxy(&self, id: &str) -> Result<(), String> {
+        let _operation = Operation::join("schedule").enter();
         let url = {
             let mut inner = lock(&self.inner);
             let Source::Url { url, .. } = &inner.saved.proxy(id)?.source else {
@@ -934,8 +935,7 @@ impl Core {
         .detail("proxy", Id::parse(id));
         let log = &self.network().settings().log;
         let Some(class) = failure else {
-            self.streaks.success(id);
-            return log.record(done);
+            return log.record(self.streaks.success(id, done));
         };
         done = done.code(class);
         if !self.streaks.failed(log, id, &done) {

@@ -12,7 +12,10 @@ mod crash;
 mod event;
 mod file;
 mod log;
+pub mod read;
+mod scope;
 
 pub use crash::{Running, watch_tool};
 pub use event::{Category, Event, Id, Level, Outcome, Safety, Value};
 pub use log::{Log, Options};
+pub use scope::{Entered, Operation};

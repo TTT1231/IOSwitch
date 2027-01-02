@@ -40,6 +40,59 @@ fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+/// 桌面端写的日志，命令行读得出来：先看出过什么问题，再照编号看经过。IOSwitch 没开也能查
+#[test]
+fn log_written_by_the_desktop_can_be_queried() {
+    use ioswitch_log::{Category, Event, Level, Log, Operation, Options, Outcome};
+    let logs = temp_dir("log").join("logs");
+    let ask = |args: &[&str]| {
+        let env = [("IOSWITCH_LOGS", logs.to_str().unwrap())];
+        let output = run(&[&["log"], args].concat(), None, "", &env);
+        let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+        (
+            output.status.code(),
+            text(&output.stdout),
+            text(&output.stderr),
+        )
+    };
+    let (code, out, error) = ask(&[]);
+    assert_eq!((code, out.as_str()), (Some(1), ""));
+    assert!(error.contains("还没有日志"), "{error}");
+
+    let log = Log::start(Options::new(&logs));
+    {
+        let _operation = Operation::new("window").enter();
+        let event = |level, name| Event::new(Category::Runtime, level, "app", name, "Test");
+        log.record(event(Level::Warn, "node_refused").detail("unmet", "dns_region"));
+        let failed = event(Level::Warn, "app_open_failed").outcome(Outcome::Failed);
+        log.record(failed.code("node_risky").detail("kind", "browser"));
+    }
+    assert!(log.close(Duration::from_secs(20)));
+    let (code, out, error) = ask(&[]);
+    assert_eq!((code, error.as_str()), (Some(0), ""), "{out}");
+    for part in [
+        "问题 1 个",
+        "app_open_failed（node_risky）",
+        "unmet=dns_region",
+    ] {
+        assert!(out.contains(part), "没有「{part}」：{out}");
+    }
+    let (_, next) = out.split_once("ioswitch log show ").unwrap();
+    let id = next.lines().next().unwrap();
+    let (code, out, _) = ask(&["show", id]);
+    assert_eq!(code, Some(0));
+    assert!(
+        out.contains("用户在界面上点的") && out.contains("node_refused"),
+        "{out}"
+    );
+    let (_, out, _) = ask(&["list", "--json", "--since", "5m"]);
+    let found: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(found["records"].as_array().unwrap().len(), 2);
+
+    assert_eq!(ask(&["show"]).0, Some(2));
+    assert!(ask(&["-h"]).1.contains("ioswitch log show"));
+}
+
 /// 自己崩溃时写进桌面端的日志，说得出是哪个程序、在哪里。还没有日志文件夹时不去建
 #[test]
 fn a_crash_is_written_to_the_desktop_log() {

@@ -12,7 +12,7 @@ use std::{
 
 use ioswitch_terminal::process::Process;
 
-use super::{ManagedChild, RunningApp, Shared, Stage, lock, process::Job};
+use super::{ManagedChild, RunningApp, Shared, lock, process::Job};
 
 /// 本次启动登记的实例
 pub(super) struct Ticket<'a> {
@@ -83,7 +83,8 @@ impl<'a> Ticket<'a> {
 
     /// 最终确认：在同一把锁里核对运行编号和实例，确认后实例转为运行中
     pub fn commit(&self) -> bool {
-        let committed = self.with(|app| app.stage = Stage::Running).is_some();
+        let log = &self.shared.settings.log;
+        let committed = self.with(|app| app.open(log)).is_some();
         if committed {
             self.finish();
             lock(&self.shared.inner).refresh_apps();

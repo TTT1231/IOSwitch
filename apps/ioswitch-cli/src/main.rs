@@ -14,6 +14,7 @@ mod ctrl;
 mod curl;
 mod detect;
 mod helper;
+mod log;
 mod open;
 mod path;
 mod ssh;
@@ -40,7 +41,7 @@ use ioswitch_terminal::{
     webrtc::Policy,
 };
 
-/// 桌面端的日志，自己崩溃时也写进去。测试构建只写进指定的位置，不混进用户的
+/// 桌面端的日志，自己崩溃时也写进去。测试构建只用指定的位置，不碰用户的
 fn logs() -> Option<PathBuf> {
     if cfg!(debug_assertions) {
         return std::env::var_os("IOSWITCH_LOGS").map(PathBuf::from);
@@ -144,6 +145,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::Status) => status(),
+        Ok(Command::Log) => log::run(&args[1..], logs().as_deref()),
         Ok(Command::Brief) => {
             println!("{}\n", args::BRIEF);
             status()

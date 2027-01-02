@@ -137,7 +137,7 @@ fn name(category: Category, date: &str, number: u32) -> String {
     format!("{}-{date}-{number:03}.jsonl", category.name())
 }
 
-fn parse(category: Category, name: &str) -> Option<(String, u32)> {
+pub(crate) fn parse(category: Category, name: &str) -> Option<(String, u32)> {
     let rest = name.strip_prefix(category.name())?.strip_prefix('-')?;
     let (date, number) = rest.strip_suffix(".jsonl")?.rsplit_once('-')?;
     let dated = date.len() == 10 && date.bytes().all(|b| b.is_ascii_digit() || b == b'-');
