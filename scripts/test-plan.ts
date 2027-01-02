@@ -1,5 +1,5 @@
 // 按改动的文件选 CI 不跑的测试。pnpm verify 照着跑，PR 正文检查照着核对。
-// 静态检查、脚本测试和全部 Rust 用例由 CI 跑，结果看 PR 的检查，不在本机重跑，也不写进 PR。
+// CI 只跑命令级别的：静态检查、脚本测试和不开窗口的 Rust 用例，结果看 PR 的检查，不在本机重跑，也不写进 PR。
 // 真实验收只测 CI 没法测的：真实节点、检测网站和界面。CI 用模拟线路测得到的，在 CI 加用例，不加进真实验收。
 // 真实验收在发布前跑一遍，平时只有改到生成线路、检测出口和窗口的代码才跑其中一段。
 import { execFileSync } from "node:child_process";
@@ -16,6 +16,8 @@ const e2e = `${tauri}tests/e2e/`;
 /** 按这个顺序跑：快的在前，抢焦点、弹 UAC 和打包放最后。 */
 const steps = [
     "pnpm verify:claude-exes",
+    "pnpm test:gui",
+    "pnpm test:rust store_powershell -- --ignored",
     "pnpm test:rust windows_terminal -- --ignored",
     "pnpm test:rust chatgpt_real -- --ignored",
     "pnpm test:rust antigravity_real -- --ignored",
@@ -28,6 +30,8 @@ const steps = [
     "pnpm test:e2e:rules",
     "pnpm test:e2e:smoke",
     "pnpm test:e2e:desktop",
+    "pnpm test:rust elevation -- --ignored",
+    "pnpm test:rust real_install -- --ignored",
     "pnpm -C apps/ioswitch-desktop bundle",
     browser,
     "pnpm test:e2e",
@@ -42,6 +46,27 @@ const parts: Step[] = ["pnpm test:e2e:smoke", "pnpm test:e2e:web"];
 /** 发布前全部跑一遍：CI 不跑的都在这里。界面在平时的 PR 里看过，不用再填。 */
 export const release = steps.filter(step => step !== browser && !parts.includes(step));
 
+/** 会影响电脑操作的测试，只在 pnpm verify --effect 时跑。写的是跑的时候会怎样。 */
+export const intrusive: Partial<Record<Step, string>> = {
+    "pnpm test:gui": "开很多浏览器和桌面应用窗口，在单独的桌面里看不到，但电脑会变慢",
+    "pnpm test:rust store_powershell -- --ignored": "开终端窗口，在单独的桌面里看不到",
+    "pnpm test:rust windows_terminal -- --ignored": "开终端窗口，移动鼠标、发按键，跑的时候不能用电脑",
+    "pnpm test:rust chatgpt_real -- --ignored": "打开真的 ChatGPT 窗口",
+    "pnpm test:rust antigravity_real -- --ignored": "打开真的 Antigravity 窗口",
+    "pnpm test:rust agy_real -- --ignored": "运行真的 agy，会打开登录网页",
+    "pnpm test:rust vscode_real -- --ignored": "打开真的 VS Code 窗口",
+    "pnpm test:rust claude_real -- --ignored": "打开真的 Claude 和 VS Code 窗口",
+    "pnpm test:rust line_ -- --ignored": "占用几分钟 CPU",
+    "pnpm test:e2e:web": "用真实节点打开浏览器，没指定线路时用当前激活的档案",
+    "pnpm test:e2e:rules": "用真实节点和 ipapi 密钥，没指定线路时用当前激活的档案",
+    "pnpm test:e2e:smoke": "用真实节点，没指定线路时用当前激活的档案",
+    "pnpm test:e2e:desktop": "用真实节点点一遍界面，没指定线路时用当前激活的档案",
+    "pnpm test:rust elevation -- --ignored": "弹管理员确认，要人点「是」",
+    "pnpm test:rust real_install -- --ignored":
+        "卸载再重装 ChatGPT、Claude、Antigravity 和三个命令行工具，开着的会被关掉，应用里的数据可能丢失，还要点管理员确认",
+    "pnpm test:e2e": "用真实节点跑完整验收，没指定线路时用当前激活的档案",
+};
+
 const rules: [RegExp, Step[]][] = [
     [/^apps\/ioswitch-desktop\/src\//, [browser]],
     // 终端的窗口、窗口助手、按键和中断
@@ -51,7 +76,28 @@ const rules: [RegExp, Step[]][] = [
         ),
         ["pnpm test:rust windows_terminal -- --ignored"],
     ],
-    // 真的 ChatGPT 和 Antigravity：登录页、停止和外面打开的。CI 没有装，那里用 Edge 代替测流程
+    // 打开浏览器和桌面应用窗口的用例，GitHub 的机器太慢，跑不稳
+    [
+        new RegExp(
+            `^${tauri}src/browser/|^${net}(?:browser|desktop)\\.rs$|^${tauri}src/(?:accounts|claude|desktop|links|outside|same)\\.rs$|^crates/ioswitch-terminal/src/(?:cowork|remote|webrtc)\\.rs$|^${tauri}tests/acceptance/(?:antigravity|browser|chatgpt|claude_app|links|quota)\\.rs$`,
+        ),
+        ["pnpm test:gui"],
+    ],
+    // 受管终端的作业和断网标记。商店版 PowerShell 和普通 Shell 不一样
+    [
+        new RegExp(
+            `^apps/ioswitch-cli/src/helper\\.rs$|^${net}(?:terminal|process)\\.rs$|^crates/ioswitch-terminal/src/(?:process|fence)\\.rs$`,
+        ),
+        ["pnpm test:rust store_powershell -- --ignored"],
+    ],
+    // 核对对方权限
+    [
+        /^crates\/ioswitch-terminal\/src\/process\.rs$|^apps\/ioswitch-cli\/src\/client\.rs$/,
+        ["pnpm test:rust elevation -- --ignored"],
+    ],
+    // 真的卸载、安装和更新应用
+    [new RegExp(`^${tauri}src/(?:downloads|installs)\\.rs$`), ["pnpm test:rust real_install -- --ignored"]],
+    // 真的 ChatGPT 和 Antigravity：登录页、停止和外面打开的。test:gui 用 Edge 代替，只测流程
     [
         new RegExp(`^${net}desktop\\.rs$|^${tauri}src/(?:desktop|outside)\\.rs$`),
         ["pnpm test:rust chatgpt_real -- --ignored", "pnpm test:rust antigravity_real -- --ignored"],
@@ -94,7 +140,7 @@ const rules: [RegExp, Step[]][] = [
         ),
         ["pnpm test:e2e:smoke"],
     ],
-    // 网页版和节点条件的代码由 CI 测，改了验收自己才跑
+    // 改了验收自己才跑
     [new RegExp(`^${e2e}web\\.rs$`), ["pnpm test:e2e:web"]],
     [new RegExp(`^${e2e}rules\\.rs$`), ["pnpm test:e2e:rules"]],
     // 窗口、托盘、弹窗、退出、单实例，界面验收代替的任务栏。只同步界面验收里的按钮文字不跑

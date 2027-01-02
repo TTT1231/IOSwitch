@@ -29,8 +29,24 @@ priority = 50
 [profile.ci]
 test-threads = 4
 fail-fast = false
+# 会打开浏览器和桌面应用窗口的不在 GitHub 上跑：机器太慢，经常来不及而失败。
+# 用 pnpm test:gui 在虚拟机里跑，两处的名单要一样
+default-filter = """
+not (binary(acceptance) & (
+    test(/^(browser|chatgpt|claude_app|antigravity|terminal_cli::links)::/)
+    | test(=quota::gemini_quota_comes_from_where_it_signed_in)
+    | test(=quota::desktop_apps_open_once_per_real_account)
+) - test(=browser::accounts_are_empty_in_old_profiles) - test(=browser::browser_program_can_be_chosen))
+"""
 
-# 三个浏览器一起冷启动，4 核机器偶尔来不及在 20 秒内核对完
-[[profile.ci.overrides]]
-filter = "binary(acceptance) & (test(browser::) | test(links::))"
-test-group = "browsers"
+# 会打开浏览器和桌面应用窗口的
+[profile.gui]
+test-threads = 2
+fail-fast = false
+default-filter = """
+binary(acceptance) & (
+    test(/^(browser|chatgpt|claude_app|antigravity|terminal_cli::links)::/)
+    | test(=quota::gemini_quota_comes_from_where_it_signed_in)
+    | test(=quota::desktop_apps_open_once_per_real_account)
+) - test(=browser::accounts_are_empty_in_old_profiles) - test(=browser::browser_program_can_be_chosen)
+"""

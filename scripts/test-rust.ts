@@ -65,10 +65,11 @@ export function opensWindows(args: string[]): boolean {
     return args.includes("--ignored") && (!names.length || names.some(name => name.startsWith("windows")));
 }
 
-/** 要用户的桌面才能跑：发真实按键和鼠标的 windows，要点管理员确认的 elevation。其他用例都在单独的桌面里跑。 */
+/** 要用户的桌面才能跑：发真实按键和鼠标的 windows，要点管理员确认的 elevation 和 real_install。其他用例都在单独的桌面里跑。 */
 export function needsScreen(args: string[]): boolean {
     return (
-        opensWindows(args) || (args.includes("--ignored") && filters(args).some(name => name.startsWith("elevation")))
+        opensWindows(args) ||
+        (args.includes("--ignored") && filters(args).some(name => /^(?:elevation|real_install)/.test(name)))
     );
 }
 
@@ -91,7 +92,9 @@ export async function testRust(args: string[]): Promise<boolean> {
             return false;
         }
     }
-    const projects = filters(args).length || process.env.IOSWITCH_SKIP_CRATES ? [] : [log, shared, cliCrate];
+    // test:gui 只跑开窗口的，另外几个工程由 CI 跑
+    const projects =
+        filters(args).length || args.includes("gui") || process.env.IOSWITCH_SKIP_CRATES ? [] : [log, shared, cliCrate];
     const crates = projects.map(project => ["test", "--manifest-path", join(project, "Cargo.toml")]);
     console.log("\n== 编译");
     const [cli, ...built] = await Promise.all([

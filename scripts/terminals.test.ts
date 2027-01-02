@@ -22,7 +22,12 @@ test("只有跑真实窗口的用例才准备终端程序", () => {
 });
 
 test("只有要真实按键和管理员确认的用例占用用户的桌面", () => {
-    for (const line of ["windows_terminal -- --ignored", "elevation -- --ignored", "-- --ignored --skip autorun"]) {
+    for (const line of [
+        "windows_terminal -- --ignored",
+        "elevation -- --ignored",
+        "real_install -- --ignored",
+        "-- --ignored --skip autorun",
+    ]) {
         assert.ok(needsScreen(line.split(" ")), line);
     }
     for (const line of ["windows_terminal", "store_powershell -- --ignored", "browser::", "--profile ci"]) {
