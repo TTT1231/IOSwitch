@@ -19,13 +19,20 @@ Windows 桌面端 IOSwitch 和命令行 `ioswitch`。每个档案起一个 Mihom
 ## 测试
 
 ```powershell
-pnpm test:clean "pnpm test:rust subscription"   # 写代码时：只跑名字里带这个词的
+pnpm test:unit subscription                     # 写代码时：只跑名字里带这个词的单元测试，不影响正在用的 IOSwitch
+pnpm test:clean "pnpm test:rust subscription"   # 同上，连要启动内核的一起跑。会换掉整台电脑的断网保护，用户在用 IOSwitch 时不跑
+pnpm vm                                         # 提 PR 前：按改动选出会开窗口的，放进虚拟机跑，结果算进 pnpm verify
 pnpm test:clean "pnpm verify"                   # 提 PR 前：按改动选出 CI 跑不了的，提交后再跑一次生成 PR 的测试表
 pnpm test:clean "pnpm verify --effect"          # 提 PR 前，用户要求了才跑：连会影响电脑操作的一起跑
 pnpm test:clean "pnpm verify --release"         # 发布前：CI 不跑的全部跑一遍
 ```
 
 - GitHub 的 CI 只跑命令级别的测试。要开窗口、真实点击、装卸应用的不加进 CI，由 `pnpm verify` 按改动选。新加会开浏览器和桌面应用窗口的用例时，同步改 `.config/nextest.toml` 里的两处名单。
+- 下面几条命令自己会等、会筛输出，放到后台跑一次就行，不要另写脚本或循环去轮询：
+    - `pnpm vm`：虚拟机只有一台，几个会话同时用会自动排队。写上组名只跑那几组，`--list` 看有哪些。
+    - `pnpm ci:result [PR 编号]`：等检查跑完，只打印没过的用例和报错。
+    - `pnpm pr --body <文件> --title <标题>`：合入 main、检查、放进测试表、推送，建 PR 或更新正文。正文只写改动说明。
+    - `pnpm pr:merge <PR 编号>`：检查全过才合并。用户说了合并才用。
 - 会影响电脑操作的测试（开窗口、真实点击、装卸应用），`pnpm verify` 只列出来，用 `pnpm verify --effect` 才跑：
     - 不主动跑。想跑时先问用户，用户已经要求跑的就直接跑。
     - 不为它停下别的工作，留到提 PR 前，把列出的测试和影响告诉用户，由用户决定让你跑，还是自己在虚拟机里跑。
