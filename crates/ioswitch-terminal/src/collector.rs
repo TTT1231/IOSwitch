@@ -1023,4 +1023,135 @@ mod tests {
         let apart = apart.unwrap_or_else(|error| error.duration());
         assert!(apart < Duration::from_secs(5), "{apart:?}");
     }
+
+    // DIAG-BEGIN
+    unsafe fn describe(engine: &Engine, who: &Who, event: &FWPM_NET_EVENT3) -> String {
+        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+        unsafe {
+            let header = &event.header;
+            let mut user = String::from("none");
+            if header.flags & FWPM_NET_EVENT_FLAG_USER_ID_SET != 0 && !header.userId.is_null() {
+                let mut text = ptr::null_mut();
+                ConvertSidToStringSidW(header.userId.cast(), &mut text);
+                let len = (0..).take_while(|i| *text.add(*i) != 0).count();
+                user = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            }
+            let drop = event.r#type == FWPM_NET_EVENT_TYPE_CLASSIFY_DROP;
+            let filter = drop.then(|| (*event.Anonymous.classifyDrop).filterId);
+            let size = header.appId.size as usize / 2;
+            let app = (size > 0 && !header.appId.data.is_null()).then(|| {
+                let data = header.appId.data.cast::<u16>();
+                let path: Vec<_> = (0..size).map(|at| data.add(at).read_unaligned()).collect();
+                file_name(&path)
+            });
+            format!(
+                "at={} type={} flags={:#x} ver={} proto={} port={} user={user} filter={filter:?} guard={:?} app={app:?} read={}",
+                ticks(header.timeStamp),
+                event.r#type,
+                header.flags,
+                header.ipVersion,
+                header.ipProtocol,
+                header.remotePort,
+                filter.and_then(|id| engine.guard(id)),
+                who.read(event).is_some(),
+            )
+        }
+    }
+
+    struct Raw {
+        engine: Engine,
+        who: Who,
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    unsafe extern "system" fn raw(context: *mut core::ffi::c_void, event: *const FWPM_NET_EVENT3) {
+        unsafe {
+            let own = &*context.cast::<Raw>();
+            let text = describe(&own.engine, &own.who, &*event);
+            own.seen.lock().unwrap().push(text);
+        }
+    }
+
+    #[test]
+    #[ignore = "临时诊断"]
+    fn system_zone_diag() {
+        let sid = process::user_sid().unwrap();
+        let curl = |port: u16| {
+            let env: Vec<_> = std::env::vars_os().collect();
+            let url = format!("http://192.0.2.9:{port}/");
+            let args = ["--noproxy", "*", "--max-time", "4", &url].map(Into::into);
+            let program = Path::new(r"C:\Windows\System32\curl.exe");
+            let mut child = process::spawn_detached(program, &args, &env).unwrap();
+            child.resume().unwrap();
+            child.process.wait(Some(Duration::from_secs(10))).unwrap()
+        };
+        let mut out = vec![format!("user {sid} fence {:?}", fence::installed())];
+        let engine = Engine::open().unwrap();
+        out.push(format!("collecting {:?}", collecting(&engine)));
+        let began = now();
+        for zero in [true, false] {
+            let own: &'static Raw = Box::leak(Box::new(Raw {
+                engine: Engine::open().unwrap(),
+                who: Who::new(&sid).unwrap(),
+                seen: Default::default(),
+            }));
+            let mut every = FWPM_NET_EVENT_ENUM_TEMPLATE0::default();
+            let subscription = FWPM_NET_EVENT_SUBSCRIPTION0 {
+                enumTemplate: if zero { &mut every } else { ptr::null_mut() },
+                ..Default::default()
+            };
+            let mut handle = ptr::null_mut();
+            let code = unsafe {
+                let own = (&raw const *own).cast();
+                FwpmNetEventSubscribe2(engine.0, &subscription, Some(raw), own, &mut handle)
+            };
+            let exit = curl(if zero { 8101 } else { 8102 });
+            thread::sleep(Duration::from_secs(4));
+            let seen = own.seen.lock().unwrap();
+            out.push(format!(
+                "template {zero} code {code:#x} curl {exit:?} live {}",
+                seen.len()
+            ));
+            out.extend(seen.iter().rev().take(15).cloned());
+        }
+        let who = Who::new(&sid).unwrap();
+        let live = Live::start(&engine, Who::new(&sid).unwrap()).unwrap();
+        out.push(format!("drop {:?}", drop_privileges()));
+        let engine2 = Engine::open();
+        out.push(format!("open again {}", engine2.is_ok()));
+        let after = Live::start(engine2.as_ref().unwrap(), Who::new(&sid).unwrap()).unwrap();
+        curl(8103);
+        thread::sleep(Duration::from_secs(4));
+        out.push(format!(
+            "live before {:?}",
+            live.events.try_iter().collect::<Vec<_>>()
+        ));
+        out.push(format!(
+            "live after {:?}",
+            after.events.try_iter().collect::<Vec<_>>()
+        ));
+        unsafe {
+            let mut list = ptr::null_mut();
+            let code = FwpmNetEventCreateEnumHandle0(engine.0, ptr::null(), &mut list);
+            out.push(format!("enum {code:#x}"));
+            let mut all = 0;
+            loop {
+                let (mut found, mut count) = (ptr::null_mut(), 0);
+                let code = FwpmNetEventEnum3(engine.0, list, 256, &mut found, &mut count);
+                if code != 0 || count == 0 {
+                    out.push(format!("end {code:#x} all {all}"));
+                    break;
+                }
+                all += count;
+                for event in std::slice::from_raw_parts(found, count as usize) {
+                    let port = (**event).header.remotePort;
+                    if ticks((**event).header.timeStamp) > began && (8100..8110).contains(&port) {
+                        out.push(format!("history {}", describe(&engine, &who, &**event)));
+                    }
+                }
+            }
+        }
+        panic!("\n{}", out.join("\n"));
+    }
+    // DIAG-END
 }
