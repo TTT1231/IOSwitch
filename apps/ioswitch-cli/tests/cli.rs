@@ -40,6 +40,49 @@ fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+/// 自己崩溃时写进桌面端的日志，说得出是哪个程序、在哪里。还没有日志文件夹时不去建
+#[test]
+fn a_crash_is_written_to_the_desktop_log() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{SEM_NOGPFAULTERRORBOX, SetErrorMode};
+    // 子进程继承它，不弹「已停止工作」
+    // SAFETY: 只改本进程的设置
+    unsafe { SetErrorMode(SEM_NOGPFAULTERRORBOX) };
+    let dir = temp_dir("crash");
+    let logs = dir.join("logs");
+    let crash = |how: &str| {
+        let env = [("IOSWITCH_LOGS", logs.to_str().unwrap())];
+        let output = run(&["__crash", how], None, "", &env);
+        assert!(!output.status.success());
+    };
+    crash("panic");
+    assert!(!logs.exists());
+    std::fs::create_dir(&logs).unwrap();
+    crash("panic");
+    crash("exception");
+    let files = std::fs::read_dir(logs.join("crash")).unwrap();
+    let all: String = files
+        .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+        .collect();
+    let lines: Vec<serde_json::Value> = all
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{all}");
+    for (line, (event, code)) in lines
+        .iter()
+        .zip([("panic", "panic"), ("exception", "0xC0000005")])
+    {
+        assert_eq!(line["event"], event);
+        assert_eq!(line["component"], "cli");
+        assert_eq!(line["error_code"], code);
+        assert_eq!(line["details"]["program"], "ioswitch.exe");
+    }
+    let at = lines[0]["details"]["location"].as_str().unwrap();
+    assert!(at.starts_with("src/main.rs:"), "{at}");
+    assert_eq!(lines[1]["details"]["module"], "ioswitch.exe");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// 安装时旁边有 `ssh` 目录，缺了不开终端，先生成一次
 fn cli() -> &'static str {
     static SHIMS: std::sync::Once = std::sync::Once::new();

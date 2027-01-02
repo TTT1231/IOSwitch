@@ -932,10 +932,15 @@ impl Core {
         )
         .outcome(outcome)
         .detail("proxy", Id::parse(id));
-        if let Some(class) = failure {
-            done = done.code(class);
+        let log = &self.network().settings().log;
+        let Some(class) = failure else {
+            self.streaks.success(id);
+            return log.record(done);
+        };
+        done = done.code(class);
+        if !self.streaks.failed(log, id, &done) {
+            log.record(done);
         }
-        self.network().settings().log.record(done);
     }
 
     /// 更新所有到期的代理，全部结束后返回

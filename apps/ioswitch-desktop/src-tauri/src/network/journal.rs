@@ -1,6 +1,11 @@
 //! 网络日志里写什么。内核的输出里有用户访问的网站，只在这里认出是哪一类问题，原文不留。
 
-use std::{cell::Cell, time::Instant};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 use ioswitch_log::{Category, Event, Id, Level, Log, Outcome, Safety, Value};
 
@@ -200,6 +205,42 @@ pub(super) fn kind(error: &Error) -> &'static str {
         Error::Leftover(_) => "processes_left",
         Error::App(_) => "app_start_failed",
         Error::Command(_) => "refused",
+    }
+}
+
+/// 连续失败几次才算出了故障，偶尔一次不算
+const STREAK: u32 = 3;
+
+/// 同一件事连续失败了几次。刚够 [`STREAK`] 次时当成故障，连同前后的细节一起存
+#[derive(Clone, Default)]
+pub(crate) struct Streaks(Arc<Mutex<HashMap<String, u32>>>);
+
+impl Streaks {
+    pub fn success(&self, key: &str) {
+        super::lock(&self.0).remove(key);
+    }
+
+    /// 这次失败已经记进故障的返回真，不用再记
+    pub fn failed(&self, log: &Log, key: &str, event: &Event) -> bool {
+        let count = {
+            let mut all = super::lock(&self.0);
+            let count = all.entry(key.into()).or_default();
+            *count = count.saturating_add(1);
+            *count
+        };
+        if count == STREAK {
+            log.incident(event.clone().detail("failures_in_a_row", count));
+        }
+        count == STREAK
+    }
+}
+
+/// 防护真的不管用了，不是还没装，也不是没查完
+pub(super) fn broken(stage: &str, checked: &Checked<'_>) -> bool {
+    match checked {
+        Checked::Lost(problem) => stage == WHILE_OPEN && !matches!(problem, Problem::Unfinished),
+        Checked::Back => false,
+        Checked::Probed(probe) => matches!(probe.result, Err(Problem::Open)),
     }
 }
 
@@ -494,6 +535,44 @@ mod tests {
     use ioswitch_terminal::fence::Probe;
 
     use super::*;
+
+    /// 偶尔失败一次不算故障；连续三次才存细节，之后不再重复，成功后重新计
+    #[test]
+    fn only_a_streak_of_failures_is_an_incident() {
+        let (streaks, log) = (Streaks::default(), Log::off());
+        let failed = event(Level::Warn, "subscription", "failed", "Failed");
+        let mut fail = |key| streaks.failed(&log, key, &failed);
+        assert_eq!([(); 2].map(|()| fail("a")), [false; 2]);
+        // 各算各的
+        assert!(!fail("b"));
+        assert_eq!([(); 3].map(|()| fail("a")), [true, false, false]);
+        streaks.success("a");
+        assert_eq!([(); 3].map(|()| fail("a")), [false, false, true]);
+    }
+
+    /// 还没装、没查完的不算故障
+    #[test]
+    fn only_a_broken_fence_is_an_incident() {
+        let probe = |result| Probe {
+            result,
+            ends: None,
+            exit: None,
+            error: None,
+            took: Duration::ZERO,
+        };
+        let missing = Problem::Missing;
+        assert!(!broken(BEFORE_OPEN, &Checked::Lost(&missing)));
+        assert!(broken(WHILE_OPEN, &Checked::Lost(&missing)));
+        assert!(!broken(WHILE_OPEN, &Checked::Back));
+        for (result, expected) in [
+            (Ok(()), false),
+            (Err(Problem::Unfinished), false),
+            (Err(Problem::Open), true),
+        ] {
+            let probe = probe(result);
+            assert_eq!(broken(BEFORE_OPEN, &Checked::Probed(&probe)), expected);
+        }
+    }
 
     /// IPv4 和 IPv6 分开写，连上、超时和被拒绝分得开。和上次一样的不占日志文件
     #[test]

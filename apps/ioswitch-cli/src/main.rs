@@ -20,7 +20,12 @@ mod ssh;
 mod status;
 mod vscode;
 
-use std::{ffi::OsString, path::Path, process::ExitCode, time::Duration};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
 
 use args::Command;
 #[cfg(test)]
@@ -35,7 +40,19 @@ use ioswitch_terminal::{
     webrtc::Policy,
 };
 
+/// 桌面端的日志，自己崩溃时也写进去。测试构建只写进指定的位置，不混进用户的
+fn logs() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        return std::env::var_os("IOSWITCH_LOGS").map(PathBuf::from);
+    }
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    Some(local.join(r"com.ioswitch.desktop\logs"))
+}
+
 fn main() -> ExitCode {
+    if let Some(logs) = logs() {
+        ioswitch_log::watch_tool(logs, "cli");
+    }
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some(name) = ssh::invoked() {
         return ssh::run(name, &args);
@@ -66,6 +83,16 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::from(done.is_err()));
         }
         Some("__path") => return path::run(&args[1..]),
+        // 给测试用：真的崩溃一次
+        #[cfg(debug_assertions)]
+        Some("__crash") => match args.get(1).and_then(|how| how.to_str()) {
+            Some("panic") => panic!("crashed on purpose"),
+            // SAFETY: 就是要崩溃
+            _ => unsafe {
+                std::ptr::read_volatile(std::hint::black_box(8 as *const u8));
+                unreachable!()
+            },
+        },
         Some(direct::COMMAND) if args.len() == 3 => {
             let pid = args[1].to_str().and_then(|pid| pid.parse().ok());
             let done = pid.map(|pid| direct::say(pid, &args[2].to_string_lossy()));

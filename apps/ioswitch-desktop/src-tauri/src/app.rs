@@ -228,6 +228,8 @@ pub struct Core {
     running: OnceLock<Running>,
     /// 设成真就不再记被拦下的直连
     blocked: OnceLock<Arc<AtomicBool>>,
+    /// 各个代理的订阅连续更新失败了几次
+    pub(crate) streaks: journal::Streaks,
     opened: Instant,
     /// 收在托盘时的弹窗
     pub(crate) notices: Board,
@@ -819,6 +821,7 @@ impl Core {
             show: OnceLock::new(),
             running: OnceLock::new(),
             blocked: OnceLock::new(),
+            streaks: journal::Streaks::default(),
             opened: Instant::now(),
             notices: Board::default(),
             decided: Condvar::new(),
