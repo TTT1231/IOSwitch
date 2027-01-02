@@ -25,6 +25,8 @@ fn home() -> Setting {
         preferred: tags(&["zh-Hans-CN", "en-US"]),
         display: tags(&["zh-CN"]),
         format: Some("zh-CN".into()),
+        formats: [("sCurrency".into(), "¥".into())].into(),
+        ..Setting::default()
     }
 }
 
@@ -46,6 +48,10 @@ impl Fake {
         let all = self.0.lock().unwrap();
         let first = |setting: &Setting| setting.preferred.as_ref().unwrap()[0].clone();
         all.iter().map(first).collect()
+    }
+
+    fn currency(&self) -> String {
+        self.0.lock().unwrap().last().unwrap().formats["sCurrency"].clone()
     }
 
     fn is(&self, language: &str) -> bool {
@@ -101,6 +107,7 @@ fn system_language_follows_the_exit_only_when_asked() {
     core.activate(&b).unwrap();
     assert!(wait(|| fake.is("zh-Hant-TW")), "{:?}", fake.all());
     assert_eq!(fake.all().len(), before + 1, "中间换回去过");
+    assert_eq!(fake.currency(), "NT$");
     core.set_follow_system_language(false).unwrap();
     assert!(fake.restored());
     core.set_follow_system_language(true).unwrap();
