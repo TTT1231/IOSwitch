@@ -95,6 +95,13 @@ export interface Registration {
     asn_country: Field;
 }
 
+/** hosts 文件里改写了平台域名的一行 */
+export interface HostsMapping {
+    domain: string;
+    ip: string;
+    line: number;
+}
+
 export interface IpCheck {
     /** 三项都查完之前是 `checking`，查完一项先显示一项 */
     status: CheckStatus;
@@ -109,6 +116,8 @@ export interface IpCheck {
     /** 这两项可能比 `status` 晚一点查完 */
     google: Google;
     registration: Registration;
+    /** 不参与判定，也不影响 `status` */
+    hosts: { file: string; mappings: HostsMapping[]; unreadable: boolean };
 }
 
 export interface Endpoint {

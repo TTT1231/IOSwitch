@@ -7,12 +7,16 @@
 //! 地址的登记信息来自登记机构的 RDAP，ASN 注册地来自 RIPEstat，都不影响检查通不通过。
 //! 打开网页版和受管终端前，`rules` 再按平台看系数、标记和 ASN 注册地。
 
-use super::rules::{Region, region};
+use super::{
+    hosts::{self, Hosts},
+    rules::{Region, region},
+};
 use crate::browser::locale;
 use serde::Serialize;
 use std::{
     cell::Cell,
     net::{IpAddr, Ipv4Addr},
+    path::PathBuf,
     sync::{Mutex, PoisonError, mpsc},
     thread,
     time::Duration,
@@ -1213,6 +1217,8 @@ pub struct Plan {
     pub map: String,
     /// 两次 IPLeak 请求之间的间隔
     pub gap: Duration,
+    /// 本机的 hosts 文件
+    pub hosts: PathBuf,
 }
 
 impl Default for Plan {
@@ -1282,6 +1288,7 @@ impl Default for Plan {
             asn: "https://stat.ripe.net/data/rir-stats-country/data.json?resource=AS{asn}".into(),
             map: "https://www.google.com/maps?q={query}&hl=zh-CN&output=embed".into(),
             gap: Duration::from_secs(1),
+            hosts: hosts::system_file(),
         }
     }
 }
@@ -1437,6 +1444,8 @@ pub struct IpCheck {
     pub google: Google,
     /// 登记机构里的记录，和 Google 一样不影响 `status`
     pub registration: Registration,
+    /// 本机的 hosts 文件改写了哪些域名，不影响 `status`
+    pub hosts: Hosts,
 }
 
 /// 查到的内容或没查到的原因。两项都空是还在查
@@ -1642,6 +1651,7 @@ impl IpCheck {
             security_key: plan.ipapi_key.is_none().then_some("missing"),
             google: Google::count(&plan.google, &vec![None; plan.google.len()], None),
             registration: Registration::default(),
+            hosts: Hosts::default(),
         }
     }
 }
@@ -2056,6 +2066,7 @@ struct Progress {
     network: Option<Result<Network, &'static str>>,
     map: Option<Spot>,
     asn_country: Option<Result<Option<String>, &'static str>>,
+    hosts: Hosts,
     finished: bool,
 }
 
@@ -2250,6 +2261,7 @@ fn snapshot(plan: &Plan, exit: Ipv4Addr, p: &Progress) -> IpCheck {
         security_key: None,
         google: Google::count(&plan.google, &p.google, p.asn_country.as_ref()),
         registration: Registration::new(p.network.as_ref(), p.map.as_ref(), p.asn_country.as_ref()),
+        hosts: p.hosts.clone(),
     }
     .with_security(&SecurityPart::new(
         plan.ipapi_key.is_some(),
@@ -2292,6 +2304,7 @@ pub fn run(
         progress: Mutex::new(Progress {
             sites: vec![None; plan.claude.len()],
             google: vec![None; plan.google.len()],
+            hosts: hosts::read(&plan.hosts),
             ..Progress::default()
         }),
         report,
@@ -2572,6 +2585,7 @@ mod tests {
             asn: "asn/{asn}".into(),
             map: "map/{query}".into(),
             gap: Duration::ZERO,
+            hosts: PathBuf::new(),
         }
     }
 
@@ -2688,6 +2702,34 @@ mod tests {
         let json = serde_json::to_value(&result).unwrap();
         assert_eq!(json["status"], "passed");
         assert_eq!(json["items"][0]["problem"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn rewritten_domains_are_listed_without_failing_the_check() {
+        let file =
+            std::env::temp_dir().join(format!("ioswitch-hosts-check-{}", std::process::id()));
+        let plan = Plan {
+            hosts: file.clone(),
+            ..plan()
+        };
+        std::fs::write(&file, "\n127.0.0.1 claude.ai\n").unwrap();
+        let (rewritten, _, reports) = check_with(&plan, normal);
+        assert_eq!(rewritten.status, Status::Passed, "只提示，不影响结果");
+        assert!(
+            reports.iter().all(|check| check.hosts == rewritten.hosts),
+            "不用等联网的查完"
+        );
+        let json = serde_json::to_value(&rewritten).unwrap();
+        assert_eq!(
+            json["hosts"]["mappings"],
+            serde_json::json!([{ "domain": "claude.ai", "ip": "127.0.0.1", "line": 2 }])
+        );
+
+        // 用户删掉那一行后重新检查
+        std::fs::write(&file, "").unwrap();
+        let (clean, ..) = check_with(&plan, normal);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(clean.or_last(&rewritten).hosts.mappings, [], "不沿用上次的");
     }
 
     #[test]

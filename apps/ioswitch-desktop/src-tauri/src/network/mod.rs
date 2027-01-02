@@ -13,6 +13,7 @@ mod config;
 mod controller;
 mod desktop;
 pub mod download;
+mod hosts;
 mod instance;
 pub mod ipcheck;
 pub(crate) mod journal;
