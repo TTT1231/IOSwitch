@@ -452,26 +452,42 @@ mod tests {
     use super::*;
     use crate::installs::WAITING;
 
-    /// 装旧版要知道有哪些版本，索引里只有最新的
-    #[derive(Deserialize)]
-    struct Entry {
-        name: String,
-    }
-
+    /// 装旧版要知道有哪些版本，索引里只有最新的。从 GitHub 的网页里读，它的接口按出口 IP 限次数
     fn releases(p: &Package, proxy: Option<u16>) -> Result<Vec<String>> {
         let url = format!(
-            "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/{}",
+            "https://github.com/microsoft/winget-pkgs/tree/master/manifests/{}",
             manifest_dir(p)
         );
-        let data = fetch(&url, proxy, 20, Duration::from_secs(2), "检查更新失败")?;
-        let entries: Vec<Entry> = serde_json::from_slice(&data).map_err(|_| "版本列表无效")?;
-        let mut versions: Vec<_> = entries
-            .into_iter()
-            .filter_map(|e| Some((version(&e.name)?, e.name)))
+        let page = fetch(&url, proxy, 30, Duration::from_secs(2), "检查更新失败")?;
+        let name = regex::Regex::new(r#""name":"([0-9]+(?:\.[0-9]+)+)""#).unwrap();
+        let mut versions: Vec<_> = name
+            .captures_iter(&String::from_utf8_lossy(&page))
+            .filter_map(|found| Some((version(&found[1])?, found[1].to_owned())))
             .collect();
         versions.sort_unstable_by(|a, b| b.cmp(a));
         versions.dedup_by_key(|e| e.0);
         Ok(versions.into_iter().map(|e| e.1).collect())
+    }
+
+    /// 正在运行的档案的代理端口。和正式版一样经它下载，不走本机网络
+    fn running_profile() -> Option<u16> {
+        let data = std::env::var_os("LOCALAPPDATA")?;
+        let mut dirs = vec![Path::new(&data).join(r"com.ioswitch.desktop\mihomo")];
+        while let Some(dir) = dirs.pop() {
+            for path in fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path()) {
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.ends_with("mihomo-controller.json") {
+                    let saved: serde_json::Value =
+                        serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+                    let port = u16::try_from(saved["proxy_port"].as_u64()?).ok()?;
+                    if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                        return Some(port);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// 卸掉装过的，才能从旧版装起
@@ -527,28 +543,24 @@ mod tests {
         Ok(())
     }
 
-    /// 装一个版本，再核对装好了、没有留下多余的文件
-    fn install_one(places: &Places, index: usize, ver: &str) -> Result<()> {
+    /// 装一个版本，再核对装好了、没有留下多余的文件。返回有没有请管理员确认
+    fn install_one(places: &Places, index: usize, ver: &str, proxy: u16) -> Result<bool> {
         let p = &PACKAGES[index];
         let steps = RefCell::new(vec![]);
         let run = |confirmed| {
-            install(places, index, ver, confirmed, None, |step| {
+            install(places, index, ver, confirmed, Some(proxy), |step| {
                 steps.borrow_mut().push(step)
             })
         };
         if run(false)? == "running" && run(true)? != "ok" {
             return Err("关闭失败".into());
         }
-        // 带系统服务的，普通身份要先请管理员确认
         let asked = steps.borrow().iter().any(|step| step == WAITING);
-        if index < 2 && asked == current_elevated() {
-            return Err(format!("管理员确认不对：{:?}", steps.borrow()));
-        }
         if places.home.join(".ioswitch/download").join(p.id).exists() {
             return Err("下载未清理".into());
         }
         if index < 3 {
-            return Ok(());
+            return Ok(asked);
         }
         let command = [Tool::Codex, Tool::Claude, Tool::Agy][index - 3];
         let dir = places.home.join(".ioswitch/tools");
@@ -569,7 +581,7 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             ));
         }
-        Ok(())
+        Ok(asked)
     }
 
     /// 六个应用都真的卸载、装旧版、更新到新版。会删掉电脑上装的，只由 pnpm verify --effect 运行
@@ -581,6 +593,7 @@ mod tests {
             Ok("1"),
             "会卸载电脑上的应用，用 pnpm verify --effect 跑"
         );
+        let proxy = running_profile().expect("请先打开 IOSwitch，激活一个档案");
         let mut places = Places::current().unwrap();
         let test = std::env::current_exe().unwrap();
         // 测试程序放在 target/debug 下面几层，不同版本的 Cargo 不一样
@@ -592,12 +605,17 @@ mod tests {
         let mut failed = vec![];
         for (index, p) in PACKAGES.iter().enumerate() {
             let run = || -> Result<()> {
-                let versions = releases(p, None)?;
+                let versions = releases(p, Some(proxy))?;
                 uninstall(&places, index)?;
-                for ver in [versions.get(1).ok_or("没有旧版")?, &versions[0]] {
-                    println!("{} {ver}", p.id);
-                    install_one(&places, index, ver)?;
+                let old = versions.get(1).ok_or("没有旧版")?;
+                println!("{} {old}", p.id);
+                // 带系统服务的，普通身份第一次装要请管理员确认。服务装过以后，更新时 Windows 不一定要
+                let asked = install_one(&places, index, old, proxy)?;
+                if asked != (index < 2 && !current_elevated()) {
+                    return Err(format!("第一次安装时管理员确认不对：{asked}"));
                 }
+                println!("{} {}", p.id, versions[0]);
+                install_one(&places, index, &versions[0], proxy)?;
                 Ok(())
             };
             match run() {
