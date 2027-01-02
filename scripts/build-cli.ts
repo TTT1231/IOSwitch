@@ -1,5 +1,5 @@
 // 构建 ioswitch.exe，放到桌面程序旁边的 cli 子目录：桌面端按这个位置找窗口助手和检查程序。
-// 子目录里的 ssh 是终端用的 ssh、scp、sftp 和 curl，claude、codex 和 agy 用来让它们用默认账号的数据，code 用来单独开一个 VS Code，都由 ioswitch.exe 自己生成。
+// 子目录里的 ssh 是终端用的 ssh、scp、sftp 和 curl，claude、codex 和 agy 用来让它们用默认账号的数据，code 用来单独开一个 VS Code，powershell 是让 Windows PowerShell 5.1 走代理的模块，都由 ioswitch.exe 自己生成。
 // 参数是桌面产物所在的目录名，默认 debug；release 时用发布构建，供安装包打包
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";

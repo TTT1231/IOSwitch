@@ -6616,6 +6616,9 @@ mod console;
 #[path = "support/direct.rs"]
 mod direct;
 
+#[path = "support/dns.rs"]
+mod dns;
+
 #[path = "support/poll.rs"]
 mod poll;
 

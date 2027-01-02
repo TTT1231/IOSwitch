@@ -28,6 +28,7 @@ pub mod links;
 pub mod npm;
 #[cfg(windows)]
 pub mod pipe;
+pub mod powershell;
 #[cfg(windows)]
 pub mod process;
 pub mod protocol;
