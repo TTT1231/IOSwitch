@@ -269,6 +269,16 @@ fn chatgpt_opened_outside_is_stopped() {
         assert!(wait(|| shown.load(Ordering::Relaxed) == time), "没有说一声");
     }
     assert!(told().is_some());
+    // 关掉后才写，写明关了什么、关没关成、谁打开的
+    let logged = || world.logged("outside_app_closed");
+    assert!(wait(|| logged().len() == 2), "{:?}", logged());
+    for line in logged() {
+        assert_eq!(line["error_code"], "opened_outside", "{line}");
+        assert_eq!(line["result"], "success", "{line}");
+        assert_eq!(line["details"]["app"], "ChatGPT", "{line}");
+        assert_eq!(line["details"]["program"], "ChatGPT.exe", "{line}");
+        assert!(line["details"]["opened_by"].is_string(), "{line}");
+    }
 
     core.set_guard_app(Platform::Gpt, false).unwrap();
     let mut free = start().unwrap();

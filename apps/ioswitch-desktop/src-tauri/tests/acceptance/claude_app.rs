@@ -237,6 +237,27 @@ fn claude_links_in_the_web_go_to_the_account() {
     let told = || core.snapshot().outside.map(|outside| outside.kind);
     assert!(wait(|| told() == Some(Platform::Claude)), "没有说一声");
     assert!(!link.exists());
+    let codes = || -> Vec<_> {
+        let lines = apps.world.logged("outside_app_closed");
+        lines
+            .iter()
+            .map(|line| line["error_code"].clone())
+            .collect()
+    };
+    let expected = [
+        "link_given_to_account",
+        "link_given_to_account",
+        "opened_from_managed_app",
+    ];
+    assert!(wait(|| codes() == expected), "{:?}", codes());
+    // 链接里有登录信息，不写进日志
+    assert!(
+        apps.world
+            .log_files()
+            .iter()
+            .all(|text| !text.contains("claude://")),
+        "日志里有链接"
+    );
 }
 
 /// 后台会话由一个脱离了终端的服务带着：停档案、删账号、重新打开软件时都关掉，别处的不动
