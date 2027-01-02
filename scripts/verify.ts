@@ -163,6 +163,22 @@ function save(results: Results) {
     writeFileSync(record, JSON.stringify(results, undefined, 4));
 }
 
+/** 在虚拟机里跑完的也记进来，pnpm verify 就不会再跑，并写进测试表。失败的下次重跑。 */
+export function keep(step: Step, row: Row, tested: Code) {
+    const results = JSON.parse(read(record) || "{}") as Results;
+    if (row.ok) results[step] = { ...row, tested };
+    else delete results[step];
+    save(results);
+}
+
+/** 按改动要跑、还没有有效结果的测试。 */
+export function pending(): Step[] {
+    const now = current();
+    const steps = plan(changedFiles());
+    const kept = valid(steps, JSON.parse(read(record) || "{}") as Results, tested => changedSince(tested, now));
+    return steps.filter(step => !kept.has(step));
+}
+
 export async function verify(args: string[]): Promise<number> {
     const { values, positionals } = parseArgs({
         args,
@@ -257,7 +273,7 @@ export async function verify(args: string[]): Promise<number> {
             for (const step of blocked) console.log(`- ${step}\n  ${intrusive[step]}`);
             const command = `pnpm verify${values.release ? " --release" : ""} --effect`;
             console.log(
-                `\n提 PR 前用 ${command} 跑。它们会先装上这份代码的断网保护，规则不同时会换掉整台电脑的，正在用的 IOSwitch 终端和网页版可能被关掉。\n也可以在别的电脑上切到同一个分支跑，把那里的 target/pr-tests.md 放进 PR 正文。`,
+                `\n提 PR 前用 ${command} 跑。它们会先装上这份代码的断网保护，规则不同时会换掉整台电脑的，正在用的 IOSwitch 终端和网页版可能被关掉。\n窗口类的可以用 pnpm vm 在虚拟机里跑，跑完再运行一次 pnpm verify 生成测试表。\n也可以在别的电脑上切到同一个分支跑，把那里的 target/pr-tests.md 放进 PR 正文。`,
             );
         } else if (!values.release) {
             console.log("\n有影响这些测试的改动还没提交，先不生成 PR 测试表。提交后再跑 pnpm verify，通过的不会重测。");

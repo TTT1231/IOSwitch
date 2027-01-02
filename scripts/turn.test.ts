@@ -17,9 +17,9 @@ test("成批的和要用户桌面的各等各的名额，按名字跑几个不�
     }
 });
 
-test("名额跟着 CPU 走，用户的桌面始终只有一个", () => {
+test("名额跟着 CPU 走，用户的桌面和虚拟机始终只有一个", () => {
     assert.deepEqual([limit("e2e", 16), limit("rust", 16), limit("screen", 16)], [4, 1, 1]);
-    assert.deepEqual([limit("e2e", 2), limit("rust", 2), limit("screen", 64)], [1, 1, 1]);
+    assert.deepEqual([limit("e2e", 2), limit("rust", 2), limit("screen", 64), limit("vm", 64)], [1, 1, 1, 1]);
 });
 
 test("名额满了才排队，让出或被强制结束后轮到下一个，各类互不影响", windows, async () => {
@@ -41,6 +41,7 @@ test("名额满了才排队，让出或被强制结束后轮到下一个，各�
     };
     try {
         await seen(/排队中/);
+        assert.match(output, /（.+，\d+:\d+:\d+ 开始/, "要说清楚谁占着");
         assert.doesNotMatch(output, /GOT/);
         (await turn("rust", 1, prefix))();
         releases[1]();

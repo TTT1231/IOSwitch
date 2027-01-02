@@ -32,12 +32,15 @@ const terminals: Terminal[] = [
 
 const system = (file: string) => join(process.env.SystemRoot ?? String.raw`C:\Windows`, "System32", file);
 
-/** 主工作树的 target/terminals。在别的工作树里运行也是同一个 */
-export function shared(cwd = import.meta.dirname): string {
+/** 主工作树的目录。在别的工作树里运行也是同一个 */
+export function mainRoot(cwd = import.meta.dirname): string {
     const args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
     const git = execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
-    return join(dirname(git), "target", "terminals");
+    return dirname(git);
 }
+
+/** 主工作树的 target/terminals */
+export const shared = (cwd?: string) => join(mainRoot(cwd), "target", "terminals");
 
 function download({ name, url, sha256, exe }: Terminal, dir: string) {
     console.log(`正在下载 ${name} 到 ${dir}，只下载一次`);
