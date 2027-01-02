@@ -142,6 +142,8 @@ pub struct Snapshot {
     /// Windows 的时区跟随出口，`timezone_failed` 是没能改
     pub follow_timezone: bool,
     pub timezone_failed: bool,
+    /// Windows 现在的时区和出口的一不一样，还不知道出口的时区时为空
+    pub timezone_matches: Option<bool>,
     /// 浏览器数据的存放位置，`browsers_moved` 是用户自己选的
     pub browsers_dir: String,
     pub browsers_moved: bool,
@@ -909,6 +911,7 @@ impl Core {
             block_trackers: !inner.saved.trackers_off,
             follow_timezone: !inner.saved.timezone_off,
             timezone_failed: self.manager.timezone_failed(),
+            timezone_matches: self.manager.timezone_matches(),
             browsers_dir: self.browsers_root(&inner.saved).display().to_string(),
             browsers_moved: inner.saved.browsers_dir.is_some(),
             web_failures: inner.web_failures.clone(),

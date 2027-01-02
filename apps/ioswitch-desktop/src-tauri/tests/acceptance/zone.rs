@@ -128,6 +128,37 @@ fn timezone_failure_can_be_retried() {
     assert!(clock.is(HOME));
 }
 
+/// 中途被别的软件改掉的，界面看得出来，也不自动改回。再开一次才重新跟随
+#[test]
+fn timezone_changed_by_others_is_noticed() {
+    let mut world = World::new();
+    let clock = Fake::install(&mut world);
+    let (desktop, _, _) = desktop(&mut world);
+    let core = &desktop.core;
+    assert!(wait(|| core.snapshot().timezone_matches == Some(true)));
+    let other = Setting {
+        key: TAIPEI.into(),
+        no_dst: false,
+    };
+    clock.set(&other).unwrap();
+    assert_eq!(core.snapshot().timezone_matches, Some(false));
+    core.recheck().unwrap();
+    assert!(clock.is(TAIPEI), "自动改了回去：{:?}", clock.all());
+    clock.refuse(true);
+    assert!(core.set_follow_timezone(true).is_err());
+    assert!(core.snapshot().timezone_failed);
+    clock.refuse(false);
+    core.set_follow_timezone(true).unwrap();
+    assert!(wait(|| core.snapshot().timezone_matches == Some(true)));
+    assert!(clock.is(TOKYO), "{:?}", clock.all());
+    clock.set(&other).unwrap();
+    core.set_follow_timezone(true).unwrap();
+    assert!(clock.is(TOKYO), "没有重新跟随：{:?}", clock.all());
+    core.stop().unwrap();
+    assert!(clock.is(TAIPEI), "没有换回中途改的：{:?}", clock.all());
+    assert_eq!(core.snapshot().timezone_matches, None);
+}
+
 /// 三种受管终端和 `ioswitch -c` 里的 `TZ` 都是节点的，用户自己设过的也换掉；
 /// 关掉开关后不动用户的
 #[test]

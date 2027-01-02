@@ -285,6 +285,8 @@ export interface Snapshot {
     /** Windows 和终端的时区跟随出口，`timezone_failed` 是没能改 */
     follow_timezone: boolean;
     timezone_failed: boolean;
+    /** Windows 现在的时区和出口的一不一样，还不知道出口的时区时是 null */
+    timezone_matches: boolean | null;
     /** 浏览器数据的存放位置，`browsers_moved` 是用户自己选的 */
     browsers_dir: string;
     browsers_moved: boolean;
