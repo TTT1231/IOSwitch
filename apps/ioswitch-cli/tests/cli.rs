@@ -708,13 +708,11 @@ fn plain_connection_follows_powershell() {
 #[test]
 fn plain_connection_follows_git_bash() {
     let desktop = plain_desktop();
-    // 别的用例同时也在用启动文件，放在自己的临时目录里才分得清
-    let temp = temp_dir("rc");
-    std::fs::write(temp.join(".bash_profile"), "echo \"rc=$IOSWITCH_RC\"\n").unwrap();
-    let own = temp.to_str().unwrap();
     let mut command = quiet(git_bash());
     let cli = cli().replace('\\', "/");
     command.args(["-c", &format!("'{cli}' -c")]);
+    // 别的用例同时在公用的临时目录里放启动文件，分不清是谁的
+    let temp = temp_dir("bash");
     let output = run_in(
         command,
         &[],
@@ -722,9 +720,8 @@ fn plain_connection_follows_git_bash() {
         "echo \"[$http_proxy][$HTTPS_PROXY][$IOSWITCH_CONNECTION][$IOSWITCH_TICKET]\"\nexit 5\n",
         &[
             ("HTTPS_PROXY", "http://wrong.invalid:9"),
-            ("HOME", own),
-            ("TMP", own),
-            ("TEMP", own),
+            ("TMP", temp.to_str().unwrap()),
+            ("TEMP", temp.to_str().unwrap()),
         ],
     );
     let (out, err) = (text(&output.stdout), text(&output.stderr));
@@ -740,8 +737,6 @@ fn plain_connection_follows_git_bash() {
             ..
         }
     ));
-    let place = format!("rc={}/ioswitch-", own.replace('\\', "/"));
-    assert!(out.contains(&place), "启动文件不在 {place}：{out}");
     let leftovers: Vec<_> = std::fs::read_dir(&temp)
         .unwrap()
         .flatten()

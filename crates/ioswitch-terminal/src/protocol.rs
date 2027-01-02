@@ -257,7 +257,7 @@ pub struct Prepared {
     pub proxy_port: u16,
     /// 写进子 Shell 的来源标记
     pub marker: String,
-    /// 节点所在的时区，写进子 Shell 的 `TZ`
+    /// 子 Shell 的 `TZ`，空的是清掉，没有时不动
     pub timezone: Option<String>,
     /// 节点所在国家的语言，例如 `en-US`，写进子 Shell 的 `LANG`
     pub language: Option<String>,
