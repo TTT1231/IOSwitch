@@ -15,7 +15,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Category, Event, Id, Level, Log, Value, event::place};
+use crate::{Category, Event, Id, Level, Log, Options, Value, event::place};
 
 /// 崩溃时最多等日志写这么久
 const FLUSH: Duration = Duration::from_secs(2);
@@ -149,12 +149,44 @@ fn before_boot(at: u64) -> bool {
     }
 }
 
+/// 短命的程序用：平时不开日志，出错时才写一条。`logs` 还没有时不建，也不写
+pub fn watch_tool(logs: PathBuf, component: &'static str) {
+    if !logs.is_dir() || TOOL.set((logs, component)).is_err() {
+        return;
+    }
+    let usual = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        let thread = thread::current();
+        // 写日志的线程自己出错时不再写
+        if thread.name() != Some("log") {
+            let fatal = thread.name() == Some("main");
+            tell(|component| panicked(component, info, thread.name(), fatal));
+        }
+        usual(info);
+    }));
+    #[cfg(windows)]
+    windows::watch_tool();
+}
+
+static TOOL: OnceLock<(PathBuf, &'static str)> = OnceLock::new();
+
+fn tell(event: impl FnOnce(&'static str) -> Event) {
+    let Some((logs, component)) = TOOL.get() else {
+        return;
+    };
+    let log = Log::start(Options::new(logs));
+    let exe = std::env::current_exe().unwrap_or_default();
+    // 同一个程序换了名字放在几处，当成不同的命令用
+    log.record(event(component).detail("program", Value::program(&exe)));
+    log.close(FLUSH);
+}
+
 fn watch_panics(log: Log) {
     let usual = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
         let thread = thread::current();
         let fatal = thread.name() == Some("main");
-        log.incident(panicked(info, thread.name(), fatal));
+        log.incident(panicked("app", info, thread.name(), fatal));
         if fatal {
             note(&Last::Panic);
         }
@@ -166,7 +198,12 @@ fn watch_panics(log: Log) {
     }));
 }
 
-fn panicked(info: &PanicHookInfo<'_>, thread: Option<&str>, fatal: bool) -> Event {
+fn panicked(
+    component: &'static str,
+    info: &PanicHookInfo<'_>,
+    thread: Option<&str>,
+    fatal: bool,
+) -> Event {
     let at = info
         .location()
         .map_or(Value::UNKNOWN, |at| place(at.file(), at.line()).into());
@@ -181,7 +218,7 @@ fn panicked(info: &PanicHookInfo<'_>, thread: Option<&str>, fatal: bool) -> Even
     Event::new(
         Category::Crash,
         if fatal { Level::Critical } else { Level::Error },
-        "app",
+        component,
         "panic",
         "The program panicked",
     )
@@ -196,10 +233,15 @@ fn panicked(info: &PanicHookInfo<'_>, thread: Option<&str>, fatal: bool) -> Even
 
 #[cfg(windows)]
 mod windows {
-    use std::{path::Path, ptr};
+    use std::{
+        ffi::c_void,
+        path::Path,
+        ptr,
+        sync::atomic::{AtomicPtr, AtomicU32, Ordering},
+    };
 
     use windows_sys::Win32::{
-        Foundation::HMODULE,
+        Foundation::{CloseHandle, HMODULE},
         System::{
             Diagnostics::Debug::{
                 EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
@@ -209,10 +251,12 @@ mod windows {
                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
                 GetModuleHandleExW,
             },
+            Threading::{CreateThread, WaitForSingleObject},
         },
     };
 
-    use super::{Last, note};
+    use super::{Last, note, tell};
+    use crate::{Category, Event, Level, Value};
 
     pub fn watch() {
         // SAFETY: 回调在整个进程期间有效
@@ -230,6 +274,56 @@ mod windows {
             offset,
         });
         EXCEPTION_CONTINUE_SEARCH
+    }
+
+    pub fn watch_tool() {
+        // SAFETY: 回调在整个进程期间有效
+        unsafe { SetUnhandledExceptionFilter(Some(tool_crashed)) };
+    }
+
+    static CODE: AtomicU32 = AtomicU32::new(0);
+    static ADDRESS: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
+    /// 出错的线程可能正拿着分配内存的锁，在它里面写日志会卡死，所以交给新线程，写不完也照样结束
+    unsafe extern "system" fn tool_crashed(info: *const EXCEPTION_POINTERS) -> i32 {
+        const LIMIT: u32 = 3000;
+        // SAFETY: 系统保证指针在回调期间有效；线程句柄只关闭一次
+        unsafe {
+            let record = &*(*info).ExceptionRecord;
+            CODE.store(record.ExceptionCode as u32, Ordering::SeqCst);
+            ADDRESS.store(record.ExceptionAddress, Ordering::SeqCst);
+            let thread = CreateThread(
+                ptr::null(),
+                0,
+                Some(tell_exception),
+                ptr::null(),
+                0,
+                ptr::null_mut(),
+            );
+            if !thread.is_null() {
+                WaitForSingleObject(thread, LIMIT);
+                CloseHandle(thread);
+            }
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    unsafe extern "system" fn tell_exception(_: *mut c_void) -> u32 {
+        let (module, offset) = module_of(ADDRESS.load(Ordering::SeqCst));
+        tell(|component| {
+            let event = Event::new(
+                Category::Crash,
+                Level::Critical,
+                component,
+                "exception",
+                "The program crashed",
+            );
+            event
+                .code(Value::hex(CODE.load(Ordering::SeqCst).into()))
+                .detail("module", Value::program(Path::new(&module)))
+                .detail("offset", Value::hex(offset))
+        });
+        0
     }
 
     /// 地址在哪个程序文件里，离它的开头多远

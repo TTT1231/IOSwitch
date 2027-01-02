@@ -17,6 +17,7 @@ mod instance;
 pub mod ipcheck;
 pub(crate) mod journal;
 pub mod latency;
+mod leak;
 pub mod observe;
 mod policy;
 mod process;
@@ -438,6 +439,8 @@ const FORWARD_WAIT: Duration = Duration::from_secs(10);
 /// 订阅下载请求的最长等待
 const DOWNLOAD_WAIT: Duration = Duration::from_secs(30);
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
+/// 隔多久看一次有没有程序绕过档案连上外网
+const LEAK_INTERVAL: Duration = Duration::from_secs(5);
 /// 管理接口连续失败这么多次才算失联，短暂卡顿不结束用户的应用
 const CONTROLLER_FAILURES: u32 = 3;
 /// 运行期查出口连续失败这么多次才算线路连不上
@@ -464,6 +467,7 @@ struct Shared {
     trusted: Mutex<Vec<Net>>,
     lan_asker: Arc<Mutex<Option<LanAsker>>>,
     checkups: Arc<Mutex<journal::Checkups>>,
+    leaks: Mutex<leak::Leaks>,
     /// 激活、停止和故障清理互斥，同一时间只运行一个流程
     flow: Mutex<()>,
     inner: Mutex<Inner>,
@@ -734,6 +738,7 @@ impl Manager {
             trusted: Mutex::default(),
             lan_asker: Arc::default(),
             checkups: Arc::default(),
+            leaks: Mutex::new(leak::Leaks::new()),
             flow: Mutex::new(()),
             inner: Mutex::new(inner),
             quitting: AtomicBool::new(false),
@@ -1853,8 +1858,14 @@ impl Shared {
         let fence = self.settings.fence.clone().or_else(own)?;
         let (log, checkups) = (self.settings.log.clone(), self.checkups.clone());
         Some(fence.telling(move |checked| {
+            let broken = journal::broken(stage, &checked);
             let event = lock(&checkups).event(stage, checked);
-            log.record(event);
+            match broken {
+                true => {
+                    log.incident(event);
+                }
+                false => log.record(event),
+            }
         }))
     }
 
@@ -1879,6 +1890,7 @@ impl Shared {
                 .as_ref()
                 .is_some_and(|session| session.fenced && session.apps.active());
             if running {
+                lock(&self.leaks).lost(&self.settings.log, &problem);
                 self.settings.log.record(journal::fence_lost(&problem));
                 self.stop_apps(Cause::Fence, "断网保护失效");
             }
@@ -2790,10 +2802,12 @@ fn watch_core(shared: &Arc<Shared>, run: &str) {
     });
 }
 
-/// 开着受管终端或网页版时，一直看着断网保护。失效就全部关掉
+/// 开着受管终端或网页版时，一直看着断网保护。失效就全部关掉。
+/// 有没有程序已经直接连上外网也在这里看，`ioswitch -c` 里的也算
 fn watch_fence(shared: Weak<Shared>, run: String) {
     thread::spawn(move || {
         let mut watch: Option<Watch> = None;
+        let mut leaks = Instant::now() + LEAK_INTERVAL;
         loop {
             thread::sleep(WATCH_INTERVAL);
             let Some(shared) = shared.upgrade() else {
@@ -2808,6 +2822,10 @@ fn watch_fence(shared: Weak<Shared>, run: String) {
                     _ => return,
                 }
             };
+            if Instant::now() >= leaks {
+                lock(&shared.leaks).look(&shared.settings.log);
+                leaks = Instant::now() + LEAK_INTERVAL;
+            }
             let Some(fence) = shared.fence(journal::WHILE_OPEN).filter(|_| fenced) else {
                 watch = None;
                 continue;
@@ -2822,6 +2840,7 @@ fn watch_fence(shared: Weak<Shared>, run: String) {
                 .as_ref()
                 .is_some_and(|session| session.run_id == run);
             if current {
+                lock(&shared.leaks).lost(&shared.settings.log, &problem);
                 shared.settings.log.record(journal::fence_lost(&problem));
                 shared.stop_apps(Cause::Fence, "断网保护失效");
             }
@@ -2920,7 +2939,7 @@ fn watch(shared: Weak<Shared>, endpoint: Endpoint, run: String) {
                             if let Some((false, last)) = state {
                                 diagnosed = true;
                                 let found = diagnose(&shared.settings, at, &secret, last);
-                                shared.settings.log.record(line_unreachable(&found));
+                                shared.settings.log.incident(line_unreachable(&found));
                                 diagnosis = Some(found);
                             }
                         }

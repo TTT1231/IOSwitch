@@ -77,7 +77,7 @@ pub fn start(core: Arc<Core>, options: Options) -> io::Result<Server> {
             "pipe_unavailable",
             "The ioswitch command cannot reach IOSwitch",
         );
-        log.record(failed.error(error));
+        log.incident(failed.error(error));
     })?;
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
@@ -302,7 +302,14 @@ fn handle(core: &Arc<Core>, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
                 }
             }
             Request::Unfenced { why, opened } => {
-                log.record(journal::unfenced(why, opened));
+                let unfenced = journal::unfenced(why, opened);
+                // 没打开的多半是还没装
+                match opened {
+                    true => {
+                        log.incident(unfenced);
+                    }
+                    false => log.record(unfenced),
+                }
                 Reply::Noted
             }
             Request::Commit | Request::Cancel => failed(Code::Invalid, "请求无效"),

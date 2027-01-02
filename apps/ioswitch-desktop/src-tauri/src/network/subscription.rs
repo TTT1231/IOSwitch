@@ -37,6 +37,7 @@ pub struct SubscriptionStatus {
 #[derive(Clone)]
 pub(super) struct Recorder {
     failures: Arc<Mutex<HashMap<usize, Failure>>>,
+    streaks: journal::Streaks,
     log: Log,
     profile: String,
 }
@@ -45,6 +46,7 @@ impl Recorder {
     pub fn new(log: Log, profile: &str) -> Self {
         Self {
             failures: Arc::default(),
+            streaks: journal::Streaks::default(),
             log,
             profile: profile.into(),
         }
@@ -68,10 +70,14 @@ impl Recorder {
         .outcome(Outcome::Failed)
         .code(class)
         .detail("hop", journal::hop(index));
-        self.log.repeat(journal::of(failed, &self.profile));
+        let failed = journal::of(failed, &self.profile);
+        if !self.streaks.failed(&self.log, &index.to_string(), &failed) {
+            self.log.repeat(failed);
+        }
     }
 
     fn success(&self, index: usize, at: Option<SystemTime>) {
+        self.streaks.success(&index.to_string());
         let mut done = journal::event(
             Level::Info,
             "subscription",
