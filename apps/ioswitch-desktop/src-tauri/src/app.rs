@@ -1,5 +1,7 @@
 //! 桌面应用的档案管理和前端调用的 Tauri 命令。
 
+mod changes;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
@@ -1630,7 +1632,7 @@ impl Inner {
                 self.log.record(changed);
             }
         }
-        for changed in crate::changes::between(&self.saved, &saved) {
+        for changed in changes::between(&self.saved, &saved) {
             self.log.record(changed);
         }
         self.saved = saved;

@@ -2,7 +2,6 @@ pub mod accounts;
 pub mod app;
 mod badge;
 pub mod browser;
-mod changes;
 mod claude;
 mod claude_usage;
 pub mod cli;

@@ -42,7 +42,7 @@ fn id(text: Option<&String>) -> Value {
     text.and_then(|text| Id::parse(text)).into()
 }
 
-pub(crate) fn between(old: &Saved, new: &Saved) -> Vec<Event> {
+pub(super) fn between(old: &Saved, new: &Saved) -> Vec<Event> {
     let mut all = vec![];
     if old.current != new.current {
         let (before, after) = (id(old.current.as_ref()), id(new.current.as_ref()));
