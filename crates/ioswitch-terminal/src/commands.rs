@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{agy, claude, codex, env::value, npm, ssh, vscode};
+use crate::{agy, claude, codex, env::value, npm, powershell, ssh, vscode};
 
 /// 按 PATH 里的先后排
 pub const NAMES: [&str; 4] = [claude::NAME, codex::NAME, agy::NAME, vscode::NAME];
@@ -90,6 +90,7 @@ pub fn attach(
         }
     }
     ssh::attach(env, ssh);
+    powershell::attach(env, &powershell::dir(ssh));
 }
 
 fn same(a: &Path, b: &Path) -> bool {

@@ -86,7 +86,7 @@ fn main() -> ExitCode {
                 Err(Left::Machines) => 2,
             });
         }
-        // 构建时生成 cli/ssh 和旁边的 cli/claude、cli/codex、cli/agy、cli/code
+        // 构建时生成 cli/ssh 和旁边的 cli/claude、cli/codex、cli/agy、cli/code、cli/powershell
         Some("__shims") if args.len() == 2 => {
             return match ssh::install(std::path::Path::new(&args[1])) {
                 Ok(()) => ExitCode::SUCCESS,

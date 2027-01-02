@@ -164,6 +164,7 @@ IP 一致后，再看节点符不符合账号所属平台的条件，有一项�
 - Git、npm、pnpm、pip、Cargo 和 Claude Code 的配置里写了别的代理时，在这里仍走档案，配置文件不改。在 Git 里给某个网站单独设的代理以它为准，GitHub 除外。
 - Codex、curl 和 uv 的配置里写了别的代理时盖不过去，出现提示符前列出是哪个文件。Claude Code 的 `remote-control`、`daemon` 等子命令也是，运行时提醒。
 - curl、Git 和 Cargo 不查证书有没有被吊销，因为这个查询不走代理。用完整路径启动的 curl 仍会查，可能报 `CRYPT_E_REVOCATION_OFFLINE`，加上 `--ssl-no-revoke` 就行。
+- 系统自带的 PowerShell 5.1 也走档案，包括在终端里用 `powershell -c "irm … | iex"` 这类安装命令再启动的。脚本里从没用过 `irm`、`iwr`、`iex`、`New-Object` 和 `Add-Type`，只用 .NET 类联网的除外，会连不上。
 - `ssh`、`scp`、`sftp` 照常用 SSH 配置里的别名、钥匙、端口和跳板机，写了别的代理的改走档案。节点可能不放行 22 端口，那时换个节点或 SSH 端口。
 - 写完整路径启动的 `ssh` 连不上，外网和局域网都一样。在 PowerShell 和 Cmd 里用 `GIT_SSH_COMMAND` 临时指定的也是。
 - `ssh-keyscan`、PuTTY 的 `plink` 和自带 SSH 功能的程序连不上外网，局域网里信任的设备可以连。

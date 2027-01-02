@@ -20,6 +20,7 @@ use std::{
 use ioswitch_terminal::{
     agy, claude, codex, commands, env, lan,
     pipe::Wait,
+    powershell,
     process::{Job, Process},
     protocol::{Reply, Request},
     remote,
@@ -36,6 +37,14 @@ const BUFFER: usize = 64 * 1024;
 const DECIDE: Duration = Duration::from_secs(150);
 const SCRIPT: &str = include_str!("../shims/ssh.sh");
 const BASH_SCRIPT: &str = include_str!("../shims/bash-env.sh");
+/// 给 Windows PowerShell 5.1 用的模块，dll 由 `build.rs` 编译
+const MODULE: [(&str, &[u8]); 2] = [
+    (
+        "dll",
+        include_bytes!(concat!(env!("OUT_DIR"), "/IOSwitch.dll")),
+    ),
+    ("psd1", include_bytes!("../shims/IOSwitch.psd1")),
+];
 
 /// 本程序是 `cli/ssh` 里的哪一个
 pub fn invoked() -> Option<&'static str> {
@@ -47,7 +56,7 @@ pub fn invoked() -> Option<&'static str> {
 }
 
 /// 构建时生成 `cli/ssh`：每个程序一份 exe 给 Windows 程序用，一份脚本给 Git Bash 用。
-/// curl 和旁边的 `cli/claude`、`cli/codex`、`cli/agy`、`cli/code` 只要 exe
+/// curl 和旁边的 `cli/claude`、`cli/codex`、`cli/agy`、`cli/code` 只要 exe，`cli/powershell` 是一个模块
 pub fn install(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let own = std::env::current_exe()?;
@@ -64,6 +73,11 @@ pub fn install(dir: &Path) -> io::Result<()> {
     ] {
         std::fs::create_dir_all(&dir)?;
         std::fs::copy(&own, dir.join(name).with_extension("exe"))?;
+    }
+    let module = powershell::dir(dir).join(powershell::MODULE);
+    std::fs::create_dir_all(&module)?;
+    for (kind, data) in MODULE {
+        std::fs::write(module.join(powershell::MODULE).with_extension(kind), data)?;
     }
     std::fs::write(dir.join(BASH_ENV), BASH_SCRIPT)
 }
