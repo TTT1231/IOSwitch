@@ -172,7 +172,12 @@ impl Look {
         let account = parent.and_then(|parent| core.network().web_of(&parent));
         match (account, link) {
             (Some(account), Some(link)) => {
-                stop(core, self.kind, process, "link_given_to_account");
+                // 别的平台的账号接不了，由 `take_app_link` 说一声
+                let why = match core.holds(&account, self.kind) {
+                    true => "link_given_to_account",
+                    false => "opened_from_managed_app",
+                };
+                stop(core, self.kind, process, why);
                 core.take_app_link(&account, self.kind, &link);
                 false
             }
@@ -198,6 +203,13 @@ impl Core {
         let inner = lock(&self.inner);
         let mut accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
         inner.saved.guards(kind) && accounts.any(|account| account.kind == kind)
+    }
+
+    /// 这个账号是这个平台的
+    pub(crate) fn holds(&self, id: &str, kind: Platform) -> bool {
+        let inner = lock(&self.inner);
+        let mut accounts = inner.saved.profiles.iter().flat_map(|item| &item.accounts);
+        accounts.any(|account| account.id == id && account.kind == kind)
     }
 
     pub fn set_guard_app(&self, kind: Platform, on: bool) -> Result<(), String> {
