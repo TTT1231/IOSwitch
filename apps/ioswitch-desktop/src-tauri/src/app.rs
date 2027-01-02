@@ -1804,7 +1804,7 @@ const QUIET: [&str; 7] = [
     "usage",
     "find_windows",
     "installed_apps",
-    "latest_app",
+    "latest_apps",
     "proxy_file",
     "refresh_quota",
 ];
