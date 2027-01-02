@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::{
-    app::{Core, Saved, SavedProfile, blocking, lock},
+    app::{Core, Saved, SavedProfile, blocking, lock, noted},
     browser::{Browser, Version, files},
     claude, codex,
     network::{self, BrowserLaunch},
@@ -703,7 +703,9 @@ pub async fn open_web(core: State<'_, Arc<Core>>, id: String) -> Result<bool, St
 
 #[tauri::command]
 pub fn set_follow_language(core: State<'_, Arc<Core>>, on: bool) -> Result<(), String> {
-    core.set_follow_language(on)
+    noted(&core, "set_follow_language", || {
+        core.set_follow_language(on)
+    })
 }
 
 #[tauri::command]
@@ -717,7 +719,9 @@ pub fn set_browser_program(
     browser: Browser,
     program: PathBuf,
 ) -> Result<(), String> {
-    core.set_browser_program(browser, &program)
+    noted(&core, "set_browser_program", || {
+        core.set_browser_program(browser, &program)
+    })
 }
 
 #[tauri::command]

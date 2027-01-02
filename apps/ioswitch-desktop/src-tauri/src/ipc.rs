@@ -10,9 +10,10 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use ioswitch_log::{Event, Level, Log, Outcome, Value};
 use ioswitch_terminal::{
     commands,
     pipe::{Listener, Pipe, Wait},
@@ -26,7 +27,7 @@ use ioswitch_terminal::{
 
 use crate::{
     app::{Core, ShellId, lock},
-    network::{Run, Status as NetworkStatus},
+    network::{Run, Status as NetworkStatus, journal, reason::Reason},
 };
 
 /// 同时处理的连接数
@@ -68,7 +69,16 @@ impl Drop for Server {
 }
 
 pub fn start(core: Arc<Core>, options: Options) -> io::Result<Server> {
-    let listener = Listener::bind(&options.name)?;
+    let log = core.network().settings().log.clone();
+    let listener = Listener::bind(&options.name).inspect_err(|error| {
+        let failed = journal::runtime(
+            Level::Error,
+            "ipc",
+            "pipe_unavailable",
+            "The ioswitch command cannot reach IOSwitch",
+        );
+        log.record(failed.error(error));
+    })?;
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let cli = Arc::new(options.cli);
@@ -88,6 +98,7 @@ pub fn start(core: Arc<Core>, options: Options) -> io::Result<Server> {
                 };
                 if busy.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
                     busy.fetch_sub(1, Ordering::SeqCst);
+                    log.repeat(refused("busy"));
                     let _ = pipe.send(&Reply::Failed(Failure::new(
                         Code::Busy,
                         "IOSwitch 正忙，请稍后重试",
@@ -108,6 +119,69 @@ pub fn start(core: Arc<Core>, options: Options) -> io::Result<Server> {
         stop,
         thread: Some(thread),
     })
+}
+
+#[track_caller]
+fn refused(code: &'static str) -> Event {
+    journal::runtime(
+        Level::Warn,
+        "ipc",
+        "caller_refused",
+        "A program was not allowed to talk to IOSwitch",
+    )
+    .code(code)
+}
+
+/// 命令行要做什么，做成没有。网址、目录和终端里的命令都不写
+fn told(log: &Log, kind: &'static str, began: Instant, reply: &Reply) {
+    let code = match reply {
+        Reply::Failed(failure) => Some(match failure.code {
+            Code::NoProfile => "no_profile",
+            Code::NoAccount => "no_account",
+            Code::Starting => "starting",
+            Code::Changed => "profile_changed",
+            Code::Stale => "connection_stale",
+            Code::Elevation => "elevation_differs",
+            Code::Version => "version_differs",
+            Code::Busy => "busy",
+            Code::Invalid => "invalid_request",
+            Code::Launch => Reason::of(&failure.message).code,
+            Code::Conflict => "terminal_proxy_conflict",
+            Code::Untrusted => "lan_untrusted",
+        }),
+        _ => None,
+    };
+    let level = match code {
+        Some(_) => Level::Warn,
+        // 每次显示提示符、运行 claude 都会问
+        None if matches!(kind, "status" | "account" | "accounts") => Level::Debug,
+        None => Level::Info,
+    };
+    let event = journal::runtime(level, "ipc", "cli_request", "ioswitch sent a request")
+        .duration(began.elapsed())
+        .detail("request", kind);
+    log.record(match code {
+        Some(code) => event.outcome(Outcome::Failed).code(code),
+        None => event.outcome(Outcome::Success),
+    });
+}
+
+fn name_of(request: &Request) -> &'static str {
+    match request {
+        Request::Status { .. } => "status",
+        Request::Connect {
+            mode: Mode::Plain, ..
+        } => "connect",
+        Request::Connect {
+            mode: Mode::Managed,
+            ..
+        } => "connect_managed",
+        Request::Open { .. } => "open_link",
+        Request::Account { .. } => "account",
+        Request::Accounts { .. } => "accounts",
+        Request::Lan { .. } => "lan",
+        Request::Commit | Request::Cancel => "unexpected",
+    }
 }
 
 fn failed(code: Code, message: &str) -> Reply {
@@ -134,10 +208,13 @@ fn handle(core: &Arc<Core>, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
     else {
         return;
     };
+    let log = &core.network().settings().log;
     if caller.session().ok() != Some(process::current_session()) {
+        log.repeat(refused("other_session"));
         return;
     }
     if caller.elevated().unwrap_or(true) != process::current_elevated() {
+        log.repeat(refused("elevation_differs"));
         let _ = pipe.send(&failed(
             Code::Elevation,
             "IOSwitch 和当前终端的权限不同，请都用普通权限打开后重试",
@@ -145,7 +222,10 @@ fn handle(core: &Arc<Core>, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
         return;
     }
     let later = core.manager.settings().later.as_deref();
-    if !caller.image().is_ok_and(|image| known(&image, cli, later)) {
+    let image = caller.image();
+    if !image.as_ref().is_ok_and(|image| known(image, cli, later)) {
+        let program = image.map_or(Value::UNKNOWN, |image| Value::program(&image));
+        log.repeat(refused("unknown_program").detail("program", program));
         return;
     }
     let stopped = || stop.load(Ordering::SeqCst);
@@ -158,6 +238,7 @@ fn handle(core: &Arc<Core>, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
             }
             Err(None) => return,
         };
+        let (kind, began) = (name_of(&request), Instant::now());
         let reply = match request {
             Request::Status { connection } => {
                 Reply::Status(status(core, Some(&caller), connection.as_deref()))
@@ -221,6 +302,7 @@ fn handle(core: &Arc<Core>, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
             }
             Request::Commit | Request::Cancel => failed(Code::Invalid, "请求无效"),
         };
+        told(log, kind, began, &reply);
         if pipe.send(&reply).is_err() {
             return;
         }

@@ -16,8 +16,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use ioswitch_log::{Log, Options};
-use ioswitch_terminal::{erase, fence, process::Refused};
+use ioswitch_log::{Level, Log, Options, Outcome, Running, Value};
+use ioswitch_terminal::{
+    erase, fence,
+    process::{Refused, current_elevated},
+};
 use serde::{Deserialize, Serialize};
 #[cfg(not(feature = "desktop-e2e"))]
 use tauri::Manager as _;
@@ -33,7 +36,7 @@ use crate::{
     cli, lan, links,
     network::{
         self, App, Manager, Profile, Settings, State as NetworkState, Status, Traffic, clash,
-        latency,
+        journal, latency, reason::Reason, zone::changed,
     },
     notice::Board,
     outside::Outside,
@@ -47,6 +50,24 @@ use crate::{
 const READABLE: Duration = Duration::from_secs(3);
 /// 档案名最多 20 个英文或 10 个中文
 const PROFILE_NAME_LIMIT: usize = 20;
+
+/// 例如 `10.0.19045`
+fn windows_version() -> String {
+    use windows_sys::{
+        Wdk::System::SystemServices::RtlGetVersion,
+        Win32::System::SystemInformation::OSVERSIONINFOW,
+    };
+    let mut info = OSVERSIONINFOW {
+        dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: 结构体写明了自己的大小
+    unsafe { RtlGetVersion(&mut info) };
+    format!(
+        "{}.{}.{}",
+        info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber
+    )
+}
 
 /// 英文、数字和半角符号算 1，中文和别的都算 2。界面 dom.ts 里的算法要一样
 fn name_width(name: &str) -> usize {
@@ -203,6 +224,9 @@ pub struct Core {
     pub(crate) inner: Mutex<Inner>,
     /// 把主窗口显示到前面。测试里没有窗口
     pub(crate) show: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// 正常退出时用它说明不是崩溃
+    running: OnceLock<Running>,
+    opened: Instant,
     /// 收在托盘时的弹窗
     pub(crate) notices: Board,
     /// 用户决定了信不信任一台设备，和 `inner` 一起用
@@ -456,7 +480,7 @@ impl Saved {
 
     /// 没有这个文件是第一次用。坏了的另存一份，换回上次打开时的：从空白开始的话，
     /// 之后一保存就把原来的盖掉，账号的登录还在，却再也对不上
-    fn load(file: &Path) -> Self {
+    fn load(file: &Path, log: &Log) -> Self {
         // `[]` 也读得成一份空白的，不算
         let parse = |bytes: Vec<u8>| {
             let whole = bytes.trim_ascii_start().starts_with(b"{");
@@ -478,7 +502,15 @@ impl Saved {
             return saved;
         }
         let _ = fs::copy(file, file.with_extension("json.bad"));
-        fs::read(last).ok().and_then(parse).unwrap_or_default()
+        let saved = fs::read(last).ok().and_then(parse);
+        let damaged = journal::runtime(
+            Level::Error,
+            "settings",
+            "settings_damaged",
+            "The settings file could not be read and the last good copy was used",
+        );
+        log.record(damaged.detail("last_copy_used", saved.is_some()));
+        saved.unwrap_or_default()
     }
 
     pub fn save(&self, file: &Path) -> Result<(), String> {
@@ -638,6 +670,7 @@ impl Core {
             }
             core
         };
+        core.begin();
         core.update_early();
         core.take_links();
         core.serve_homes();
@@ -707,15 +740,19 @@ impl Core {
         std::thread::spawn(move || crate::private::tighten_logs(&logs));
         settings.later = Some(data_dir.join("commands"));
         let profiles_file = data_dir.join("profiles.json");
-        let saved = Saved::load(&profiles_file);
+        let saved = Saved::load(&profiles_file, &settings.log);
         let resuming = saved.resumable().is_some();
         let ipapi_key = saved.ipapi_key.clone();
         let powershells = powershells();
         // 上次被强制结束时留下的临时文件，可能含有凭据
         network::clear_temp(&settings);
         // 上次没来得及复原的时区
-        if let Some(zone) = &settings.zone {
-            let _ = zone.restore();
+        if let Some(zone) = &settings.zone
+            && zone.original().is_some()
+        {
+            let restored = zone.restore();
+            let restored = changed("timezone_restored", "previous_run", &restored);
+            settings.log.record(restored);
         }
         let follow_timezone = !saved.timezone_off;
         let block_trackers = !saved.trackers_off;
@@ -754,6 +791,8 @@ impl Core {
                 outside: None,
             }),
             show: OnceLock::new(),
+            running: OnceLock::new(),
+            opened: Instant::now(),
             notices: Board::default(),
             decided: Condvar::new(),
             manager: Manager::new(settings),
@@ -1403,8 +1442,68 @@ impl Core {
         self.stop_measuring();
         self.record_exit();
         self.manager.shutdown();
+        let log = &self.manager.settings().log;
+        log.record(
+            journal::runtime(Level::Info, "app", "app_stopped", "IOSwitch stopped")
+                .duration(self.opened.elapsed()),
+        );
+        if let Some(running) = self.running.get() {
+            running.leave();
+        }
         // 写不进去时不让退出一直等
-        self.manager.settings().log.close(Duration::from_secs(2));
+        log.close(Duration::from_secs(2));
+    }
+
+    /// 记下界面上的一次操作。名字、地址和密钥都不写
+    pub(crate) fn note<T>(
+        &self,
+        command: &'static str,
+        began: Instant,
+        result: &Result<T, String>,
+    ) {
+        let log = &self.manager.settings().log;
+        let event = |level| {
+            journal::runtime(level, "ui", "command", "A command from the window finished")
+                .duration(began.elapsed())
+                .detail("command", command)
+        };
+        match result {
+            Ok(_) if QUIET.contains(&command) => {
+                log.record(event(Level::Debug).outcome(Outcome::Success));
+            }
+            Ok(_) => log.record(event(Level::Info).outcome(Outcome::Success)),
+            // 网速每秒问一次，档案停着时一直不成
+            Err(message) => {
+                let failed = Reason::of(message).describe(event(Level::Warn));
+                log.repeat(failed.outcome(Outcome::Failed));
+            }
+        }
+    }
+
+    /// 开始记这次运行，先说清上次是怎么结束的。桌面端打开时调用一次
+    pub fn begin(&self) {
+        let log = &self.manager.settings().log;
+        match Running::enter(log, &self.data_dir.join("running")) {
+            Ok(running) => {
+                let _ = self.running.set(running);
+            }
+            Err(error) => log.record(
+                journal::runtime(
+                    Level::Warn,
+                    "app",
+                    "run_not_marked",
+                    "An abnormal exit of this run cannot be recognized later",
+                )
+                .error(&error),
+            ),
+        }
+        log.record(
+            journal::runtime(Level::Info, "app", "app_started", "IOSwitch started")
+                .detail("version", Value::version(env!("CARGO_PKG_VERSION")))
+                .detail("windows", Value::version(&windows_version()))
+                .detail("arch", std::env::consts::ARCH)
+                .detail("elevated", current_elevated()),
+        );
     }
 
     pub fn launch(&self, id: &str) -> Result<u32, String> {
@@ -1671,14 +1770,49 @@ pub fn snapshot(core: State<'_, Arc<Core>>) -> Snapshot {
     core.snapshot()
 }
 
-pub(crate) async fn blocking<T: Send + 'static>(
-    core: State<'_, Arc<Core>>,
-    run: impl FnOnce(&Arc<Core>) -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
+pub(crate) async fn blocking<T, F>(core: State<'_, Arc<Core>>, run: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&Arc<Core>) -> Result<T, String> + Send + 'static,
+{
     let core = core.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || run(&core))
-        .await
-        .map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        let began = Instant::now();
+        let result = run(&core);
+        core.note(command_of(std::any::type_name::<F>()), began, &result);
+        result
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// 很快做完、不放到后台的操作
+pub(crate) fn noted<T>(
+    core: &Core,
+    command: &'static str,
+    run: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let began = Instant::now();
+    let result = run();
+    core.note(command, began, &result);
+    result
+}
+
+/// 界面每隔一阵自己会问的，或者只是看看。做成了的平时只留在内存里
+const QUIET: [&str; 7] = [
+    "traffic",
+    "usage",
+    "find_windows",
+    "installed_apps",
+    "latest_app",
+    "proxy_file",
+    "refresh_quota",
+];
+
+/// 闭包的类型名是 `…::函数名::{{closure}}::{{closure}}`，取出函数名
+fn command_of(closure: &'static str) -> &'static str {
+    let function = closure.split("::{{closure}}").next().unwrap_or_default();
+    function.rsplit("::").next().unwrap_or_default()
 }
 
 #[tauri::command]
@@ -1693,7 +1827,7 @@ pub async fn create_profile(
 
 #[tauri::command]
 pub fn rename_profile(core: State<'_, Arc<Core>>, id: String, name: String) -> Result<(), String> {
-    core.rename_profile(&id, &name)
+    noted(&core, "rename_profile", || core.rename_profile(&id, &name))
 }
 
 #[tauri::command]
@@ -1791,6 +1925,13 @@ pub async fn update_proxy(core: State<'_, Arc<Core>>, id: String) -> Result<(), 
 /// 确认框里点了“退出”。勾了“不再提醒”时先记下，记不下也照常退出
 #[tauri::command]
 pub fn quit(app: tauri::AppHandle, core: State<'_, Arc<Core>>, remember: bool) {
+    let log = &core.manager.settings().log;
+    log.record(journal::runtime(
+        Level::Info,
+        "app",
+        "quit_requested",
+        "The user chose to quit",
+    ));
     if remember {
         let _ = core.set_confirm_quit(false);
     }
@@ -1804,18 +1945,18 @@ pub async fn set_follow_timezone(core: State<'_, Arc<Core>>, on: bool) -> Result
 
 #[tauri::command]
 pub fn set_confirm_quit(core: State<'_, Arc<Core>>, on: bool) -> Result<(), String> {
-    core.set_confirm_quit(on)
+    noted(&core, "set_confirm_quit", || core.set_confirm_quit(on))
 }
 
 /// 保存后马上用新密钥查风险标记，结果从快照里读取
 #[tauri::command]
 pub fn set_ipapi_key(core: State<'_, Arc<Core>>, key: String) -> Result<(), String> {
-    core.set_ipapi_key(&key)
+    noted(&core, "set_ipapi_key", || core.set_ipapi_key(&key))
 }
 
 #[tauri::command]
 pub fn clear_ipapi_key(core: State<'_, Arc<Core>>) -> Result<(), String> {
-    core.clear_ipapi_key()
+    noted(&core, "clear_ipapi_key", || core.clear_ipapi_key())
 }
 
 /// 用系统浏览器打开 ipapi.is 的注册页。地址写死，界面传不进别的
@@ -1844,7 +1985,7 @@ pub fn test_proxy(
 /// 只开始检查，结果从快照里读取
 #[tauri::command]
 pub fn recheck(core: State<'_, Arc<Core>>) -> Result<(), String> {
-    core.recheck()
+    noted(&core, "recheck", || core.recheck())
 }
 
 /// 档案启动以来一共传了多少，界面按前后两次的差算网速
@@ -1901,7 +2042,7 @@ pub async fn find_windows(core: State<'_, Arc<Core>>) -> Result<(), String> {
 
 #[tauri::command]
 pub fn set_shell(core: State<'_, Arc<Core>>, patch: ShellPatch) -> Result<(), String> {
-    core.set_shell(patch)
+    noted(&core, "set_shell", || core.set_shell(patch))
 }
 
 /// 选 PowerShell 或终端程序的位置
@@ -1922,8 +2063,71 @@ pub async fn pick_program(window: WebviewWindow) -> Result<Option<String>, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{Saved, app_targets, powershells};
+    use super::{Core, Saved, app_targets, command_of, noted, powershells, windows_version};
+    use crate::network::Settings;
+    use ioswitch_log::{Log, Options};
     use std::{fs, os::windows::fs::OpenOptionsExt, thread, time::Duration};
+
+    #[test]
+    fn commands_are_named_after_their_function() {
+        fn name<F: FnOnce()>(_: F) -> &'static str {
+            command_of(std::any::type_name::<F>())
+        }
+        fn add_account() -> &'static str {
+            let nested = || name(|| {});
+            nested()
+        }
+        assert_eq!(add_account(), "add_account");
+        assert!(windows_version().starts_with("10.0."));
+    }
+
+    /// 从打开到退出，再到上次没有正常退出。用户起的名字不写进去
+    #[test]
+    fn a_run_is_recorded_from_start_to_end() {
+        let dir = std::env::temp_dir().join(format!("ioswitch-run-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let open = || {
+            let mut settings = Settings::new("没有内核".into(), dir.join("run"), None);
+            settings.log = Log::start(Options::new(dir.join("logs")));
+            let core = Core::open(dir.clone(), None, None, settings).unwrap();
+            core.begin();
+            core
+        };
+        let core = open();
+        assert!(dir.join("running").exists());
+        let renamed = noted(&core, "rename_profile", || {
+            core.rename_profile("x", "私密名字")
+        });
+        assert!(renamed.is_err());
+        core.shutdown();
+        assert!(!dir.join("running").exists());
+        // 这次没有退出
+        open();
+        let last = open();
+        last.shutdown();
+
+        let read = |category: &str| -> Vec<serde_json::Value> {
+            let files = fs::read_dir(dir.join("logs").join(category)).unwrap();
+            let texts = files.map(|file| fs::read_to_string(file.unwrap().path()).unwrap());
+            let all = texts.collect::<String>();
+            all.lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        };
+        let lines = read("runtime");
+        let names: Vec<_> = lines.iter().map(|line| &line["event"]).collect();
+        assert_eq!(names[..3], ["app_started", "command", "app_stopped"]);
+        assert_eq!(lines[1]["details"]["command"], "rename_profile");
+        assert_eq!(lines[1]["error_code"], "gone");
+        assert!(!format!("{lines:?}").contains("私密名字"));
+        // 同一个进程里别的用例出错也会记进来
+        let mut interrupted = read("crash");
+        interrupted.retain(|line| line["event"] == "previous_run_interrupted");
+        assert_eq!(interrupted.len(), 1, "{interrupted:?}");
+        assert_eq!(interrupted[0]["error_code"], "unknown");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn profile_names_fit_twenty_letters_or_ten_chinese_characters() {
@@ -1945,14 +2149,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ioswitch-saved-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("profiles.json");
-        assert!(!Saved::load(&file).seeded, "第一次用是空白的");
+        assert!(!Saved::load(&file, &Log::off()).seeded, "第一次用是空白的");
         let saved = Saved {
             seeded: true,
             current: Some("一号".into()),
             ..Saved::default()
         };
         saved.save(&file).unwrap();
-        let current = || Saved::load(&file).current;
+        let current = || Saved::load(&file, &Log::off()).current;
         assert_eq!(current().as_deref(), Some("一号"));
         for broken in ["", "\0\0\0\0", "{\"profiles\": [{", "[]"] {
             fs::write(&file, broken).unwrap();

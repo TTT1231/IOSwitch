@@ -508,6 +508,19 @@ mod tests {
 
     const EXIT: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
 
+    /// 收完一个响应。别的用例正好在启动程序时，新程序会继承刚接受的连接，它退出时连接被重置。
+    /// 浏览器按长度收，不受影响；这里也只要求内容是完整的
+    fn whole(mut stream: TcpStream) -> String {
+        let mut bytes = vec![];
+        let end = stream.read_to_end(&mut bytes);
+        let text = String::from_utf8(bytes).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or_default();
+        let length = head.split_once("Content-Length: ").unwrap_or_default().1;
+        let length = length.lines().next().unwrap_or_default();
+        assert_eq!(length.parse(), Ok(body.len()), "{end:?}：{text}");
+        text
+    }
+
     fn report(text: &str) -> Report {
         serde_json::from_str(text).unwrap()
     }
@@ -601,9 +614,7 @@ mod tests {
         let get = |host: &str, path: &str| {
             let mut stream = TcpStream::connect(page.url().split('/').nth(2).unwrap()).unwrap();
             write!(stream, "GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
-            let mut text = String::new();
-            stream.read_to_string(&mut text).unwrap();
-            text
+            whole(stream)
         };
         let path = page.url().split_once(&host).unwrap().1.to_owned();
         let own = get(&host, &path);
@@ -633,9 +644,7 @@ mod tests {
                 "{method} {path} HTTP/1.1\r\nHost: {req_host}\r\n\r\n"
             )
             .unwrap();
-            let mut text = String::new();
-            stream.read_to_string(&mut text).unwrap();
-            text
+            whole(stream)
         };
 
         let begin = page.progress();
