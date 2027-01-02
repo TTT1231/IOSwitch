@@ -247,15 +247,18 @@ impl Launch {
 }
 
 /// 界面的请求不读代理变量，要用参数。入口和它启动的程序一样，能访问局域网
-fn args(launch: &Launch, proxy_port: u16) -> Vec<OsString> {
+fn args(folder: &Path, proxy_port: u16, language: Option<&str>) -> Vec<OsString> {
     let mut data = OsString::from("--user-data-dir=");
-    data.push(&launch.data);
-    vec![
+    data.push(folder);
+    let mut args = vec![
         data,
         format!("--proxy-server=http://{}:{proxy_port}", Ipv4Addr::LOCALHOST).into(),
         "--disable-quic".into(),
         format!("--webrtc-ip-handling-policy={}", webrtc::VALUE).into(),
-    ]
+    ];
+    // 电脑上没装这种显示语言时，改了 Windows 的也读不到，要直接告诉它
+    args.extend(language.map(|language| format!("--lang={language}").into()));
+    args
 }
 
 impl Shared {
@@ -271,7 +274,8 @@ impl Shared {
         self.check_fence()?;
         self.confirm_exit()?;
         self.check_node(launch.platform, &|| ticket.current())?;
-        // 它启动时读 Windows 的时区，要先改好
+        // 它启动时读 Windows 的时区和语言，要先改好
+        let language = self.language();
         self.follow_zone();
         let (link, at_home) = (launch.link.clone(), launch.at_home.clone());
         let (remote, program) = (launch.remote.clone(), launch.program.clone());
@@ -298,7 +302,7 @@ impl Shared {
         if launch.platform == Platform::Claude {
             policy::check((self.settings.claude_policy)()).map_err(problem)?;
         }
-        let command = self.desktop_command(launch, at);
+        let command = self.desktop_command(launch, at, language);
         // 在锁里启动：停档已经结束作业时，不会再往里放进程
         let child = ticket
             .with(|app| {
@@ -393,11 +397,12 @@ impl Shared {
         &self,
         launch: &Launch,
         at: Endpoint,
+        language: Option<&str>,
     ) -> impl FnOnce() -> io::Result<Suspended> + use<> {
         let mut vars = browser::without_compat(profile_env(at, &self.settings));
         env::overlay(&mut vars, &launch.vars);
         let program = launch.program.clone();
-        let mut args = args(launch, at.proxy_port);
+        let mut args = args(&launch.data, at.proxy_port, language);
         let own = &self.settings.desktop_of(launch.platform).args;
         args.extend(own.iter().cloned());
         if let Some(url) = &launch.url {
@@ -420,7 +425,7 @@ impl Shared {
     /// 原来的恰好退出时，新启动的会变成主进程，放在单独的作业里结束掉
     fn show_desktop(&self, launch: &Launch, job: &Job, at: Endpoint) -> Result<(), Error> {
         let again = self
-            .run_aside(at, self.desktop_command(launch, at))?
+            .run_aside(at, self.desktop_command(launch, at, None))?
             .map_err(|_| launch.broken())?;
         let done = again.process.wait(Some(SHOW));
         drop(again);
@@ -594,6 +599,17 @@ mod tests {
         ] {
             assert!(!guarded(other), "{other}");
         }
+    }
+
+    #[test]
+    fn apps_are_told_the_exit_language() {
+        let has = |language| {
+            let args = args(Path::new("data"), 7890, language);
+            args.into_iter()
+                .find(|arg| arg.to_string_lossy().starts_with("--lang"))
+        };
+        assert_eq!(has(Some("en-US")), Some("--lang=en-US".into()));
+        assert_eq!(has(None), None);
     }
 
     #[test]

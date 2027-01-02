@@ -6637,5 +6637,8 @@ mod vscode;
 #[path = "acceptance/windows.rs"]
 mod windows;
 
+#[path = "acceptance/language.rs"]
+mod language;
+
 #[path = "acceptance/zone.rs"]
 mod zone;

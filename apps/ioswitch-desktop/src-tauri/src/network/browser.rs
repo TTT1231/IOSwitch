@@ -251,9 +251,10 @@ impl Shared {
         for _ in 0..ROUNDS {
             let exit = self.exit(&ticket)?;
             let Environment { language, timezone } =
-                self.environment(&ticket, exit).unwrap_or_default();
-            // 浏览器启动时读 Windows 的时区，要先改好
+                self.region(exit, &|| ticket.current()).unwrap_or_default();
+            // 浏览器启动时读 Windows 的时区和语言，要先改好
             self.follow_zone();
+            self.follow_language();
             let (report, first, menu) =
                 self.check_browser(&ticket, launch, &data, &args, language, timezone.as_deref())?;
             fresh |= first;
@@ -454,28 +455,6 @@ impl Shared {
             .state
             .exit_ip
             .ok_or_else(|| problem(UNKNOWN_EXIT))
-    }
-
-    /// 按出口定下的语言和时区。激活后几秒内还在查，等一会儿；查不到就不匹配语言
-    fn environment(&self, ticket: &Ticket<'_>, exit: Ipv4Addr) -> Option<Environment> {
-        let end = Instant::now() + self.settings.browser.region;
-        loop {
-            {
-                let inner = lock(&self.inner);
-                let check = inner.state.ip_check.as_ref()?;
-                if let Some(found) = Environment::of(check, exit) {
-                    return Some(found);
-                }
-                let done = check.items.first()?.status != super::ipcheck::Status::Checking;
-                if check.exit == exit && done {
-                    return None;
-                }
-            }
-            if Instant::now() >= end || !ticket.current() {
-                return None;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
     }
 
     /// 用档案的环境启动浏览器，带上断网标记

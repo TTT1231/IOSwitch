@@ -65,6 +65,9 @@ jobs:
             # 会改整台机器的时区，只在这里跑
             - name: Time zone test
               run: cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml system_zone -- --ignored
+            # 同上，改的是语言
+            - name: Language test
+              run: cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml system_language -- --ignored
             - name: CLI tests
               run: cargo test --manifest-path apps/ioswitch-cli/Cargo.toml
             # 会删掉整台机器的断网保护，放在最后

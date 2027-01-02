@@ -447,6 +447,7 @@ fn prepare(
             node: profile.node.clone(),
             proxy_port: run.proxy_port,
             marker: protocol::marker(&run.profile, &run.run),
+            language: core.manager.language().map(str::to_owned),
             timezone: core.manager.timezone(),
             codex: core.codex_home(&run.profile),
             claude: core.claude_home(&run.profile),

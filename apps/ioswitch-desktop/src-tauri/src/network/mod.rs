@@ -16,6 +16,7 @@ pub mod download;
 mod instance;
 pub mod ipcheck;
 pub(crate) mod journal;
+pub(crate) mod language;
 pub mod latency;
 mod leak;
 pub mod observe;
@@ -203,6 +204,8 @@ pub struct Settings {
     pub agy: Option<(PathBuf, Vec<OsString>)>,
     /// 改 Windows 的时区。为空时不改，测试不能动电脑的时区
     pub zone: Option<Arc<Keeper>>,
+    /// 改 Windows 的语言。为空时不改，同上
+    pub language: Option<Arc<ioswitch_terminal::language::Keeper>>,
     /// 改断网保护里信任的设备，会请管理员确认
     pub lan_rule: LanRule,
     /// 这台电脑自己的地址，用它连自己不算局域网
@@ -265,6 +268,7 @@ impl Settings {
             antigravity_service: None,
             agy: None,
             zone: None,
+            language: None,
             lan_rule: Arc::new(request_trust),
             own_ips: Arc::new(|| adapters::all().iter().map(|own| own.ip).collect()),
         }
@@ -485,6 +489,10 @@ struct Shared {
     chrome_policy: AtomicBool,
     /// 要先锁它再锁 `inner`
     zone: Mutex<zone::Zone>,
+    /// 同上
+    language: Mutex<language::Language>,
+    /// 桌面应用和终端的语言跟随出口
+    language_apps: AtomicBool,
 }
 
 struct Inner {
@@ -750,6 +758,8 @@ impl Manager {
             after: Mutex::new(None),
             chrome_policy: AtomicBool::new(false),
             zone: Mutex::new(zone::Zone::default()),
+            language: Mutex::default(),
+            language_apps: AtomicBool::new(true),
         }))
     }
 
@@ -1145,6 +1155,7 @@ impl Manager {
             Ok(()) => {
                 lock(&self.0.inner).state = State::empty(Status::Stopped);
                 self.0.release_zone();
+                self.0.release_language();
                 Ok(())
             }
             Err(error) => {
@@ -1171,6 +1182,7 @@ impl Manager {
             thread::sleep(Duration::from_millis(50));
         }
         let _ = self.follow_timezone(false);
+        let _ = self.follow_system_language(false);
     }
 
     pub fn state(&self) -> State {
@@ -2056,6 +2068,7 @@ impl Shared {
         };
         drop(inner);
         self.release_zone();
+        self.release_language();
     }
 
     /// 在后台检查出口和 DNS 的地区，不挡激活和应用。上一次还没查完就作废，
@@ -2109,6 +2122,7 @@ impl Shared {
                     }
                     drop(inner);
                     shared.follow_zone();
+                    shared.follow_language();
                 }
             };
             let found = ipcheck::run(&plan, exit, &get, &stop, &report);
@@ -2185,6 +2199,7 @@ impl Shared {
             drop(inner);
             shared.judge();
             shared.follow_zone();
+            shared.follow_language();
         });
     }
 

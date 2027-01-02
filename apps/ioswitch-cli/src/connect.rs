@@ -190,6 +190,7 @@ fn start(
             badge: PLAIN_BADGE,
             cwd: Some(cwd),
             zone: prepared.timezone.as_deref(),
+            language: prepared.language.as_deref(),
             codex: Some(&prepared.codex),
             claude: Some(&prepared.claude),
             later: prepared.later.as_deref(),

@@ -25,7 +25,11 @@ pub mod fence;
 #[cfg(windows)]
 pub mod junction;
 #[cfg(windows)]
+mod keep;
+#[cfg(windows)]
 pub mod lan;
+#[cfg(windows)]
+pub mod language;
 pub mod links;
 pub mod npm;
 #[cfg(windows)]
