@@ -93,14 +93,18 @@ fn cert() -> &'static (PathBuf, Vec<u8>) {
     })
 }
 
-/// 本机的内网地址，用来模拟局域网设备
+/// 本机的内网地址，用来模拟局域网设备。先看去外网走哪张网卡：CI 的机器有时自带 192.168.0.1 的
+/// 虚拟网卡，用它的地址会被当成本机虚拟机，问的是整个网段。UDP 的 connect 不发数据
 fn lan_ip() -> Ipv4Addr {
-    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
-    socket.connect("192.168.0.1:9").unwrap();
-    match socket.local_addr().unwrap().ip() {
-        std::net::IpAddr::V4(ip) if ip.is_private() => ip,
-        ip => panic!("需要一个内网 IPv4 地址，当前是 {ip}"),
-    }
+    let own = |target: &str| {
+        let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+        socket.connect(target).ok()?;
+        match socket.local_addr().unwrap().ip() {
+            std::net::IpAddr::V4(ip) if ip.is_private() => Some(ip),
+            _ => None,
+        }
+    };
+    (own("1.1.1.1:9").or_else(|| own("192.168.0.1:9"))).expect("需要一个内网 IPv4 地址")
 }
 
 /// 信任模拟的局域网设备

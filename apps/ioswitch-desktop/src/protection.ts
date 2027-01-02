@@ -3,6 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 import { kindLogo } from "./accounts";
+import { environment } from "./environment";
 import { askFence } from "./fence";
 import type { Snapshot } from "./types";
 import { icon, toast } from "./ui";
@@ -11,20 +12,14 @@ import { icon, toast } from "./ui";
 const connected = ({ manager }: Snapshot) =>
     manager.status === "running" && !manager.stalled && !manager.subscriptions.some(sub => sub.missing);
 
-/** `idle` 是档案没在运行，没什么可防的，不算出问题 */
-type State = "on" | "off" | "idle";
-
-/** 语言和时区都跟着出口。查不到出口时区的不算没开，用户没什么可做的；Windows 的语言由用户选，只看有没有改失败 */
-const matched = (snapshot: Snapshot) =>
-    snapshot.follow_language &&
-    snapshot.follow_timezone &&
-    !snapshot.timezone_failed &&
-    !snapshot.system_language_failed;
+/** `idle` 是档案没在运行，没什么可防的，不算出问题。`warn` 是开着，但实际结果不一致 */
+type State = "on" | "off" | "idle" | "warn";
 
 const MARK: Record<State, [icon: string, label: string]> = {
     on: ["good", "已开启"],
     off: ["bad", "没有开启"],
     idle: ["idle", "未生效"],
+    warn: ["warn", "不一致"],
 };
 
 /** 和 Claude 的标志一个做法：没有背景，一个图形一种颜色，浓淡相近 */
@@ -63,6 +58,9 @@ interface Guard {
     state: State;
     name: string;
     picture: string;
+    note?: string;
+    tip?: string;
+    fixable?: boolean;
 }
 
 function guards(snapshot: Snapshot): Guard[] {
@@ -81,8 +79,8 @@ function guards(snapshot: Snapshot): Guard[] {
         { key: "ipv6", state: fenced, name: "隐私防护", picture: glyph("privacy") },
         // 受管终端绕不开节点，靠的也是断网保护
         { key: "terminal", state: fenced, name: "终端防护", picture: glyph("terminal") },
-        // 语言、时区和出口地区一致
-        { key: "language", state: stateOf(matched(snapshot)), name: "环境防护", picture: glyph("language") },
+        // 语言、时区和出口地区实际一不一致
+        { key: "language", ...environment(snapshot), name: "环境防护", picture: glyph("language") },
         {
             key: "exit",
             state: connected(snapshot) ? "on" : "idle",
@@ -99,9 +97,9 @@ function guards(snapshot: Snapshot): Guard[] {
     ];
 }
 
-type Tone = "on" | "part" | "off" | "rest";
+type Tone = "on" | "partial" | "off" | "rest";
 
-/** 全部开启是绿盾打勾。断网保护没了是红盾，只差别的、档案出错是黄盾，档案没在运行是灰盾 */
+/** 全部开启是绿盾打勾。断网保护没了是红盾，只差别的、有不一致的、档案出错是黄盾，档案没在运行是灰盾 */
 function shield(tone: Tone, label: string, blank = false): string {
     const sign = tone === "on" ? '<path d="m68 120 23 23 44-49"/>' : '<path d="M100 74v50M100 151v.1"/>';
     const face = "M100 24 32 50v58c0 49 28 81 68 99 40-18 68-50 68-99V50z";
@@ -124,26 +122,35 @@ function shield(tone: Tone, label: string, blank = false): string {
 /** 正在等管理员确认的那项 */
 let turning = "";
 
-function moon({ key, state, name, picture }: Guard): string {
+function moon({ key, state, name, picture, note = "点击开启", tip, fixable }: Guard): string {
     const body = `<span class="depth"><span class="disc">${picture}</span>
         <span class="guard-mark" role="img" aria-label="${MARK[state][1]}">${icon(MARK[state][0])}</span>
         <span class="guard-name">${name}</span>`;
-    if (state !== "off") return `<span class="upright"><span class="moon">${body}</span></span></span>`;
-    return `<span class="upright"><button type="button" class="moon" data-action="protect" data-id="${key}" ${turning ? "disabled" : ""}>${body}<span class="guard-fix">${turning === key ? "等待确认" : "点击开启"}</span></span></button></span>`;
+    const hint = tip ? `data-tip="${tip}"` : "";
+    if (state !== "off" && !fixable) {
+        const reason = state === "warn" ? `<span class="guard-fix">${note}</span>` : "";
+        return `<span class="upright"><span class="moon" ${hint}>${body}${reason}</span></span></span>`;
+    }
+    return `<span class="upright"><button type="button" class="moon" data-action="protect" data-id="${key}" ${hint} ${turning ? "disabled" : ""}>${body}<span class="guard-fix">${turning === key ? "等待确认" : note}</span></span></button></span>`;
 }
 
 interface Survey {
     items: Guard[];
     tone: Tone;
     missed: number;
+    /** 都开着，但有不一致的 */
+    warned: boolean;
     label: string;
 }
 
 function survey(snapshot: Snapshot): Survey {
     const items = guards(snapshot);
     const missed = items.filter(item => item.state === "off").length;
-    const tone: Tone = !missed ? "on" : snapshot.fence ? "part" : "off";
-    return { items, tone, missed, label: missed ? `${missed} 项防护没有开启` : "正在保护你" };
+    const warned = items.find(item => item.state === "warn");
+    if (!missed && warned)
+        return { items, tone: "partial", missed, warned: true, label: `${warned.name}：${warned.note}` };
+    const tone: Tone = !missed ? "on" : snapshot.fence ? "partial" : "off";
+    return { items, tone, missed, warned: false, label: missed ? `${missed} 项防护没有开启` : "正在保护你" };
 }
 
 /** `starting` 时盾牌上先不打勾 */
@@ -166,7 +173,7 @@ function orbit({ items, tone, label }: Survey, starting: boolean): string {
 export function protectionPage(snapshot: Snapshot): string {
     const { status } = snapshot.manager;
     const items = survey(snapshot);
-    if (!items.missed && status === "failed") Object.assign(items, { tone: "part", label: "档案出错了" });
+    if (!items.missed && status === "failed") Object.assign(items, { tone: "partial", label: "档案出错了" });
     if (!items.missed && status === "stopped") Object.assign(items, { tone: "rest", label: "档案没有运行" });
     return `<div class="sky guarded enter ${items.tone}" data-key="protection"><h1>防护</h1>${orbit(items, false)}</div>`;
 }
@@ -192,10 +199,10 @@ export function launchShield(snapshot: Snapshot, stage: "" | "done" | "gather"):
 /** 标题旁的小盾牌，点开是防护页。档案没在运行、也没有要开启的，就不显示。
  * 切换时留在原位：断网保护一直有效，消失了会让人以为没人管 */
 export function miniShield(snapshot: Snapshot, switching: boolean): string {
-    const { tone, missed, label: found } = survey(snapshot);
+    const { tone, missed, warned, label: found } = survey(snapshot);
     if (!missed && !switching && snapshot.manager.status !== "running") return "";
     const label = switching && !missed ? "正在切换" : found;
-    const words = missed ? `${missed} 项没开启` : switching ? label : "保护中";
+    const words = missed ? `${missed} 项没开启` : switching ? label : warned ? "有不一致" : "保护中";
     return `<button type="button" class="mini-shield guarded ${tone}" data-key="shield" data-action="nav" data-page="protection" data-tip="${label}" aria-label="${label}">${shield(tone, label)}<span>${words}</span></button>`;
 }
 
@@ -212,7 +219,9 @@ function switches(key: string, snapshot: Snapshot): string[] {
     if (key !== "language") return [];
     return [
         ...(snapshot.follow_language ? [] : ["set_follow_language"]),
-        ...(snapshot.follow_timezone && !snapshot.timezone_failed ? [] : ["set_follow_timezone"]),
+        ...(snapshot.follow_timezone && !snapshot.timezone_failed && snapshot.timezone_matches !== false
+            ? []
+            : ["set_follow_timezone"]),
         ...(snapshot.system_language_failed ? ["set_follow_system_language"] : []),
     ];
 }
@@ -221,7 +230,8 @@ function switches(key: string, snapshot: Snapshot): string[] {
 async function turnOn(key: string, { snapshot, draw, refresh }: Host) {
     const now = snapshot();
     if (turning || !now) return;
-    const done = () => toast("已开启防护");
+    const fixing = key === "language" && environment(now).state === "warn";
+    const done = () => toast(fixing ? "时区已重新跟随出口" : "已开启防护");
     const commands = switches(key, now);
     if (key !== "language" && !commands.length) return askFence(() => void refresh().then(done));
     turning = key;

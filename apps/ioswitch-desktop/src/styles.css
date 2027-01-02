@@ -3361,7 +3361,7 @@ dialog.file-view {
     );
     --lap: 90s;
 }
-.guarded.part {
+.guarded.partial {
     --tone: #a86400;
     --mid: #e39a1b;
     --light: #f7c04f;
@@ -3659,7 +3659,7 @@ dialog.file-view {
     text-underline-offset: 3px;
 }
 /* 没开的、没在运行的图标变灰 */
-.guard:not(.on) .disc > svg {
+.guard:is(.off, .idle) .disc > svg {
     filter: grayscale(1) opacity(0.6);
 }
 .guard.off .disc {
@@ -3672,6 +3672,16 @@ dialog.file-view {
 }
 .guard.off :is(.guard-mark, .guard-name) {
     color: var(--bad);
+}
+.guard.warn .disc {
+    border: 1.5px solid var(--warn);
+    box-shadow: none;
+}
+.guard.warn :is(.guard-mark, .guard-name, .guard-fix) {
+    color: var(--warn);
+}
+.guard.warn span.moon .guard-fix {
+    text-decoration: none;
 }
 .guard.idle .disc {
     border-color: var(--line-strong);
