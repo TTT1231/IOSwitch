@@ -112,29 +112,47 @@ fn collector(refused: &Refused<'_>) -> Value {
     }
 }
 
+/// 已经写出来的目标
+pub(super) struct Targets {
+    since: Instant,
+    seen: HashSet<String>,
+}
+
+impl Targets {
+    pub fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            seen: HashSet::new(),
+        }
+    }
+
+    /// 还能不能写这个目标
+    pub fn room(&mut self, target: &str) -> bool {
+        if self.since.elapsed() >= WINDOW {
+            self.since = Instant::now();
+            self.seen.clear();
+        }
+        self.seen.contains(target) || (self.seen.len() < TARGETS && self.seen.insert(target.into()))
+    }
+}
+
 /// 一个内核的
 pub(super) struct Refusals {
     profile: String,
-    since: Instant,
-    targets: HashSet<String>,
+    targets: Targets,
 }
 
 impl Refusals {
     pub fn new(profile: &str) -> Self {
         Self {
             profile: profile.into(),
-            since: Instant::now(),
-            targets: HashSet::new(),
+            targets: Targets::new(),
         }
     }
 
     /// 这一行说的是被规则拒绝的，就写成一条日志
     pub fn see(&mut self, line: &str) -> Option<Event> {
         let refused = read(line)?;
-        if self.since.elapsed() >= WINDOW {
-            self.since = Instant::now();
-            self.targets.clear();
-        }
         Some(journal::of(self.event(&refused), &self.profile))
     }
 
@@ -175,11 +193,8 @@ impl Refusals {
         let blocked = blocked
             .detail("protocol", refused.protocol)
             .detail("program", program.unwrap_or(Value::UNKNOWN));
-        if !self.targets.contains(refused.host) {
-            if self.targets.len() >= TARGETS {
-                return blocked.detail("target_omitted", true);
-            }
-            self.targets.insert(refused.host.into());
+        if !self.targets.room(refused.host) {
+            return blocked.detail("target_omitted", true);
         }
         let target = match refused.host.parse() {
             Ok(ip) => Value::ip(ip),

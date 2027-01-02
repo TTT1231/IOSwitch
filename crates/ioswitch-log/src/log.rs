@@ -332,20 +332,21 @@ impl Log {
         self.0.wake.notify_one();
     }
 
-    /// 记一件可能反复出现的事。第一次马上写，之后一样的合起来，隔一阵写一条，带着次数
+    /// 记一件可能反复出现的事。第一次马上写，之后一样的合起来，隔一阵写一条，带着次数。
+    /// 事件自己写明了几次的，按几次算
     pub fn repeat(&self, event: Event) {
         let options = &self.0.options;
         let mut state = self.0.lock();
         if state.phase != Phase::Open {
             return;
         }
-        let kind = event.kind();
+        let (kind, times) = (event.kind(), event.times());
         if let Some(repeat) = state.repeats.get_mut(&kind) {
             repeat.last = event.at;
             if repeat.count == 0 {
                 repeat.first = event;
             }
-            repeat.count += 1;
+            repeat.count += times;
             return;
         }
         if state.repeats.len() < KINDS {
@@ -704,10 +705,11 @@ mod tests {
         }
         // 停止时不丢还没写的
         log.repeat(failed("timeout"));
-        log.repeat(failed("timeout"));
+        // 已经写明有几次的
+        log.repeat(failed("timeout").count(7));
         assert!(log.close(LONG));
         let lines = dir.read(Category::Network);
-        assert_eq!(total(&lines), 102);
+        assert_eq!(total(&lines), 108);
         assert!(lines.len() < 10, "没有合并：{}", lines.len());
         let mut merged = lines.iter().filter(|it| it["observed_count"].is_u64());
         assert!(merged.all(|line| line["last_seen"].is_string()));
