@@ -290,6 +290,11 @@ impl Keeper {
         self.store.save(&record)
     }
 
+    /// Windows 现在就是 `name` 这个时区
+    pub fn is(&self, name: &str) -> bool {
+        (self.clock.get()).is_ok_and(|now| windows_key(name).is_some_and(|key| key == now.key))
+    }
+
     /// 用户自己的时区。没有改过时为空
     pub fn original(&self) -> Option<Setting> {
         let now = self.clock.get().ok()?;
@@ -444,6 +449,7 @@ mod tests {
         let keeper = clock.keeper(&dir.file());
         keeper.apply("Asia/Tokyo").unwrap();
         assert_eq!(clock.key(), "Tokyo Standard Time");
+        assert!(keeper.is("Asia/Tokyo") && !keeper.is("Europe/Berlin"));
         keeper.apply("Europe/Berlin").unwrap();
         assert_eq!(clock.key(), "W. Europe Standard Time");
         keeper.restore().unwrap();
@@ -529,19 +535,61 @@ mod tests {
         assert!(!System.get().unwrap().key.is_empty());
     }
 
+    fn output(command: &mut Command) -> String {
+        let done = command.env_remove("TZ").output().unwrap();
+        assert!(done.status.success(), "{command:?}：{done:?}");
+        String::from_utf8_lossy(&done.stdout).trim().into()
+    }
+
+    /// 各个程序认为现在比 UTC 早多少，例如 `+0900`
+    fn offsets() -> [(&'static str, String); 4] {
+        let ident = output(
+            Command::new("git")
+                .args(["var", "GIT_COMMITTER_IDENT"])
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com"),
+        );
+        // PATH 里的 bash 可能是 WSL 的，用 Git 自带的
+        let git = PathBuf::from(output(Command::new("git").arg("--exec-path")));
+        let bash = git.ancestors().nth(3).unwrap().join(r"bin\bash.exe");
+        let python = "import datetime as d; print(d.datetime.now().astimezone().strftime('%z'))";
+        let node = "const m = -new Date().getTimezoneOffset(), h = Math.abs(m) / 60; \
+                    console.log((m < 0 ? '-' : '+') + String(h).padStart(2, '0') + '00')";
+        [
+            ("git", ident.rsplit(' ').next().unwrap().into()),
+            ("bash", output(Command::new(bash).args(["-c", "date +%z"]))),
+            (
+                "python",
+                output(Command::new("python").args(["-c", python])),
+            ),
+            ("node", output(Command::new("node").args(["-e", node]))),
+        ]
+    }
+
     #[test]
     #[ignore = "会改整台电脑的时区，只在 CI 上跑"]
     fn system_zone_is_changed_and_restored() {
         let dir = Dir::new("system");
         let home = System.get().unwrap();
         let keeper = Keeper::new(dir.file(), Box::new(System), None);
-        for (name, key) in [
-            ("Asia/Tokyo", "Tokyo Standard Time"),
-            ("America/New_York", "Eastern Standard Time"),
+        for (name, key, expected) in [
+            ("Asia/Tokyo", "Tokyo Standard Time", &["+0900"][..]),
+            (
+                "America/New_York",
+                "Eastern Standard Time",
+                &["-0500", "-0400"],
+            ),
         ] {
             keeper.apply(name).unwrap();
-            let shown = Command::new("tzutil").arg("/g").output().unwrap();
-            assert_eq!(String::from_utf8_lossy(&shown.stdout).trim(), key);
+            assert_eq!(output(Command::new("tzutil").arg("/g")), key);
+            assert!(keeper.is(name));
+            // 受管终端里没有 TZ，这些程序要从 Windows 读到出口的时区
+            for (program, shown) in offsets() {
+                assert!(
+                    expected.contains(&&*shown),
+                    "{program} 在 {name} 读到 {shown}"
+                );
+            }
         }
         keeper.restore().unwrap();
         assert_eq!(System.get().unwrap(), home);

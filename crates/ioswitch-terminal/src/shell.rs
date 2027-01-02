@@ -37,6 +37,9 @@ fn quoted_list(items: &[&str]) -> String {
         .join(", ")
 }
 
+/// `IOSWITCH_TZ` 是它时，启动脚本清掉 `TZ`
+const NO_TZ: &str = "-";
+
 /// PowerShell 的引导脚本。`profiles` 是要依次加载的配置路径表达式，正式启动用
 /// [`POWERSHELL_PROFILES`]
 pub fn powershell_script(port: u16, profiles: &[&str]) -> String {
@@ -56,7 +59,9 @@ pub fn powershell_script(port: u16, profiles: &[&str]) -> String {
     fix.push_str("    ");
     fix.push_str(&web);
     // 用户配置可能又把别的 ssh 排到前面
-    fix.push_str("    if ($env:IOSWITCH_TZ) { $env:TZ = $env:IOSWITCH_TZ }\n");
+    fix.push_str(&format!(
+        "    if ($env:IOSWITCH_TZ -eq '{NO_TZ}') {{ Remove-Item Env:\\TZ -ErrorAction Ignore }} elseif ($env:IOSWITCH_TZ) {{ $env:TZ = $env:IOSWITCH_TZ }}\n"
+    ));
     fix.push_str("    if ($env:IOSWITCH_LANG) { $env:LANG = $env:IOSWITCH_LANG }\n");
     fix.push_str(&format!(
         "    if ($env:IOSWITCH_CODEX) {{ $env:{CODEX_HOME} = $env:IOSWITCH_CODEX; Remove-Item Env:\\{CODEX_SQLITE} -ErrorAction Ignore }}\n"
@@ -130,6 +135,7 @@ pub fn cmd_line(port: u16, badge: bool) -> String {
             .map(|(key, value)| format!("set \"{key}={value}\"")),
     );
     parts.push(r#"(if defined IOSWITCH_TZ set "TZ=%IOSWITCH_TZ%")"#.into());
+    parts.push(format!(r#"(if "%IOSWITCH_TZ%"=="{NO_TZ}" set "TZ=")"#));
     parts.push(r#"(if defined IOSWITCH_LANG set "LANG=%IOSWITCH_LANG%")"#.into());
     parts.push(format!(
         r#"(if defined IOSWITCH_CODEX set "{CODEX_HOME}=%IOSWITCH_CODEX%" & set "{CODEX_SQLITE}=")"#
@@ -176,6 +182,7 @@ fi
 unset {names}
 export {exports}
 [ -n "$IOSWITCH_TZ" ] && export TZ="$IOSWITCH_TZ"
+[ "$IOSWITCH_TZ" = "{NO_TZ}" ] && unset TZ
 [ -n "$IOSWITCH_LANG" ] && export LANG="$IOSWITCH_LANG"
 [ -n "$IOSWITCH_CODEX" ] && export {CODEX_HOME}="$IOSWITCH_CODEX" && unset {CODEX_SQLITE}
 [ -n "$IOSWITCH_CLAUDE" ] && export {CLAUDE_HOME}="$IOSWITCH_CLAUDE" && unset {logins}
@@ -271,7 +278,7 @@ pub struct Context<'a> {
     pub ticket: &'a str,
     pub badge: &'a str,
     pub cwd: Option<&'a Path>,
-    /// 节点所在的时区，例如 `Asia/Tokyo`。不知道时不改用户的 `TZ`
+    /// `TZ` 设成什么，例如 `Asia/Tokyo`，空的是清掉。没有时不改用户的
     pub zone: Option<&'a str>,
     /// 节点所在国家的语言，例如 `en-US`。不知道时不改用户的 `LANG`
     pub language: Option<&'a str>,
@@ -304,7 +311,8 @@ pub fn launch(shell: Shell, context: &Context) -> Launch {
     if let Some(zone) = context.zone {
         // 用户的启动脚本可能又改了 TZ，由启动脚本再设一次
         extra.push(("TZ".into(), zone.into()));
-        extra.push(("IOSWITCH_TZ".into(), zone.into()));
+        let script = if zone.is_empty() { NO_TZ } else { zone };
+        extra.push(("IOSWITCH_TZ".into(), script.into()));
     }
     if let Some(language) = context.language {
         let language = lang(language);
