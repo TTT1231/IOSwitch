@@ -417,7 +417,9 @@ export function bindSettings(next: Host) {
             return setSwitch(
                 input,
                 "set_follow_system_language",
-                on ? "Windows 的语言会跟随出口，新打开的程序生效" : "已换回原来的语言，新打开的程序生效",
+                on
+                    ? "Windows 的语言、格式和地区会跟随出口，新打开的程序生效"
+                    : "已换回原来的语言、格式和地区，新打开的程序生效",
             );
         if (input.id === "follow-language")
             return setSwitch(
