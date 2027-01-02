@@ -423,9 +423,7 @@ export function bindSettings(next: Host) {
             return setSwitch(
                 input,
                 "set_follow_language",
-                on
-                    ? "语言会跟随出口，下次打开网页版、应用和终端时生效"
-                    : "语言不再跟随出口，下次打开网页版、应用和终端时生效",
+                on ? "语言会跟随出口，下次打开网页版和终端时生效" : "语言不再跟随出口，下次打开网页版和终端时生效",
             );
         if (input.id === "block-trackers")
             return setSwitch(

@@ -278,7 +278,7 @@ export interface Snapshot {
     ipapi_key_tail: string | null;
     browsers: BrowserEntry[];
     webrtc_guard: boolean;
-    /** 网页版、桌面应用和终端的语言跟随出口地区 */
+    /** 网页版和终端的语言跟随出口地区 */
     follow_language: boolean;
     /** 网页版拒绝广告和跟踪的域名 */
     block_trackers: boolean;

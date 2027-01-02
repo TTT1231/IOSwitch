@@ -1,4 +1,4 @@
-//! 语言跟随出口。桌面应用和终端启动时带上出口的语言；Windows 的语言只在用户要求时才改。
+//! 语言跟随出口。终端启动时带上出口的语言；Windows 的语言只在用户要求时才改。
 
 use std::{
     io,
@@ -109,18 +109,18 @@ impl Shared {
         let _ = self.restore_language(&mut lock(&self.language));
     }
 
-    /// 出口的语言，给桌面应用和终端用，返回前 Windows 的也改好。激活后几秒内还在查，等一会儿；
+    /// 出口的语言，给终端用，返回前 Windows 的也改好。激活后几秒内还在查，等一会儿；
     /// 没开「语言跟随出口」或查不到时为空
     pub(super) fn language(&self) -> Option<&'static str> {
-        let apps = self.language_apps.load(Ordering::SeqCst);
-        if !apps && !lock(&self.language).on {
+        let shells = self.language_shells.load(Ordering::SeqCst);
+        if !shells && !lock(&self.language).on {
             return None;
         }
         let run = self.run_id();
         let exit = lock(&self.inner).state.exit_ip?;
         let found = self.region(exit, &|| self.run_id() == run);
         self.follow_language();
-        found.and_then(|found| found.language).filter(|_| apps)
+        found.and_then(|found| found.language).filter(|_| shells)
     }
 
     /// 按出口定下的语言和时区。激活后几秒内还在查，等一会儿；查不到时为空
@@ -147,9 +147,9 @@ impl Shared {
 }
 
 impl Manager {
-    /// 桌面应用和终端的语言跟不跟随出口，下次打开时生效
+    /// 终端的语言跟不跟随出口，下次打开时生效
     pub fn follow_language(&self, on: bool) {
-        self.0.language_apps.store(on, Ordering::SeqCst);
+        self.0.language_shells.store(on, Ordering::SeqCst);
     }
 
     /// Windows 的语言跟不跟随出口。档案正在运行时马上改或复原

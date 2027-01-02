@@ -493,7 +493,7 @@ impl Core {
         })
     }
 
-    /// 网页版、桌面应用和终端的语言跟不跟随出口地区。下次打开时生效
+    /// 网页版和终端的语言跟不跟随出口地区。下次打开时生效
     pub fn set_follow_language(&self, on: bool) -> Result<(), String> {
         self.update(|saved| {
             saved.language_off = !on;

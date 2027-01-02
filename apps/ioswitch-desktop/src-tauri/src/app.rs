@@ -133,7 +133,7 @@ pub struct Snapshot {
     /// 网页版可以用的浏览器
     pub browsers: Vec<BrowserEntry>,
     pub webrtc_guard: bool,
-    /// 网页版、桌面应用和终端的语言跟随出口地区
+    /// 网页版和终端的语言跟随出口地区
     pub follow_language: bool,
     /// 网页版拒绝广告和跟踪的域名
     pub block_trackers: bool,
@@ -326,7 +326,7 @@ pub(crate) struct Saved {
     /// 关掉了网页版的 WebRTC 防护
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub webrtc_off: bool,
-    /// 网页版、桌面应用和终端的语言不跟随出口地区
+    /// 网页版和终端的语言不跟随出口地区
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub language_off: bool,
     /// 关掉了网页版的防广告跟踪

@@ -491,8 +491,8 @@ struct Shared {
     zone: Mutex<zone::Zone>,
     /// 同上
     language: Mutex<language::Language>,
-    /// 桌面应用和终端的语言跟随出口
-    language_apps: AtomicBool,
+    /// 终端的语言跟随出口
+    language_shells: AtomicBool,
 }
 
 struct Inner {
@@ -759,7 +759,7 @@ impl Manager {
             chrome_policy: AtomicBool::new(false),
             zone: Mutex::new(zone::Zone::default()),
             language: Mutex::default(),
-            language_apps: AtomicBool::new(true),
+            language_shells: AtomicBool::new(true),
         }))
     }
 
