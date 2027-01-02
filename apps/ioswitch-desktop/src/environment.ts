@@ -12,8 +12,10 @@ export interface Environment {
 }
 
 export function environment(snapshot: Snapshot): Environment {
-    const { manager, follow_language, follow_timezone, timezone_failed, timezone_matches } = snapshot;
-    if (!follow_language || !follow_timezone || timezone_failed) return { state: "off" };
+    const { manager, follow_language, follow_timezone, timezone_failed, timezone_matches, system_language_failed } =
+        snapshot;
+    // Windows 的语言由用户选，只看有没有改失败
+    if (!follow_language || !follow_timezone || timezone_failed || system_language_failed) return { state: "off" };
     if (manager.status !== "running") return { state: "idle" };
     if (timezone_matches === false)
         return {

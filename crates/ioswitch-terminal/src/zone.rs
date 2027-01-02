@@ -1,58 +1,31 @@
-//! 改 Windows 的时区。改之前先把原来的存进文件，IOSwitch 不管怎么没的都能复原：
-//!
-//! - 正常退出、停止档案：自己复原。
-//! - 崩溃、被强制结束：[`COMMAND`] `watch` 是另一个进程，发现桌面端没了就复原。
-//! - 断电、直接关机：RunOnce 在下次登录时复原；再打开 IOSwitch 时也会复原。
+//! 改 Windows 的时区，离开时复原，见 [`crate::keep`]。
 //!
 //! 中途用户自己改过时区的，不再动它。
 
-use std::{
-    cell::Cell,
-    ffi::{OsStr, OsString},
-    fs::{self, File},
-    io::{self, Read},
-    os::windows::{ffi::OsStrExt, process::CommandExt},
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::{Mutex, PoisonError, mpsc},
-    thread,
-    time::Duration,
-};
+use std::{cell::Cell, ffi::OsString, io, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::{
-    Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE,
-        SYSTEMTIME,
-    },
+    Foundation::{CloseHandle, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, SYSTEMTIME},
     Globalization::ucal_getWindowsTimeZoneID,
     Security::{
         AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
         TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     },
     System::{
-        Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW},
-        Threading::{CREATE_NO_WINDOW, GetCurrentProcess, OpenProcessToken},
+        Threading::{GetCurrentProcess, OpenProcessToken},
         Time::{
             DYNAMIC_TIME_ZONE_INFORMATION, EnumDynamicTimeZoneInformation, FileTimeToSystemTime,
             GetDynamicTimeZoneInformation, SetDynamicTimeZoneInformation, SystemTimeToFileTime,
             SystemTimeToTzSpecificLocalTimeEx, TIME_ZONE_ID_INVALID,
         },
     },
-    UI::WindowsAndMessaging::{
-        HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
-    },
 };
+
+use crate::keep::{self, Kind, Store, announce, wide};
 
 /// 桌面端程序的内部入口：`__zone watch|restore <文件>`
 pub const COMMAND: &str = "__zone";
-const RUN_ONCE: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
-const RUN_ONCE_NAME: &str = "IOSwitch 时区";
-
-fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
-    text.as_ref().encode_wide().chain(Some(0)).collect()
-}
-
 /// Windows 的时区设置
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Setting {
@@ -234,29 +207,6 @@ fn allow() -> io::Result<()> {
     }
 }
 
-/// 通知任务栏时钟和开着的程序。在别的线程里发：有窗口不响应时，不能一直等着它
-fn announce() {
-    let (sent, done) = mpsc::channel();
-    thread::spawn(move || {
-        let area = wide("intl");
-        let mut result = 0;
-        // SAFETY: 字符串以 0 结尾，在调用期间有效
-        unsafe {
-            SendMessageTimeoutW(
-                HWND_BROADCAST,
-                WM_SETTINGCHANGE,
-                0,
-                area.as_ptr() as isize,
-                SMTO_ABORTIFHUNG,
-                100,
-                &mut result,
-            )
-        };
-        let _ = sent.send(());
-    });
-    let _ = done.recv_timeout(Duration::from_secs(1));
-}
-
 /// `Asia/Tokyo` 换成 Windows 的名字，认不出时为空
 pub fn windows_key(name: &str) -> Option<String> {
     let id: Vec<u16> = name.encode_utf16().collect();
@@ -285,40 +235,40 @@ struct Record {
 
 /// 一台电脑的时区，和存着原来设置的文件
 pub struct Keeper {
-    file: PathBuf,
+    store: Store,
     clock: Box<dyn Clock>,
-    /// 桌面端程序，用来在自己没了以后复原。测试不设
-    program: Option<PathBuf>,
-    /// 守着的进程。它等着的管道一断就复原
-    watcher: Mutex<Option<Child>>,
 }
 
 impl Keeper {
+    /// `program` 是桌面端程序，用来在自己没了以后复原。测试不设
     pub fn new(file: PathBuf, clock: Box<dyn Clock>, program: Option<PathBuf>) -> Self {
+        let kind = Kind {
+            command: COMMAND,
+            run_once: "IOSwitch 时区",
+        };
         Self {
-            file,
+            store: Store::new(kind, file, program),
             clock,
-            program,
-            watcher: Mutex::new(None),
         }
     }
 
     /// 换成 `name` 这个时区，例如 `Asia/Tokyo`
     pub fn apply(&self, name: &str) -> io::Result<()> {
         let key = windows_key(name).ok_or(io::ErrorKind::NotFound)?;
-        let _lock = self.lock()?;
+        let _lock = self.store.lock()?;
         let now = self.clock.get()?;
         if now.key.is_empty() {
             // 不是 Windows 自带的时区，改了就换不回来
             return Err(io::ErrorKind::Unsupported.into());
         }
         let ours = self
-            .load()
+            .store
+            .load::<Record>()
             .filter(|record| record.applied.contains(&now.key));
         if now.key == key {
             return match ours {
                 Some(_) => Ok(()),
-                None => self.forget(),
+                None => self.store.forget(),
             };
         }
         let first = ours.is_none();
@@ -327,17 +277,17 @@ impl Keeper {
             applied: vec![],
         });
         record.applied.push(key.clone());
-        self.save(&record)?;
-        self.guard();
+        self.store.save(&record)?;
+        self.store.guard();
         let wanted = Setting { key, no_dst: false };
         if let Err(error) = self.clock.set(&wanted) {
             if first {
-                let _ = self.forget();
+                let _ = self.store.forget();
             }
             return Err(error);
         }
         record.applied = vec![wanted.key];
-        self.save(&record)
+        self.store.save(&record)
     }
 
     /// Windows 现在的时区是不是 `name`，读不到时为空
@@ -349,137 +299,31 @@ impl Keeper {
     /// 用户自己的时区。没有改过时为空
     pub fn original(&self) -> Option<Setting> {
         let now = self.clock.get().ok()?;
-        self.load()
+        self.store
+            .load::<Record>()
             .filter(|record| record.applied.contains(&now.key))
             .map(|record| record.original)
     }
 
     /// 换回原来的。没改过时什么也不做；失败时留着文件，下次再试
     pub fn restore(&self) -> io::Result<()> {
-        let _lock = self.lock()?;
-        if let Some(record) = self.load() {
+        let _lock = self.store.lock()?;
+        if let Some(record) = self.store.load::<Record>() {
             let now = self.clock.get()?;
             if record.applied.contains(&now.key) && now != record.original {
                 self.clock.set(&record.original)?;
             }
         }
-        self.forget()
+        self.store.forget()
     }
-
-    /// 桌面端和守着的进程可能同时动，排队来
-    fn lock(&self) -> io::Result<File> {
-        let file = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.file.with_extension("lock"))?;
-        file.lock()?;
-        Ok(file)
-    }
-
-    fn load(&self) -> Option<Record> {
-        serde_json::from_slice(&fs::read(&self.file).ok()?).ok()
-    }
-
-    /// 写一半断电也不能丢了原来的设置，先写到旁边再换上
-    fn save(&self, record: &Record) -> io::Result<()> {
-        let next = self.file.with_extension("tmp");
-        let file = File::create(&next)?;
-        serde_json::to_writer(&file, record)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(next, &self.file)
-    }
-
-    fn forget(&self) -> io::Result<()> {
-        match fs::remove_file(&self.file) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        if self.program.is_some() {
-            run_once(None)?;
-        }
-        // 管道断开，守着的进程发现没有要复原的就退出
-        self.watcher
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        Ok(())
-    }
-
-    /// 准备好自己没了以后怎么复原。没准备成也照常改：下次打开 IOSwitch 时还会复原
-    fn guard(&self) {
-        let Some(program) = &self.program else {
-            return;
-        };
-        let _ = run_once(Some(&format!(
-            "\"{}\" {COMMAND} restore \"{}\"",
-            program.display(),
-            self.file.display()
-        )));
-        let mut watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(child) = watcher.as_mut()
-            && matches!(child.try_wait(), Ok(None))
-        {
-            return;
-        }
-        *watcher = Command::new(program)
-            .args([OsStr::new(COMMAND), OsStr::new("watch")])
-            .arg(&self.file)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .ok();
-    }
-}
-
-/// 下次登录 Windows 时执行一次。给 `None` 就取消
-fn run_once(command: Option<&str>) -> io::Result<()> {
-    let (path, name) = (wide(RUN_ONCE), wide(RUN_ONCE_NAME));
-    // SAFETY: 字符串都以 0 结尾，长度按字节算
-    let code = unsafe {
-        match command.map(wide) {
-            Some(value) => RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                path.as_ptr(),
-                name.as_ptr(),
-                REG_SZ,
-                value.as_ptr().cast(),
-                size_of_val(value.as_slice()) as u32,
-            ),
-            None => RegDeleteKeyValueW(HKEY_CURRENT_USER, path.as_ptr(), name.as_ptr()),
-        }
-    };
-    match code {
-        ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
-        code => Err(io::Error::from_raw_os_error(code as i32)),
-    }
-}
-
-/// 等桌面端没了再复原。桌面端拿着管道的另一头，它怎么结束的都会断开
-fn watch(mut pipe: impl Read, keeper: &Keeper) -> io::Result<()> {
-    let _ = pipe.read_to_end(&mut vec![]);
-    keeper.restore()
 }
 
 /// 桌面端程序启动时先看是不是内部入口。是的话做完返回真，不打开窗口
 pub fn invoked(args: &[OsString]) -> bool {
-    let [command, action, file] = args else {
-        return false;
-    };
-    if command != COMMAND {
-        return false;
-    }
-    let program = std::env::current_exe().ok();
-    let keeper = Keeper::new(Path::new(file).into(), Box::new(System), program);
-    let _ = match action.to_str() {
-        Some("watch") => watch(io::stdin(), &keeper),
-        Some("restore") => keeper.restore(),
-        _ => Ok(()),
-    };
-    true
+    keep::invoked(args, COMMAND, |file| {
+        let program = std::env::current_exe().ok();
+        Keeper::new(file.into(), Box::new(System), program).restore()
+    })
 }
 
 #[cfg(test)]
@@ -510,9 +354,16 @@ mod tests {
         let summer = 1_782_928_800_000;
         assert_eq!(new_york.day_and_hour(summer).1, 14);
     }
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+    use std::{
+        fs,
+        path::Path,
+        process::Command,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+        time::Duration,
     };
 
     const HOME: &str = "Taipei Standard Time";
@@ -643,7 +494,7 @@ mod tests {
         clock.keeper(&dir.file()).apply("Asia/Tokyo").unwrap();
         let (reader, writer) = io::pipe().unwrap();
         let other = clock.keeper(&dir.file());
-        let watcher = thread::spawn(move || watch(reader, &other));
+        let watcher = thread::spawn(move || keep::watch(reader, || other.restore()));
         thread::sleep(Duration::from_millis(100));
         assert_eq!(clock.key(), "Tokyo Standard Time");
         drop(writer);
@@ -654,7 +505,7 @@ mod tests {
             original: clock.get().unwrap(),
             applied: vec!["Tokyo Standard Time".into(), "Korea Standard Time".into()],
         };
-        clock.keeper(&dir.file()).save(&half).unwrap();
+        clock.keeper(&dir.file()).store.save(&half).unwrap();
         clock.choose("Tokyo Standard Time");
         clock.keeper(&dir.file()).restore().unwrap();
         assert_eq!(clock.key(), HOME);

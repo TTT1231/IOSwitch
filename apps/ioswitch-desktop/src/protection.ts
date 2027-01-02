@@ -222,6 +222,7 @@ function switches(key: string, snapshot: Snapshot): string[] {
         ...(snapshot.follow_timezone && !snapshot.timezone_failed && snapshot.timezone_matches !== false
             ? []
             : ["set_follow_timezone"]),
+        ...(snapshot.system_language_failed ? ["set_follow_system_language"] : []),
     ];
 }
 

@@ -13,16 +13,18 @@ function state(changes: Record<string, unknown> = {}, webs: unknown[] = [], stat
         follow_timezone: true,
         timezone_failed: false,
         timezone_matches: true,
+        system_language_failed: false,
         ...changes,
     };
     const found = environment(snapshot as unknown as Snapshot);
     return [found.state, found.note, found.fixable && "能点"].filter(Boolean).join(" ");
 }
 
-test("开关关着或时区没改成，算没有开启", () => {
+test("开关关着，时区或系统语言没改成，算没有开启", () => {
     assert.equal(state({ follow_language: false }), "off");
     assert.equal(state({ follow_timezone: false, timezone_matches: null }), "off");
     assert.equal(state({ timezone_failed: true, timezone_matches: false }), "off");
+    assert.equal(state({ system_language_failed: true }), "off");
 });
 
 test("实际结果不一致时不算已开启，只有时区能点一下改好", () => {

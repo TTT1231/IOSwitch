@@ -38,7 +38,7 @@ use crate::{
     cli, lan, links,
     network::{
         self, App, Manager, Profile, Settings, State as NetworkState, Status, Traffic, clash,
-        journal, latency, reason::Reason, zone::changed,
+        journal, language, latency, reason::Reason, zone::changed,
     },
     notice::Board,
     outside::Outside,
@@ -135,7 +135,7 @@ pub struct Snapshot {
     /// 网页版可以用的浏览器
     pub browsers: Vec<BrowserEntry>,
     pub webrtc_guard: bool,
-    /// 网页版的语言跟随出口地区
+    /// 网页版和终端的语言跟随出口地区
     pub follow_language: bool,
     /// 网页版拒绝广告和跟踪的域名
     pub block_trackers: bool,
@@ -144,6 +144,9 @@ pub struct Snapshot {
     pub timezone_failed: bool,
     /// Windows 现在的时区和出口的一不一样，还不知道出口的时区时为空
     pub timezone_matches: Option<bool>,
+    /// Windows 的语言跟随出口，`system_language_failed` 是没能改
+    pub follow_system_language: bool,
+    pub system_language_failed: bool,
     /// 浏览器数据的存放位置，`browsers_moved` 是用户自己选的
     pub browsers_dir: String,
     pub browsers_moved: bool,
@@ -327,7 +330,7 @@ pub(crate) struct Saved {
     /// 关掉了网页版的 WebRTC 防护
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub webrtc_off: bool,
-    /// 网页版的语言不跟随出口地区
+    /// 网页版和终端的语言不跟随出口地区
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub language_off: bool,
     /// 关掉了网页版的防广告跟踪
@@ -336,6 +339,9 @@ pub(crate) struct Saved {
     /// Windows 的时区不跟随出口
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub timezone_off: bool,
+    /// Windows 的语言跟随出口。会影响所有程序，用户打开才改
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub system_language: bool,
     /// 不拦从外面打开的 ChatGPT
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chatgpt_free: bool,
@@ -664,6 +670,11 @@ impl Core {
                 Box::new(ioswitch_terminal::zone::System),
                 std::env::current_exe().ok(),
             )));
+            settings.language = Some(Arc::new(ioswitch_terminal::language::Keeper::new(
+                data_dir.join("language.json"),
+                Box::new(ioswitch_terminal::language::System),
+                std::env::current_exe().ok(),
+            )));
             settings.desktop.guard = network::Guard::Store;
             settings.antigravity.guard = network::Guard::Antigravity;
             settings.claude.guard = network::Guard::Claude;
@@ -785,7 +796,16 @@ impl Core {
             let restored = changed("timezone_restored", "previous_run", &restored);
             settings.log.record(restored);
         }
+        if let Some(keeper) = &settings.language
+            && keeper.pending()
+        {
+            let restored = keeper.restore();
+            let name = "language_restored";
+            let restored = language::changed(keeper, name, "previous_run", &restored);
+            settings.log.record(restored);
+        }
         let follow_timezone = !saved.timezone_off;
+        let (follow_language, system_language) = (!saved.language_off, saved.system_language);
         let block_trackers = !saved.trackers_off;
         let trusted = saved.trusted.iter().map(|own| own.net).collect();
         let core = Arc::new(Self {
@@ -835,6 +855,8 @@ impl Core {
         let _ = core.manager.set_block_trackers(block_trackers);
         let _ = core.manager.set_trusted(trusted);
         let _ = core.manager.follow_timezone(follow_timezone);
+        core.manager.follow_language(follow_language);
+        let _ = core.manager.follow_system_language(system_language);
         core.sweep_accounts();
         // 账号的登录就在里面。文件很多，平时只看一眼，真有别的账户能读才在后台逐个收回
         crate::private::evict(&core.browsers_root(&lock(&core.inner).saved));
@@ -912,6 +934,8 @@ impl Core {
             follow_timezone: !inner.saved.timezone_off,
             timezone_failed: self.manager.timezone_failed(),
             timezone_matches: self.manager.timezone_matches(),
+            follow_system_language: inner.saved.system_language,
+            system_language_failed: self.manager.system_language_failed(),
             browsers_dir: self.browsers_root(&inner.saved).display().to_string(),
             browsers_moved: inner.saved.browsers_dir.is_some(),
             web_failures: inner.web_failures.clone(),
@@ -952,6 +976,21 @@ impl Core {
         }
         lock(&self.inner).edit(&self.profiles_file, |saved| {
             saved.timezone_off = !on;
+            Ok(())
+        })
+    }
+
+    /// Windows 的语言跟不跟随出口。没改成就保持原样
+    pub fn set_follow_system_language(&self, on: bool) -> Result<(), String> {
+        if self.manager.follow_system_language(on).is_err() {
+            // 本来就开着的是重试，仍然开着，界面继续提示没改成
+            if on && !lock(&self.inner).saved.system_language {
+                let _ = self.manager.follow_system_language(false);
+            }
+            return Err("没能改 Windows 的语言，请重试".into());
+        }
+        lock(&self.inner).edit(&self.profiles_file, |saved| {
+            saved.system_language = on;
             Ok(())
         })
     }
@@ -2034,6 +2073,14 @@ pub fn quit(app: tauri::AppHandle, core: State<'_, Arc<Core>>, remember: bool) {
 #[tauri::command]
 pub async fn set_follow_timezone(core: State<'_, Arc<Core>>, on: bool) -> Result<(), String> {
     blocking(core, move |core| core.set_follow_timezone(on)).await
+}
+
+#[tauri::command]
+pub async fn set_follow_system_language(
+    core: State<'_, Arc<Core>>,
+    on: bool,
+) -> Result<(), String> {
+    blocking(core, move |core| core.set_follow_system_language(on)).await
 }
 
 #[tauri::command]
