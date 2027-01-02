@@ -71,6 +71,7 @@ fn settings(old: &Saved, new: &Saved, all: &mut Vec<Event>) {
     let switches = |saved: &Saved| {
         [
             ("follow_timezone", !saved.timezone_off),
+            ("follow_system_language", saved.system_language),
             ("follow_language", !saved.language_off),
             ("confirm_quit", !saved.quiet_quit),
         ]
@@ -241,6 +242,7 @@ mod tests {
         let mut new = old.clone();
         new.current = Some("1767-1".into());
         new.timezone_off = true;
+        new.system_language = true;
         new.ipapi_key = Some("private-key".into());
         new.browsers_dir = Some(r"D:\private".into());
         let first = &mut new.profiles[0];
@@ -256,6 +258,7 @@ mod tests {
         for expected in [
             "current_profile",
             "follow_timezone",
+            "follow_system_language",
             "ipapi_key_filled",
             "accounts_dir",
             "\"line\"",

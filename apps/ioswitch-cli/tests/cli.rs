@@ -253,6 +253,7 @@ fn prepared() -> Reply {
         proxy_port: PORT,
         marker: protocol::marker("p1", "r1"),
         timezone: Some("Asia/Tokyo".into()),
+        language: Some("ja-JP".into()),
         codex: r"C:\账号\.codex".into(),
         claude: r"C:\账号\.claude".into(),
         later: None,
