@@ -190,7 +190,13 @@ fn clicked(terminals: &[Arc<Terminal>]) -> Option<Arc<Terminal>> {
     (pressed(VK_CONTROL) && opens).then(|| terminal.clone())
 }
 
-fn owner(window: isize) -> u32 {
+/// 是 Windows Terminal 里受管终端的窗口
+pub(super) fn managed(window: isize) -> bool {
+    let watched = lock(&WATCHED);
+    watched.terminals.iter().any(|item| item.shows_in(window))
+}
+
+pub(super) fn owner(window: isize) -> u32 {
     let mut pid = 0;
     // SAFETY: 输出指针有效，窗口已经关闭时返回 0
     unsafe { GetWindowThreadProcessId(window as HWND, &mut pid) };
