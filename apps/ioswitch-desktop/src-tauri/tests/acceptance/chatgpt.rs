@@ -285,6 +285,7 @@ fn chatgpt_opened_outside_is_stopped() {
 /// 点没登录的窗口里的登录按钮
 pub const SIGN_IN: &str = r#"
 param([int]$Id)
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $A=[Windows.Automation.AutomationElement]; $T=[Windows.Automation.TreeScope]
 $mine=New-Object Windows.Automation.PropertyCondition($A::ProcessIdProperty,$Id)
@@ -294,15 +295,64 @@ while((Get-Date) -lt $end){
   foreach($window in $A::RootElement.FindAll($T::Children,$mine)){
     foreach($found in $window.FindAll($T::Descendants,$button)){
       if($found.Current.Name -match 'sign in|log in|登录'){
+        $found.Current.Name
         $found.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); exit 0 } } }
   Start-Sleep -Milliseconds 500 }
-[Console]::OutputEncoding=[Text.Encoding]::UTF8
 foreach($window in $A::RootElement.FindAll($T::Children,$mine)){
   foreach($found in $window.FindAll($T::Descendants,[Windows.Automation.Condition]::TrueCondition)){ $found.Current.Name } }
 exit 1
 "#;
 
-/// 真的 ChatGPT，没登录：同时开两个，登录页用账号自己的浏览器经档案打开，再点回到原窗口，停止时正常退出
+/// 点登录前后各看一次，登录页没打开时说明停在哪：点了哪个按钮，新启动了哪些程序，窗口在问什么。
+/// 网址只写主机名，后面带着一次性的登录参数
+pub struct Clues(Vec<u32>);
+
+impl Clues {
+    pub fn new() -> Self {
+        Self(
+            processes()
+                .processes()
+                .keys()
+                .map(|pid| pid.as_u32())
+                .collect(),
+        )
+    }
+
+    pub fn show(&self, core: &Core, world: &World, clicked: &str) {
+        eprintln!("点了「{}」", clicked.trim());
+        eprintln!(
+            "默认浏览器 {:?}",
+            ioswitch_terminal::links::default_browser()
+        );
+        let shot = core.snapshot();
+        let asked = shot.link.map(|link| link.host);
+        let web: Vec<_> = shot.manager.web.iter().map(|web| web.open).collect();
+        let failures: Vec<_> = shot.web_failures.iter().map(|item| &item.message).collect();
+        eprintln!("等用户选账号 {asked:?}，账号的浏览器 {web:?}，没打开 {failures:?}");
+        eprintln!("经档案访问过 {}", world.control("")["socks"]);
+        let all = processes();
+        for (pid, process) in all.processes() {
+            if self.0.contains(&pid.as_u32()) {
+                continue;
+            }
+            let args = process.cmd().iter().map(|arg| arg.to_string_lossy());
+            let hosts: Vec<_> = args
+                .filter_map(|arg| ioswitch_terminal::links::host(&arg).map(str::to_owned))
+                .collect();
+            let parent = process.parent().and_then(|pid| all.process(pid));
+            let marked = Process::open_query(pid.as_u32()).and_then(|own| fence::marked(&own));
+            eprintln!(
+                "新程序 {:?}，由 {:?} 启动，标记 {:?}，网址 {hosts:?}，窗口 {:?}",
+                process.name(),
+                parent.map(|parent| parent.name()),
+                marked.ok(),
+                super::browser::titles(pid.as_u32())
+            );
+        }
+    }
+}
+
+/// 真的 ChatGPT，没登录：同时开两个，登录页用账号自己的浏览器经档案打开，都不在本机查域名，再点回到原窗口，停止时正常退出
 #[test]
 #[ignore = "要装 ChatGPT，会弹出两个窗口"]
 fn chatgpt_real_signs_in_through_the_account_browser() {
@@ -310,6 +360,7 @@ fn chatgpt_real_signs_in_through_the_account_browser() {
     let core = &apps.core;
     core.set_webrtc_guard(false).unwrap();
     let (a, b) = (apps.add("一号"), apps.add("二号"));
+    let lookups = super::dns::Watch::new(&["openai.com", "chatgpt.com", "oaistatic.com"]);
     core.open_desktop(&a).unwrap();
     core.open_desktop(&b).unwrap();
     let roots = [&a, &b].map(|id| apps.roots(id));
@@ -318,6 +369,7 @@ fn chatgpt_real_signs_in_through_the_account_browser() {
     core.open_desktop(&a).unwrap();
     let script = apps.world.dir.join("sign-in.ps1");
     fs::write(&script, format!("\u{feff}{SIGN_IN}")).unwrap();
+    let clues = Clues::new();
     let clicked = Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
@@ -329,15 +381,12 @@ fn chatgpt_real_signs_in_through_the_account_browser() {
         clicked.status.success(),
         "没有找到登录按钮，窗口上是：{names}"
     );
-    assert!(
-        wait_long(|| apps.world.saw("socks", "auth.openai.com")),
-        "登录页没有经档案打开：{:?}",
-        core.snapshot()
-            .web_failures
-            .iter()
-            .map(|item| &item.message)
-            .collect::<Vec<_>>()
-    );
+    let opened = wait_long(|| apps.world.saw("socks", "auth.openai.com"));
+    if !opened {
+        clues.show(core, &apps.world, &names);
+    }
+    lookups.assert_none();
+    assert!(opened, "登录页没有经档案打开");
     let web = core.snapshot().manager.web;
     assert!(web.len() == 1 && web[0].account == a && web[0].open);
 
