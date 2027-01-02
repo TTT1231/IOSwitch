@@ -5,6 +5,7 @@ mod alert;
 mod antigravity;
 pub(crate) mod blocked;
 mod browser;
+mod chooser;
 pub mod clash;
 mod claude;
 mod codex;
@@ -48,6 +49,7 @@ use std::{
 
 pub use alert::{Alarm, Alert, Cause};
 pub use browser::{Launch as BrowserLaunch, WebState};
+pub(crate) use chooser::Choosers;
 use clash::Download;
 pub(crate) use config::WEB_HOST;
 pub use config::render;
