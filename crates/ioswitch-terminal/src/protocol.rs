@@ -259,6 +259,8 @@ pub struct Prepared {
     pub marker: String,
     /// 节点所在的时区，写进子 Shell 的 `TZ`
     pub timezone: Option<String>,
+    /// 节点所在国家的语言，例如 `en-US`，写进子 Shell 的 `LANG`
+    pub language: Option<String>,
     /// 默认 CLI 账号的 Codex 数据目录，写进子 Shell 的 `CODEX_HOME`，给不经过 `cli/codex` 的用。
     /// 没有默认账号时是一个不存在的目录
     pub codex: PathBuf,

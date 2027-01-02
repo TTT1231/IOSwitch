@@ -50,7 +50,7 @@ fn serve(core: &Arc<app::Core>) -> Option<ipc::Server> {
 
 pub fn run() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if ioswitch_terminal::zone::invoked(&args) {
+    if ioswitch_terminal::zone::invoked(&args) || ioswitch_terminal::language::invoked(&args) {
         return;
     }
     // 管理员确认后另起的这个只管安装，不打开窗口，也不碰正在运行的
@@ -122,6 +122,7 @@ pub fn run() {
             app::quit,
             app::set_confirm_quit,
             app::set_follow_timezone,
+            app::set_follow_system_language,
             app::set_ipapi_key,
             app::clear_ipapi_key,
             app::open_ipapi_signup,

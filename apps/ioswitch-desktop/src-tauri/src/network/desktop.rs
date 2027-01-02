@@ -272,8 +272,9 @@ impl Shared {
         self.check_fence()?;
         self.confirm_exit()?;
         self.check_node(launch.platform, &|| ticket.current())?;
-        // 它启动时读 Windows 的时区，要先改好
+        // 它启动时读 Windows 的时区和语言，要先改好
         self.follow_zone();
+        self.follow_language();
         let (link, at_home) = (launch.link.clone(), launch.at_home.clone());
         let (remote, program) = (launch.remote.clone(), launch.program.clone());
         let claude = launch.platform == Platform::Claude;
