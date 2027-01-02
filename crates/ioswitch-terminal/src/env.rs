@@ -227,13 +227,18 @@ pub(crate) fn value<'a>(env: &'a [(OsString, OsString)], name: &str) -> &'a OsSt
         .map_or(OsStr::new(""), |(_, value)| value)
 }
 
-/// 加上几个变量，同名的换掉
+/// 加上几个变量，同名的换掉。空的 `TZ` 是清掉它：留一个空的，Git Bash 会当成 UTC
 pub fn overlay(env: &mut Vec<(OsString, OsString)>, extra: &[(String, String)]) {
     env.retain(|(key, _)| {
         let key = key.to_string_lossy();
         !extra.iter().any(|(name, _)| key.eq_ignore_ascii_case(name))
     });
-    env.extend(extra.iter().map(|(key, value)| (key.into(), value.into())));
+    env.extend(
+        extra
+            .iter()
+            .filter(|(key, value)| key != "TZ" || !value.is_empty())
+            .map(|(key, value)| (key.into(), value.into())),
+    );
 }
 
 /// 已有的代理设置和档案代理比较的结果

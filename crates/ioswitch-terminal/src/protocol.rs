@@ -257,7 +257,7 @@ pub struct Prepared {
     pub proxy_port: u16,
     /// 写进子 Shell 的来源标记
     pub marker: String,
-    /// 节点所在的时区，写进子 Shell 的 `TZ`
+    /// 子 Shell 的 `TZ`，空的是清掉，没有时不动
     pub timezone: Option<String>,
     /// 默认 CLI 账号的 Codex 数据目录，写进子 Shell 的 `CODEX_HOME`，给不经过 `cli/codex` 的用。
     /// 没有默认账号时是一个不存在的目录
