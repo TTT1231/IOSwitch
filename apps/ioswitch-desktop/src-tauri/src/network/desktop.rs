@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ioswitch_log::Operation;
 use ioswitch_terminal::{
     claude, cowork, env, links,
     process::{Process, Suspended, same_file, spawn_app},
@@ -26,7 +27,7 @@ use serde::Serialize;
 
 use super::{
     Endpoint, Error, Kind, Linker, RunningApp, Shared, Stage, Status, browser, instance::Ticket,
-    lock, next_instance, policy, process::Job, profile_env,
+    lifecycle::Tag, lock, next_instance, policy, process::Job, profile_env,
 };
 use crate::{accounts::Platform, browser::window};
 
@@ -259,8 +260,8 @@ fn args(launch: &Launch, proxy_port: u16) -> Vec<OsString> {
 }
 
 impl Shared {
-    pub(super) fn open_desktop(self: &Arc<Self>, launch: &Launch) -> Result<(), Error> {
-        let (ticket, at) = match self.reserve_desktop(launch)? {
+    pub(super) fn open_desktop(self: &Arc<Self>, launch: &Launch, tag: &Tag) -> Result<(), Error> {
+        let (ticket, at) = match self.reserve_desktop(launch, tag)? {
             Reserved::New(ticket, at) => (ticket, at),
             Reserved::Open(job, at) => return self.show_desktop(launch, &job, at),
             Reserved::Busy => return Ok(()),
@@ -341,7 +342,7 @@ impl Shared {
         Ok(())
     }
 
-    fn reserve_desktop(&self, launch: &Launch) -> Result<Reserved<'_>, Error> {
+    fn reserve_desktop(&self, launch: &Launch, tag: &Tag) -> Result<Reserved<'_>, Error> {
         let _flow = lock(&self.flow);
         let mut inner = lock(&self.inner);
         let running = inner.state.status == Status::Running;
@@ -370,6 +371,7 @@ impl Shared {
         session.fenced = true;
         session.children.push(RunningApp {
             id,
+            tag: tag.within(&session.profile),
             name: format!("{} {}", launch.label, launch.app),
             kind: Kind::Desktop,
             stage: Stage::Starting,
@@ -440,7 +442,7 @@ impl Shared {
         let shared: Weak<Self> = Arc::downgrade(self);
         let (run, id, job) = (ticket.run.clone(), ticket.id, ticket.job());
         thread::spawn(move || {
-            let mut update: Option<Instant> = None;
+            let (mut update, mut updated): (Option<Instant>, bool) = (None, false);
             let (mut look, mut bare) = (Instant::now(), false);
             loop {
                 thread::sleep(WATCH);
@@ -470,8 +472,9 @@ impl Shared {
                         let gone = !shared.settings.claude_guarded();
                         // 关掉会丢没保存的内容，连续两次都没有才算数
                         if gone && bare {
+                            let _operation = Operation::new("background").enter();
                             job.stop();
-                            shared.forget_app(&run, id);
+                            shared.forget_app(&run, id, "claude_guard_lost");
                             return tell();
                         }
                         bare = gone;
@@ -480,9 +483,13 @@ impl Shared {
                 }
                 // 用户点了更新：它先启动安装程序再退出。装到一半结束掉，它就打不开了
                 let end = *update.get_or_insert_with(|| Instant::now() + UPDATE);
-                if !updating(&job) || Instant::now() >= end {
-                    return shared.forget_app(&run, id);
+                if updating(&job) && Instant::now() < end {
+                    updated = true;
+                    continue;
                 }
+                let _operation = Operation::new("background").enter();
+                let why = if updated { "app_updated" } else { "exited" };
+                return shared.forget_app(&run, id, why);
             }
         });
     }
@@ -506,7 +513,7 @@ impl Shared {
         if stage == Stage::Running {
             quit(&[job], self.settings.desktop.close);
         }
-        self.forget_app(&run, id);
+        self.forget_app(&run, id, "closed_by_ioswitch");
     }
 }
 

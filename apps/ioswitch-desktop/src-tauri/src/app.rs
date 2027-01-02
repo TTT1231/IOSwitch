@@ -1,5 +1,7 @@
 //! 桌面应用的档案管理和前端调用的 Tauri 命令。
 
+mod changes;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
@@ -16,7 +18,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use ioswitch_log::{Level, Log, Options, Outcome, Running, Value};
+use ioswitch_log::{Level, Log, Operation, Options, Outcome, Running, Value};
 use ioswitch_terminal::{
     erase, fence,
     process::{Refused, current_elevated},
@@ -1332,10 +1334,20 @@ impl Core {
 
     /// 打开软件后启动上次使用的档案。只启动激活过的，失败时页面显示原因并可重试
     pub fn resume(self: &Arc<Self>) {
+        let _operation = Operation::new("startup").enter();
         let target = lock(&self.inner).saved.resumable().cloned();
         if let Some(profile) = target
             && let Err(error) = self.start(&profile.id, None)
         {
+            let failed = journal::runtime(
+                Level::Warn,
+                "profile",
+                "profile_not_resumed",
+                "The last used profile could not be started when IOSwitch opened",
+            );
+            let failed = Reason::of(&error).describe(journal::of(failed, &profile.id));
+            let log = &self.manager.settings().log;
+            log.record(failed.outcome(Outcome::Failed));
             self.manager.report_failure(&profile.name, error);
         }
         lock(&self.inner).resuming = false;
@@ -1409,6 +1421,7 @@ impl Core {
                 .get(&key)
                 .filter(|exit| Some(&exit.print) == print.as_ref())
                 .map(|exit| exit.ip),
+            proxy: Some(target.proxy.clone()),
         };
         self.note_open_web(id, line.is_some(), saved.current.as_deref() == Some(id));
         self.manager
@@ -1488,6 +1501,7 @@ impl Core {
     }
 
     pub fn shutdown(&self) {
+        let _operation = Operation::new("quit").enter();
         self.stop_measuring();
         self.record_exit();
         self.manager.shutdown();
@@ -1524,10 +1538,16 @@ impl Core {
                 log.record(event(Level::Debug).outcome(Outcome::Success));
             }
             Ok(_) => log.record(event(Level::Info).outcome(Outcome::Success)),
-            // 网速每秒问一次，档案停着时一直不成
             Err(message) => {
-                let failed = Reason::of(message).describe(event(Level::Warn));
-                log.repeat(failed.outcome(Outcome::Failed));
+                let reason = Reason::of(message);
+                // 网速每秒问一次，档案停着时一直不成，不算问题
+                let usual = QUIET.contains(&command) && reason.code == "no_profile";
+                let level = if usual { Level::Debug } else { Level::Warn };
+                let failed = reason.describe(event(level)).outcome(Outcome::Failed);
+                match usual {
+                    true => log.record(failed),
+                    false => log.repeat(failed),
+                }
             }
         }
     }
@@ -1611,6 +1631,9 @@ impl Inner {
                 let changed = changed.detail("protection", new.0).detail("on", new.1);
                 self.log.record(changed);
             }
+        }
+        for changed in changes::between(&self.saved, &saved) {
+            self.log.record(changed);
         }
         self.saved = saved;
         Ok(result)
@@ -1842,6 +1865,7 @@ where
 {
     let core = core.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = Operation::new("window").enter();
         let began = Instant::now();
         let result = run(&core);
         core.note(command_of(std::any::type_name::<F>()), began, &result);
@@ -1857,6 +1881,7 @@ pub(crate) fn noted<T>(
     command: &'static str,
     run: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
+    let _operation = Operation::new("window").enter();
     let began = Instant::now();
     let result = run();
     core.note(command, began, &result);

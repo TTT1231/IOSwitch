@@ -164,6 +164,9 @@ fn direct(outside: impl Fn(IpAddr) -> bool) -> io::Result<Vec<Direct>> {
     Ok(found.collect())
 }
 
+/// 给进程号和事件，补上它属于哪个应用
+pub(super) type About<'a> = &'a dyn Fn(u32, Event) -> Event;
+
 /// 记过的泄露
 pub(super) struct Leaks {
     seen: HashSet<Connection>,
@@ -178,15 +181,15 @@ impl Leaks {
         }
     }
 
-    /// 看一次，有就写下来。返回现在有没有
-    pub fn look(&mut self, log: &Log) -> bool {
+    /// 看一次，有就写下来。返回现在有没有。`about` 补上这个进程属于哪个应用
+    pub fn look(&mut self, log: &Log, about: About<'_>) -> bool {
         // 读不了连接表时什么也说明不了
         let found = direct(|ip| outside(ip) && !own(ip)).unwrap_or_default();
-        self.tell(log, &found);
+        self.tell(log, &found, about);
         !found.is_empty()
     }
 
-    fn tell(&mut self, log: &Log, found: &[Direct]) {
+    fn tell(&mut self, log: &Log, found: &[Direct], about: About<'_>) {
         if self.seen.len() > SEEN {
             self.seen.clear();
         }
@@ -195,7 +198,7 @@ impl Leaks {
                 continue;
             }
             let first = self.seen.len() == 1;
-            let event = self.event(direct);
+            let event = about(direct.connection.pid, self.event(direct));
             match first {
                 true => {
                     log.incident(event);
@@ -206,14 +209,15 @@ impl Leaks {
     }
 
     /// 断网保护失效，受管的程序还开着，马上要全部关掉。再看最后一次：没抓到连接的算疑似
-    pub fn lost(&mut self, log: &Log, problem: &Problem) {
+    /// `affected` 是开着的应用
+    pub fn lost(&mut self, log: &Log, problem: &Problem, affected: Value, about: About<'_>) {
         let cause = match problem {
             Problem::Missing => "rules_missing",
             Problem::Open => "direct_connection_possible",
             // 查不了规则，不等于没拦住
             Problem::Failed(_) | Problem::Unfinished => return,
         };
-        if self.look(log) {
+        if self.look(log, about) {
             return;
         }
         let suspected = journal::security(
@@ -223,10 +227,15 @@ impl Leaks {
             "Managed apps were open while the network fence was not effective, \
              but no direct connection was observed",
         );
-        log.record(suspected.safety(Safety::SuspectedLeak).code(cause));
+        log.record(
+            suspected
+                .safety(Safety::SuspectedLeak)
+                .code(cause)
+                .detail("affected", affected),
+        );
     }
 
-    /// 是哪个档案的说不准：换档案后，`ioswitch -c` 的子 Shell 还开着
+    /// 不在哪个应用里的说不准是哪个档案的：换档案后，`ioswitch -c` 的子 Shell 还开着
     fn event(&mut self, direct: &Direct) -> Event {
         let Connection { pid, peer, .. } = direct.connection;
         let program = direct.program.as_deref().map(Value::program);
@@ -317,15 +326,16 @@ mod tests {
             .filter(|it| it.connection.peer.port() == port)
             .collect();
         // 一直连着的只说一次
-        leaks.tell(&log, &all);
-        leaks.tell(&log, &all);
+        let about = |_, event| event;
+        leaks.tell(&log, &all, &about);
+        leaks.tell(&log, &all, &about);
         drop(held);
         marked.process.kill(1);
         let _ = plain.kill();
         let _ = plain.wait();
         // 没有连着外网的了，只能算疑似；查不了规则的什么也不算
-        leaks.lost(&log, &Problem::Missing);
-        leaks.lost(&log, &Problem::Unfinished);
+        leaks.lost(&log, &Problem::Missing, Value::list([]), &about);
+        leaks.lost(&log, &Problem::Unfinished, Value::list([]), &about);
         assert!(log.close(Duration::from_secs(10)));
         let files = fs::read_dir(dir.join("security")).unwrap();
         let text: String = files

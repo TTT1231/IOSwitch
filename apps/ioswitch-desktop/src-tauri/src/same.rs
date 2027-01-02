@@ -5,6 +5,8 @@
 
 use std::{sync::Arc, thread, time::Duration};
 
+use ioswitch_log::Operation;
+
 use crate::{
     accounts::{Account, Failed, Platform},
     app::{Core, lock},
@@ -90,6 +92,7 @@ impl Core {
             }
             let (who, account) = new;
             if let Some((other, _)) = seen.iter().find(|(_, known)| *known == who) {
+                let _operation = Operation::new("background").enter();
                 self.close_desktop(&account.id);
                 self.report_failure(Failed::Same, account.id, with(other));
                 self.show();

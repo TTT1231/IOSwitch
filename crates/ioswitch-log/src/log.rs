@@ -345,6 +345,8 @@ impl Log {
             repeat.last = event.at;
             if repeat.count == 0 {
                 repeat.first = event;
+            } else {
+                repeat.first.merge(&event);
             }
             repeat.count += times;
             return;
@@ -600,6 +602,7 @@ mod tests {
     use serde_json::Value as Json;
 
     use super::*;
+    use crate::Operation;
 
     const LONG: Duration = Duration::from_secs(20);
 
@@ -656,10 +659,11 @@ mod tests {
     fn events_of_one_operation_can_be_put_back_together() {
         let dir = Dir::new();
         let log = Log::start(dir.options());
-        let operation = Id::random();
-        log.record(event(Level::Info, "begin").operation(&operation));
-        log.record(event(Level::Info, "other"));
-        log.record(event(Level::Error, "end").operation(&operation));
+        let operation = Operation::new("window");
+        for (step, name) in [(true, "begin"), (false, "other"), (true, "end")] {
+            let _step = step.then(|| operation.enter());
+            log.record(event(Level::Info, name));
+        }
         assert!(log.close(LONG));
         log.record(event(Level::Error, "late"));
         let mut lines = dir.read(Category::Network);
@@ -671,8 +675,27 @@ mod tests {
         );
         let sequences: Vec<_> = lines.iter().map(|it| it["sequence"].as_u64()).collect();
         assert_eq!(sequences, [Some(1), Some(2), Some(3)]);
-        lines.retain(|line| line["operation_id"] == operation.as_str());
+        assert!(lines[1].get("operation_id").is_none() && lines[1].get("trigger").is_none());
+        lines.retain(|line| line["operation_id"] == operation.id.as_str());
         assert_eq!(names(&lines), ["begin", "end"]);
+        assert!(lines.iter().all(|line| line["trigger"] == "window"));
+    }
+
+    /// 在不同的操作里反复出现的照样合起来，只是说不出是哪一次
+    #[test]
+    fn repeats_from_different_operations_are_merged() {
+        let dir = Dir::new();
+        let log = Log::start(dir.options());
+        for _ in 0..5 {
+            let _step = Operation::new("window").enter();
+            log.repeat(event(Level::Warn, "failed"));
+        }
+        assert!(log.close(LONG));
+        let lines = dir.read(Category::Network);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0]["operation_id"].is_string());
+        assert_eq!(lines[1]["observed_count"], 4);
+        assert!(lines[1].get("operation_id").is_none());
     }
 
     #[test]

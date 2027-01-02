@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ioswitch_log::{Event, Id, Level};
+use ioswitch_log::{Event, Id, Level, Operation, Value};
 use ioswitch_terminal::{
     links,
     process::{Suspended, spawn_detached},
@@ -30,7 +30,9 @@ use super::{
     Error, Kind, ManagedChild, RunningApp, Shared, Stage, Status, desktop,
     instance::Ticket,
     ipcheck::IpCheck,
-    journal, lock, next_instance,
+    journal,
+    lifecycle::Tag,
+    lock, next_instance,
     process::{self, Job},
     profile_env,
 };
@@ -199,10 +201,10 @@ fn about(launch: &Launch, event: Event) -> Event {
 }
 
 impl Shared {
-    pub(super) fn open_browser(self: &Arc<Self>, launch: &Launch) -> Result<(), Error> {
+    pub(super) fn open_browser(self: &Arc<Self>, launch: &Launch, tag: &Tag) -> Result<(), Error> {
         let end = Instant::now() + LINK_WAIT;
         let (ticket, proxy_port) = loop {
-            match self.reserve_browser(launch)? {
+            match self.reserve_browser(launch, tag)? {
                 Reserved::New(ticket, port) => break (ticket, port),
                 Reserved::Open(job, port) if launch.link.is_some() => {
                     return self.add_page(&job, launch, port);
@@ -262,8 +264,17 @@ impl Shared {
                 problem(UNKNOWN_EXIT)
             })?;
             if measured != exit {
+                let differs = || {
+                    let ip = |ip: Ipv4Addr| Value::ip(ip.into());
+                    self.record_check(launch, "exit_differs", |event| {
+                        event
+                            .detail("expected_ip", ip(exit))
+                            .detail("actual_ip", ip(measured))
+                    });
+                    problem(OTHER_EXIT)
+                };
                 if rechecked {
-                    return Err(problem(OTHER_EXIT));
+                    return Err(differs());
                 }
                 // 订阅刚更新时，档案可能还没确认新的出口，先让它立即重查一次
                 match self.recheck_exit(&|| ticket.current()) {
@@ -272,7 +283,7 @@ impl Shared {
                     None => return Err(problem(CHANGED)),
                 }
                 if self.exit(&ticket)? != measured {
-                    return Err(problem(OTHER_EXIT));
+                    return Err(differs());
                 }
                 rechecked = true;
                 // 换了出口，节点的条件要重新看
@@ -280,6 +291,9 @@ impl Shared {
                 continue;
             }
             if launch.webrtc && report.guarded != Some(true) {
+                self.record_check(launch, "webrtc_unguarded", |event| {
+                    event.detail("webrtc_guarded", report.guarded)
+                });
                 if extension.is_some() {
                     let _ = data.renew_extension();
                 }
@@ -367,7 +381,7 @@ impl Shared {
     }
 
     /// 登记这次启动。同一个账号只开一个实例
-    fn reserve_browser(&self, launch: &Launch) -> Result<Reserved<'_>, Error> {
+    fn reserve_browser(&self, launch: &Launch, tag: &Tag) -> Result<Reserved<'_>, Error> {
         let _flow = lock(&self.flow);
         let mut inner = lock(&self.inner);
         let running = inner.state.status == Status::Running;
@@ -396,6 +410,7 @@ impl Shared {
         session.fenced = true;
         session.children.push(RunningApp {
             id,
+            tag: tag.within(&session.profile),
             name: format!("{} 网页版", launch.label),
             kind: Kind::Browser,
             stage: Stage::Starting,
@@ -662,7 +677,7 @@ impl Shared {
             .start(command)
             .map_err(|error| self.broken(launch, "window_start", Some(&error)))?;
         app.child = Some(ManagedChild::Handle(child));
-        app.stage = Stage::Running;
+        app.open(&self.settings.log);
         if let Some(web) = &mut app.web {
             web.check = Some(checked);
             web.apps = apps;
@@ -711,14 +726,16 @@ impl Shared {
                 if closed.get_or_insert_with(Instant::now).elapsed() < GONE {
                     continue;
                 }
+                let _operation = Operation::new("background").enter();
                 close(std::slice::from_ref(&job), shared.settings.browser.close);
-                shared.forget_app(&run, id);
+                shared.forget_app(&run, id, "window_closed");
                 return;
             }
         });
     }
 
-    pub(super) fn forget_app(&self, run: &str, id: u64) {
+    /// 这一个关掉了，`why` 是为什么
+    pub(super) fn forget_app(&self, run: &str, id: u64, why: &'static str) {
         let mut inner = lock(&self.inner);
         if let Some(session) = inner
             .session
@@ -726,7 +743,7 @@ impl Shared {
             .filter(|session| session.run_id == run)
         {
             if let Some(app) = session.children.iter_mut().find(|app| app.id == id) {
-                self.settings.log.record(app.closed());
+                app.close(&self.settings.log, why);
                 let job = app.job.clone();
                 session.apps.forget(&job);
             }
@@ -753,6 +770,6 @@ impl Shared {
         if stage == Stage::Running {
             close(&[job], self.settings.browser.close);
         }
-        self.forget_app(&run, id);
+        self.forget_app(&run, id, "closed_by_ioswitch");
     }
 }

@@ -7,9 +7,10 @@ use std::{
     time::Instant,
 };
 
-use ioswitch_log::{Category, Event, Id, Level, Log, Outcome, Safety, Value};
+use ioswitch_log::{Category, Entered, Event, Id, Level, Log, Operation, Outcome, Safety, Value};
 
-use super::{Error, config, error_class, reason::Reason};
+use super::{Error, Profile, config, error_class, ipcheck, rules};
+use crate::accounts::Platform;
 use ioswitch_terminal::{
     fence::{Checked, End, Problem},
     process::Refused,
@@ -37,86 +38,126 @@ pub(crate) fn runtime(
     Event::new(Category::Runtime, level, component, name, message)
 }
 
-/// 打开一个受管的程序。平常的没打开只记一条，程序自己没做成的连同前后的细节一起存
-pub(super) fn opened(
-    log: &Log,
-    kind: &'static str,
-    account: Option<&str>,
-    began: Instant,
-    error: Option<&Error>,
-) {
-    let about = |event: Event| {
-        let event = event.duration(began.elapsed()).detail("kind", kind);
-        match account {
-            Some(account) => event.detail("account", Id::parse(account)),
-            None => event,
-        }
-    };
-    let Some(error) = error else {
-        let opened = runtime(Level::Info, "app", "app_opened", "A managed app was opened");
-        return log.record(about(opened).outcome(Outcome::Success));
-    };
-    let reason = Reason::of(&error.to_string());
-    let level = if reason.odd {
-        Level::Error
-    } else {
-        Level::Warn
-    };
-    let failed = runtime(
-        level,
-        "app",
-        "app_open_failed",
-        "A managed app was not opened",
-    );
-    let failed = reason.describe(about(failed)).outcome(Outcome::Failed);
-    match reason.odd {
-        true => {
-            log.incident(failed);
-        }
-        false => log.record(failed),
-    }
-}
-
 /// 带上档案编号。编号不像编号时不写
-pub(super) fn of(event: Event, profile: &str) -> Event {
+pub(crate) fn of(event: Event, profile: &str) -> Event {
     match Id::parse(profile) {
         Some(id) => event.profile(&id),
         None => event,
     }
 }
 
+/// 节点在日志里的编号。名字可能是用户自己起的，不写
+pub(crate) fn node_id(proxy: &str, name: &str) -> Id {
+    Id::of(&[proxy, name])
+}
+
+/// 档案用的线路在日志里怎么说：哪个代理，出口和中转是哪几个节点
+#[derive(Clone, Default)]
+pub(super) struct Route {
+    profile: String,
+    proxy: Option<Id>,
+    /// 第一个是出口
+    nodes: Vec<Id>,
+}
+
+impl Route {
+    pub fn of(profile: &Profile) -> Self {
+        let proxy = profile.proxy.as_deref();
+        let node = |hop: &super::clash::Hop| node_id(proxy.unwrap_or_default(), hop.name());
+        Self {
+            profile: profile.id.clone(),
+            proxy: proxy.and_then(Id::parse),
+            nodes: profile.chain.iter().map(node).collect(),
+        }
+    }
+
+    pub fn about(&self, event: Event) -> Event {
+        let mut event = self.hop(event, 0);
+        if self.nodes.len() > 1 {
+            let relays = self.nodes[1..].iter().cloned().map(Value::from);
+            event = event.detail("relays", Value::list(relays));
+        }
+        event
+    }
+
+    /// 说的是第几跳。0 是出口
+    pub fn at(&self, event: Event, index: usize) -> Event {
+        self.hop(event, index).detail("hop", index)
+    }
+
+    fn hop(&self, event: Event, index: usize) -> Event {
+        let event = of(event, &self.profile);
+        let event = match &self.proxy {
+            Some(proxy) => event.detail("proxy", proxy.clone()),
+            None => event,
+        };
+        event.detail("node", self.nodes.get(index).cloned())
+    }
+}
+
+/// 还没恢复的故障
+#[derive(Clone)]
+pub(super) struct Fault {
+    pub incident: Id,
+    pub since: Instant,
+}
+
+impl Fault {
+    pub fn new(incident: Id) -> Self {
+        Self {
+            incident,
+            since: Instant::now(),
+        }
+    }
+
+    /// 用故障的编号说它恢复了，断了多久
+    pub fn recovered(&self, event: Event) -> Event {
+        event
+            .incident(&self.incident)
+            .detail("recovered", true)
+            .detail("down_ms", self.since.elapsed().as_millis())
+    }
+}
+
 /// 一次激活走到了哪一步。每一步平时只留在内存里，失败时写明停在哪
 pub(super) struct Steps<'a> {
     log: &'a Log,
-    operation: Id,
-    profile: &'a str,
+    /// 激活期间记的都算这一次操作的
+    _operation: Entered,
+    route: Route,
     began: Instant,
     stage: Cell<&'static str>,
     cause: Cell<Option<&'static str>>,
 }
 
 impl<'a> Steps<'a> {
-    pub fn new(log: &'a Log, profile: &'a str) -> Self {
+    /// `previous` 是原来开着的档案
+    pub fn new(log: &'a Log, profile: &Profile, previous: Option<&str>) -> Self {
         let steps = Self {
             log,
-            operation: Id::random(),
-            profile,
+            _operation: Operation::join("background").enter(),
+            route: Route::of(profile),
             began: Instant::now(),
             stage: Cell::new("stop_previous"),
             cause: Cell::new(None),
         };
-        steps.record(event(
+        let started = event(
             Level::Info,
             "profile",
             "profile_activation_started",
             "Profile activation started",
-        ));
+        );
+        let recorded = profile.exit_ip.map(|ip| Value::ip(ip.into()));
+        steps.record(
+            started
+                .detail("previous_profile", previous.and_then(Id::parse))
+                .detail("recorded_ip", recorded),
+        );
         steps
     }
 
     pub fn record(&self, event: Event) {
-        let event = of(event, self.profile).operation(&self.operation);
-        self.log.record(event);
+        self.log.record(self.route.about(event));
     }
 
     pub fn enter(&self, stage: &'static str) {
@@ -156,19 +197,22 @@ impl<'a> Steps<'a> {
         );
     }
 
-    pub fn finish(&self, result: Result<(), &Error>) {
+    /// `fault` 是这个档案上次因为什么停下的。返回这次的故障编号
+    pub fn finish(&self, result: Result<(), &Error>, fault: Option<&Fault>) -> Option<Id> {
         let Err(error) = result else {
-            self.record(
-                event(
-                    Level::Info,
-                    "profile",
-                    "profile_activated",
-                    "Profile activated",
-                )
-                .outcome(Outcome::Success)
-                .duration(self.began.elapsed()),
-            );
-            return;
+            let done = event(
+                Level::Info,
+                "profile",
+                "profile_activated",
+                "Profile activated",
+            )
+            .outcome(Outcome::Success)
+            .duration(self.began.elapsed());
+            self.record(match fault {
+                Some(fault) => fault.recovered(done),
+                None => done,
+            });
+            return None;
         };
         let cancelled = matches!(error, Error::Command(_));
         let (level, outcome) = match cancelled {
@@ -181,17 +225,19 @@ impl<'a> Steps<'a> {
             "profile_activation_failed",
             "Profile activation failed",
         );
-        let failed = of(failed, self.profile)
-            .operation(&self.operation)
+        let failed = self
+            .route
+            .about(failed)
             .outcome(outcome)
             .duration(self.began.elapsed())
             .code(self.cause.get().unwrap_or_else(|| kind(error)))
             .detail("stage", self.stage.get());
         match cancelled {
-            true => self.log.record(failed),
-            false => {
-                self.log.incident(failed);
+            true => {
+                self.log.record(failed);
+                None
             }
+            false => Some(self.log.incident(failed)),
         }
     }
 }
@@ -213,23 +259,40 @@ const STREAK: u32 = 3;
 
 /// 同一件事连续失败了几次。刚够 [`STREAK`] 次时当成故障，连同前后的细节一起存
 #[derive(Clone, Default)]
-pub(crate) struct Streaks(Arc<Mutex<HashMap<String, u32>>>);
+pub(crate) struct Streaks(Arc<Mutex<HashMap<String, Streak>>>);
+
+#[derive(Default)]
+struct Streak {
+    count: u32,
+    fault: Option<Fault>,
+}
 
 impl Streaks {
-    pub fn success(&self, key: &str) {
-        super::lock(&self.0).remove(key);
+    /// 做成了。之前一直失败的写明恢复了
+    pub fn success(&self, key: &str, event: Event) -> Event {
+        let Some(streak) = super::lock(&self.0).remove(key) else {
+            return event;
+        };
+        let event = event.detail("failures_before", streak.count);
+        match &streak.fault {
+            Some(fault) => fault.recovered(event),
+            None => event.detail("recovered", true),
+        }
     }
 
     /// 这次失败已经记进故障的返回真，不用再记
     pub fn failed(&self, log: &Log, key: &str, event: &Event) -> bool {
         let count = {
             let mut all = super::lock(&self.0);
-            let count = all.entry(key.into()).or_default();
-            *count = count.saturating_add(1);
-            *count
+            let streak = all.entry(key.into()).or_default();
+            streak.count = streak.count.saturating_add(1);
+            streak.count
         };
         if count == STREAK {
-            log.incident(event.clone().detail("failures_in_a_row", count));
+            let incident = log.incident(event.clone().detail("failures_in_a_row", count));
+            if let Some(streak) = super::lock(&self.0).get_mut(key) {
+                streak.fault = Some(Fault::new(incident));
+            }
         }
         count == STREAK
     }
@@ -523,9 +586,66 @@ fn core_class(message: &str) -> &'static str {
     found.map_or("unknown", |(_, class)| class)
 }
 
-/// 记在事件里的第几跳。0 是出口
-pub(super) fn hop(index: usize) -> Value {
-    index.into()
+/// 一次节点检查查到了什么。位置只写国家或地区代码，不写是哪个网站看到的
+fn findings(event: Event, check: &ipcheck::IpCheck) -> Event {
+    let regions = |index: usize| {
+        let item = check.items.get(index)?;
+        let codes = item.regions.iter().map(|code| Value::region(code));
+        Some(Value::list(codes))
+    };
+    let asn = check.registration.asn_country.value.as_deref();
+    let mut event = event
+        .detail("exit_ip", Value::ip(check.exit.into()))
+        .detail("exit_regions", regions(0))
+        .detail("claude_sees_regions", regions(1))
+        .detail("dns_regions", regions(2))
+        .detail("asn_region", asn.map(Value::region))
+        .detail("ippure_score", check.quality.as_ref().map(|it| it.score))
+        .detail("ippure_limit", rules::SCORE_LIMIT);
+    if let Some(marks) = &check.security {
+        let marks = [
+            ("vpn", marks.vpn),
+            ("proxy", marks.proxy),
+            ("tor", marks.tor),
+            ("crawler", marks.crawler),
+            ("abuser", marks.abuser),
+        ];
+        let set = marks.into_iter().filter(|(_, on)| *on);
+        event = event.detail("ipapi_marks", Value::list(set.map(|(name, _)| name.into())));
+    }
+    event
+}
+
+/// 检查完了，各个平台能不能用、差在哪几项
+pub(super) fn node_checked(check: &ipcheck::IpCheck) -> Event {
+    let all = [Platform::Claude, Platform::Gpt, Platform::Gemini];
+    let verdicts = all.map(|platform| {
+        let why = rules::reasons(platform, check);
+        let why = why.into_iter().map(Value::from);
+        (platform.name(), Value::list(why))
+    });
+    let checked = event(
+        Level::Info,
+        "node",
+        "node_checked",
+        "The node was checked against the conditions of each platform",
+    );
+    findings(checked, check).detail("unmet_conditions", Value::object(verdicts))
+}
+
+/// 节点不符合条件，应用没有打开
+pub(super) fn node_refused(platform: Platform, check: &ipcheck::IpCheck) -> Event {
+    let refused = event(
+        Level::Warn,
+        "node",
+        "node_refused",
+        "An app was not opened because the node does not meet the conditions",
+    );
+    let why = rules::reasons(platform, check);
+    findings(refused, check)
+        .outcome(Outcome::Cancelled)
+        .detail("platform", platform.name())
+        .detail("unmet", Value::list(why.into_iter().map(Value::from)))
 }
 
 #[cfg(test)]
@@ -541,12 +661,18 @@ mod tests {
     fn only_a_streak_of_failures_is_an_incident() {
         let (streaks, log) = (Streaks::default(), Log::off());
         let failed = event(Level::Warn, "subscription", "failed", "Failed");
-        let mut fail = |key| streaks.failed(&log, key, &failed);
+        let fail = |key| streaks.failed(&log, key, &failed);
         assert_eq!([(); 2].map(|()| fail("a")), [false; 2]);
         // 各算各的
         assert!(!fail("b"));
         assert_eq!([(); 3].map(|()| fail("a")), [true, false, false]);
-        streaks.success("a");
+        // 成功时说清楚之前失败了几次，一直没事的不说
+        let done = || event(Level::Info, "subscription", "done", "Done");
+        let shown = format!("{:?}", streaks.success("a", done()));
+        assert!(shown.contains("recovered") && shown.contains("down_ms"));
+        let shown = format!("{:?}", streaks.success("a", done()));
+        assert!(!shown.contains("recovered"), "{shown}");
+        let fail = |key| streaks.failed(&log, key, &failed);
         assert_eq!([(); 3].map(|()| fail("a")), [false, false, true]);
     }
 

@@ -8,7 +8,7 @@ description = "桌面端和 CLI 共用的结构化日志：事件、文件和故
 getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-time = { version = "0.3", features = ["local-offset"] }
+time = { version = "0.3", features = ["formatting", "local-offset", "macros", "parsing"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

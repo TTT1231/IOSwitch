@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use super::{Inner, Kind, Manager, RunningApp, Shared, Stage, lock, rules};
+use super::{Inner, Kind, Manager, RunningApp, Shared, Stage, journal, lock, rules};
 use crate::{accounts::Platform, browser::window};
 
 /// 全部关闭的原因
@@ -109,6 +109,12 @@ impl Shared {
             let Some(check) = &inner.state.ip_check else {
                 return;
             };
+            let checked = journal::node_checked(check);
+            let route = inner.session.as_ref().map(|session| &session.route);
+            self.settings.log.record(match route {
+                Some(route) => route.about(checked),
+                None => checked,
+            });
             let now: Vec<_> = [Platform::Claude, Platform::Gpt, Platform::Gemini]
                 .into_iter()
                 .filter(|platform| rules::unfit(*platform, check))
