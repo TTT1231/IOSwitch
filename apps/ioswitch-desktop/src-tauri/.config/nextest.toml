@@ -5,10 +5,16 @@ test-threads = 8
 [test-groups]
 real-desktop = { max-threads = 1 }
 browsers = { max-threads = 2 }
+choosers = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = "test(windows_terminal) | test(elevation)"
 test-group = "real-desktop"
+
+# 看着整台电脑弹出的选择框，同时跑会看到别的用例的
+[[profile.default.overrides]]
+filter = "test(/^chooser::/)"
+test-group = "choosers"
 
 # 单个最慢，最先启动才不会拖长总时间
 [[profile.default.overrides]]

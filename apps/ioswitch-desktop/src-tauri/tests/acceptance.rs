@@ -6589,6 +6589,9 @@ mod browser;
 #[path = "acceptance/chatgpt.rs"]
 mod chatgpt;
 
+#[path = "acceptance/chooser.rs"]
+mod chooser;
+
 #[path = "acceptance/codex.rs"]
 mod codex;
 

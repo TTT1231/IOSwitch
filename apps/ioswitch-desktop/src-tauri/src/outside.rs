@@ -15,7 +15,7 @@ use tauri::State;
 use crate::{
     accounts::Platform,
     app::{Core, lock},
-    network::{self, Guard},
+    network::{self, Choosers, Guard},
 };
 
 const LOOK: Duration = Duration::from_millis(50);
@@ -168,6 +168,7 @@ impl Core {
         })
     }
 
+    /// 一直看着新出现的程序：从外面打开的应用，和 Windows 弹的选择框
     pub fn watch_outside(self: &Arc<Self>) {
         let look = |kind| {
             let guard = self.manager.settings().desktop_of(kind).guard.clone();
@@ -183,9 +184,7 @@ impl Core {
             .into_iter()
             .filter_map(look)
             .collect();
-        if looks.is_empty() {
-            return;
-        }
+        let mut choosers = Choosers::default();
         let core = Arc::downgrade(self);
         thread::spawn(move || {
             loop {
@@ -197,6 +196,7 @@ impl Core {
                     continue;
                 };
                 let all: HashSet<u32> = all.into_iter().collect();
+                choosers.look(core.network(), &all);
                 for look in &mut looks {
                     if look.once(&core, &all) {
                         core.tell_outside(look.kind);

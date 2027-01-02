@@ -212,6 +212,8 @@ pub struct Launch {
 pub(super) struct Desktop {
     pub account: String,
     pub platform: Platform,
+    /// 接住它点开的外部网页
+    pub link: Linker,
     /// 丢弃后就不再拦浏览器
     links: Option<links::Watch>,
 }
@@ -378,6 +380,7 @@ impl Shared {
             desktop: Some(Desktop {
                 account: launch.account.clone(),
                 platform: launch.platform,
+                link: launch.link.clone(),
                 links: None,
             }),
         });

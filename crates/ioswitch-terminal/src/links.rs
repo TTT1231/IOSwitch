@@ -340,12 +340,28 @@ pub fn first_variables<const N: usize>(
 
 /// 新进程是日常浏览器时，结束它并返回要打开的网址或文件，没有时是空的文字
 pub fn intercept(pid: u32, default: Option<&str>) -> Option<String> {
+    take(pid, default, false)
+}
+
+/// 同 [`intercept`]，用于用户在 Windows 的选择框里选的程序。选的不一定是默认浏览器，打开网址的都拦
+pub fn intercept_chosen(pid: u32, default: Option<&str>) -> Option<String> {
+    take(pid, default, true)
+}
+
+fn take(pid: u32, default: Option<&str>, chosen: bool) -> Option<String> {
     let process = open_new(pid).ok()?;
     let name = file_name(&process.image().ok()?);
-    if !BROWSERS.contains(&name.as_str()) && default != Some(name.as_str()) {
+    let known = BROWSERS.contains(&name.as_str()) || default == Some(name.as_str());
+    if !known && !chosen {
         return None;
     }
-    let url = page(&first_arguments(&process)?, &name)?.to_string();
+    let args = first_arguments(&process)?;
+    let url = page(&args, &name)?;
+    // 也可能是选了记事本打开文件，不认识的程序只管它打开的网址
+    if !known && host(url).is_none() {
+        return None;
+    }
+    let url = url.to_string();
     stop_new(process);
     Some(url)
 }
