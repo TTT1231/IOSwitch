@@ -39,10 +39,10 @@ use windows_sys::{
             FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_PROVIDER0,
             FWPM_SESSION0, FWPM_SUBLAYER_FLAG_PERSISTENT, FWPM_SUBLAYER0, FwpmEngineClose0,
             FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0, FwpmFilterDeleteByKey0,
-            FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFilterGetByKey0, FwpmFreeMemory0,
-            FwpmProviderAdd0, FwpmProviderDeleteByKey0, FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0,
-            FwpmSubLayerGetByKey0, FwpmTransactionAbort0, FwpmTransactionBegin0,
-            FwpmTransactionCommit0,
+            FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFilterGetById0, FwpmFilterGetByKey0,
+            FwpmFreeMemory0, FwpmProviderAdd0, FwpmProviderDeleteByKey0, FwpmSubLayerAdd0,
+            FwpmSubLayerDeleteByKey0, FwpmSubLayerGetByKey0, FwpmTransactionAbort0,
+            FwpmTransactionBegin0, FwpmTransactionCommit0,
         },
         Networking::WinSock::{
             WSAEACCES, WSAEADDRNOTAVAIL, WSAEAFNOSUPPORT, WSAEHOSTUNREACH, WSAENETDOWN,
@@ -68,6 +68,7 @@ use windows_sys::{
 
 use crate::{
     claude_policy,
+    collector::{self, Guard},
     lan::Net,
     process::{self, Process, Refused},
 };
@@ -101,7 +102,7 @@ const TRUSTED: &str = "IOSwitch 信任的设备";
 const ACCESS: &str = "O:BAG:BAD:(A;;0xf07ff;;;BA)(A;;0xf07ff;;;SY)(A;;0x20080;;;AU)";
 
 /// 试连的目标是文档专用的地址，不通向任何机器
-const OUTSIDE: [IpAddr; 2] = [
+pub(crate) const OUTSIDE: [IpAddr; 2] = [
     IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
     IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
 ];
@@ -187,6 +188,21 @@ impl Rule {
             hash = (hash ^ u128::from(byte)).wrapping_mul(0x0000000001000000000000000000013b);
         }
         GUID::from_u128(hash)
+    }
+
+    /// 拦下的算哪一类。放行的没有
+    fn guard(&self) -> Option<Guard> {
+        if !self.block {
+            return None;
+        }
+        Some(match self.name {
+            "IOSwitch 外网和局域网" => Guard::Direct,
+            "IOSwitch 局域网里的 DNS" => Guard::LanDns,
+            "IOSwitch 桌面应用的 SSH" => Guard::AppSsh,
+            "IOSwitch Cowork 服务直连" => Guard::Cowork,
+            _ if self.when.iter().any(|it| matches!(it, When::Program(_))) => Guard::ClaudeProgram,
+            _ => Guard::ClaudeAddress,
+        })
     }
 }
 
@@ -340,11 +356,11 @@ fn claude_own_programs() -> Vec<When> {
 
 // ---- WFP ----
 
-fn wide(text: &str) -> Vec<u16> {
+pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
-fn check(code: u32) -> io::Result<()> {
+pub(crate) fn check(code: u32) -> io::Result<()> {
     match code {
         0 => Ok(()),
         code => Err(io::Error::from_raw_os_error(code as i32)),
@@ -356,7 +372,7 @@ fn same(a: &GUID, b: &GUID) -> bool {
 }
 
 /// 由文字转换出来、要用 `LocalFree` 释放的内存
-struct Local(*mut core::ffi::c_void);
+pub(crate) struct Local(pub *mut core::ffi::c_void);
 
 impl Drop for Local {
     fn drop(&mut self) {
@@ -365,7 +381,7 @@ impl Drop for Local {
     }
 }
 
-fn descriptor(text: &str) -> io::Result<(Local, u32)> {
+pub(crate) fn descriptor(text: &str) -> io::Result<(Local, u32)> {
     let mut found: PSECURITY_DESCRIPTOR = ptr::null_mut();
     let mut size = 0;
     // SAFETY: 文字以 0 结尾，输出指针有效
@@ -383,7 +399,7 @@ fn descriptor(text: &str) -> io::Result<(Local, u32)> {
     Ok((Local(found), size))
 }
 
-struct Engine(HANDLE);
+pub(crate) struct Engine(pub HANDLE);
 
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -393,7 +409,7 @@ impl Drop for Engine {
 }
 
 impl Engine {
-    fn open() -> io::Result<Self> {
+    pub fn open() -> io::Result<Self> {
         let session = FWPM_SESSION0 {
             txnWaitTimeoutInMSec: 5000,
             ..Default::default()
@@ -410,6 +426,28 @@ impl Engine {
             )
         })?;
         Ok(Self(handle))
+    }
+
+    /// 系统给的这个规则编号是不是我们这一版的，拦下的算哪一类。重装规则和重启后编号会变，所以现查
+    pub fn guard(&self, id: u64) -> Option<Guard> {
+        static KNOWN: OnceLock<Vec<(GUID, Guard)>> = OnceLock::new();
+        let known = KNOWN.get_or_init(|| {
+            let all = rules().into_iter().chain(claude_rules());
+            all.filter_map(|rule| Some((rule.key(), rule.guard()?)))
+                .collect()
+        });
+        let mut found: *mut FWPM_FILTER0 = ptr::null_mut();
+        // SAFETY: 查到的规则由 FwpmFreeMemory0 释放
+        let key = unsafe {
+            if FwpmFilterGetById0(self.0, id, &mut found) != 0 {
+                return None;
+            }
+            let key = (*found).filterKey;
+            FwpmFreeMemory0((&raw mut found).cast());
+            key
+        };
+        let own = known.iter().find(|(own, _)| same(own, &key));
+        own.map(|(_, guard)| *guard)
     }
 
     /// 一次改完，中途失败就全部不改
@@ -743,7 +781,7 @@ fn all_in_place(rules: &[Rule]) -> io::Result<bool> {
 
 // ---- 标记 ----
 
-fn sid(text: &str) -> io::Result<Local> {
+pub(crate) fn sid(text: &str) -> io::Result<Local> {
     let mut found = ptr::null_mut();
     // SAFETY: 文字以 0 结尾，输出指针有效
     if unsafe { ConvertStringSidToSidW(wide(text).as_ptr(), &mut found) } == 0 {
@@ -1199,18 +1237,28 @@ impl Watch {
     }
 }
 
-/// 请求管理员确认后装上断网保护，`claude` 是连「Claude防护」也一起装上，`nets` 是信任的设备。
-/// 都装好了的不再确认。用户取消时返回 [`Refused::Cancelled`]
-pub fn request_install(cli: &Path, claude: bool, nets: &[Net]) -> Result<(), Refused> {
+/// 请求管理员确认后装上断网保护，`claude` 是连「Claude防护」也一起装上，`collect` 是给哪个用户装采集组件，
+/// `nets` 是信任的设备。都装好了的不再确认。用户取消时返回 [`Refused::Cancelled`]
+pub fn request_install(
+    cli: &Path,
+    claude: bool,
+    collect: Option<&str>,
+    nets: &[Net],
+) -> Result<(), Refused> {
     let missing = || nets.iter().filter(|net| !trusted(**net).unwrap_or(false));
     let ready = || {
         let claude = claude && claude_blocked().is_none();
         io::Result::Ok(installed()? && !claude && missing().next().is_none())
     };
-    if ready().unwrap_or(false) {
+    let uncollected = collect.filter(|sid| !collector::installed_for(sid));
+    if ready().unwrap_or(false) && uncollected.is_none() {
         return Ok(());
     }
     if process::current_elevated() {
+        // 只影响日志，装不上时防护照常装
+        if let Some(sid) = uncollected {
+            let _ = collector::install(sid);
+        }
         if !installed()? {
             install()?;
         }
@@ -1225,6 +1273,9 @@ pub fn request_install(cli: &Path, claude: bool, nets: &[Net]) -> Result<(), Ref
     let mut args = String::from("install");
     if claude {
         args.push_str(" claude");
+    }
+    if let Some(sid) = collect {
+        args.push_str(&format!(" {} {sid}", collector::WORD));
     }
     for net in nets {
         args.push_str(&format!(" {net}"));
@@ -1283,6 +1334,29 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!((keys.len(), count), (25, 25));
+    }
+
+    /// 拦下的每一条都说得出是哪一类，新加的规则不会归错
+    #[test]
+    fn every_blocking_rule_has_its_guard() {
+        let count = |rules: Vec<Rule>| {
+            let mut all: Vec<_> = rules.iter().filter_map(Rule::guard).collect();
+            all.sort_unstable();
+            let kinds = all.chunk_by(|a, b| a == b);
+            kinds.map(|own| (own[0], own.len())).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            count(rules()),
+            [(Guard::Direct, 2), (Guard::LanDns, 1), (Guard::AppSsh, 1)]
+        );
+        assert_eq!(
+            count(claude_rules()),
+            [
+                (Guard::ClaudeAddress, 2),
+                (Guard::ClaudeProgram, 6),
+                (Guard::Cowork, 2)
+            ]
+        );
     }
 
     /// 不要管理员就能打标记，子进程再启动的程序也带着

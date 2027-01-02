@@ -1260,6 +1260,149 @@ fn fence_stops_every_program_from_reaching_claude_directly() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// 装上采集组件，由计划任务启动，报出 Windows 拦下的：程序、目标和次数都对，不归我们管的不报。
+/// 没连着时拦下的，下次连上时补，不重复也不漏。卸载时一起删掉。目标都是文档专用的地址
+#[test]
+#[ignore = "会在 Program Files 和计划任务里装采集组件，要管理员，只在用完就销毁的机器上跑"]
+fn fence_collector_reports_what_windows_blocked() {
+    use ioswitch_terminal::{
+        collector::{self, Blocked, Feed, Guard, History, Message},
+        fence, process,
+    };
+    let _alone = FENCE.lock().unwrap_or_else(|error| error.into_inner());
+    let run = |args: &[&str]| {
+        let done = quiet(cli()).args(args).status().unwrap();
+        assert!(done.success(), "{args:?}");
+    };
+    let user = process::user_sid().unwrap();
+    let task = || {
+        let name = format!("IOSwitch Collector {user}");
+        let args = ["/query", "/tn", &name];
+        quiet("schtasks").args(args).output().unwrap().status
+    };
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let curl = |port: u16| {
+        let url = format!("http://192.0.2.9:{port}/");
+        let args = ["--noproxy", "*", "--max-time", "5", &url];
+        let done = stray(&system.join("curl.exe"), &args);
+        assert_eq!(done.wait(Some(Duration::from_secs(20))).unwrap(), Some(7));
+    };
+    let start = |since| {
+        let feed = Feed::open(since).unwrap();
+        match feed.next().unwrap() {
+            Message::Ready { until, history } => (feed, until, history),
+            other => panic!("{other:?}"),
+        }
+    };
+    // 一直收到出现这个端口为止
+    let until_port = |feed: &Feed, port: u16| {
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut all: Vec<Blocked> = vec![];
+        while all.iter().all(|it| it.port != Some(port)) {
+            assert!(Instant::now() < end, "没有报端口 {port}：{all:?}");
+            match feed.next().unwrap() {
+                Message::Blocked(found) => all.extend(found),
+                Message::Alive => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        all
+    };
+    let count = |all: &[Blocked], port: u16| {
+        let same = all.iter().filter(|it| it.port == Some(port));
+        same.map(|it| it.count).sum::<u64>()
+    };
+
+    fence::remove().unwrap();
+    collector::remove(&user).unwrap();
+    run(&["__fence", "install"]);
+    assert!(!collector::installed(), "没说要装也装了");
+    run(&["__fence", "install", "collector"]);
+    assert!(fence::installed().unwrap() && collector::installed());
+    assert!(task().success());
+    // 从 PowerShell 7 里启动时加载不了 Get-Acl
+    let script = format!(
+        r#"Get-ChildItem -Recurse "$env:ProgramFiles\IOSwitch Collector\{user}" -File | ForEach-Object {{ $_.Name; [IO.File]::GetAccessControl($_.FullName).GetSecurityDescriptorSddlForm('Owner, Group, Access') }}"#
+    );
+    let shown = quiet(windows_powershell())
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .unwrap();
+    let shown = text(&shown.stdout);
+    let (name, access) = shown.trim().split_once("\r\n").expect(&shown);
+    let (owner, aces) = access.split_once('(').expect(&shown);
+    let mut aces: Vec<_> = aces.split('(').collect();
+    aces.sort_unstable();
+    assert_eq!(name, "ioswitch-collector.exe", "{shown}");
+    // 属主随时能改权限，所以也要是管理员。P 是不继承上一级的
+    assert!(owner.starts_with("O:BAG:BAD:P"), "{shown}");
+    assert_eq!(
+        aces,
+        ["A;;0x1200a9;;;AU)", "A;;FA;;;BA)", "A;;FA;;;SY)"],
+        "只有管理员能改"
+    );
+
+    let (feed, _, history) = start(None);
+    assert_eq!(history, History::None);
+    // 自检和没有标记的程序都不算
+    stray(Path::new(cli()), &["__fence", "probe"])
+        .wait(Some(Duration::from_secs(20)))
+        .unwrap();
+    let _ = quiet(system.join("curl.exe"))
+        .args([
+            "--noproxy",
+            "*",
+            "--max-time",
+            "1",
+            "http://192.0.2.9:8080/",
+        ])
+        .output()
+        .unwrap();
+    (0..3).for_each(|_| curl(8081));
+    let args = ["-timeout=1", "example.com", "192.0.2.53"];
+    stray(&system.join("nslookup.exe"), &args)
+        .wait(Some(Duration::from_secs(30)))
+        .unwrap();
+    curl(8082);
+    let all = until_port(&feed, 8082);
+    assert_eq!((count(&all, 8080), count(&all, 8081)), (0, 3), "{all:?}");
+    let tested = ["192.0.2.1", "2001:db8::1"];
+    let own = |it: &Blocked| tested.contains(&&*it.address.to_string());
+    assert!(!all.iter().any(own), "自检也报了：{all:?}");
+    let own = all.iter().find(|it| it.port == Some(8081)).unwrap();
+    assert_eq!(own.program.as_deref(), Some("curl.exe"));
+    assert_eq!(own.address.to_string(), "192.0.2.9");
+    assert_eq!((own.guard, own.protocol), (Guard::Direct, Some(6)));
+    let apart = std::time::SystemTime::now()
+        .duration_since(collector::time(own.at))
+        .unwrap();
+    assert!(apart < Duration::from_secs(60), "{apart:?}");
+    let dns = all.iter().find(|it| it.port == Some(53)).unwrap();
+    assert_eq!(dns.program.as_deref(), Some("nslookup.exe"));
+    assert_eq!(dns.protocol, Some(17));
+
+    // 没连着的时候
+    let last = all.iter().map(|it| it.at).max();
+    drop(feed);
+    (0..2).for_each(|_| curl(8083));
+    let (feed, _, history) = start(last);
+    assert!(
+        [History::Complete, History::Partial].contains(&history),
+        "{history:?}"
+    );
+    curl(8084);
+    let all = until_port(&feed, 8084);
+    let seen = [8081, 8082, 8083, 8084].map(|port| count(&all, port));
+    assert_eq!(seen, [0, 0, 2, 1], "{all:?}");
+    drop(feed);
+
+    run(&["__cleanup"]);
+    assert!(!collector::present_for(&user) && !task().success());
+    assert!(!fence::present());
+    collector::remove(&user).unwrap();
+    fence::install().unwrap();
+}
+
 /// 从 IOSwitch 打开的程序去连这些地址，报的错误。10013 是被拦
 fn tries_marked(program: &Path, dir: &Path, at: &[(&str, u16)]) -> Vec<i32> {
     let file = dir.join(format!("{}.txt", protocol::ticket()));

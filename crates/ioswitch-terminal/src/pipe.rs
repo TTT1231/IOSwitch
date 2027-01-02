@@ -14,7 +14,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use windows_sys::Win32::{
     Foundation::{
         ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
-        ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError,
+        ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
         INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
     },
     Security::{
@@ -307,6 +307,10 @@ impl Pipe {
         Ok(pid)
     }
 
+    pub(crate) fn raw(&self) -> HANDLE {
+        self.handle.as_raw_handle()
+    }
+
     /// 客户端：创建这条管道的进程
     pub fn server_pid(&self) -> io::Result<u32> {
         let mut pid = 0;
@@ -318,7 +322,7 @@ impl Pipe {
     }
 }
 
-/// 只允许当前用户访问的安全描述符
+/// 谁能访问管道
 struct Security(PSECURITY_DESCRIPTOR);
 
 // SAFETY: 描述符只读，在 Listener 存活期间有效
@@ -327,7 +331,11 @@ unsafe impl Sync for Security {}
 
 impl Security {
     fn current_user() -> io::Result<Self> {
-        let sddl = wide(&format!("D:P(A;;GA;;;{})", process::user_sid()?));
+        Self::new(&format!("D:P(A;;GA;;;{})", process::user_sid()?))
+    }
+
+    fn new(sddl: &str) -> io::Result<Self> {
+        let sddl = wide(sddl);
         let mut descriptor = ptr::null_mut();
         // SAFETY: 输入以 0 结尾，输出由 LocalFree 释放
         if unsafe {
@@ -360,11 +368,20 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// 创建第一个实例。同名管道已存在时失败，不和别的程序共用名字
+    /// 创建第一个实例，只允许当前用户访问。同名管道已存在时失败，不和别的程序共用名字
     pub fn bind(name: &str) -> io::Result<Self> {
+        Self::bind_as(name, Security::current_user()?)
+    }
+
+    /// 和 [`Self::bind`] 一样，由 `sddl` 决定谁能访问
+    pub(crate) fn bind_for(name: &str, sddl: &str) -> io::Result<Self> {
+        Self::bind_as(name, Security::new(sddl)?)
+    }
+
+    fn bind_as(name: &str, security: Security) -> io::Result<Self> {
         let listener = Self {
             name: wide(name),
-            security: Security::current_user()?,
+            security,
             pending: Mutex::new(None),
         };
         let first = listener.instance(true).map_err(|error| {
@@ -458,13 +475,18 @@ impl Listener {
 
 /// 连接管道。桌面端没开时返回 `NotFound`
 pub fn connect(name: &str, wait: Wait) -> io::Result<Pipe> {
+    connect_with(name, GENERIC_READ | GENERIC_WRITE, wait)
+}
+
+/// 和 [`connect`] 一样，只要 `access` 这些权限
+pub(crate) fn connect_with(name: &str, access: u32, wait: Wait) -> io::Result<Pipe> {
     let wide_name = wide(name);
     loop {
         // SAFETY: 名字以 0 结尾；只允许对方以识别级别查看本进程身份，不能冒用
         let handle = unsafe {
             CreateFileW(
                 wide_name.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
+                access,
                 0,
                 ptr::null(),
                 OPEN_EXISTING,

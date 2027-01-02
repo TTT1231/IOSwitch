@@ -3,6 +3,7 @@
 pub(crate) mod adapters;
 mod alert;
 mod antigravity;
+pub(crate) mod blocked;
 mod browser;
 mod chooser;
 pub mod clash;

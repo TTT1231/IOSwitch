@@ -10,7 +10,7 @@ use std::{
     process::Command,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -226,6 +226,8 @@ pub struct Core {
     pub(crate) show: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// 正常退出时用它说明不是崩溃
     running: OnceLock<Running>,
+    /// 设成真就不再记被拦下的直连
+    blocked: OnceLock<Arc<AtomicBool>>,
     opened: Instant,
     /// 收在托盘时的弹窗
     pub(crate) notices: Board,
@@ -683,6 +685,10 @@ impl Core {
             core
         };
         core.begin();
+        // 采集组件是整台电脑的，界面验收不连它
+        if !cfg!(feature = "desktop-e2e") {
+            core.watch_blocked();
+        }
         core.update_early();
         core.take_links();
         core.serve_homes();
@@ -725,6 +731,13 @@ impl Core {
             };
             core.update_proxy(&proxy).is_ok()
         }));
+    }
+
+    /// 绕过代理直连、被 Windows 拦下的写进日志
+    fn watch_blocked(&self) {
+        let log = self.manager.settings().log.clone();
+        let mark = self.data_dir.join("blocked");
+        let _ = self.blocked.set(network::blocked::watch(log, mark));
     }
 
     /// 受管终端里打开的网页交给账号网页版
@@ -805,6 +818,7 @@ impl Core {
             }),
             show: OnceLock::new(),
             running: OnceLock::new(),
+            blocked: OnceLock::new(),
             opened: Instant::now(),
             notices: Board::default(),
             decided: Condvar::new(),
@@ -1094,7 +1108,8 @@ impl Core {
     pub fn install_fence(&self) -> Result<(), String> {
         let trusted = lock(&self.inner).saved.trusted.clone();
         let nets: Vec<_> = trusted.iter().map(|own| own.net).collect();
-        let result = fence::request_install(self.cli()?, true, &nets);
+        let user = ioswitch_terminal::process::user_sid().ok();
+        let result = fence::request_install(self.cli()?, true, user.as_deref(), &nets);
         let installed = journal::security(
             Level::Info,
             "fence",
@@ -1473,6 +1488,9 @@ impl Core {
         self.stop_measuring();
         self.record_exit();
         self.manager.shutdown();
+        if let Some(stop) = self.blocked.get() {
+            stop.store(true, Ordering::Relaxed);
+        }
         let log = &self.manager.settings().log;
         log.record(
             journal::runtime(Level::Info, "app", "app_stopped", "IOSwitch stopped")

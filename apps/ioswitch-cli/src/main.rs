@@ -26,7 +26,7 @@ use args::Command;
 #[cfg(test)]
 use clean_env as _;
 use ioswitch_terminal::{
-    cowork, direct, env,
+    collector, cowork, direct, env,
     erase::{self, Left},
     fence,
     pipe::Wait,
@@ -60,6 +60,11 @@ fn main() -> ExitCode {
         Some("__helper") => return helper::run(&args[1..]),
         Some("__check") => return check::run(&args[1..]),
         Some(fence::COMMAND) => return fence_run(&args[1..]),
+        // 计划任务以系统身份运行装在 Program Files 里的那份，见 `collector`
+        Some(collector::COMMAND) if args.len() == 2 => {
+            let done = collector::run(&args[1].to_string_lossy());
+            return ExitCode::from(u8::from(done.is_err()));
+        }
         Some("__path") => return path::run(&args[1..]),
         Some(direct::COMMAND) if args.len() == 3 => {
             let pid = args[1].to_str().and_then(|pid| pid.parse().ok());
@@ -92,7 +97,8 @@ fn main() -> ExitCode {
             };
         }
         Some("__cleanup") => {
-            return match cleanup(args.get(1).and_then(|sid| sid.to_str())) {
+            let own: Vec<_> = args[1..].iter().filter_map(|arg| arg.to_str()).collect();
+            return match cleanup(&own) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => ExitCode::from(1),
             };
@@ -124,32 +130,29 @@ fn main() -> ExitCode {
     }
 }
 
-/// 卸载时删掉断网保护、Claude防护的浏览器策略和给 Chrome 写的 WebRTC 策略。两样合起来只请求一次管理员确认：
-/// 提权的那个带着 `sid`，是策略所属的用户，没写过策略时是 `-`。
+/// 卸载时删掉断网保护、Claude防护的浏览器策略、采集组件和给 Chrome 写的 WebRTC 策略。合起来只请求一次管理员确认：
+/// 提权的那个带着策略所属的用户，没写过策略时是 `-`，后面是采集组件所属的用户。
 /// 还有程序要靠断网保护时留着规则：规则一删，它们就能直连外网
-fn cleanup(sid: Option<&str>) -> Result<(), Refused> {
+fn cleanup(own: &[&str]) -> Result<(), Refused> {
     let policy = Policy::default();
-    if let Some(sid) = sid {
+    if let [sid, user] = own {
+        let collector = collector::remove(user);
         let rules = match close::needed() {
             Ok(false) => fence::remove(),
             Ok(true) => Err(std::io::Error::other("还有程序在用断网保护")),
             Err(error) => Err(error),
         };
-        if sid != "-" {
+        if *sid != "-" {
             policy.erase(sid)?;
         }
-        return Ok(rules?);
+        return Ok(rules.and(collector)?);
     }
     let owned = policy.owned()?;
+    let user = process::user_sid()?;
     let mut removed = true;
-    if owned || fence::present() {
-        let sid = if owned {
-            process::user_sid()?
-        } else {
-            "-".into()
-        };
-        removed =
-            process::run_elevated(&std::env::current_exe()?, &format!("__cleanup {sid}"))? == 0;
+    if owned || fence::present() || collector::present_for(&user) {
+        let args = format!("__cleanup {} {user}", if owned { &user } else { "-" });
+        removed = process::run_elevated(&std::env::current_exe()?, &args)? == 0;
     }
     policy.disable()?;
     match removed {
@@ -158,14 +161,15 @@ fn cleanup(sid: Option<&str>) -> Result<(), Refused> {
     }
 }
 
-/// 断网保护：`install` 自己请求管理员确认，已经装好的不再确认，加上 `claude` 连「Claude防护」也一起装；
-/// 后面可以跟信任的设备；`claude on|off` 单独开关这一项；`trust`、`distrust` 改一台设备；`probe` 由带标记的本程序执行，结果看退出码
+/// 断网保护：`install` 自己请求管理员确认，已经装好的不再确认，加上 `claude` 连「Claude防护」也一起装，
+/// 再加上 `collector <用户的 SID>` 连采集组件也一起装，不写是谁就是当前用户；后面可以跟信任的设备。
+/// `claude on|off` 单独开关「Claude防护」；`trust`、`distrust` 改一台设备；`probe` 由带标记的本程序执行，结果看退出码
 fn fence_run(args: &[OsString]) -> ExitCode {
     let exe = std::env::current_exe().unwrap_or_default();
     let args: Vec<_> = args.iter().filter_map(|arg| arg.to_str()).collect();
     let done = match &args[..] {
-        ["install", "claude", nets @ ..] => install(&exe, true, nets),
-        ["install", nets @ ..] => install(&exe, false, nets),
+        ["install", "claude", rest @ ..] => install(&exe, true, rest),
+        ["install", rest @ ..] => install(&exe, false, rest),
         ["trust", net] => net
             .parse()
             .is_ok_and(|net| fence::set_trusted(net, true).is_ok()),
@@ -180,9 +184,14 @@ fn fence_run(args: &[OsString]) -> ExitCode {
     ExitCode::from(u8::from(!done))
 }
 
-fn install(exe: &Path, claude: bool, nets: &[&str]) -> bool {
+fn install(exe: &Path, claude: bool, rest: &[&str]) -> bool {
+    let (collect, nets) = match rest {
+        [collector::WORD, sid, nets @ ..] if sid.starts_with("S-") => (Some((*sid).into()), nets),
+        [collector::WORD, nets @ ..] => (process::user_sid().ok(), nets),
+        nets => (None, nets),
+    };
     let nets: Result<Vec<_>, _> = nets.iter().map(|net| net.parse()).collect();
-    nets.is_ok_and(|nets| fence::request_install(exe, claude, &nets).is_ok())
+    nets.is_ok_and(|nets| fence::request_install(exe, claude, collect.as_deref(), &nets).is_ok())
 }
 
 fn status() -> ExitCode {
