@@ -18,6 +18,7 @@ pub mod latency;
 pub mod observe;
 mod policy;
 mod process;
+pub(crate) mod reason;
 pub mod rules;
 pub(crate) mod store;
 pub mod subscription;
@@ -25,7 +26,7 @@ pub mod system;
 mod terminal;
 mod trackers;
 mod window;
-mod zone;
+pub(crate) mod zone;
 
 use std::{
     ffi::OsString,
@@ -478,6 +479,7 @@ struct Shared {
 }
 
 struct Inner {
+    log: Log,
     session: Option<Session>,
     last_ports: Vec<u16>,
     state: State,
@@ -561,12 +563,34 @@ struct RunningApp {
     desktop: Option<desktop::Desktop>,
 }
 
+impl RunningApp {
+    /// 自己退出了，或者用户关掉了
+    fn closed(&mut self) -> ioswitch_log::Event {
+        let code = self.child.as_mut().and_then(ManagedChild::exit_code);
+        journal::runtime(Level::Info, "app", "app_closed", "A managed app was closed")
+            .detail("kind", self.kind.code())
+            .detail("exit_code", code)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     App,
     Terminal,
     Browser,
     Desktop,
+}
+
+impl Kind {
+    /// 写在日志里的
+    fn code(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Terminal => "terminal",
+            Self::Browser => "browser",
+            Self::Desktop => "desktop",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -583,6 +607,15 @@ enum ManagedChild {
 }
 
 impl ManagedChild {
+    /// 已经退出时的退出码，还在运行或查不到时为空
+    fn exit_code(&mut self) -> Option<i64> {
+        match self {
+            Self::Standard(child) => child.try_wait().ok()??.code().map(i64::from),
+            Self::Console(child) => child.try_wait().ok()?.map(i64::from),
+            Self::Handle(process) => process.wait(Some(Duration::ZERO)).ok()?.map(i64::from),
+        }
+    }
+
     fn is_running(&mut self) -> bool {
         match self {
             Self::Standard(child) => matches!(child.try_wait(), Ok(None)),
@@ -674,6 +707,7 @@ impl Manager {
     ) -> Self {
         let known = settings.known_proxies.clone();
         let inner = Inner {
+            log: settings.log.clone(),
             session: None,
             last_ports: vec![],
             state: State::empty(Status::Stopped),
@@ -932,6 +966,19 @@ impl Manager {
         self.0.fail(message);
     }
 
+    fn opening<T>(
+        &self,
+        kind: Kind,
+        account: Option<&str>,
+        open: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let began = Instant::now();
+        let result = open();
+        let log = &self.0.settings.log;
+        journal::opened(log, kind.code(), account, began, result.as_ref().err());
+        result
+    }
+
     /// 在当前档案中启动一个应用
     pub fn launch(&self, app: &App) -> Result<u32, Error> {
         self.confirm_exit()?;
@@ -955,13 +1002,17 @@ impl Manager {
         badge: Option<&str>,
     ) -> Result<u32, Error> {
         let host = host.filter(|_| !self.0.settings.hide_console);
-        self.0.launch_terminal(app, shell, host, badge)
+        self.opening(Kind::Terminal, None, || {
+            self.0.launch_terminal(app, shell, host, badge)
+        })
     }
 
     /// 打开账号的网页版。先在后台核对出口，一致才打开窗口。已经打开时只唤起原窗口。
     /// 返回真是第一次给 Chrome 写了 WebRTC 策略，要告诉用户
     pub fn open_browser(&self, launch: &BrowserLaunch) -> Result<bool, Error> {
-        self.0.open_browser(launch)?;
+        self.opening(Kind::Browser, Some(&launch.account), || {
+            self.0.open_browser(launch)
+        })?;
         Ok(self.0.chrome_policy.swap(false, Ordering::Relaxed))
     }
 
@@ -972,7 +1023,9 @@ impl Manager {
 
     /// 打开账号的桌面应用。已经打开时回到原来的窗口
     pub fn open_desktop(&self, launch: &DesktopLaunch) -> Result<(), Error> {
-        self.0.open_desktop(launch)
+        self.opening(Kind::Desktop, Some(&launch.account), || {
+            self.0.open_desktop(launch)
+        })
     }
 
     /// 让官方的 `codex` 查账号和额度，`home` 是账号的数据目录
@@ -1547,12 +1600,17 @@ impl Inner {
         let mut web = vec![];
         let mut desktop = vec![];
         if let Some(session) = &mut self.session {
+            let log = &self.log;
             // 还在启动的终端没有根进程，先留着。浏览器可能自己重启换进程，ChatGPT 退出后
             // 还要收拾它留下的程序，都由各自的监视移除
             session.children.retain_mut(|app| {
-                app.stage == Stage::Starting
+                let open = app.stage == Stage::Starting
                     || matches!(app.kind, Kind::Browser | Kind::Desktop)
-                    || app.child.as_mut().is_some_and(ManagedChild::is_running)
+                    || app.child.as_mut().is_some_and(ManagedChild::is_running);
+                if !open {
+                    log.record(app.closed());
+                }
+                open
             });
             running = session
                 .children
@@ -1619,6 +1677,7 @@ impl Shared {
             return Ok(());
         };
         let (profile, began) = (session.profile.clone(), Instant::now());
+        let apps = session.children.len();
         let result = self.close(session, gentle);
         let (level, outcome) = match &result {
             Ok(()) => (Level::Info, Outcome::Success),
@@ -1632,7 +1691,8 @@ impl Shared {
         )
         .outcome(outcome)
         .duration(began.elapsed())
-        .detail("gentle", gentle);
+        .detail("gentle", gentle)
+        .detail("apps", apps);
         if let Err(error) = &result {
             stopped = stopped.code(journal::kind(error));
         }

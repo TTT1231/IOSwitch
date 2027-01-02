@@ -8,9 +8,11 @@
 #[cfg(test)]
 use clean_env as _;
 
+mod crash;
 mod event;
 mod file;
 mod log;
 
+pub use crash::Running;
 pub use event::{Category, Event, Id, Level, Outcome, Safety, Value};
 pub use log::{Log, Options};

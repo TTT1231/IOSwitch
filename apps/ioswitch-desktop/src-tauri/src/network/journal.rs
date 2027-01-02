@@ -4,7 +4,7 @@ use std::{cell::Cell, time::Instant};
 
 use ioswitch_log::{Category, Event, Id, Level, Log, Outcome, Value};
 
-use super::{Error, config, error_class};
+use super::{Error, config, error_class, reason::Reason};
 use ioswitch_terminal::fence::Problem;
 
 #[track_caller]
@@ -15,6 +15,57 @@ pub(crate) fn event(
     message: &'static str,
 ) -> Event {
     Event::new(Category::Network, level, component, name, message)
+}
+
+/// 软件自己的运行情况
+#[track_caller]
+pub(crate) fn runtime(
+    level: Level,
+    component: &'static str,
+    name: &'static str,
+    message: &'static str,
+) -> Event {
+    Event::new(Category::Runtime, level, component, name, message)
+}
+
+/// 打开一个受管的程序。平常的没打开只记一条，程序自己没做成的连同前后的细节一起存
+pub(super) fn opened(
+    log: &Log,
+    kind: &'static str,
+    account: Option<&str>,
+    began: Instant,
+    error: Option<&Error>,
+) {
+    let about = |event: Event| {
+        let event = event.duration(began.elapsed()).detail("kind", kind);
+        match account {
+            Some(account) => event.detail("account", Id::parse(account)),
+            None => event,
+        }
+    };
+    let Some(error) = error else {
+        let opened = runtime(Level::Info, "app", "app_opened", "A managed app was opened");
+        return log.record(about(opened).outcome(Outcome::Success));
+    };
+    let reason = Reason::of(&error.to_string());
+    let level = if reason.odd {
+        Level::Error
+    } else {
+        Level::Warn
+    };
+    let failed = runtime(
+        level,
+        "app",
+        "app_open_failed",
+        "A managed app was not opened",
+    );
+    let failed = reason.describe(about(failed)).outcome(Outcome::Failed);
+    match reason.odd {
+        true => {
+            log.incident(failed);
+        }
+        false => log.record(failed),
+    }
 }
 
 /// 带上档案编号。编号不像编号时不写
