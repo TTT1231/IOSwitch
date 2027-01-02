@@ -707,6 +707,10 @@ fn plain_connection_follows_powershell() {
 #[test]
 fn plain_connection_follows_git_bash() {
     let desktop = plain_desktop();
+    // 别的用例同时也在用启动文件，放在自己的临时目录里才分得清
+    let temp = temp_dir("rc");
+    std::fs::write(temp.join(".bash_profile"), "echo \"rc=$IOSWITCH_RC\"\n").unwrap();
+    let own = temp.to_str().unwrap();
     let mut command = quiet(git_bash());
     let cli = cli().replace('\\', "/");
     command.args(["-c", &format!("'{cli}' -c")]);
@@ -715,7 +719,12 @@ fn plain_connection_follows_git_bash() {
         &[],
         Some(&desktop.name),
         "echo \"[$http_proxy][$HTTPS_PROXY][$IOSWITCH_CONNECTION][$IOSWITCH_TICKET]\"\nexit 5\n",
-        &[("HTTPS_PROXY", "http://wrong.invalid:9")],
+        &[
+            ("HTTPS_PROXY", "http://wrong.invalid:9"),
+            ("HOME", own),
+            ("TMP", own),
+            ("TEMP", own),
+        ],
     );
     let (out, err) = (text(&output.stdout), text(&output.stderr));
     assert_eq!(output.status.code(), Some(5), "{out}\n{err}");
@@ -730,22 +739,15 @@ fn plain_connection_follows_git_bash() {
             ..
         }
     ));
-    let leftovers: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+    let place = format!("rc={}/ioswitch-", own.replace('\\', "/"));
+    assert!(out.contains(&place), "启动文件不在 {place}：{out}");
+    let leftovers: Vec<_> = std::fs::read_dir(&temp)
         .unwrap()
         .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with("ioswitch-")
-                && name.ends_with(".sh")
-                && entry.metadata().is_ok_and(|meta| {
-                    meta.modified().is_ok_and(|time| {
-                        time.elapsed().unwrap_or_default() < Duration::from_secs(30)
-                    })
-                })
-        })
+        .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "sh"))
         .collect();
     assert!(leftovers.is_empty(), "启动文件没有清理：{leftovers:?}");
+    let _ = std::fs::remove_dir_all(temp);
 }
 
 #[test]
@@ -825,6 +827,27 @@ fn startup_script_changes_are_reported_fixed_and_user_setup_kept() {
     assert!(out.contains("hi-from-profile"), "{out}");
     assert!(out.contains("ll-alias"), "{out}");
     assert!(out.contains("[(IOSwitch) mine$ ]"), "{out}");
+}
+
+/// 会影响证书的只提醒、不改，也不显示值；盖过账号登录的清掉
+#[test]
+fn leftover_variables_are_named_and_logins_cleared() {
+    let desktop = plain_desktop();
+    let profile = "export NODE_TLS_REJECT_UNAUTHORIZED=0 SSL_CERT_FILE=/my-secret.pem\nexport NODE_OPTIONS=--max-old-space-size=4096\nexport CODEX_ACCESS_TOKEN=x CLAUDE_CODE_USE_MANTLE=x\n";
+    let output = bash_with_home(
+        &desktop,
+        profile,
+        "echo \"[$NODE_TLS_REJECT_UNAUTHORIZED][$NODE_OPTIONS][$CODEX_ACCESS_TOKEN$CLAUDE_CODE_USE_MANTLE]\"\nexit 0\n",
+    );
+    let (out, err) = (text(&output.stdout), text(&output.stderr));
+    assert_eq!(output.status.code(), Some(0), "{out}\n{err}");
+    for name in ["NODE_TLS_REJECT_UNAUTHORIZED", "SSL_CERT_FILE"] {
+        let line = format!("{name}（启动配置或打开终端的程序设的）");
+        assert_eq!(err.matches(&line).count(), 1, "{err}");
+    }
+    assert!(!err.contains("NODE_OPTIONS（"), "{err}");
+    assert!(!err.contains("my-secret"), "{err}");
+    assert!(out.contains("[0][--max-old-space-size=4096][]"), "{out}");
 }
 
 /// 临时的安装目录：真实的命令行，其他程序用 Cmd 的副本代替

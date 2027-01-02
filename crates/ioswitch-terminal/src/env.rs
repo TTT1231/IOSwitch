@@ -37,13 +37,15 @@ const CARGO_REVOCATION: &str = "CARGO_HTTP_CHECK_REVOKE";
 pub const CODEX_HOME: &str = "CODEX_HOME";
 /// 单独指定 Codex 的数据库放哪。留着它，几个账号会用同一个数据库
 pub const CODEX_SQLITE: &str = "CODEX_SQLITE_HOME";
+/// 电脑上给 Codex 设的登录，会盖过账号自己的登录
+pub const CODEX_LOGINS: [&str; 2] = ["CODEX_ACCESS_TOKEN", "CODEX_API_KEY"];
 /// Claude Code 的数据目录，每个账号一个
 pub const CLAUDE_HOME: &str = "CLAUDE_CONFIG_DIR";
 /// 用 API 控制台的账号登录时，Claude Code 把登录存在这里，不跟着 [`CLAUDE_HOME`]。
 /// 默认在 `%APPDATA%\Anthropic`，几个账号会共用
 pub const CLAUDE_PROFILES: &str = "ANTHROPIC_CONFIG_DIR";
 /// 电脑上给 Claude Code 设的登录和服务地址，会盖过账号自己的登录。别的代理工具常设这些
-pub const CLAUDE_LOGINS: [&str; 14] = [
+pub const CLAUDE_LOGINS: [&str; 17] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_BASE_URL",
@@ -55,8 +57,11 @@ pub const CLAUDE_LOGINS: [&str; 14] = [
     "ANTHROPIC_PROFILE",
     "ANTHROPIC_WORKSPACE_ID",
     "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
     "CLAUDE_CODE_USE_VERTEX",
 ];
 /// 只放行本机，访问本机服务不经过内核
@@ -205,6 +210,7 @@ where
             && !key.eq_ignore_ascii_case(CODEX_SQLITE)
             && !CLAUDE_LOGINS
                 .iter()
+                .chain(&CODEX_LOGINS)
                 .any(|name| key.eq_ignore_ascii_case(name))
             && !account::is_own(&key)
             && !key.eq_ignore_ascii_case(vscode::NODE)
@@ -551,6 +557,7 @@ mod tests {
             ("PIP_PROXY", "http://wrong:3"),
             ("cargo_http_check_revoke", "true"),
             ("Anthropic_Api_Key", "x"),
+            ("Codex_Access_Token", "x"),
             ("JAVA_HOME", "C:\\jdk"),
         ]);
         let env: Vec<_> = build(base, 7890)

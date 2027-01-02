@@ -13,7 +13,9 @@ use std::path::Path;
 
 use crate::{
     account, commands,
-    env::{self, CLAUDE_HOME, CLAUDE_LOGINS, CLEARED, CODEX_HOME, CODEX_SQLITE, INTERNAL},
+    env::{
+        self, CLAUDE_HOME, CLAUDE_LOGINS, CLEARED, CODEX_HOME, CODEX_LOGINS, CODEX_SQLITE, INTERNAL,
+    },
     protocol::Shell,
     ssh, vscode,
 };
@@ -58,7 +60,8 @@ pub fn powershell_script(port: u16, profiles: &[&str]) -> String {
     // 用户配置可能又把别的 ssh 排到前面
     fix.push_str("    if ($env:IOSWITCH_TZ) { $env:TZ = $env:IOSWITCH_TZ }\n");
     fix.push_str(&format!(
-        "    if ($env:IOSWITCH_CODEX) {{ $env:{CODEX_HOME} = $env:IOSWITCH_CODEX; Remove-Item Env:\\{CODEX_SQLITE} -ErrorAction Ignore }}\n"
+        "    if ($env:IOSWITCH_CODEX) {{ $env:{CODEX_HOME} = $env:IOSWITCH_CODEX; foreach ($__ioswitchName in @('{CODEX_SQLITE}', {})) {{ Remove-Item -LiteralPath \"Env:\\$__ioswitchName\" -ErrorAction Ignore }} }}\n",
+        quoted_list(&CODEX_LOGINS)
     ));
     fix.push_str(&format!(
         "    if ($env:IOSWITCH_CLAUDE) {{ $env:{CLAUDE_HOME} = $env:IOSWITCH_CLAUDE; foreach ($__ioswitchName in @({})) {{ Remove-Item -LiteralPath \"Env:\\$__ioswitchName\" -ErrorAction Ignore }} }}\n",
@@ -129,13 +132,17 @@ pub fn cmd_line(port: u16, badge: bool) -> String {
             .map(|(key, value)| format!("set \"{key}={value}\"")),
     );
     parts.push(r#"(if defined IOSWITCH_TZ set "TZ=%IOSWITCH_TZ%")"#.into());
+    let clear = |names: &[&str]| -> String {
+        let all = names.iter().map(|name| format!(r#" & set "{name}=""#));
+        all.collect()
+    };
     parts.push(format!(
-        r#"(if defined IOSWITCH_CODEX set "{CODEX_HOME}=%IOSWITCH_CODEX%" & set "{CODEX_SQLITE}=")"#
+        r#"(if defined IOSWITCH_CODEX set "{CODEX_HOME}=%IOSWITCH_CODEX%" & set "{CODEX_SQLITE}="{})"#,
+        clear(&CODEX_LOGINS)
     ));
-    let logins = CLAUDE_LOGINS.map(|name| format!(r#" & set "{name}=""#));
     parts.push(format!(
         r#"(if defined IOSWITCH_CLAUDE set "{CLAUDE_HOME}=%IOSWITCH_CLAUDE%"{})"#,
-        logins.concat()
+        clear(&CLAUDE_LOGINS)
     ));
     parts.push(r#"(if defined IOSWITCH_CWD cd /d "%IOSWITCH_CWD%")"#.into());
     if badge {
@@ -174,7 +181,7 @@ fi
 unset {names}
 export {exports}
 [ -n "$IOSWITCH_TZ" ] && export TZ="$IOSWITCH_TZ"
-[ -n "$IOSWITCH_CODEX" ] && export {CODEX_HOME}="$IOSWITCH_CODEX" && unset {CODEX_SQLITE}
+[ -n "$IOSWITCH_CODEX" ] && export {CODEX_HOME}="$IOSWITCH_CODEX" && unset {CODEX_SQLITE} {codex_logins}
 [ -n "$IOSWITCH_CLAUDE" ] && export {CLAUDE_HOME}="$IOSWITCH_CLAUDE" && unset {logins}
 __ioswitch_path
 unset -f __ioswitch_path
@@ -197,6 +204,7 @@ fi
 unset __ioswitch_int
 "#,
         logins = CLAUDE_LOGINS.join(" "),
+        codex_logins = CODEX_LOGINS.join(" "),
         names = env::all_names().join(" "),
         internal = INTERNAL.join(" "),
     )
@@ -444,7 +452,7 @@ mod tests {
         for script in [cmd, ps, bash] {
             assert!(script.contains("IOSWITCH_TZ"));
             assert!(script.contains("IOSWITCH_CODEX") && script.contains("IOSWITCH_CLAUDE"));
-            assert!(script.contains("ANTHROPIC_API_KEY"));
+            assert!(script.contains("ANTHROPIC_API_KEY") && script.contains("CODEX_ACCESS_TOKEN"));
         }
     }
 

@@ -163,11 +163,27 @@ IP 一致后，再看节点符不符合账号所属平台的条件，有一项�
 
 - Git、npm、pnpm、pip、Cargo 和 Claude Code 的配置里写了别的代理时，在这里仍走档案，配置文件不改。在 Git 里给某个网站单独设的代理以它为准，GitHub 除外。
 - Codex、curl 和 uv 的配置里写了别的代理时盖不过去，出现提示符前列出是哪个文件。Claude Code 的 `remote-control`、`daemon` 等子命令也是，运行时提醒。
+- 电脑上留着会影响证书、Node.js 启动或 Claude Code 模型的环境变量时，出现提示符前列出来，[只提醒不改](#会提醒的环境变量)。
 - curl、Git 和 Cargo 不查证书有没有被吊销，因为这个查询不走代理。用完整路径启动的 curl 仍会查，可能报 `CRYPT_E_REVOCATION_OFFLINE`，加上 `--ssl-no-revoke` 就行。
 - 系统自带的 PowerShell 5.1 也走档案，包括在终端里用 `powershell -c "irm … | iex"` 这类安装命令再启动的。脚本里从没用过 `irm`、`iwr`、`iex`、`New-Object` 和 `Add-Type`，只用 .NET 类联网的除外，会连不上。
 - `ssh`、`scp`、`sftp` 照常用 SSH 配置里的别名、钥匙、端口和跳板机，写了别的代理的改走档案。节点可能不放行 22 端口，那时换个节点或 SSH 端口。
 - 写完整路径启动的 `ssh` 连不上，外网和局域网都一样。在 PowerShell 和 Cmd 里用 `GIT_SSH_COMMAND` 临时指定的也是。
 - `ssh-keyscan`、PuTTY 的 `plink` 和自带 SSH 功能的程序连不上外网，局域网里信任的设备可以连。
+
+### 会提醒的环境变量
+
+装过中转、抓包工具或开发环境后，可能留下影响连接的环境变量。受管终端和 `ioswitch -c` 出现提示符前列出变量名、影响和在哪设的，不显示值。开发时也会自己设，所以照样生效，不是自己要用的自己删。
+
+| 变量 | 什么时候提醒 |
+| --- | --- |
+| `NODE_TLS_REJECT_UNAUTHORIZED`、`GIT_SSL_NO_VERIFY`、`npm_config_strict_ssl` | 关掉了证书校验 |
+| `NODE_EXTRA_CA_CERTS`、`SSL_CERT_FILE`、`SSL_CERT_DIR`、`REQUESTS_CA_BUNDLE`、`CURL_CA_BUNDLE`、`PIP_CERT`、`GIT_SSL_CAINFO`、`CODEX_CA_CERTIFICATE` | 设了就提醒，conda 激活时自己设的除外 |
+| `NODE_OPTIONS` | 会先运行别的代码，或改变信任哪些证书。只调内存这类的不提 |
+| `ANTHROPIC_MODEL` 等指定 Claude Code 模型的 | 写的不是 Claude 的模型 |
+
+- 在哪设的分用户变量、系统变量，和启动配置或打开终端的程序。前两种在 Windows 的「环境变量」里删，删完重新打开 IOSwitch。
+- 桌面应用里没有提醒，`NODE_TLS_REJECT_UNAUTHORIZED` 直接不带进去，其他的照样生效。
+- 会盖过账号登录的不在这里，[Claude Code](#终端里的-claude-code) 和 [Codex](#终端里的-codex) 的都直接不算。
 
 ### 信任的局域网设备
 
@@ -211,7 +227,7 @@ IP 一致后，再看节点符不符合账号所属平台的条件，有一项�
 
 ### 终端里的 Claude Code
 
-每个 Claude 账号有自己的一份 Claude Code 数据，从空的开始，登录、对话、设置、插件和 MCP 都分开，`claude` 用[默认 CLI 账号](#默认-cli-账号)的那份。用户目录下的 `.claude` 和 `.claude.json` 不读、不改。电脑上给 Claude Code 设的密钥、服务地址和 `CLAUDE_CONFIG_DIR` 在这里都不算，启动配置里改了的也一样。
+每个 Claude 账号有自己的一份 Claude Code 数据，从空的开始，登录、对话、设置、插件和 MCP 都分开，`claude` 用[默认 CLI 账号](#默认-cli-账号)的那份。用户目录下的 `.claude` 和 `.claude.json` 不读、不改。电脑上给 Claude Code 设的密钥、服务地址、改用别的云服务的开关和 `CLAUDE_CONFIG_DIR` 在这里都不算，启动配置里改了的也一样。
 
 - 只能在受管终端里用。`ioswitch -c` 打开前不看节点适不适合 Claude，停止档案、IP 变了也不关，所以在里面敲 `claude` 不启动，提示用 `ioswitch -c --managed`。从它打开的 VS Code，里面的 Claude Code 插件和终端也用不了，要全部关掉，再从受管终端敲 `code`。
 - 自己打开的终端里不拦它启动，但由[Claude防护](#claude防护)拦下全部联网，不管走不走其他代理都连不上。
@@ -225,7 +241,7 @@ IP 一致后，再看节点符不符合账号所属平台的条件，有一项�
 
 每个 GPT 账号有自己的一份 Codex 数据，登录、对话、配置、技能和 MCP 都分开，`codex` 用[默认 CLI 账号](#默认-cli-账号)的那份。
 
-- 新账号是空的，要自己登录。用户目录下的 `.codex` 和电脑上原来设的 `CODEX_HOME` 都不读、不改，启动配置里改了的也换回来。
+- 新账号是空的，要自己登录。用户目录下的 `.codex` 和电脑上原来设的 `CODEX_HOME`、`CODEX_ACCESS_TOKEN`、`CODEX_API_KEY` 都不读、不改，启动配置里改了的也换回来。
 - 用户目录固定是不信任的文件夹，不然在那里运行 `codex` 会读到原来的 `.codex`，自己选了信任，下次也会改回来。直接在用户目录里打开时，每次先显示「Folder access」，按回车就进去，要确认的操作也会多一些。进到项目文件夹里再打开不受影响。
 - 执行命令的沙箱不用要管理员的那种，自己改了，下次打开时会改回来：它会换成别的 Windows 用户运行，断网保护管不到，几个账号还会互相影响。
 - 较新的 Windows 11 上，Codex 可能改用系统自带的沙箱 MXC，断网保护照样拦。在它里面，不允许联网的命令连本机也连不上，也就用不了档案代理。

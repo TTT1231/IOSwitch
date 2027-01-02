@@ -26,8 +26,8 @@ use ioswitch_terminal::{
 use serde::Serialize;
 
 use super::{
-    Endpoint, Error, Kind, Linker, RunningApp, Shared, Stage, Status, browser, instance::Ticket,
-    lifecycle::Tag, lock, next_instance, policy, process::Job, profile_env,
+    Endpoint, Error, Kind, Linker, RunningApp, Shared, Stage, Status, app_env, browser,
+    instance::Ticket, lifecycle::Tag, lock, next_instance, policy, process::Job,
 };
 use crate::{accounts::Platform, browser::window};
 
@@ -396,7 +396,7 @@ impl Shared {
         launch: &Launch,
         at: Endpoint,
     ) -> impl FnOnce() -> io::Result<Suspended> + use<> {
-        let mut vars = browser::without_compat(profile_env(at, &self.settings));
+        let mut vars = browser::without_compat(app_env(at, &self.settings));
         env::overlay(&mut vars, &launch.vars);
         let program = launch.program.clone();
         let mut args = args(launch, at.proxy_port);

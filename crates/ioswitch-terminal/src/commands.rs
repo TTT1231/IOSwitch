@@ -165,27 +165,32 @@ pub fn recheck(later: &Path, places: &Places) {
 /// 现在的 PATH。自己的环境变量停在启动那一刻，之后加进去的目录要从注册表读
 #[cfg(windows)]
 pub fn saved_path() -> Vec<PathBuf> {
-    use crate::webrtc::{Root, read_text};
+    use crate::webrtc::Root;
     // 测试不能受电脑上装了什么影响
     if cfg!(debug_assertions)
         && let Some(path) = std::env::var_os("IOSWITCH_SAVED_PATH")
     {
         return std::env::split_paths(&path).collect();
     }
-    [
-        (
-            Root::Machine,
-            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-        ),
-        (Root::User, "Environment"),
-    ]
-    .into_iter()
-    .flat_map(|(root, key)| {
-        // 读不到就只用自己的
-        let saved = read_text(root, key, "Path").ok().flatten();
-        std::env::split_paths(&saved.unwrap_or_default()).collect::<Vec<_>>()
-    })
-    .collect()
+    [Root::Machine, Root::User]
+        .into_iter()
+        .flat_map(|root| {
+            // 读不到就只用自己的
+            let saved = saved_variable(root, "Path").unwrap_or_default();
+            std::env::split_paths(&saved).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Windows 里存着的环境变量，新开的程序会带上
+#[cfg(windows)]
+pub fn saved_variable(root: crate::webrtc::Root, name: &str) -> Option<String> {
+    use crate::webrtc::{Root, read_text};
+    let key = match root {
+        Root::Machine => r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        Root::User => "Environment",
+    };
+    read_text(root, key, name).ok().flatten()
 }
 
 /// `path` 后面补上 `more` 里没有的

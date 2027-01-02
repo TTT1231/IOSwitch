@@ -18,7 +18,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
 };
 
-use super::{Error, Shared, not_active, profile_env, random_secret};
+use super::{Error, Shared, app_env, not_active, random_secret};
 use crate::{
     accounts::Platform,
     gemini::{self, Lent, Login},
@@ -192,7 +192,7 @@ impl Shared {
         let running = || self.endpoint();
         self.check_node(Platform::Gemini, &|| running().is_some())?;
         let at = running().ok_or_else(not_active)?;
-        let mut all = profile_env(at, &self.settings);
+        let mut all = app_env(at, &self.settings);
         env::overlay(&mut all, &service.vars);
 
         let (child, input, mut output) =

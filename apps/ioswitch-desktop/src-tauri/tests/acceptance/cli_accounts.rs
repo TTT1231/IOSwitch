@@ -21,7 +21,7 @@ use super::*;
 /// `wait` 等到有 `go` 文件再敲一次同一个命令，`leave` 留下一个这样的后台任务就退出
 const CODEX: &str = r#"@echo off
 if "%1"=="leave" (start "" /b cmd /d /c ""%~f0" wait" & exit /b 0)
->"%IOSWITCH_TEST_LOG%\codex-%1.txt" echo codex-%1 [%CODEX_HOME%][%CODEX_SQLITE_HOME%]
+>"%IOSWITCH_TEST_LOG%\codex-%1.txt" echo codex-%1 [%CODEX_HOME%][%CODEX_SQLITE_HOME%%CODEX_ACCESS_TOKEN%%CODEX_API_KEY%]
 set way=%1
 if not "%way:~0,4%"=="wait" exit /b 0
 :loop
@@ -30,7 +30,7 @@ codex nested
 "#;
 const CLAUDE: &str = r#"@echo off
 if "%1"=="leave" (start "" /b cmd /d /c ""%~f0" wait" & exit /b 0)
->"%IOSWITCH_TEST_LOG%\claude-%1.txt" echo claude-%1 [%CLAUDE_CONFIG_DIR%][%ANTHROPIC_API_KEY%%ANTHROPIC_BASE_URL%%ANTHROPIC_PROFILE%][%ANTHROPIC_CONFIG_DIR%]
+>"%IOSWITCH_TEST_LOG%\claude-%1.txt" echo claude-%1 [%CLAUDE_CONFIG_DIR%][%ANTHROPIC_API_KEY%%ANTHROPIC_BASE_URL%%ANTHROPIC_PROFILE%%CLAUDE_CODE_USE_MANTLE%][%ANTHROPIC_CONFIG_DIR%]
 set way=%1
 if not "%way:~0,4%"=="wait" exit /b 0
 :loop
@@ -102,6 +102,9 @@ impl Lab {
             std::env::set_var("IOSWITCH_TEST_LOG", &log);
             std::env::set_var("CODEX_HOME", home.join(".codex"));
             std::env::set_var("CODEX_SQLITE_HOME", home.join(".codex"));
+            std::env::set_var("CODEX_ACCESS_TOKEN", "own-key");
+            std::env::set_var("CODEX_API_KEY", "own-key");
+            std::env::set_var("CLAUDE_CODE_USE_MANTLE", "own-key");
             std::env::set_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
             std::env::set_var("ANTHROPIC_API_KEY", "own-key");
             std::env::set_var("ANTHROPIC_BASE_URL", "http://127.0.0.1:1");
@@ -498,6 +501,8 @@ fn commands_installed_later_use_the_default_account() {
 /// 装在只有启动配置才加进 PATH 的地方，例如 fnm，也看默认账号
 #[test]
 fn commands_added_by_the_shell_profile_use_the_default_account() {
+    // Lab 会换掉 PATH，装在别处的 Git 之后就找不到了
+    let bash = bash();
     let lab = Lab::new(&[]);
     let [a, b] = ["一号", "二号"].map(|name| lab.add(Platform::Gpt, name));
     let fnm = lab.world.dir.join("fnm");
@@ -508,7 +513,7 @@ fn commands_added_by_the_shell_profile_use_the_default_account() {
         &lab.world,
         &format!("export PATH=\"$PATH:$(cygpath '{path}')\"\n"),
     );
-    let app = shell_app("bash", bash(), &lab.world.dir);
+    let app = shell_app("bash", bash, &lab.world.dir);
     let network = lab.core().network();
     let pid = network
         .launch_terminal(&app, Shell::Bash, None, None)
