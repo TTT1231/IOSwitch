@@ -31,7 +31,7 @@ pub(super) fn stand_in(world: &World) -> DesktopOptions {
          @if not \"%~2\"==\"\" echo %~1 %~2> \"%own%\\link.txt\"\r\n\
          @if exist \"%own%\\running\" exit\r\n\
          @type nul > \"%own%\\running\"\r\n\
-         @echo [%CLAUDE_CONFIG_DIR%][%HTTPS_PROXY%][%ANTHROPIC_API_KEY%]> \"%own%\\env.txt\"\r\n\
+         @echo [%CLAUDE_CONFIG_DIR%][%HTTPS_PROXY%][%ANTHROPIC_API_KEY%%NODE_TLS_REJECT_UNAUTHORIZED%]> \"%own%\\env.txt\"\r\n\
          @for %%i in (\"%own%\") do @set data=%own%\\Claude-%%~nxi\r\n\
          @if exist \"%own%\\astray\" set data=%own%\\window\r\n\
          @start \"\" \"{edge}\" \"--user-data-dir=%data%\" --no-first-run \
@@ -65,11 +65,14 @@ pub(super) fn stand_in(world: &World) -> DesktopOptions {
     }
 }
 
-/// 几个账号同时开，各用各的数据，电脑上原来设的登录不带进去
+/// 几个账号同时开，各用各的数据，电脑上原来设的登录和关掉证书校验的变量不带进去
 #[test]
 fn claude_keeps_accounts_apart() {
     // SAFETY: nextest 每个用例一个进程，设置时还没有别的线程读环境
-    unsafe { std::env::set_var("ANTHROPIC_API_KEY", "own-key") };
+    unsafe {
+        std::env::set_var("ANTHROPIC_API_KEY", "own-key");
+        std::env::set_var("NODE_TLS_REJECT_UNAUTHORIZED", "0");
+    }
     let apps = Apps::with(|world| world.settings.claude = stand_in(world));
     let core = &apps.core;
     let ids = ["一号", "二号"].map(|name| apps.add(Platform::Claude, name));

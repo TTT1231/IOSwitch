@@ -7,9 +7,11 @@ use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 use ioswitch_terminal::{
     check::{EXPIRED, notes_text},
     commands, env,
+    leftover::{self, Place},
     pipe::{self, Wait},
     protocol::{Launch, LaunchReply, Stage},
     tools,
+    webrtc::Root,
 };
 
 use crate::{client::verify_peer, ssh::variable};
@@ -18,6 +20,19 @@ fn path_variable(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+}
+
+fn leftovers() -> Vec<leftover::Found> {
+    leftover::check(
+        |name| std::env::var(name).ok(),
+        |place, name| {
+            let root = match place {
+                Place::User => Root::User,
+                Place::Machine => Root::Machine,
+            };
+            commands::saved_variable(root, name)
+        },
+    )
 }
 
 pub fn run(args: &[OsString]) -> ExitCode {
@@ -63,6 +78,11 @@ fn report(stage: Stage) -> Result<(), String> {
             if stage == Stage::Final
                 && let Some(port) = env::profile_port(&variable("http_proxy"))
                 && let Some(text) = tools::text(&tools::check(path_variable, port))
+            {
+                eprintln!("{text}");
+            }
+            if stage == Stage::Final
+                && let Some(text) = leftover::text(&leftovers())
             {
                 eprintln!("{text}");
             }

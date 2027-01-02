@@ -21,7 +21,7 @@ use ioswitch_terminal::{
 };
 use serde_json::{Value, json};
 
-use super::{Error, Shared, not_active, process::Job, profile_env};
+use super::{Error, Shared, app_env, not_active, process::Job};
 use crate::{accounts::Platform, claude::Credentials};
 
 const LIMIT: Duration = Duration::from_secs(30);
@@ -442,7 +442,7 @@ impl Shared {
             dir: home.into(),
         };
         let own = Tool::Claude.vars(&account);
-        let mut vars = profile_env(at, &self.settings);
+        let mut vars = app_env(at, &self.settings);
         vars.retain(|(key, _)| {
             let mut taken = CLAUDE_LOGINS.iter().chain(own.iter().map(|(name, _)| name));
             !taken.any(|name| key.eq_ignore_ascii_case(name))

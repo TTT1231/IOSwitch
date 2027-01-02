@@ -2764,6 +2764,13 @@ fn profile_env(at: Endpoint, settings: &Settings) -> Vec<(OsString, OsString)> {
     env
 }
 
+/// 桌面应用和后台查额度用的。关掉证书校验的变量在终端里会提醒，这里没有地方提醒，直接去掉
+fn app_env(at: Endpoint, settings: &Settings) -> Vec<(OsString, OsString)> {
+    let mut env = profile_env(at, settings);
+    env.retain(|(key, _)| !key.eq_ignore_ascii_case(ioswitch_terminal::leftover::NODE_TLS));
+    env
+}
+
 fn controller_healthy(shared: &Shared, at: Endpoint, secret: &str) -> Result<(), String> {
     if let Some(probe) = &shared.controller_probe {
         return probe(at, secret);

@@ -17,7 +17,7 @@ use ioswitch_terminal::{
 };
 use serde_json::{Value, json};
 
-use super::{Endpoint, Error, Shared, Status, lock, not_active, process::Aside, profile_env};
+use super::{Endpoint, Error, Shared, Status, app_env, lock, not_active, process::Aside};
 use crate::accounts::Platform;
 
 /// 第一次要迁移数据库，网络慢时也更久
@@ -97,7 +97,7 @@ impl Shared {
         let running = || self.endpoint();
         self.check_node(Platform::Gpt, &|| running().is_some())?;
         let at = running().ok_or_else(not_active)?;
-        let mut vars = profile_env(at, &self.settings);
+        let mut vars = app_env(at, &self.settings);
         let home = home.to_string_lossy().into_owned();
         env::overlay(&mut vars, &[(env::CODEX_HOME.into(), home)]);
 

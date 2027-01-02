@@ -825,6 +825,27 @@ fn startup_script_changes_are_reported_fixed_and_user_setup_kept() {
     assert!(out.contains("[(IOSwitch) mine$ ]"), "{out}");
 }
 
+/// 会影响证书的只提醒、不改，也不显示值；盖过账号登录的清掉
+#[test]
+fn leftover_variables_are_named_and_logins_cleared() {
+    let desktop = plain_desktop();
+    let profile = "export NODE_TLS_REJECT_UNAUTHORIZED=0 SSL_CERT_FILE=/my-secret.pem\nexport NODE_OPTIONS=--max-old-space-size=4096\nexport CODEX_ACCESS_TOKEN=x CLAUDE_CODE_USE_MANTLE=x\n";
+    let output = bash_with_home(
+        &desktop,
+        profile,
+        "echo \"[$NODE_TLS_REJECT_UNAUTHORIZED][$NODE_OPTIONS][$CODEX_ACCESS_TOKEN$CLAUDE_CODE_USE_MANTLE]\"\nexit 0\n",
+    );
+    let (out, err) = (text(&output.stdout), text(&output.stderr));
+    assert_eq!(output.status.code(), Some(0), "{out}\n{err}");
+    for name in ["NODE_TLS_REJECT_UNAUTHORIZED", "SSL_CERT_FILE"] {
+        let line = format!("{name}（启动配置或打开终端的程序设的）");
+        assert_eq!(err.matches(&line).count(), 1, "{err}");
+    }
+    assert!(!err.contains("NODE_OPTIONS（"), "{err}");
+    assert!(!err.contains("my-secret"), "{err}");
+    assert!(out.contains("[0][--max-old-space-size=4096][]"), "{out}");
+}
+
 /// 临时的安装目录：真实的命令行，其他程序用 Cmd 的副本代替
 fn install_dir(tag: &str) -> PathBuf {
     let dir = temp_dir(tag);
