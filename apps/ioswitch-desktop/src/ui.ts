@@ -11,6 +11,7 @@ const ICONS: Record<string, string> = {
     unsure: '<circle cx="12" cy="12" r="10" fill="currentColor" stroke="none"/><path d="M12 7v6M12 16.6h.01" stroke="#fff" stroke-width="2.4"/>',
     shield: '<path d="M12 3 4.5 6v5.5c0 4.6 3.1 7.9 7.5 9.5 4.4-1.6 7.5-4.9 7.5-9.5V6z"/><path d="m8.7 12 2.4 2.4 4.4-4.8"/>',
     // 没在运行，不好也不坏
+    warn: '<circle cx="12" cy="12" r="10" fill="currentColor" stroke="none"/><path d="M12 6.8v6.2M12 17v.1" stroke="#fff" stroke-width="2.4"/>',
     idle: '<circle cx="12" cy="12" r="9"/><path d="M8 12h8"/>',
     file: '<path d="M6 3h8l4 4v14H6zM14 3v4h4"/>',
     term: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/>',

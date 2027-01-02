@@ -50,6 +50,8 @@ fn run() {
             unsafe { nowhere.read_volatile() };
         }
         "killed" => {
+            // 日志在别的线程里写，没写完就被结束的话，上次崩溃的那条会丢
+            assert!(log.flush(LIMIT));
             fs::write(dir.join("ready"), "").unwrap();
             thread::sleep(LIMIT);
         }

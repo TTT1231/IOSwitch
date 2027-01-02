@@ -294,6 +294,8 @@ export interface Snapshot {
     /** Windows 和终端的时区跟随出口，`timezone_failed` 是没能改 */
     follow_timezone: boolean;
     timezone_failed: boolean;
+    /** Windows 现在的时区和出口的一不一样，还不知道出口的时区时是 null */
+    timezone_matches: boolean | null;
     /** Windows 的语言跟随出口，`system_language_failed` 是没能改 */
     follow_system_language: boolean;
     system_language_failed: boolean;

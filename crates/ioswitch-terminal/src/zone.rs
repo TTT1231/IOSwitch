@@ -290,9 +290,15 @@ impl Keeper {
         self.store.save(&record)
     }
 
+    /// Windows 现在的时区是不是 `name`，读不到时为空
+    pub fn matches(&self, name: &str) -> Option<bool> {
+        let key = windows_key(name)?;
+        Some(self.clock.get().ok()?.key == key)
+    }
+
     /// Windows 现在就是 `name` 这个时区
     pub fn is(&self, name: &str) -> bool {
-        (self.clock.get()).is_ok_and(|now| windows_key(name).is_some_and(|key| key == now.key))
+        self.matches(name) == Some(true)
     }
 
     /// 用户自己的时区。没有改过时为空

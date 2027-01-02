@@ -64,16 +64,8 @@ impl Shared {
             Some(name) => {
                 let next = Some((exit, name));
                 if zone.found != next {
-                    let applied = self.settings.zone.as_ref().zip(next.as_ref());
-                    zone.failed = applied.is_some_and(|(keeper, (_, name))| {
-                        let result = keeper.apply(name);
-                        let changed = changed("timezone_applied", "follow_exit", &result);
-                        let key = windows_key(name);
-                        let wanted = Value::zone(key.as_deref().unwrap_or_default());
-                        self.settings.log.record(changed.detail("wanted", wanted));
-                        result.is_err()
-                    });
                     zone.found = next;
+                    self.apply_zone(&mut zone);
                 }
             }
             // 换了出口又查不到，不能留着上一个节点的时区
@@ -86,6 +78,33 @@ impl Shared {
             .as_ref()
             .filter(|(ip, _)| *ip == exit)
             .map(|(_, name)| name.clone())
+    }
+
+    /// 把 Windows 换成查到的时区
+    fn apply_zone(&self, zone: &mut Zone) {
+        let applied = self.settings.zone.as_ref().zip(zone.found.as_ref());
+        zone.failed = applied.is_some_and(|(keeper, (_, name))| {
+            let result = keeper.apply(name);
+            let changed = changed("timezone_applied", "follow_exit", &result);
+            let key = windows_key(name);
+            let wanted = Value::zone(key.as_deref().unwrap_or_default());
+            self.settings.log.record(changed.detail("wanted", wanted));
+            result.is_err()
+        });
+    }
+
+    /// Windows 现在的时区和出口的一不一样。没开跟随、没在运行或还没查到出口的时区时为空
+    fn zone_matches(&self, zone: &Zone) -> Option<bool> {
+        let exit = {
+            let inner = lock(&self.inner);
+            inner.session.as_ref()?;
+            inner.state.exit_ip?
+        };
+        let (_, name) = zone
+            .found
+            .as_ref()
+            .filter(|(ip, _)| zone.on && *ip == exit)?;
+        self.settings.zone.as_ref()?.matches(name)
     }
 
     /// 换回原来的时区
@@ -154,6 +173,9 @@ impl Manager {
                 zone.found = None;
                 zone.failed =
                     (self.0.settings.zone.as_ref()).is_some_and(|keeper| keeper.restore().is_err());
+            } else if self.0.zone_matches(&zone) == Some(false) {
+                // 中途被改掉了，用户又要跟随
+                self.0.apply_zone(&mut zone);
             }
         }
         self.0.follow_zone();
@@ -165,6 +187,10 @@ impl Manager {
 
     pub fn timezone_failed(&self) -> bool {
         lock(&self.0.zone).failed
+    }
+
+    pub fn timezone_matches(&self) -> Option<bool> {
+        self.0.zone_matches(&lock(&self.0.zone))
     }
 
     pub fn timezone(&self) -> Option<String> {
