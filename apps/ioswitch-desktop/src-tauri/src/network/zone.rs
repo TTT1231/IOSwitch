@@ -111,7 +111,11 @@ impl Shared {
         let _ = self.restore_zone(&mut lock(&self.zone));
     }
 
-    /// 出口的时区，用来设终端的 `TZ`。激活后几秒内还在查，等一会儿；没开跟随或查不到时为空
+    /// 终端的 `TZ` 设成什么，没开跟随或查不到时不动。激活后几秒内还在查，等一会儿。
+    ///
+    /// Windows 已经是出口的时区时是空的，也就是清掉 `TZ`：Git、Python 和 Git Bash 的 `date`
+    /// 不认 `Asia/Tokyo`，会当成 UTC；它们认的 `JST-9`，Node.js 又不认。都不设才都对。
+    /// Windows 没改成或用户又改过时才设，至少 Claude Code 是对的
     pub(super) fn timezone(&self) -> Option<String> {
         let run = self.run_id();
         let end = Instant::now() + self.settings.browser.region;
@@ -125,7 +129,11 @@ impl Shared {
                     .as_ref()
                     .is_some_and(|check| check.status == ipcheck::Status::Checking);
             if found.is_some() || !waiting || Instant::now() >= end {
-                return found;
+                let keeper = self.settings.zone.as_ref();
+                return found.map(|name| match keeper.is_some_and(|keeper| keeper.is(&name)) {
+                    true => String::new(),
+                    false => name,
+                });
             }
             thread::sleep(Duration::from_millis(50));
         }

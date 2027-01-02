@@ -711,12 +711,18 @@ fn plain_connection_follows_git_bash() {
     let mut command = quiet(git_bash());
     let cli = cli().replace('\\', "/");
     command.args(["-c", &format!("'{cli}' -c")]);
+    // 别的用例同时在公用的临时目录里放启动文件，分不清是谁的
+    let temp = temp_dir("bash");
     let output = run_in(
         command,
         &[],
         Some(&desktop.name),
         "echo \"[$http_proxy][$HTTPS_PROXY][$IOSWITCH_CONNECTION][$IOSWITCH_TICKET]\"\nexit 5\n",
-        &[("HTTPS_PROXY", "http://wrong.invalid:9")],
+        &[
+            ("HTTPS_PROXY", "http://wrong.invalid:9"),
+            ("TMP", temp.to_str().unwrap()),
+            ("TEMP", temp.to_str().unwrap()),
+        ],
     );
     let (out, err) = (text(&output.stdout), text(&output.stderr));
     assert_eq!(output.status.code(), Some(5), "{out}\n{err}");
@@ -731,22 +737,13 @@ fn plain_connection_follows_git_bash() {
             ..
         }
     ));
-    let leftovers: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+    let leftovers: Vec<_> = std::fs::read_dir(&temp)
         .unwrap()
         .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with("ioswitch-")
-                && name.ends_with(".sh")
-                && entry.metadata().is_ok_and(|meta| {
-                    meta.modified().is_ok_and(|time| {
-                        time.elapsed().unwrap_or_default() < Duration::from_secs(30)
-                    })
-                })
-        })
+        .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "sh"))
         .collect();
     assert!(leftovers.is_empty(), "启动文件没有清理：{leftovers:?}");
+    let _ = std::fs::remove_dir_all(temp);
 }
 
 #[test]
