@@ -146,14 +146,14 @@ impl Journal {
                         write_mark(&self.mark, last);
                     }
                 }
-                Ok(Message::Lost(count)) => {
+                Ok(Message::Lost) => {
                     let lost = journal::security(
                         Level::Warn,
                         COMPONENT,
                         "wfp_events_lost",
-                        "Some blocked connections came too fast to be recorded",
+                        "Some blocked connections may have come too fast to be recorded",
                     );
-                    self.log.repeat(lost.count(count));
+                    self.log.repeat(lost);
                 }
                 Ok(Message::Alive) => {}
                 Ok(Message::Off) => return self.unavailable("windows_recording_off", None),
@@ -348,7 +348,7 @@ mod tests {
             )])),
             Ok(Message::Alive),
             Ok(Message::Blocked(vec![many])),
-            Ok(Message::Lost(3)),
+            Ok(Message::Lost),
             gone(),
             gone(),
         ]);

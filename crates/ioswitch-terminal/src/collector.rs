@@ -16,10 +16,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
-    },
+    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -86,13 +83,15 @@ const FIRST: Duration = Duration::from_secs(30);
 const AGAIN: Duration = Duration::from_secs(3);
 const HELLO: Duration = Duration::from_secs(5);
 /// 这段时间里一样的合成一条
-const GATHER: Duration = Duration::from_millis(250);
+const GATHER: Duration = Duration::from_millis(500);
 /// 没有事时隔这么久说一声，对方没了才能发现
 const BEAT: Duration = Duration::from_secs(3);
 /// 刚发生的要过一会儿才进历史记录
 const SETTLE: Duration = Duration::from_secs(1);
-/// 来不及处理时最多攒这么多，再多的只计数
-const QUEUE: usize = 4096;
+/// 隔得比这短，前一次还在的记录就没了，是太多被挤掉的
+const CROWDED: Duration = Duration::from_secs(60);
+/// 最多记住这么多条规则是不是我们的
+const GUARDS: usize = 4096;
 /// 一条消息里最多几项，不能超过管道一条消息的上限
 const BATCH: usize = 100;
 const NAME: usize = 128;
@@ -146,14 +145,14 @@ pub enum History {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Message {
-    /// 开始了。`until` 之前的从历史里补，之后的实时报
+    /// 开始了。`until` 之前没记到的接着就补，之后的有了就报
     Ready {
         until: u64,
         history: History,
     },
     Blocked(Vec<Blocked>),
-    /// 太多了没来得及处理的，里面可能有不归我们管的
-    Lost(u64),
+    /// 太多了，有的没来得及读就被 Windows 挤掉了，可能是不归我们管的
+    Lost,
     /// 还连着
     Alive,
     /// Windows 关掉了拦截记录，不去改它
@@ -573,17 +572,31 @@ fn serve(pipe: &Pipe, sid: &str) -> io::Result<()> {
         Ok(false) => return send(pipe, &Message::Off),
         Err(error) => return failed(error),
     }
-    let live = match Who::new(sid).and_then(|who| Live::start(&engine, who)) {
-        Ok(live) => live,
+    let (who, wake) = match Who::new(sid).and_then(|who| Ok((who, Wake::start(&engine)?))) {
+        Ok(ready) => ready,
         Err(error) => return failed(error),
     };
-    // 按事件自己的时间分成两段，同一次拦截不会既从历史里来、又从实时里来
-    let until = now();
-    let (mut events, history) = match hello.since {
+    let mut guards = HashMap::new();
+    let mut report = |events: Vec<Event>| {
+        // 扫描端口的程序会让别的防火墙规则也拦下很多，不让它一直涨
+        if guards.len() >= GUARDS {
+            guards.clear();
+        }
+        let found = merge(events.into_iter(), |event| {
+            *guards
+                .entry(event.filter)
+                .or_insert_with(|| engine.guard(event.filter))
+        });
+        let mut parts = found.chunks(BATCH);
+        parts.try_for_each(|part| send(pipe, &Message::Blocked(part.to_vec())))
+    };
+
+    let mut until = now();
+    let (events, history) = match hello.since {
         None => (vec![], History::None),
         Some(since) => {
             thread::sleep(SETTLE);
-            match history(&engine, &Who::new(sid)?, since, until) {
+            match recorded(&engine, &who, since, until) {
                 Ok((events, true)) => (events, History::Complete),
                 Ok((events, false)) => (events, History::Partial),
                 Err(_) => (vec![], History::Failed),
@@ -591,52 +604,36 @@ fn serve(pipe: &Pipe, sid: &str) -> io::Result<()> {
         }
     };
     send(pipe, &Message::Ready { until, history })?;
-    let mut guards = HashMap::new();
-    let mut said = Instant::now();
+    report(events)?;
+    // 上一次读的时候，再往前的还在不在
+    let mut before = (Instant::now(), false);
     loop {
-        let found = merge(events.drain(..), |event| {
-            // 扫描端口的程序会让别的防火墙规则也拦下很多，不让它一直涨
-            if guards.len() >= QUEUE {
-                guards.clear();
+        match wake.told.recv_timeout(BEAT) {
+            Ok(()) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                send(pipe, &Message::Alive)?;
+                continue;
             }
-            *guards
-                .entry(event.filter)
-                .or_insert_with(|| engine.guard(event.filter))
-        });
-        for part in found.chunks(BATCH) {
-            send(pipe, &Message::Blocked(part.to_vec()))?;
-            said = Instant::now();
-        }
-        match live.lost.swap(0, Ordering::Relaxed) {
-            0 => {}
-            lost => send(pipe, &Message::Lost(lost))?,
-        }
-        if said.elapsed() >= BEAT {
-            send(pipe, &Message::Alive)?;
-            said = Instant::now();
-        }
-        gather(&live.events, &mut events)?;
-        events.retain(|event| event.at > until);
-    }
-}
-
-/// 等到有了，再等一小会儿，把一样的凑在一起
-fn gather(from: &Receiver<Event>, into: &mut Vec<Event>) -> io::Result<()> {
-    let mut wait = BEAT;
-    let mut end = None;
-    while into.len() < QUEUE {
-        match from.recv_timeout(wait) {
-            Ok(event) => into.push(event),
-            Err(RecvTimeoutError::Timeout) => break,
             Err(RecvTimeoutError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
         }
-        let end = *end.get_or_insert_with(|| Instant::now() + GATHER);
-        wait = end.saturating_duration_since(Instant::now());
-        if wait.is_zero() {
-            break;
+        thread::sleep(GATHER);
+        // 先收掉提醒再定时间，这之后的会再提醒一次
+        while wake.told.try_recv().is_ok() {}
+        let after = std::mem::replace(&mut until, now());
+        thread::sleep(SETTLE);
+        let (events, whole) = match recorded(&engine, &who, after, until) {
+            Ok(found) => found,
+            Err(error) => return failed(error),
+        };
+        // 刚才还在的已经被挤掉了，说明中间的可能也有没读到的。隔得久的是 Windows 自己清理的
+        let (at, had) =
+            std::mem::replace(&mut before, (Instant::now(), whole || !events.is_empty()));
+        if had && !whole && at.elapsed() < CROWDED {
+            send(pipe, &Message::Lost)?;
         }
+        report(events)?;
+        send(pipe, &Message::Alive)?;
     }
-    Ok(())
 }
 
 /// 系统报的一次拦截，还不知道是不是我们的规则拦的
@@ -787,33 +784,21 @@ fn collecting(engine: &Engine) -> io::Result<bool> {
     }
 }
 
-/// 系统的线程往里放，来不及时只计数
-struct Inbox {
-    who: Who,
-    events: SyncSender<Event>,
-    lost: AtomicU64,
-}
-
-// SAFETY: SID 建好后只读
-unsafe impl Sync for Inbox {}
-
-/// 实时的拦截记录
-struct Live<'a> {
+/// 有新的拦截时提醒一声。
+///
+/// 只拿来提醒，不看交过来的内容：实测 Windows 给的结构和文档写的不一样，程序和端口对，类型和规则编号是乱的。
+/// 内容都从历史里读，也就不会和历史重复
+struct Wake<'a> {
+    told: Receiver<()>,
     engine: &'a Engine,
     handle: HANDLE,
-    events: Receiver<Event>,
-    lost: &'static AtomicU64,
 }
 
-impl<'a> Live<'a> {
-    fn start(engine: &'a Engine, who: Who) -> io::Result<Self> {
-        let (sender, events) = mpsc::sync_channel(QUEUE);
+impl<'a> Wake<'a> {
+    fn start(engine: &'a Engine) -> io::Result<Self> {
+        let (sender, told) = mpsc::sync_channel(1);
         // 取消订阅时，系统的线程可能还在用它，所以不释放。只有桌面端重新连上时才会再有一份
-        let inbox: &'static Inbox = Box::leak(Box::new(Inbox {
-            who,
-            events: sender,
-            lost: AtomicU64::new(0),
-        }));
+        let sender: &'static SyncSender<()> = Box::leak(Box::new(sender));
         let mut every = FWPM_NET_EVENT_ENUM_TEMPLATE0::default();
         let subscription = FWPM_NET_EVENT_SUBSCRIPTION0 {
             enumTemplate: &mut every,
@@ -826,45 +811,38 @@ impl<'a> Live<'a> {
                 engine.0,
                 &subscription,
                 Some(arrived),
-                (&raw const *inbox).cast(),
+                (&raw const *sender).cast(),
                 &mut handle,
             )
         })?;
         Ok(Self {
+            told,
             engine,
             handle,
-            events,
-            lost: &inbox.lost,
         })
     }
 }
 
-impl Drop for Live<'_> {
+impl Drop for Wake<'_> {
     fn drop(&mut self) {
         // SAFETY: 句柄由订阅得到，只取消一次
         unsafe { FwpmNetEventUnsubscribe0(self.engine.0, self.handle) };
     }
 }
 
-unsafe extern "system" fn arrived(context: *mut core::ffi::c_void, event: *const FWPM_NET_EVENT3) {
-    // SAFETY: 订阅时给的是 Inbox，一直有效；事件在回调期间有效
-    unsafe {
-        let inbox = &*context.cast::<Inbox>();
-        if let Some(event) = event.as_ref().and_then(|event| inbox.who.read(event))
-            && inbox.events.try_send(event).is_err()
-        {
-            inbox.lost.fetch_add(1, Ordering::Relaxed);
-        }
-    }
+unsafe extern "system" fn arrived(context: *mut core::ffi::c_void, _: *const FWPM_NET_EVENT3) {
+    // SAFETY: 订阅时给的是它，一直有效
+    let sender = unsafe { &*context.cast::<SyncSender<()>>() };
+    // 满了说明已经提醒过
+    let _ = sender.try_send(());
 }
 
-/// Windows 还留着的、晚于 `after` 到 `until` 为止的拦截，和有没有缺。
+/// Windows 还留着的、晚于 `after` 到 `until` 为止的拦截，和 `after` 之前的还在不在，在就说明没有缺。
 /// 开机之前的不要：规则编号每次开机都重新排，对不上是哪一条
-fn history(engine: &Engine, who: &Who, after: u64, until: u64) -> io::Result<(Vec<Event>, bool)> {
+fn recorded(engine: &Engine, who: &Who, after: u64, until: u64) -> io::Result<(Vec<Event>, bool)> {
     // SAFETY: 无参数
     let boot = now().saturating_sub(unsafe { GetTickCount64() } * 10_000);
     let mut events = vec![];
-    // 还有更早的，说明这之后的都没有丢
     let mut whole = false;
     let mut list = ptr::null_mut();
     // SAFETY: 枚举得到的数组由 FwpmFreeMemory0 释放，枚举句柄用完关闭
@@ -1023,135 +1001,4 @@ mod tests {
         let apart = apart.unwrap_or_else(|error| error.duration());
         assert!(apart < Duration::from_secs(5), "{apart:?}");
     }
-
-    // DIAG-BEGIN
-    unsafe fn describe(engine: &Engine, who: &Who, event: &FWPM_NET_EVENT3) -> String {
-        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-        unsafe {
-            let header = &event.header;
-            let mut user = String::from("none");
-            if header.flags & FWPM_NET_EVENT_FLAG_USER_ID_SET != 0 && !header.userId.is_null() {
-                let mut text = ptr::null_mut();
-                ConvertSidToStringSidW(header.userId.cast(), &mut text);
-                let len = (0..).take_while(|i| *text.add(*i) != 0).count();
-                user = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
-            }
-            let drop = event.r#type == FWPM_NET_EVENT_TYPE_CLASSIFY_DROP;
-            let filter = drop.then(|| (*event.Anonymous.classifyDrop).filterId);
-            let size = header.appId.size as usize / 2;
-            let app = (size > 0 && !header.appId.data.is_null()).then(|| {
-                let data = header.appId.data.cast::<u16>();
-                let path: Vec<_> = (0..size).map(|at| data.add(at).read_unaligned()).collect();
-                file_name(&path)
-            });
-            format!(
-                "at={} type={} flags={:#x} ver={} proto={} port={} user={user} filter={filter:?} guard={:?} app={app:?} read={}",
-                ticks(header.timeStamp),
-                event.r#type,
-                header.flags,
-                header.ipVersion,
-                header.ipProtocol,
-                header.remotePort,
-                filter.and_then(|id| engine.guard(id)),
-                who.read(event).is_some(),
-            )
-        }
-    }
-
-    struct Raw {
-        engine: Engine,
-        who: Who,
-        seen: std::sync::Mutex<Vec<String>>,
-    }
-
-    unsafe extern "system" fn raw(context: *mut core::ffi::c_void, event: *const FWPM_NET_EVENT3) {
-        unsafe {
-            let own = &*context.cast::<Raw>();
-            let text = describe(&own.engine, &own.who, &*event);
-            own.seen.lock().unwrap().push(text);
-        }
-    }
-
-    #[test]
-    #[ignore = "临时诊断"]
-    fn system_zone_diag() {
-        let sid = process::user_sid().unwrap();
-        let curl = |port: u16| {
-            let env: Vec<_> = std::env::vars_os().collect();
-            let url = format!("http://192.0.2.9:{port}/");
-            let args = ["--noproxy", "*", "--max-time", "4", &url].map(Into::into);
-            let program = Path::new(r"C:\Windows\System32\curl.exe");
-            let mut child = process::spawn_detached(program, &args, &env).unwrap();
-            child.resume().unwrap();
-            child.process.wait(Some(Duration::from_secs(10))).unwrap()
-        };
-        let mut out = vec![format!("user {sid} fence {:?}", fence::installed())];
-        let engine = Engine::open().unwrap();
-        out.push(format!("collecting {:?}", collecting(&engine)));
-        let began = now();
-        for zero in [true, false] {
-            let own: &'static Raw = Box::leak(Box::new(Raw {
-                engine: Engine::open().unwrap(),
-                who: Who::new(&sid).unwrap(),
-                seen: Default::default(),
-            }));
-            let mut every = FWPM_NET_EVENT_ENUM_TEMPLATE0::default();
-            let subscription = FWPM_NET_EVENT_SUBSCRIPTION0 {
-                enumTemplate: if zero { &mut every } else { ptr::null_mut() },
-                ..Default::default()
-            };
-            let mut handle = ptr::null_mut();
-            let code = unsafe {
-                let own = (&raw const *own).cast();
-                FwpmNetEventSubscribe2(engine.0, &subscription, Some(raw), own, &mut handle)
-            };
-            let exit = curl(if zero { 8101 } else { 8102 });
-            thread::sleep(Duration::from_secs(4));
-            let seen = own.seen.lock().unwrap();
-            out.push(format!(
-                "template {zero} code {code:#x} curl {exit:?} live {}",
-                seen.len()
-            ));
-            out.extend(seen.iter().rev().take(15).cloned());
-        }
-        let who = Who::new(&sid).unwrap();
-        let live = Live::start(&engine, Who::new(&sid).unwrap()).unwrap();
-        out.push(format!("drop {:?}", drop_privileges()));
-        let engine2 = Engine::open();
-        out.push(format!("open again {}", engine2.is_ok()));
-        let after = Live::start(engine2.as_ref().unwrap(), Who::new(&sid).unwrap()).unwrap();
-        curl(8103);
-        thread::sleep(Duration::from_secs(4));
-        out.push(format!(
-            "live before {:?}",
-            live.events.try_iter().collect::<Vec<_>>()
-        ));
-        out.push(format!(
-            "live after {:?}",
-            after.events.try_iter().collect::<Vec<_>>()
-        ));
-        unsafe {
-            let mut list = ptr::null_mut();
-            let code = FwpmNetEventCreateEnumHandle0(engine.0, ptr::null(), &mut list);
-            out.push(format!("enum {code:#x}"));
-            let mut all = 0;
-            loop {
-                let (mut found, mut count) = (ptr::null_mut(), 0);
-                let code = FwpmNetEventEnum3(engine.0, list, 256, &mut found, &mut count);
-                if code != 0 || count == 0 {
-                    out.push(format!("end {code:#x} all {all}"));
-                    break;
-                }
-                all += count;
-                for event in std::slice::from_raw_parts(found, count as usize) {
-                    let port = (**event).header.remotePort;
-                    if ticks((**event).header.timeStamp) > began && (8100..8110).contains(&port) {
-                        out.push(format!("history {}", describe(&engine, &who, &**event)));
-                    }
-                }
-            }
-        }
-        panic!("\n{}", out.join("\n"));
-    }
-    // DIAG-END
 }
