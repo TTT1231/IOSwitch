@@ -48,6 +48,14 @@ impl Fake {
         all.iter().map(|setting| setting.key.clone()).collect()
     }
 
+    /// 用户自己在 Windows 里改
+    fn choose(&self, key: &str) {
+        self.0.lock().unwrap().push(Setting {
+            key: key.into(),
+            no_dst: false,
+        });
+    }
+
     /// 之后改时区都失败，或恢复正常
     fn refuse(&self, on: bool) {
         self.1.store(on, Ordering::Relaxed);
@@ -159,10 +167,10 @@ fn timezone_changed_by_others_is_noticed() {
     assert_eq!(core.snapshot().timezone_matches, None);
 }
 
-/// 三种受管终端和 `ioswitch -c` 里的 `TZ` 都是节点的，用户自己设过的也换掉；
-/// 关掉开关后不动用户的
+/// Windows 已经是节点的时区时，三种受管终端和 `ioswitch -c` 里都没有 `TZ`，用户自己设过的也清掉；
+/// Windows 不是节点的时区时，`TZ` 设成节点的；关掉开关后不动用户的
 #[test]
-fn terminal_cli_timezone_variable_is_the_exit_one() {
+fn terminal_cli_timezone_variable_gives_way_to_windows() {
     let mut world = World::new();
     let clock = Fake::install(&mut world);
     // SAFETY: nextest 每个用例一个进程，设置时还没有别的线程读环境
@@ -181,17 +189,21 @@ fn terminal_cli_timezone_variable_is_the_exit_one() {
         read_when_ready(&file(name), |shown| shown.contains(']'))
     };
     let shown = open(Shell::Cmd, cmd(), "cmd", &to_cmd("cmd"));
-    assert_eq!(shown.trim(), "Asia/Tokyo[%IOSWITCH_TZ%]");
+    assert_eq!(shown.trim(), "%TZ%[%IOSWITCH_TZ%]");
     assert!(clock.is(TOKYO), "打开终端前没有改好时区");
-    let line = format!("echo \"$TZ[$IOSWITCH_TZ]\" > '{unix}'");
-    let shown = open(Shell::Bash, bash(), "bash", &line);
-    assert_eq!(shown.trim(), "Asia/Tokyo[]");
-    let line = format!(
-        "\"$env:TZ[$env:IOSWITCH_TZ]\" | Set-Content -LiteralPath '{}'",
+    // 空的 TZ 会被 Git Bash 当成 UTC，要看到真的没有
+    let to_bash = format!("echo \"${{TZ-none}}[$IOSWITCH_TZ]\" > '{unix}'");
+    let shown = open(Shell::Bash, bash(), "bash", &to_bash);
+    assert_eq!(shown.trim(), "none[]");
+    let to_powershell = format!(
+        "\"$(Test-Path Env:TZ)$env:TZ[$env:IOSWITCH_TZ]\" | Set-Content -LiteralPath '{}'",
         file("powershell").display()
     );
-    let shown = open(Shell::PowerShell, windows_powershell(), "powershell", &line);
-    assert_eq!(shown.trim(), "Asia/Tokyo[]");
+    let open_powershell = || {
+        let program = windows_powershell();
+        open(Shell::PowerShell, program, "powershell", &to_powershell)
+    };
+    assert_eq!(open_powershell().trim(), "False[]");
 
     let plain = |name: &str| {
         let mut child =
@@ -208,7 +220,19 @@ fn terminal_cli_timezone_variable_is_the_exit_one() {
         child.wait().unwrap();
         shown
     };
-    assert_eq!(plain("plain").trim(), "Asia/Tokyo[%IOSWITCH_TZ%]");
+    assert_eq!(plain("plain").trim(), "%TZ%[%IOSWITCH_TZ%]");
+
+    clock.choose(TAIPEI);
+    for name in ["cmd", "bash", "powershell"] {
+        fs::remove_file(file(name)).unwrap();
+    }
+    let shown = open(Shell::Cmd, cmd(), "cmd", &to_cmd("cmd"));
+    assert_eq!(shown.trim(), "Asia/Tokyo[%IOSWITCH_TZ%]");
+    let shown = open(Shell::Bash, bash(), "bash", &to_bash);
+    assert_eq!(shown.trim(), "Asia/Tokyo[]");
+    assert_eq!(open_powershell().trim(), "TrueAsia/Tokyo[]");
+    assert_eq!(plain("chosen").trim(), "Asia/Tokyo[%IOSWITCH_TZ%]");
+    assert!(clock.is(TAIPEI), "改掉了用户自己选的时区");
     core.set_follow_timezone(false).unwrap();
     assert_eq!(plain("off").trim(), "Europe/Paris[%IOSWITCH_TZ%]");
 }
