@@ -7,13 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ioswitch_log::{Event, Level, Outcome, Value};
 use ioswitch_terminal::{lan::Net, process::Refused};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::{
     app::{Core, blocking, lock},
-    network::adapters,
+    network::{adapters, journal},
 };
 
 /// SSH 最多等用户多久
@@ -64,7 +65,18 @@ impl Device {
     }
 }
 
+#[track_caller]
+fn event(name: &'static str, message: &'static str, net: Net) -> Event {
+    journal::security(Level::Info, "lan", name, message)
+        .detail("device", Value::ip(net.ip.into()))
+        .detail("prefix", net.prefix)
+}
+
 impl Core {
+    fn note_lan(&self, event: Event) {
+        self.manager.settings().log.record(event);
+    }
+
     /// 内核拒绝了去这台设备的请求时问用户
     pub(crate) fn watch_lan(self: &Arc<Self>) {
         let core = Arc::downgrade(self);
@@ -95,7 +107,13 @@ impl Core {
                 inner.web_seq += 1;
                 let seq = inner.web_seq;
                 let device = device.clone();
+                let net = device.net;
                 inner.lan.asks.push(Ask { seq, device });
+                self.note_lan(event(
+                    "lan_access_asked",
+                    "The user was asked about a device on the local network",
+                    net,
+                ));
             }
         }
         self.show();
@@ -115,8 +133,13 @@ impl Core {
                 return Ok(());
             }
             let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            if left.is_zero() && inner.lan.asks.iter().any(asking) {
                 inner.lan.asks.retain(|ask| !asking(ask));
+                self.note_lan(event(
+                    "lan_access_unanswered",
+                    "The user did not answer in time",
+                    device.net,
+                ));
             }
             if !inner.lan.asks.iter().any(asking) {
                 return Err(format!(
@@ -138,15 +161,22 @@ impl Core {
 
     /// 先请管理员确认改断网保护，再换内核里的。没做成就都保持原样
     fn change_trusted(&self, device: Device, on: bool) -> Result<(), String> {
-        let rule = |on| {
-            (self.manager.settings().lan_rule)(self.cli()?, device.net, on).map_err(|refused| {
-                match refused {
-                    Refused::Cancelled => "没有管理员确认，没有更改".to_string(),
-                    Refused::Failed(_) => "没有改成，请重试".into(),
-                }
-            })
+        let changed = || {
+            event(
+                "lan_trust_changed",
+                "Access to a device on the local network was changed",
+                device.net,
+            )
+            .detail("trusted", on)
         };
-        rule(on)?;
+        let rule = (self.manager.settings().lan_rule)(self.cli()?, device.net, on);
+        if rule.is_err() {
+            self.note_lan(journal::confirmed(changed(), &rule).detail("stage", "fence"));
+        }
+        rule.map_err(|refused| match refused {
+            Refused::Cancelled => "没有管理员确认，没有更改".to_string(),
+            Refused::Failed(_) => "没有改成，请重试".into(),
+        })?;
         let mut trusted = lock(&self.inner).saved.trusted.clone();
         trusted.retain(|own| own.net != device.net);
         if on {
@@ -157,17 +187,22 @@ impl Core {
         let done = self
             .manager
             .set_trusted(nets)
-            .map_err(|_| "没有改成，请重试".to_string())
+            .map_err(|_| ("core", "没有改成，请重试".to_string()))
             .and_then(|()| {
                 self.update(|saved| {
                     saved.trusted = trusted;
                     Ok(())
                 })
+                .map_err(|error| ("save", error))
             });
+        self.note_lan(match &done {
+            Ok(()) => changed().outcome(Outcome::Success),
+            Err((stage, _)) => changed().outcome(Outcome::Failed).detail("stage", *stage),
+        });
         if done.is_err() {
             let _ = self.manager.set_trusted(before);
         }
-        done
+        done.map_err(|(_, error)| error)
     }
 
     /// 用户答应了正在问的这台
@@ -196,6 +231,11 @@ impl Core {
         for ask in lan.asks.extract_if(.., |ask| done(ask)) {
             if refused {
                 lan.refused.push((ask.device.net, Instant::now()));
+                self.note_lan(event(
+                    "lan_access_declined",
+                    "The user did not trust a device on the local network",
+                    ask.device.net,
+                ));
             }
         }
         drop(inner);

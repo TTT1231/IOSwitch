@@ -1061,6 +1061,17 @@ pub fn connections(mut pids: Vec<u32>) -> io::Result<Vec<Connection>> {
     Ok(found)
 }
 
+/// 从本机 `port` 连到本机 `server` 端口的是哪个进程
+pub fn client_of(port: u16, server: u16) -> Option<u32> {
+    let table = tcp_table(AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS).ok()?;
+    // SAFETY: IPv4 的 OWNER_PID 行只含 u32，表头占一个 u32。
+    let (_, rows, _) = unsafe { table[1..].align_to::<MIB_TCPROW_OWNER_PID>() };
+    let ends = (u32::from(port.to_be()), u32::from(server.to_be()));
+    let mut rows = rows.iter().take(table[0] as usize);
+    rows.find(|row| (row.dwLocalPort, row.dwRemotePort) == ends && row.dwOwningPid != 0)
+        .map(|row| row.dwOwningPid)
+}
+
 fn udp_table(family: u16) -> io::Result<Vec<u32>> {
     // SAFETY: data 为空时只查询所需大小，否则 size 与缓冲区字节数一致
     ip_table(|data, size| unsafe {

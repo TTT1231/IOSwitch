@@ -855,63 +855,132 @@ pub(crate) fn token() -> io::Result<&'static OwnedHandle> {
 // ---- 核对 ----
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Answer {
+enum Answer {
     Blocked,
     /// 没有网络，直连也出不去
     Offline,
     Open,
 }
 
-impl Answer {
-    pub fn code(self) -> u8 {
-        match self {
-            Self::Blocked => 0,
-            // 不用 1：程序出错或被别人结束时常常就是 1，会把没做完当成没拦住
-            Self::Open => 40,
-            Self::Offline => 41,
+/// 直连一个地址的结果
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    Connected,
+    /// 没有马上报错，等到时间也没连上
+    TimedOut,
+    /// Windows 报的错误
+    Refused(u16),
+    /// 试连的线程自己出了错
+    Unknown,
+}
+
+/// 退出码的开头，说明后面是试连的结果。这一段留给程序自己用，崩溃和被结束时不会是它
+const REPORT: u32 = 0x2000_0000;
+/// 一个结果占多少位
+const BITS: u32 = 14;
+const MASK: u32 = (1 << BITS) - 1;
+
+impl End {
+    fn of(result: io::Result<TcpStream>) -> Self {
+        let Err(error) = result else {
+            return Self::Connected;
+        };
+        match error.raw_os_error().map(u32::try_from) {
+            None => Self::TimedOut,
+            // 1 和 2 有别的意思，连接时也不会报
+            Some(Ok(code @ 3..)) => Self::read(code),
+            Some(_) => Self::Unknown,
         }
     }
 
-    fn from_code(code: u32) -> Option<Self> {
-        [Self::Blocked, Self::Open, Self::Offline]
-            .into_iter()
-            .find(|answer| u32::from(answer.code()) == code)
+    fn read(code: u32) -> Self {
+        match code {
+            1 => Self::Connected,
+            2 => Self::TimedOut,
+            3..=MASK => Self::Refused(code as u16),
+            _ => Self::Unknown,
+        }
+    }
+
+    fn code(self) -> u32 {
+        match self {
+            Self::Unknown => 0,
+            Self::Connected => 1,
+            Self::TimedOut => 2,
+            Self::Refused(code) => code.into(),
+        }
+    }
+
+    /// 写在日志里的
+    pub fn class(self) -> &'static str {
+        match (self, self.answer()) {
+            (Self::Connected, _) => "connected",
+            (Self::TimedOut, _) => "timeout",
+            (Self::Unknown, _) => "unknown",
+            (_, Answer::Blocked) => "access_denied",
+            (_, Answer::Offline) => "unreachable",
+            (_, Answer::Open) => "other_error",
+        }
+    }
+
+    fn answer(self) -> Answer {
+        let Self::Refused(code) = self else {
+            return Answer::Open;
+        };
+        match i32::from(code) {
+            WSAEACCES => Answer::Blocked,
+            // 电脑没有 IPv6，或者把它整个关了，也算没有网络
+            WSAENETUNREACH | WSAEHOSTUNREACH | WSAENETDOWN | WSAEADDRNOTAVAIL | WSAEAFNOSUPPORT => {
+                Answer::Offline
+            }
+            _ => Answer::Open,
+        }
     }
 }
 
-/// 用 IPv4 和 IPv6 同时直连外网。由带标记的 `ioswitch __fence probe` 执行
-pub fn attempt() -> Answer {
+/// 用 IPv4 和 IPv6 同时直连外网，返回要用的退出码。由带标记的 `ioswitch __fence probe` 执行
+pub fn attempt() -> u32 {
     let tries = OUTSIDE.map(|ip| {
-        thread::spawn(move || {
-            let result = TcpStream::connect_timeout(&SocketAddr::new(ip, 443), ATTEMPT);
-            answer(result.err().and_then(|error| error.raw_os_error()))
-        })
+        let at = SocketAddr::new(ip, 443);
+        thread::spawn(move || End::of(TcpStream::connect_timeout(&at, ATTEMPT)))
     });
-    together(tries.map(|it| it.join().unwrap_or(Answer::Open)))
+    report(tries.map(|it| it.join().unwrap_or(End::Unknown)))
 }
 
-/// 连接时 Windows 报的错误，连上了或等到超时为空
-fn answer(code: Option<i32>) -> Answer {
-    match code {
-        Some(WSAEACCES) => Answer::Blocked,
-        // 电脑没有 IPv6，或者把它整个关了，也算没有网络
-        Some(
-            WSAENETUNREACH | WSAEHOSTUNREACH | WSAENETDOWN | WSAEADDRNOTAVAIL | WSAEAFNOSUPPORT,
-        ) => Answer::Offline,
-        _ => Answer::Open,
-    }
+fn report([v4, v6]: [End; 2]) -> u32 {
+    REPORT | v4.code() << BITS | v6.code()
+}
+
+/// 不是试连写的退出码就是没做完
+fn read_report(code: u32) -> Option<[End; 2]> {
+    let ends = || [code >> BITS & MASK, code & MASK].map(End::read);
+    (code >> (2 * BITS) == REPORT >> (2 * BITS)).then(ends)
 }
 
 /// 有一个没拦住就是没拦住
-fn together(answers: [Answer; 2]) -> Answer {
+fn together(ends: [End; 2]) -> Answer {
+    let answers = ends.map(End::answer);
     [Answer::Open, Answer::Blocked]
         .into_iter()
         .find(|answer| answers.contains(answer))
         .unwrap_or(Answer::Offline)
 }
 
+/// 一次试连
+#[derive(Debug)]
+pub struct Probe {
+    pub result: Result<(), Problem>,
+    /// IPv4 和 IPv6 各自的结果，没做完的没有
+    pub ends: Option<[End; 2]>,
+    /// 试连程序的退出码。等到时间也没退的没有
+    pub exit: Option<u32>,
+    /// 程序没能启动的原因
+    pub error: Option<io::Error>,
+    pub took: Duration,
+}
+
 /// 真的启动一个带标记的程序去连，看拦不拦得住
-fn probe(cli: &Path) -> Result<(), Problem> {
+fn probe(cli: &Path) -> Probe {
     let run = || {
         let args = [COMMAND.into(), "probe".into()];
         let env: Vec<_> = std::env::vars_os().collect();
@@ -921,12 +990,24 @@ fn probe(cli: &Path) -> Result<(), Problem> {
         if code.is_none() {
             child.process.kill(1);
         }
-        io::Result::Ok(code.and_then(Answer::from_code))
+        io::Result::Ok(code)
     };
-    match run() {
-        Ok(Some(Answer::Blocked | Answer::Offline)) => Ok(()),
-        Ok(Some(Answer::Open)) => Err(Problem::Open),
-        Ok(None) | Err(_) => Err(Problem::Unfinished),
+    let began = Instant::now();
+    let (exit, error) = match run() {
+        Ok(code) => (code, None),
+        Err(error) => (None, Some(error)),
+    };
+    let ends = exit.and_then(read_report);
+    Probe {
+        result: match ends.map(together) {
+            Some(Answer::Blocked | Answer::Offline) => Ok(()),
+            Some(Answer::Open) => Err(Problem::Open),
+            None => Err(Problem::Unfinished),
+        },
+        ends,
+        exit,
+        error,
+        took: began.elapsed(),
     }
 }
 
@@ -938,6 +1019,17 @@ fn look() -> Result<(), Problem> {
 }
 
 type Check = Arc<dyn Fn() -> Result<(), Problem> + Send + Sync>;
+type Try = Arc<dyn Fn() -> Probe + Send + Sync>;
+type Tell = Arc<dyn Fn(Checked<'_>) + Send + Sync>;
+
+/// 核对时看到的，用来写日志
+pub enum Checked<'a> {
+    /// 规则不对了，或者查不了
+    Lost(&'a Problem),
+    /// 规则又好了
+    Back,
+    Probed(&'a Probe),
+}
 
 /// 怎么核对断网保护还管用
 #[derive(Clone)]
@@ -945,17 +1037,18 @@ pub struct Fence {
     /// 查规则在不在，很快
     look: Check,
     /// 真的连一次
-    probe: Check,
+    probe: Try,
     /// 开着的时候隔多久试连，没做完时隔多久再试
     every: Duration,
     retry: Duration,
+    tell: Option<Tell>,
 }
 
 impl Fence {
     /// `cli` 是同版的 ioswitch.exe，试连时由它带着标记去连
     pub fn new(cli: &Path) -> Self {
         let cli = cli.to_path_buf();
-        Self::testing(look, move || probe(&cli))
+        Self::with(look, move || probe(&cli))
     }
 
     /// 测试用：模拟规则没装，或者规则在却拦不住
@@ -963,11 +1056,25 @@ impl Fence {
         look: impl Fn() -> Result<(), Problem> + Send + Sync + 'static,
         probe: impl Fn() -> Result<(), Problem> + Send + Sync + 'static,
     ) -> Self {
+        Self::with(look, move || Probe {
+            result: probe(),
+            ends: None,
+            exit: None,
+            error: None,
+            took: Duration::ZERO,
+        })
+    }
+
+    fn with(
+        look: impl Fn() -> Result<(), Problem> + Send + Sync + 'static,
+        probe: impl Fn() -> Probe + Send + Sync + 'static,
+    ) -> Self {
         Self {
             look: Arc::new(look),
             probe: Arc::new(probe),
             every: PROBE_EVERY,
             retry: PROBE_RETRY,
+            tell: None,
         }
     }
 
@@ -980,10 +1087,30 @@ impl Fence {
         }
     }
 
+    /// 每次核对的结果都告诉它，可能在别的线程里
+    pub fn telling(self, tell: impl Fn(Checked<'_>) + Send + Sync + 'static) -> Self {
+        Self {
+            tell: Some(Arc::new(tell)),
+            ..self
+        }
+    }
+
+    fn tell(&self, checked: Checked<'_>) {
+        if let Some(tell) = &self.tell {
+            tell(checked);
+        }
+    }
+
     /// 打开终端或网页版前核对：规则都在，而且真的拦得住
     pub fn verify(&self) -> Result<(), Problem> {
-        (self.look)()?;
-        (self.probe)()
+        (self.look)().inspect_err(|problem| self.tell(Checked::Lost(problem)))?;
+        self.probe_now()
+    }
+
+    fn probe_now(&self) -> Result<(), Problem> {
+        let probe = (self.probe)();
+        self.tell(Checked::Probed(&probe));
+        probe.result
     }
 }
 
@@ -1027,6 +1154,11 @@ impl Watch {
         self.look = now + LOOK_EVERY;
         let result = (self.fence.look)();
         let before = std::mem::replace(&mut self.failed, result.is_err());
+        match &result {
+            Err(problem) if !before => self.fence.tell(Checked::Lost(problem)),
+            Ok(()) if before => self.fence.tell(Checked::Back),
+            _ => {}
+        }
         result.err().filter(|_| before)
     }
 
@@ -1035,9 +1167,9 @@ impl Watch {
         let Some(probing) = &self.probing else {
             if now >= self.probe {
                 let (done, probing) = mpsc::channel();
-                let probe = self.fence.probe.clone();
+                let fence = self.fence.clone();
                 // 线程没起来时 done 直接丢掉，下次来看就是没做完
-                let _ = thread::Builder::new().spawn(move || done.send(probe()));
+                let _ = thread::Builder::new().spawn(move || done.send(fence.probe_now()));
                 self.probing = Some(probing);
             }
             return None;
@@ -1184,24 +1316,28 @@ mod tests {
     #[test]
     fn either_address_getting_out_means_open() {
         use Answer::{Blocked, Offline, Open};
+        let refused = |code: i32| End::of(Err(io::Error::from_raw_os_error(code)));
+        let denied = refused(WSAEACCES);
+        let (none, slow) = (refused(WSAENETUNREACH), End::TimedOut);
         let cases = [
-            (Some(WSAEACCES), Some(WSAEACCES), Blocked),
+            (denied, denied, Blocked),
             // 没有 IPv6 的电脑
-            (Some(WSAEACCES), Some(WSAENETUNREACH), Blocked),
-            (Some(WSAEACCES), Some(WSAEAFNOSUPPORT), Blocked),
-            (Some(WSAENETUNREACH), Some(WSAENETUNREACH), Offline),
-            // 只有 IPv6 没拦住，超时和连上都算
-            (Some(WSAEACCES), None, Open),
-            (None, Some(WSAEACCES), Open),
-            (Some(WSAENETUNREACH), None, Open),
+            (denied, none, Blocked),
+            (denied, refused(WSAEAFNOSUPPORT), Blocked),
+            (none, none, Offline),
+            // 只有 IPv6 没拦住，超时和连上都算，别的错误也算
+            (denied, slow, Open),
+            (slow, denied, Open),
+            (none, End::Connected, Open),
+            (denied, refused(10061), Open),
+            (denied, End::Unknown, Open),
         ];
         for (v4, v6, expected) in cases {
-            assert_eq!(
-                together([answer(v4), answer(v6)]),
-                expected,
-                "{v4:?} {v6:?}"
-            );
+            assert_eq!(together([v4, v6]), expected, "{v4:?} {v6:?}");
+            assert_eq!(read_report(report([v4, v6])), Some([v4, v6]));
         }
+        let late = io::Error::new(io::ErrorKind::TimedOut, "connection timed out");
+        assert_eq!(End::of(Err(late)), slow);
     }
 
     /// 失效一次可能是碰巧，连续两次才算，恢复后重新计
@@ -1308,10 +1444,39 @@ mod tests {
     /// 试连的程序出错或被别人结束时退出码常常是 1，不能当成没拦住
     #[test]
     fn a_killed_probe_is_not_an_answer() {
-        for answer in [Answer::Blocked, Answer::Open, Answer::Offline] {
-            assert_eq!(Answer::from_code(answer.code().into()), Some(answer));
+        // 正常退出、出错、Rust 崩溃、访问冲突、被调试器结束
+        for code in [0, 1, 40, 101, 0xC000_0005, 0x4001_0004, u32::MAX] {
+            assert_eq!(read_report(code), None, "{code:#x}");
         }
-        assert_eq!(Answer::from_code(1), None);
-        assert_eq!(Answer::from_code(101), None);
+    }
+
+    /// 每次试连都说一声，规则只在没了和又有了时说
+    #[test]
+    fn checks_are_told() {
+        let told = Arc::new(Mutex::new(vec![]));
+        let heard = told.clone();
+        let answers = [Ok(()), Err(Problem::Missing), Ok(()), Ok(())];
+        let left = Mutex::new(answers.into_iter());
+        let fence = Fence::testing(
+            move || left.lock().unwrap().next().unwrap(),
+            || Err(Problem::Open),
+        );
+        let fence = fence.telling(move |checked| {
+            heard.lock().unwrap().push(match checked {
+                Checked::Lost(_) => "lost",
+                Checked::Back => "back",
+                Checked::Probed(probe) => {
+                    assert!(matches!(probe.result, Err(Problem::Open)));
+                    "probed"
+                }
+            });
+        });
+        assert!(fence.verify().is_err());
+        let mut watch = Watch::new(fence);
+        for _ in 0..3 {
+            watch.look = Instant::now();
+            assert!(watch.poll().is_none());
+        }
+        assert_eq!(*told.lock().unwrap(), ["probed", "lost", "back"]);
     }
 }

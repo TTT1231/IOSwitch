@@ -2,10 +2,14 @@
 
 use std::{cell::Cell, time::Instant};
 
-use ioswitch_log::{Category, Event, Id, Level, Log, Outcome, Value};
+use ioswitch_log::{Category, Event, Id, Level, Log, Outcome, Safety, Value};
 
 use super::{Error, config, error_class, reason::Reason};
-use ioswitch_terminal::fence::Problem;
+use ioswitch_terminal::{
+    fence::{Checked, End, Problem},
+    process::Refused,
+    protocol::Unfenced,
+};
 
 #[track_caller]
 pub(crate) fn event(
@@ -199,24 +203,177 @@ pub(super) fn kind(error: &Error) -> &'static str {
     }
 }
 
-/// 断网保护失效了
-pub(super) fn fence_lost(problem: &Problem) -> Event {
-    let code = match problem {
+/// 安全防护
+#[track_caller]
+pub(crate) fn security(
+    level: Level,
+    component: &'static str,
+    name: &'static str,
+    message: &'static str,
+) -> Event {
+    Event::new(Category::Security, level, component, name, message)
+}
+
+fn problem_code(problem: &Problem) -> &'static str {
+    match problem {
         Problem::Missing => "rules_missing",
         Problem::Open => "direct_connection_possible",
         Problem::Failed(_) => "rules_unreadable",
         Problem::Unfinished => "probe_unfinished",
-    };
-    Event::new(
-        Category::Security,
+    }
+}
+
+/// 请用户确认后改防护，做成没有
+pub(crate) fn confirmed<T>(event: Event, result: &Result<T, Refused>) -> Event {
+    match result {
+        Ok(_) => event.outcome(Outcome::Success),
+        Err(Refused::Cancelled) => event.outcome(Outcome::Cancelled),
+        Err(Refused::Failed(error)) => event.outcome(Outcome::Failed).error(error),
+    }
+}
+
+/// 断网保护失效了，受管的程序马上全部关掉
+pub(super) fn fence_lost(problem: &Problem) -> Event {
+    security(
         Level::Critical,
         "fence",
         "fence_lost",
         "Network fence is no longer effective",
     )
-    .safety(ioswitch_log::Safety::ProtectionError)
-    .code(code)
+    .safety(Safety::ProtectionError)
+    .code(problem_code(problem))
 }
+
+/// `ioswitch -c` 那边发现断网保护不管用
+pub(crate) fn unfenced(why: Unfenced, opened: bool) -> Event {
+    let code = match why {
+        Unfenced::Missing => problem_code(&Problem::Missing),
+        Unfenced::Open => problem_code(&Problem::Open),
+        Unfenced::Failed => "rules_unreadable",
+        Unfenced::Unfinished => problem_code(&Problem::Unfinished),
+    };
+    let event = match opened {
+        true => security(
+            Level::Critical,
+            "cli",
+            "proxied_shell_closed",
+            "ioswitch closed its shell because the network fence was lost",
+        ),
+        false => security(
+            Level::Warn,
+            "cli",
+            "proxied_shell_refused",
+            "ioswitch did not open a shell because the network fence was not effective",
+        ),
+    };
+    event
+        .safety(safety_of(why == Unfenced::Unfinished))
+        .code(code)
+}
+
+/// 没做完的自检说明不了什么
+fn safety_of(unfinished: bool) -> Safety {
+    match unfinished {
+        true => Safety::Unknown,
+        false => Safety::ProtectionError,
+    }
+}
+
+/// 断网保护自检的结果。开着的时候每几分钟就有一次，和上次一样的平时只留在内存里
+#[derive(Default)]
+pub(super) struct Checkups {
+    ends: Option<[End; 2]>,
+    failures: u32,
+}
+
+impl Checkups {
+    /// `stage` 是什么时候做的自检
+    pub fn event(&mut self, stage: &'static str, checked: Checked<'_>) -> Event {
+        let probe = match checked {
+            Checked::Lost(problem) => {
+                let lost = security(
+                    Level::Warn,
+                    "fence",
+                    "fence_rules_lost",
+                    "The rules of the network fence are not in place",
+                );
+                let lost = lost
+                    .safety(Safety::ProtectionError)
+                    .code(problem_code(problem))
+                    .detail("stage", stage);
+                return match problem {
+                    Problem::Failed(error) => lost.detail("os_error", error.raw_os_error()),
+                    _ => lost,
+                };
+            }
+            Checked::Back => {
+                return security(
+                    Level::Info,
+                    "fence",
+                    "fence_rules_back",
+                    "The rules of the network fence are in place again",
+                )
+                .detail("stage", stage);
+            }
+            Checked::Probed(probe) => probe,
+        };
+        let changed = self.ends != probe.ends || self.failures > 0;
+        self.ends = probe.ends;
+        self.failures = match probe.result {
+            Ok(()) => 0,
+            Err(_) => self.failures + 1,
+        };
+        let level = match &probe.result {
+            Err(_) => Level::Warn,
+            Ok(()) if changed || stage == BEFORE_OPEN => Level::Info,
+            Ok(()) => Level::Debug,
+        };
+        let mut event = security(
+            level,
+            "fence",
+            "fence_self_test",
+            "IOSwitch tried to connect directly to test the network fence",
+        )
+        .self_test(Some(true))
+        .duration(probe.took)
+        .detail("stage", stage);
+        event = match &probe.result {
+            Ok(()) => event.outcome(Outcome::Success),
+            Err(problem) => {
+                let unfinished = matches!(problem, Problem::Unfinished);
+                event
+                    .outcome(match unfinished {
+                        true => Outcome::Unknown,
+                        false => Outcome::Failed,
+                    })
+                    .safety(safety_of(unfinished))
+                    .code(problem_code(problem))
+                    .detail("failures_in_a_row", self.failures)
+            }
+        };
+        if let Some([v4, v6]) = probe.ends {
+            let number = |end| match end {
+                End::Refused(code) => Some(code),
+                _ => None,
+            };
+            return event
+                .detail("ipv4", v4.class())
+                .detail("ipv4_error", number(v4))
+                .detail("ipv6", v6.class())
+                .detail("ipv6_error", number(v6));
+        }
+        if let Some(code) = probe.exit {
+            event = event.detail("exit_code", Value::hex(code.into()));
+        }
+        match &probe.error {
+            Some(error) => event.detail("os_error", error.raw_os_error()),
+            None => event,
+        }
+    }
+}
+
+pub(super) const BEFORE_OPEN: &str = "before_open";
+pub(super) const WHILE_OPEN: &str = "while_open";
 
 /// 经档案发请求没成功的原因
 pub(super) fn fetch_class(error: &ureq::Error) -> &'static str {
@@ -332,7 +489,75 @@ pub(super) fn hop(index: usize) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use ioswitch_terminal::fence::Probe;
+
     use super::*;
+
+    /// IPv4 和 IPv6 分开写，连上、超时和被拒绝分得开。和上次一样的不占日志文件
+    #[test]
+    fn self_tests_tell_both_families_apart() {
+        let probe = |result, ends, exit| Probe {
+            result,
+            ends,
+            exit,
+            error: None,
+            took: Duration::from_millis(5),
+        };
+        let blocked = || {
+            probe(
+                Ok(()),
+                Some([End::Refused(10013), End::Refused(10051)]),
+                None,
+            )
+        };
+        let mut checkups = Checkups::default();
+        let mut see = |probe: Probe| {
+            let event = checkups.event(WHILE_OPEN, Checked::Probed(&probe));
+            format!("{event:?}")
+        };
+        let has = |shown: &str, parts: &[&str]| {
+            for part in parts {
+                assert!(shown.contains(part), "{part}：{shown}");
+            }
+        };
+        let (denied, none) = ("Code(\"access_denied\")", "Code(\"unreachable\")");
+        let numbers = ["Number(10013)", "Number(10051)"];
+        has(
+            &see(blocked()),
+            &["level: Info", denied, none, numbers[0], numbers[1]],
+        );
+        has(&see(blocked()), &["level: Debug"]);
+        let open = probe(
+            Err(Problem::Open),
+            Some([End::TimedOut, End::Connected]),
+            None,
+        );
+        has(
+            &see(open),
+            &[
+                "level: Warn",
+                "timeout",
+                "connected",
+                "ProtectionError",
+                "Failed",
+            ],
+        );
+        let killed = probe(Err(Problem::Unfinished), None, Some(1));
+        has(
+            &see(killed),
+            &[
+                "level: Warn",
+                "0x00000001",
+                "probe_unfinished",
+                "safety: Some(Unknown)",
+                "Number(2)",
+            ],
+        );
+        has(&see(blocked()), &["level: Info"]);
+        has(&see(blocked()), &["level: Debug"]);
+    }
 
     /// 只看得到类别，看不到访问了哪里
     #[test]

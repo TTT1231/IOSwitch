@@ -2360,6 +2360,22 @@ fn terminal_cli_opening_finds_a_fence_that_lets_through() {
     );
     let error = desktop.core.snapshot().manager.error.unwrap();
     assert!(error.contains("断网保护失效"), "{error}");
+    // 打开三次，第二次多试一遍，第三次两遍都没拦住
+    let tests = world.logged("fence_self_test");
+    let results: Vec<_> = tests
+        .iter()
+        .map(|line| {
+            assert_eq!(line["self_test"], true);
+            assert_eq!(line["details"]["stage"], "before_open");
+            line["result"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(
+        results,
+        ["success", "failed", "success", "failed", "failed"]
+    );
+    assert_eq!(tests[4]["details"]["failures_in_a_row"], 2);
+    assert_eq!(world.logged("fence_lost").len(), 1);
 }
 
 /// 规则还在却拦不住，不用等下次打开：开着的时候会定期试连。没做完的、碰巧一次的都不关

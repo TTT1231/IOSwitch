@@ -174,7 +174,7 @@ fn fence_run(args: &[OsString]) -> ExitCode {
             .is_ok_and(|net| fence::set_trusted(net, false).is_ok()),
         ["claude", "on"] => fence::request_block_claude(&exe, true).is_ok(),
         ["claude", "off"] => fence::request_block_claude(&exe, false).is_ok(),
-        ["probe"] => return ExitCode::from(fence::attempt().code()),
+        ["probe"] => std::process::exit(fence::attempt() as i32),
         _ => false,
     };
     ExitCode::from(u8::from(!done))

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{
     account::{Account, Tool},
     env::Issue,
+    fence::Problem,
 };
 
 pub const VERSION: u32 = 1;
@@ -136,6 +137,31 @@ pub enum Request {
         ip: Ipv4Addr,
         connection: Option<String>,
     },
+    /// `ioswitch -c` 因为断网保护不管用没有连接，或者开着的子 Shell 关掉了。只用来写日志
+    Unfenced {
+        why: Unfenced,
+        opened: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unfenced {
+    Missing,
+    Open,
+    Failed,
+    Unfinished,
+}
+
+impl From<&Problem> for Unfenced {
+    fn from(problem: &Problem) -> Self {
+        match problem {
+            Problem::Missing => Self::Missing,
+            Problem::Open => Self::Open,
+            Problem::Failed(_) => Self::Failed,
+            Problem::Unfinished => Self::Unfinished,
+        }
+    }
 }
 
 /// 桌面端回复 CLI
@@ -161,6 +187,8 @@ pub enum Reply {
     },
     /// 可以连局域网里的这台设备
     Trusted,
+    /// 已经写进日志
+    Noted,
     Failed(Failure),
 }
 

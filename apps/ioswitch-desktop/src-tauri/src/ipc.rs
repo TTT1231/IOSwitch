@@ -180,6 +180,7 @@ fn name_of(request: &Request) -> &'static str {
         Request::Account { .. } => "account",
         Request::Accounts { .. } => "accounts",
         Request::Lan { .. } => "lan",
+        Request::Unfenced { .. } => "unfenced",
         Request::Commit | Request::Cancel => "unexpected",
     }
 }
@@ -299,6 +300,10 @@ fn handle(core: &Arc<Core>, pipe: &Pipe, cli: &Path, stop: &AtomicBool) {
                     ),
                     Err(reply) => *reply,
                 }
+            }
+            Request::Unfenced { why, opened } => {
+                log.record(journal::unfenced(why, opened));
+                Reply::Noted
             }
             Request::Commit | Request::Cancel => failed(Code::Invalid, "请求无效"),
         };

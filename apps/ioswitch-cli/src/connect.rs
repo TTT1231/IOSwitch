@@ -17,7 +17,7 @@ use std::{
 use ioswitch_terminal::{
     check, direct,
     env::{self, Fit},
-    fence::{Fence, Watch},
+    fence::{Fence, Problem, Watch},
     links,
     pipe::{self, Listener, Wait},
     process::{self, Job, Process, Suspended},
@@ -37,6 +37,8 @@ const SCRIPT_TIMEOUT: Duration = Duration::from_secs(120);
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 核对出口这么久还没完，就说明在等什么
 const PREPARE_HINT: Duration = Duration::from_secs(2);
+/// 断网保护不管用时，告诉桌面端最多等多久
+const REPORT: Duration = Duration::from_secs(2);
 /// 受管终端从打开窗口到最终确认的等待上限
 const MANAGED_TIMEOUT: Duration = Duration::from_secs(240);
 
@@ -142,6 +144,15 @@ pub fn plain() -> ExitCode {
     }
 }
 
+/// 断网保护不管用的事告诉桌面端，由它写进日志。桌面端不在就算了
+fn tell_unfenced(problem: &Problem, opened: bool) {
+    if let Ok(desktop) = client::open() {
+        let why = problem.into();
+        // 等它收到再走：它要先看这个进程是谁
+        let _ = desktop.ask(&Request::Unfenced { why, opened }, Wait::up_to(REPORT));
+    }
+}
+
 /// 启动子 Shell 并等它退出，返回它的退出码。放行前的任何失败都先结束本次子树
 fn start(
     desktop: &Desktop,
@@ -158,9 +169,10 @@ fn start(
     {
         fence = fence.paced(pace, pace);
     }
-    fence
-        .verify()
-        .map_err(|problem| format!("没有连接：{}", problem.message()))?;
+    fence.verify().map_err(|problem| {
+        tell_unfenced(&problem, false);
+        format!("没有连接：{}", problem.message())
+    })?;
     let ticket = protocol::ticket();
     if ticket.is_empty() {
         return Err("无法生成随机数".into());
@@ -243,6 +255,7 @@ fn start(
         }
         if let Some(problem) = watch.poll() {
             job.terminate(1);
+            tell_unfenced(&problem, true);
             return Err(format!(
                 "断网保护失效，已关闭代理环境：{}",
                 problem.message()
