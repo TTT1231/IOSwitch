@@ -413,104 +413,151 @@ fn install(
 }
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
+    use std::{cell::RefCell, path::Path, process::Command, time::Instant};
+
+    use ioswitch_terminal::{
+        account::Tool,
+        process::{current_elevated, run_elevated_within},
+    };
 
     use super::*;
+    use crate::installs::WAITING;
 
+    /// 卸掉装过的，才能从旧版装起
+    fn uninstall(places: &Places, index: usize) -> Result<()> {
+        let installed = || Places::list(places).map(|all| !all[index].is_empty());
+        if !installed()? {
+            return Ok(());
+        }
+        match index {
+            0 | 1 => {
+                let name = ["OpenAI.Codex", "Claude"][index];
+                let system = std::env::var_os("SystemRoot").ok_or("找不到 Windows 目录")?;
+                let powershell =
+                    Path::new(&system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+                let args = format!(
+                    "-NoProfile -Command \"Get-AppxPackage -Name {name} | Remove-AppxPackage\""
+                );
+                run_elevated_within(&powershell, &args, Duration::from_secs(300), || {})
+                    .map_err(|e| format!("卸载失败：{e:?}"))?;
+            }
+            2 => {
+                let dir = places.local.join(r"Programs\antigravity");
+                let setup = fs::read_dir(&dir)
+                    .map_err(|e| e.to_string())?
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .find(|path| {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        name.starts_with("Uninstall") && name.ends_with(".exe")
+                    })
+                    .ok_or("没有找到卸载程序")?;
+                Command::new(setup)
+                    .arg("/S")
+                    .status()
+                    .map_err(|e| e.to_string())?;
+            }
+            _ => {
+                let name = ["codex", "claude", "agy"][index - 3];
+                let dir = places.home.join(".ioswitch/tools").join(name);
+                if dir.exists() {
+                    fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        // 卸载程序会先退出，再在后台接着删
+        let end = Instant::now() + Duration::from_secs(60);
+        while installed()? {
+            if Instant::now() > end {
+                return Err("没有卸载干净，可能还用别的方式装过".into());
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+        Ok(())
+    }
+
+    /// 装一个版本，再核对装好了、没有留下多余的文件
+    fn install_one(places: &Places, index: usize, ver: &str) -> Result<()> {
+        let p = &PACKAGES[index];
+        let steps = RefCell::new(vec![]);
+        let run = |confirmed| {
+            install(places, index, ver, confirmed, None, |step| {
+                steps.borrow_mut().push(step)
+            })
+        };
+        if run(false)? == "running" && run(true)? != "ok" {
+            return Err("关闭失败".into());
+        }
+        // 带系统服务的，普通身份要先请管理员确认
+        let asked = steps.borrow().iter().any(|step| step == WAITING);
+        if index < 2 && asked == current_elevated() {
+            return Err(format!("管理员确认不对：{:?}", steps.borrow()));
+        }
+        if places.home.join(".ioswitch/download").join(p.id).exists() {
+            return Err("下载未清理".into());
+        }
+        if index < 3 {
+            return Ok(());
+        }
+        let command = [Tool::Codex, Tool::Claude, Tool::Agy][index - 3];
+        let dir = places.home.join(".ioswitch/tools");
+        if ["old", "new"].iter().any(|end| {
+            let left = format!("{}.{end}", command.name());
+            dir.join(left).exists()
+        }) {
+            return Err("旧版本未清理".into());
+        }
+        let output = Command::new(command.installed().ok_or("受管终端未找到命令")?)
+            .arg("--version")
+            .output()
+            .map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() || !text.contains(ver) {
+            return Err(format!(
+                "版本不符 {text} {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        Ok(())
+    }
+
+    /// 六个应用都真的卸载、装旧版、更新到新版。会删掉电脑上装的，只由 pnpm verify --effect 运行
     #[test]
-    #[ignore = "仅在一次性 Windows CI 机器上安装六个应用"]
+    #[ignore = "会卸载再重装电脑上的应用，用 pnpm verify --effect 跑"]
     fn real_install_updates() {
         assert_eq!(
-            std::env::var("RUNNER_ENVIRONMENT").as_deref(),
-            Ok("github-hosted")
+            std::env::var("IOSWITCH_TEST_INSTALLS").as_deref(),
+            Ok("1"),
+            "会卸载电脑上的应用，用 pnpm verify --effect 跑"
         );
-        let places = Places::current().unwrap();
-        let home = &places.home;
+        let mut places = Places::current().unwrap();
+        let test = std::env::current_exe().unwrap();
+        // 测试程序放在 target/debug 下面几层，不同版本的 Cargo 不一样
+        places.program = test
+            .ancestors()
+            .map(|dir| dir.join("ioswitch-desktop.exe"))
+            .find(|exe| exe.is_file())
+            .expect("没有构建 ioswitch-desktop.exe");
         let mut failed = vec![];
         for (index, p) in PACKAGES.iter().enumerate() {
             let run = || -> Result<()> {
                 let versions = releases(p, None)?;
-                for v in [versions.get(1).ok_or("没有旧版")?, &versions[0]] {
-                    println!("{} {v}", p.id);
-                    let result = install(&places, index, v, false, None, |_| {})?;
-                    if result == "running"
-                        && install(&places, index, v, true, None, |_| {})? != "ok"
-                    {
-                        return Err("关闭失败".into());
-                    }
-                    if home.join(".ioswitch/download").join(p.id).exists() {
-                        return Err("下载未清理".into());
-                    }
-                    if index >= 3 {
-                        use ioswitch_terminal::account::Tool;
-                        let command = [Tool::Codex, Tool::Claude, Tool::Agy][index - 3];
-                        let tool = command.name();
-                        let dir = home.join(".ioswitch/tools");
-                        if dir.join(format!("{tool}.old")).exists()
-                            || dir.join(format!("{tool}.new")).exists()
-                        {
-                            return Err("旧版本未清理".into());
-                        }
-                        let output = Command::new(command.installed().ok_or("受管终端未找到命令")?)
-                            .arg("--version")
-                            .output()
-                            .map_err(|e| e.to_string())?;
-                        let text = String::from_utf8_lossy(&output.stdout);
-                        if !output.status.success() || !text.contains(v) {
-                            return Err(format!(
-                                "版本不符 {text} {}",
-                                String::from_utf8_lossy(&output.stderr)
-                            ));
-                        }
-                    }
+                uninstall(&places, index)?;
+                for ver in [versions.get(1).ok_or("没有旧版")?, &versions[0]] {
+                    println!("{} {ver}", p.id);
+                    install_one(&places, index, ver)?;
                 }
                 Ok(())
             };
-            if let Err(e) = run() {
-                println!("{} FAILED: {e}", p.id);
-                failed.push(p.id)
-            } else {
-                println!("{} PASS", p.id)
+            match run() {
+                Ok(()) => println!("{} PASS", p.id),
+                Err(e) => {
+                    println!("{} FAILED: {e}", p.id);
+                    failed.push(p.id);
+                }
             }
         }
         assert!(failed.is_empty(), "{failed:?}");
-    }
-
-    /// 由 CI 以普通身份启动，那里的管理员确认设成了自动同意
-    #[test]
-    #[ignore = "仅在一次性 Windows CI 机器上安装应用"]
-    fn real_install_asks_for_admin() {
-        use std::cell::RefCell;
-
-        use crate::installs::WAITING;
-        assert_eq!(
-            std::env::var("RUNNER_ENVIRONMENT").as_deref(),
-            Ok("github-hosted")
-        );
-        assert!(!ioswitch_terminal::process::current_elevated());
-        let mut places = Places::current().unwrap();
-        let test = std::env::current_exe().unwrap();
-        // 测试程序放在 target/debug 下面几层，不同版本的 Cargo 不一样
-        let built = test
-            .ancestors()
-            .find(|dir| dir.join("ioswitch-desktop.exe").is_file())
-            .unwrap();
-        places.program = built.join("ioswitch-desktop.exe");
-        for (index, p) in PACKAGES.iter().enumerate().take(2) {
-            let ver = latest(p, None).unwrap();
-            let steps = RefCell::new(vec![]);
-            let result = install(&places, index, &ver, true, None, |step| {
-                println!("{step}");
-                steps.borrow_mut().push(step)
-            });
-            println!("{} {ver} {result:?}", p.id);
-            assert_eq!(result.as_deref(), Ok("ok"));
-            let steps = steps.into_inner();
-            assert!(
-                steps.ends_with(&[INSTALLING, WAITING, INSTALLING].map(String::from)),
-                "{steps:?}"
-            );
-        }
     }
 
     #[test]

@@ -21,10 +21,15 @@ Windows 桌面端 IOSwitch 和命令行 `ioswitch`。每个档案起一个 Mihom
 ```powershell
 pnpm test:clean "pnpm test:rust subscription"   # 写代码时：只跑名字里带这个词的
 pnpm test:clean "pnpm verify"                   # 提 PR 前：按改动选出 CI 跑不了的，提交后再跑一次生成 PR 的测试表
+pnpm test:clean "pnpm verify --effect"          # 提 PR 前，用户要求了才跑：连会影响电脑操作的一起跑
 pnpm test:clean "pnpm verify --release"         # 发布前：CI 不跑的全部跑一遍
 ```
 
-- `windows_terminal` 和 `elevation` 会占用用户的桌面，先问用户方不方便。
+- GitHub 的 CI 只跑命令级别的测试。要开窗口、真实点击、装卸应用的不加进 CI，由 `pnpm verify` 按改动选。新加会开浏览器和桌面应用窗口的用例时，同步改 `.config/nextest.toml` 里的两处名单。
+- 会影响电脑操作的测试（开窗口、真实点击、装卸应用），`pnpm verify` 只列出来，用 `pnpm verify --effect` 才跑：
+    - 不主动跑。想跑时先问用户，用户已经要求跑的就直接跑。
+    - 不为它停下别的工作，留到提 PR 前，把列出的测试和影响告诉用户，由用户决定让你跑，还是自己在虚拟机里跑。
+    - 用户自己跑的，把给你的结果放进 PR 的测试表。没有结果不要自己编。
 - 偶发失败先当成真的竞争去查，不要靠重跑盖过去。
 - 测的必须是要发布的行为，减少干扰的改动只放在 `desktop-e2e` 特性里。
 - 改了按钮和输入框的文字，同步改 `tests/e2e/` 的 `desktop.rs` 和 `ui.rs`，界面验收按文字找控件。

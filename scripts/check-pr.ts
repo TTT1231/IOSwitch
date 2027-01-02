@@ -47,7 +47,7 @@ function check(body: string, sha: string, required: string[]): string | undefine
     if (starts.length > 1) return `PR 正文只能有一个「${heading}」小节。`;
     if (!starts.length) {
         if (!required.length) return; // 要跑的测试 CI 都跑了
-        return `按改动要在本机跑：${required.join("、")}。用 pnpm verify 跑，把它生成的「${heading}」小节放进 PR 正文。`;
+        return `按改动要在本机跑：${required.join("、")}。用 pnpm verify 跑，会影响电脑操作的加上 --effect，把它生成的「${heading}」小节放进 PR 正文。`;
     }
     const start = starts[0] + 1;
     const end = lines.findIndex((line, i) => i >= start && /^#{1,2}\s/.test(line));
@@ -87,7 +87,8 @@ function check(body: string, sha: string, required: string[]): string | undefine
 
     const done = new Set<string>(rows.filter(row => row[2] === "✅").flatMap(row => covers(stepOf(row[0]))));
     const missing = required.filter(step => !done.has(step));
-    if (missing.length) return `按改动还要跑通这些测试并写进表：${missing.join("、")}。用 pnpm verify 跑并生成测试表。`;
+    if (missing.length)
+        return `按改动还要跑通这些测试并写进表：${missing.join("、")}。用 pnpm verify 跑并生成测试表，会影响电脑操作的加上 --effect。`;
 }
 
 function main(): string | undefined {

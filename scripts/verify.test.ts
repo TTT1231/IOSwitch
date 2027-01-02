@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 
-import { covers, inCi, plan, release } from "./test-plan.ts";
+import { intrusive, covers, inCi, plan, release } from "./test-plan.ts";
 import { describe, filled, table, valid } from "./verify.ts";
 
 const tauri = "apps/ioswitch-desktop/src-tauri/";
@@ -32,17 +32,21 @@ test("只有真实线路才测得出的改动跑真实验收，其余交给 CI",
         assert.deepEqual(plan([`${net}${file}`]), [smoke], file);
     }
     const ci = [
-        ...["mod.rs", "store.rs", "controller.rs", "browser.rs", "rules.rs", "download.rs", "subscription.rs"].map(
+        ...["mod.rs", "store.rs", "controller.rs", "rules.rs", "download.rs", "subscription.rs"].map(
             file => net + file,
         ),
         `${tauri}src/app.rs`,
         `${tauri}src/proxies.rs`,
-        `${tauri}src/browser/check.html`,
         "crates/ioswitch-terminal/src/env.rs",
         "crates/ioswitch-terminal/src/ssh.rs",
         "apps/ioswitch-cli/shims/ssh",
     ];
     assert.deepEqual(plan(ci), []);
+    // 会打开浏览器和桌面应用窗口的不在 CI 上跑
+    for (const file of [`${net}browser.rs`, `${tauri}src/browser/check.html`, `${tauri}src/accounts.rs`]) {
+        assert.deepEqual(plan([file]), ["pnpm test:gui"], file);
+    }
+    assert.ok(release.includes("pnpm test:gui") && !inCi("pnpm test:gui"));
     assert.deepEqual(plan([`${tauri}src/tray.rs`]), ["pnpm test:e2e:desktop"]);
     assert.deepEqual(plan([`${tauri}tests/e2e/taskbar.rs`]), ["pnpm test:e2e:desktop"]);
     assert.deepEqual(plan([`${tauri}tests\\e2e\\web.rs`]), ["pnpm test:e2e:web"]);
@@ -71,12 +75,8 @@ test("发布前跑到每个标了 #[ignore] 的用例，只能在 CI 上跑的�
         );
     assert.ok(ignored.length > 10);
     const filters = release.flatMap(step => /(\w+) -- --ignored$/.exec(step)?.[1] ?? []);
-    // 会改注册表、系统时区，删掉断网保护、安装真实应用的只在 CI 跑；elevation 和商店版 PowerShell 的也在 CI 跑，
-    // uac_child 由 elevation 的用例启动
-    const missed = ignored.filter(
-        name =>
-            !/^(?:autorun|elevation|fence|real_install|sandbox|system_zone|terminal_cli_store|uac_child)_/.test(name),
-    );
+    // 会改注册表、系统时区，删掉断网保护的只在 CI 跑；uac_child 由 elevation 的用例启动
+    const missed = ignored.filter(name => !/^(?:autorun|fence|sandbox|system_zone|uac_child)_/.test(name));
     assert.deepEqual(
         missed.filter(name => !filters.some(filter => name.includes(filter))),
         [],
@@ -84,15 +84,25 @@ test("发布前跑到每个标了 #[ignore] 的用例，只能在 CI 上跑的�
 });
 
 test("命令行和共享模块加上要真窗口、UAC 和本机服务的用例，以及打包", () => {
-    assert.deepEqual(plan(["apps/ioswitch-cli/src/helper.rs"]), ["pnpm test:rust windows_terminal -- --ignored"]);
-    // 管理员确认和商店版 PowerShell 由 CI 测
-    assert.deepEqual(plan(["crates/ioswitch-terminal/src/process.rs"]), []);
+    assert.deepEqual(plan(["apps/ioswitch-cli/src/helper.rs"]), [
+        "pnpm test:rust store_powershell -- --ignored",
+        "pnpm test:rust windows_terminal -- --ignored",
+    ]);
+    assert.deepEqual(plan(["crates/ioswitch-terminal/src/process.rs"]), [
+        "pnpm test:rust store_powershell -- --ignored",
+        "pnpm test:rust elevation -- --ignored",
+    ]);
+    assert.deepEqual(plan([`${tauri}src/installs.rs`]), ["pnpm test:rust real_install -- --ignored"]);
     assert.deepEqual(plan([`${tauri}src/terminals.rs`]), ["pnpm test:rust windows_terminal -- --ignored"]);
     assert.deepEqual(plan(["crates/ioswitch-terminal/src/shell.rs"]), []);
     assert.deepEqual(plan(["crates/ioswitch-terminal/src/pipe.rs", "apps/ioswitch-cli/src/path.rs"]), [
         "cargo test --manifest-path crates/ioswitch-terminal/Cargo.toml remote -- --ignored",
     ]);
     assert.deepEqual(plan([`${tauri}windows/hooks.nsh`]), ["pnpm -C apps/ioswitch-desktop bundle"]);
+});
+
+test("会影响电脑操作的测试都写了会怎样", () => {
+    for (const step of release) assert.equal(step in intrusive, step.startsWith("pnpm test:"), step);
 });
 
 test("区分 CI 跑的命令", () => {
@@ -214,10 +224,10 @@ process.exitCode = failed ? 1 : 0;
     commit();
     git("checkout", "-q", "-b", "work");
 
-    const verify = (status: number, ran: string) => {
+    const verify = (status: number, ran: string, args = ["--effect"]) => {
         write("target/ran", "");
-        const code = 'process.exitCode = await (await import("./scripts/verify.ts")).verify([]);';
-        const found = spawnSync(process.execPath, ["--input-type=module", "-e", code], {
+        const code = 'process.exitCode = await (await import("./scripts/verify.ts")).verify(process.argv.slice(1));';
+        const found = spawnSync(process.execPath, ["--input-type=module", "-e", code, "--", ...args], {
             cwd: dir,
             encoding: "utf8",
             env,
@@ -230,6 +240,7 @@ process.exitCode = failed ? 1 : 0;
     write(`${tauri}src/tray.rs`, "fn a() {}\n");
     write(`${net}ipcheck.rs`, "fn broken() {}\n");
     write("target/fail", "smoke");
+    verify(2, "", []);
     verify(1, "smoke desktop");
     write("target/fail", "");
     write(`${net}ipcheck.rs`, "fn fixed() {}\n");
@@ -243,5 +254,7 @@ process.exitCode = failed ? 1 : 0;
     verify(0, "");
     assert.equal(tested(), git("rev-parse", "--short", "HEAD"));
     write(`${tauri}src/tray.rs`, "fn b() {}\n");
+    verify(2, "", []);
+    assert.ok(!existsSync(at("target/pr-tests.md")), "还有没跑的，不生成测试表");
     verify(0, "desktop");
 });

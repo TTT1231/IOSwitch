@@ -15,6 +15,7 @@
         "test:service": "node scripts/test-service.ts",
         "test:clean": "node scripts/test-service.ts run",
         "test:rust": "node scripts/run-tests.ts rust",
+        "test:gui": "node scripts/run-tests.ts rust --profile gui",
         "test:e2e:smoke": "node scripts/run-tests.ts e2e:smoke",
         "test:e2e": "node scripts/run-tests.ts e2e",
         "test:e2e:web": "node scripts/run-tests.ts e2e:web",

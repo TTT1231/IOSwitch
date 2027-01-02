@@ -2,6 +2,8 @@
 // 打包和别的测试同时跑，它只占 CPU，优先级调低不抢测试的。
 // 结果按测的代码内容记，跑完一项存一项。内容没变就不重跑：没提交时测过的，提交后接着算；
 // 只改注释、单元测试或不相关的文件，合并 main，中途被打断，都不用从头再来。
+// 会影响电脑操作的（开窗口、点击、装卸应用）不在 pnpm verify 里跑，只列出来。
+// pnpm verify --effect 才跑它们，中途不问，能无人值守。在哪台电脑上跑都行，把生成的测试表放进 PR。
 // pnpm verify --list 只列出要跑的测试；后面跟文件路径时按这些文件选，不看 Git，也不沿用。
 // pnpm verify --release 发布前用，CI 不跑的全部跑一遍，只沿用同一份代码上通过的，不生成测试表。
 import { execFileSync, spawn } from "node:child_process";
@@ -16,6 +18,7 @@ import {
     changedSince,
     current,
     inBranch,
+    intrusive,
     plan,
     release,
     stale,
@@ -51,7 +54,9 @@ interface Finished {
 function run(command: string, background = false): Promise<Finished> {
     return new Promise(resolve => {
         const stdin = background ? "ignore" : "inherit";
-        const start = () => spawn(command, { cwd: root, shell: true, stdio: [stdin, "pipe", "pipe"] });
+        // 装卸应用的用例没有这个变量就不做事，免得直接跑 --ignored 时误删开发者的应用
+        const env = { ...process.env, IOSWITCH_TEST_INSTALLS: command.includes("real_install") ? "1" : undefined };
+        const start = () => spawn(command, { cwd: root, env, shell: true, stdio: [stdin, "pipe", "pipe"] });
         const child = background ? low(start) : start();
         let output = "";
         for (const [stream, sink] of [
@@ -161,7 +166,11 @@ function save(results: Results) {
 export async function verify(args: string[]): Promise<number> {
     const { values, positionals } = parseArgs({
         args,
-        options: { list: { type: "boolean" }, release: { type: "boolean" } },
+        options: {
+            list: { type: "boolean" },
+            release: { type: "boolean" },
+            effect: { type: "boolean" },
+        },
         allowPositionals: true,
     });
     const steps = values.release ? release : plan(positionals.length ? positionals : changedFiles());
@@ -179,9 +188,13 @@ export async function verify(args: string[]): Promise<number> {
           ? new Set<Step>()
           : valid(steps, results, tested => changedSince(tested, start));
     if (values.list) {
-        console.log(steps.map(step => (kept.has(step) ? `${step}（上次的结果还有效）` : step)).join("\n"));
+        const note = (step: Step) =>
+            kept.has(step) ? "（上次的结果还有效）" : intrusive[step] ? `（要用 --effect 跑：${intrusive[step]}）` : "";
+        console.log(steps.map(step => step + note(step)).join("\n"));
         return 0;
     }
+    const blocked = values.effect ? [] : steps.filter(step => !kept.has(step) && intrusive[step]);
+    const ready = steps.filter(step => !blocked.includes(step));
     const old = read(output);
     if (kept.has(browser)) Object.assign(results[browser]!, filled(old));
     if (!values.release) rmSync(output, { force: true });
@@ -199,7 +212,7 @@ export async function verify(args: string[]): Promise<number> {
     };
     const bundling = steps.includes(bundle) && !kept.has(bundle) ? run(bundle, true) : undefined;
     if (bundling) console.log(`\n== ${bundle}（在后台同时跑，结果最后显示）`);
-    for (const step of steps) {
+    for (const step of ready) {
         if (kept.has(step)) {
             rows[step] = results[step];
             continue;
@@ -218,30 +231,38 @@ export async function verify(args: string[]): Promise<number> {
     const { commit } = current();
     const head = { commit, tree: commit };
     const short = execFileSync("git", ["rev-parse", "--short", commit], { cwd: root, encoding: "utf8" }).trim();
-    for (const step of steps) {
+    for (const step of ready) {
         const row = rows[step]!;
         row.commit = moved.has(step) ? undefined : anchor(step, row, head, short);
     }
     save(results);
-    const all = steps.map(step => rows[step]!);
+    const all = ready.map(step => rows[step]!);
     const failed = all.some(row => row.ok === false);
 
     console.log("\n== 测试结果\n");
-    if (!values.release && all.every(row => row.commit)) {
+    if (!values.release && !blocked.length && all.every(row => row.commit)) {
         const markdown = table(all as (Row & { commit: string })[], short);
         writeFileSync(output, `## 测试\n\n${markdown}\n`);
         const again = kept.size === steps.length ? "测完之后的改动不影响这些测试，没有重跑。" : "";
         console.log(`${markdown}\n\n${again}已写入 target/pr-tests.md，原样放进 PR 正文。`);
     } else {
-        for (const step of steps) {
+        for (const step of ready) {
             const row = rows[step]!;
             console.log(
                 `${mark(row.ok)}  ${row.name}  ${row.result}${moved.has(step) ? "（跑的时候又改了，要重跑）" : ""}`,
             );
         }
-        if (!values.release) {
+        if (blocked.length) {
+            console.log("\n这些会影响电脑操作，没有跑：\n");
+            for (const step of blocked) console.log(`- ${step}\n  ${intrusive[step]}`);
+            const command = `pnpm verify${values.release ? " --release" : ""} --effect`;
+            console.log(
+                `\n提 PR 前用 ${command} 跑。它们会先装上这份代码的断网保护，规则不同时会换掉整台电脑的，正在用的 IOSwitch 终端和网页版可能被关掉。\n也可以在别的电脑上切到同一个分支跑，把那里的 target/pr-tests.md 放进 PR 正文。`,
+            );
+        } else if (!values.release) {
             console.log("\n有影响这些测试的改动还没提交，先不生成 PR 测试表。提交后再跑 pnpm verify，通过的不会重测。");
         }
     }
-    return failed || moved.size ? 1 : 0;
+    if (failed || moved.size) return 1;
+    return blocked.length ? 2 : 0;
 }
