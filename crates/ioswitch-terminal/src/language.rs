@@ -186,7 +186,8 @@ fn write((path, name): (&str, &str), kind: u32, value: Option<Vec<u16>>) -> io::
     }
 }
 
-/// `zh-CN` 和 `zh-Hans-CN` 是同一个：主语言和地区都一样
+/// `zh-CN` 和 `zh-Hans-CN` 是同一个：主语言和地区都一样。
+/// 日语这类只有一个地区的，Windows 写成 `ja`，没写地区就只看主语言
 fn same(a: &str, b: &str) -> bool {
     let parts = |tag: &str| {
         let tag = tag.to_ascii_lowercase();
@@ -194,7 +195,8 @@ fn same(a: &str, b: &str) -> bool {
         let region = rest.rsplit('-').next().unwrap_or_default();
         (base.to_owned(), region.to_owned())
     };
-    parts(a) == parts(b)
+    let ((a, here), (b, there)) = (parts(a), parts(b));
+    a == b && (here == there || here.is_empty() || there.is_empty())
 }
 
 /// 首选语言列表里的写法，中文和塞尔维亚语要写明是哪种文字
@@ -531,6 +533,20 @@ mod tests {
         assert!(!keeper.pending());
     }
 
+    /// Windows 把日语写成 `ja`，不能再加一个 `ja-JP`
+    #[test]
+    fn a_language_without_a_region_is_not_added_twice() {
+        let dir = Dir::new("bare");
+        let home = setting(&["zh-Hans-CN", "ja"], &["zh-CN"], "zh-CN");
+        let fake = Fake::new(home.clone());
+        let keeper = fake.keeper(&dir);
+        keeper.apply("ja-JP").unwrap();
+        let list = Some(tags(&["ja", "zh-Hans-CN"]));
+        assert_eq!(fake.now().preferred, list);
+        keeper.restore().unwrap();
+        assert_eq!(fake.now(), home);
+    }
+
     /// 没设过的，复原后还是没设过
     #[test]
     fn unset_values_are_removed_again() {
@@ -627,16 +643,17 @@ mod tests {
         let dir = Dir::new("system");
         let (before, typed) = (System.get().unwrap(), keyboards());
         let keeper = Keeper::new(dir.file(), Box::new(System), None);
-        for (language, first) in [("ja-JP", "ja-JP"), ("zh-TW", "zh-Hant-TW")] {
+        for language in ["ja-JP", "zh-TW"] {
             keeper.apply(language).unwrap();
-            let preferred = ask("[Windows.System.UserProfile.GlobalizationPreferences, \
-                 Windows, ContentType = WindowsRuntime]::Languages[0]");
-            assert_eq!(preferred, first);
-            assert_eq!(
-                ask("[Globalization.CultureInfo]::CurrentCulture.Name"),
-                language
+            let preferred = ask("@([Windows.System.UserProfile.GlobalizationPreferences, \
+                 Windows, ContentType = WindowsRuntime]::Languages | % { $_ }) -join ','");
+            let format = ask("[Globalization.CultureInfo]::CurrentCulture.Name");
+            let first = preferred.split(',').next().unwrap();
+            assert!(
+                same(first, language) && format == language && keyboards() == typed,
+                "{language}：首选语言 {preferred}，区域格式 {format}，输入法 {}",
+                keyboards()
             );
-            assert_eq!(keyboards(), typed);
         }
         keeper.restore().unwrap();
         assert_eq!(System.get().unwrap(), before);
