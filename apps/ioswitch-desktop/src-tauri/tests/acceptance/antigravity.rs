@@ -414,6 +414,7 @@ fn antigravity_real_runs_side_by_side() {
     let script = apps.world.dir.join("sign-in.ps1");
     let click = super::chatgpt::SIGN_IN.replace("sign in|log in", "continue with google");
     fs::write(&script, format!("\u{feff}{click}")).unwrap();
+    let clues = super::chatgpt::Clues::new();
     let clicked = Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
@@ -425,13 +426,14 @@ fn antigravity_real_runs_side_by_side() {
         clicked.status.success(),
         "没有找到登录按钮，窗口上是：{names}"
     );
-    assert!(
-        wait_long(|| apps.world.saw("socks", "accounts.google.com")),
-        "登录页没有经档案打开"
-    );
+    let opened = wait_long(|| apps.world.saw("socks", "accounts.google.com"));
+    if !opened {
+        clues.show(core, &apps.world, &names);
+    }
+    lookups.assert_none();
+    assert!(opened, "登录页没有经档案打开");
     let web = core.snapshot().manager.web;
     assert!(web.len() == 1 && web[0].account == a && web[0].open);
-    lookups.assert_none();
 
     // 像从开始菜单打开一样，用全新的目录，也不联网
     let dir = apps.world.dir.join("outside");

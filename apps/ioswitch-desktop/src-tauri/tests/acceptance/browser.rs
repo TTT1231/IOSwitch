@@ -1346,7 +1346,7 @@ fn accounts_are_empty_in_old_profiles() {
 }
 
 /// 一个进程的全部可见窗口的标题，包括弹窗
-fn titles(pid: u32) -> Vec<String> {
+pub fn titles(pid: u32) -> Vec<String> {
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM},
         UI::WindowsAndMessaging::{
